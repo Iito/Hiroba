@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Install the hiroba server as a macOS LaunchAgent (starts at login, restarts on crash).
+#   install.sh [--root DIR] [--port N] [--python /path/to/python3]
+# Settings beyond root/port (allowed MACs/IPs) go in ~/.config/hiroba/config.json.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+root="${HIROBA_ROOT:-$HOME/Documents/drafts}"
+port="${HIROBA_PORT:-8790}"
+python=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) root=$2; shift 2 ;;
+    --port) port=$2; shift 2 ;;
+    --python) python=$2; shift 2 ;;
+    *) echo "unknown option $1" >&2; exit 2 ;;
+  esac
+done
+
+# The macOS firewall silently drops LAN connections to unsigned or unknown interpreters,
+# so prefer a Python the firewall already allows (Homebrew's framework build or /usr/bin).
+if [ -z "$python" ]; then
+  for p in /opt/homebrew/opt/python@3.13/bin/python3.13 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -x "$p" ] && { python=$p; break; }
+  done
+fi
+[ -n "$python" ] || { echo "no python3 found; pass --python" >&2; exit 1; }
+
+app="$HOME/.local/share/hiroba"
+mkdir -p "$app" "$root/.review"
+cp "$here/serve.py" "$app/serve.py"
+"$python" -m venv "$app/.venv"
+"$app/.venv/bin/pip" -q install markdown
+
+label=dev.hiroba
+plist="$HOME/Library/LaunchAgents/$label.plist"
+cat > "$plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$label</string>
+  <key>ProgramArguments</key>
+  <array><string>$app/.venv/bin/python</string><string>$app/serve.py</string></array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HIROBA_ROOT</key><string>$root</string>
+    <key>HIROBA_PORT</key><string>$port</string>
+  </dict>
+  <key>WorkingDirectory</key><string>$app</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>$app/serve.log</string>
+  <key>StandardErrorPath</key><string>$app/serve.log</string>
+</dict>
+</plist>
+PLIST
+
+launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$plist"
+ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 127.0.0.1)
+echo "hiroba: http://$ip:$port  (root $root, log $app/serve.log)"
+echo "First request from another device: allow the macOS prompts (Documents folder, Local Network) for python."

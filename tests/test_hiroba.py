@@ -1,0 +1,152 @@
+import hashlib
+import importlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import urllib.parse
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
+
+try:
+    import markdown  # noqa: F401
+except ImportError:  # the server needs it; skip rather than fail on a bare interpreter
+    markdown = None
+
+DRAFT = """Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42
+
+## Draft (markdown)
+
+@Ana the fix is in, see https://github.com/o/r/pull/42
+
+## Slack (mrkdwn)
+
+```
+<@U9> the fix is in, see <https://github.com/o/r/pull/42|#42>
+```
+"""
+
+CARD = """Destination: https://github.com/o/r/pull/7
+
+**Go = do the options you pick.**
+
+## Decision
+
+Options:
+- **(a) Fix it.** Small change.
+- **(b) Close it.** Drop the PR.
+
+**Recommendation: (a).** Cheaper.
+"""
+
+
+@unittest.skipUnless(markdown, "markdown package not installed")
+class HirobaTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / "slack").mkdir()
+        (self.tmp / "decisions").mkdir()
+        (self.tmp / ".review").mkdir()
+        (self.tmp / "slack" / "[reply] fix.md").write_text(DRAFT)
+        (self.tmp / "decisions" / "[decision] pr 7.md").write_text(CARD)
+        env = {"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"),
+               "HIROBA_ALLOWED_IPS": "10.0.0.5"}
+        self._old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        sys.path.insert(0, str(SERVER))
+        import serve
+        self.s = importlib.reload(serve)
+        self.s._own = (1e18, {"127.0.0.1", "::1"})  # skip ifconfig; this machine = loopback
+
+    def tearDown(self):
+        sys.path.remove(str(SERVER))
+        for k, v in self._old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def call(self, method, path, body=None, ip="127.0.0.1"):
+        s = self.s
+
+        class H(s.Handler):
+            def __init__(h):
+                raw = json.dumps(body).encode() if body is not None else b""
+                h.path, h.client_address, h.wfile = path, (ip, 1), io.BytesIO()
+                h.rfile, h.headers = io.BytesIO(raw), {"Content-Length": str(len(raw))}
+                h.request_version, h.requestline, h.command, h.close_connection = "HTTP/1.1", method, method, True
+                h.mac = ""
+
+            def log_message(h, *a):
+                pass
+
+        s.mac_of = lambda _ip: ""
+        h = H()
+        (h.do_POST if method == "POST" else h.do_GET)()
+        out = h.wfile.getvalue()
+        return int(out.split(b" ", 2)[1]), out.decode(errors="replace")
+
+    def sha(self, rel):
+        return hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()
+
+    def log(self):
+        return [json.loads(l) for l in (self.tmp / ".review" / "decisions.jsonl").read_text().splitlines()]
+
+    def test_access_defaults_to_this_machine_plus_config(self):
+        self.assertEqual(self.call("GET", "/")[0], 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
+
+    def test_dotfiles_and_traversal_are_refused(self):
+        self.assertEqual(self.call("GET", "/.review/decisions.jsonl")[0], 404)
+        self.assertEqual(self.call("POST", "/api/save", {"path": "../x.md", "sha": "", "content": ""})[0], 404)
+
+    def test_accept_records_exact_sha_and_stale_is_refused(self):
+        rel = "slack/[reply] fix.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": "x"})[0], 409)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.log()[-1]["sha"], self.sha(rel))
+        self.assertIn("status accepted", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_structured_edit_keeps_header_and_fence(self):
+        rel = "slack/[reply] fix.md"
+        body = {"path": rel, "sha": self.sha(rel), "draft": "@Ana done", "platform": "<@U9> done"}
+        self.assertEqual(self.call("POST", "/api/save", body)[0], 200)
+        text = (self.tmp / rel).read_text()
+        self.assertTrue(text.startswith("Destination:"))
+        self.assertIn("```\n<@U9> done\n```", text)
+        self.assertIn("status pending", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_unchanged_rebuild_is_identical(self):
+        info = self.s.parse(DRAFT)
+        self.assertEqual(self.s.rebuild(DRAFT, info["draft"], info["platform"]), DRAFT)
+
+    def test_decision_card_options_and_recommendation(self):
+        d = self.s.parse_decision(CARD)
+        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
+        self.assertEqual(d["recommended"], ["a"])
+        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
+        self.assertIn("id='decide'", page)
+        self.assertIn("id='dnote'", page)
+
+    def test_choose_with_conditions(self):
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "chose", "note": "a | after 18:00", "sha": self.sha(rel)}
+        self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
+        self.assertEqual(self.log()[-1]["note"], "a | after 18:00")
+        self.assertIn("status decided", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_links_show_pr_number_only(self):
+        self.assertEqual(self.s.short_url("https://github.com/o/r/pull/42"), "#42")
+        self.assertIn(">#42<", self.s.dest_html("see https://github.com/o/r/pull/42"))
+        self.assertNotIn("github.com", self.s.dest_html("see https://github.com/o/r/pull/42", links=False))
+
+
+if __name__ == "__main__":
+    unittest.main()
