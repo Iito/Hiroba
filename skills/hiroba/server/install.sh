@@ -29,8 +29,9 @@ fi
 app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
 cp "$here/serve.py" "$app/serve.py"
-"$python" -m venv "$app/.venv"
-"$app/.venv/bin/pip" -q install markdown
+mkdir -p "$app/vendor" && cp "$here/vendor/marked.min.js" "$here/vendor/LICENSE-marked.md" "$app/vendor/"
+# the standard library is all it needs; earlier versions built a venv for the markdown package
+rm -rf "$app/.venv"
 
 label=dev.hiroba
 plist="$HOME/Library/LaunchAgents/$label.plist"
@@ -41,7 +42,7 @@ cat > "$plist" <<PLIST
 <dict>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
-  <array><string>$app/.venv/bin/python</string><string>$app/serve.py</string></array>
+  <array><string>$python</string><string>$app/serve.py</string></array>
   <key>EnvironmentVariables</key>
   <dict>
     <key>HIROBA_ROOT</key><string>$root</string>
