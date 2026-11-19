@@ -13,11 +13,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
 
-try:
-    import markdown  # noqa: F401
-except ImportError:  # the server needs it; skip rather than fail on a bare interpreter
-    markdown = None
-
 DRAFT = """Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42
 
 ## Draft (markdown)
@@ -45,7 +40,6 @@ Options:
 """
 
 
-@unittest.skipUnless(markdown, "markdown package not installed")
 class HirobaTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -141,6 +135,20 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
         self.assertEqual(self.log()[-1]["note"], "a | after 18:00")
         self.assertIn("status decided", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_markdown_goes_to_the_browser_escaped(self):
+        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
+        self.assertIn("<pre class='md-src'>Destination:", page)
+        self.assertIn("**Go = do the options you pick.**", page)
+        self.assertIn("<script src='/_static/marked.min.js'>", page)
+        (self.tmp / "slack" / "x.md").write_text("<script>alert(1)</script>")
+        self.assertNotIn("<script>alert", self.call("GET", "/slack/x.md")[1])
+
+    def test_bundled_marked_is_served_to_allowed_devices_only(self):
+        code, body = self.call("GET", "/_static/marked.min.js")
+        self.assertEqual(code, 200)
+        self.assertIn("marked v15.0.12", body)
+        self.assertEqual(self.call("GET", "/_static/marked.min.js", ip="10.0.0.6")[0], 403)
 
     def test_links_show_pr_number_only(self):
         self.assertEqual(self.s.short_url("https://github.com/o/r/pull/42"), "#42")

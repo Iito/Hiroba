@@ -90,7 +90,7 @@ Run `server/watch.sh [root]` in the background. It exits with the new decision l
 bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-It copies `serve.py` to `~/.local/share/hiroba/`, builds a venv with `markdown`, and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+; stdlib plus `markdown` only.
+It copies `serve.py` and `vendor/` to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+, standard library only: pages render Markdown in the browser with the bundled `vendor/marked.min.js` (marked 15.0.12, MIT), so nothing loads from the internet.
 
 **Access control.** Nothing on the LAN is allowed by default; only this machine is. Allow devices in `~/.config/hiroba/config.json`, kept out of any repo:
 

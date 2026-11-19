@@ -11,6 +11,8 @@ Config: env vars, or ~/.config/hiroba/config.json (see SKILL.md).
 Dotfiles (.review, .obsidian, .DS_Store) are never served.
 """
 
+from __future__ import annotations  # "list | None" hints on Python 3.9, the oldest macOS ships
+
 import hashlib
 import html
 import json
@@ -26,7 +28,9 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-import markdown
+# Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
+# needs only the standard library.
+MARKED = Path(__file__).resolve().parent / "vendor" / "marked.min.js"
 
 CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
 try:
@@ -439,7 +443,20 @@ function preview(){
   const src = $('ed-plat') ? $('ed-plat').value : null;
   if(src!==null && $('ed-prev')) $('ed-prev').innerHTML = B.kind==='slack' ? slackHtml(src) : '<pre>'+esc(src)+'</pre>';
 }
+function renderMd(){
+  if(!window.marked) return;
+  document.querySelectorAll('.md').forEach(e=>{
+    const src=e.querySelector('.md-src'); if(!src) return;
+    e.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
+    // a GitHub PR or issue link reads as its number
+    e.querySelectorAll('a[href]').forEach(a=>{
+      const m=a.getAttribute('href').match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/);
+      if(m) a.textContent='#'+m[1];
+    });
+  });
+}
 document.addEventListener('DOMContentLoaded',()=>{
+  renderMd();
   paint(); padBars(); window.addEventListener('resize',padBars);
   if(window.ResizeObserver) document.querySelectorAll('.bar').forEach(b=>new ResizeObserver(padBars).observe(b));
   document.querySelectorAll('.slackprev[data-src]').forEach(e=>e.innerHTML=slackHtml(e.dataset.src));
@@ -523,7 +540,8 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head>"
-        f"<body {attrs}>{sidebar(active, items)}<main>{body}</main><div id='toast'></div><script>{JS}</script></body></html>"
+        f"<body {attrs}>{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
+        f"<script src='/_static/marked.min.js'></script><script>{JS}</script></body></html>"
     ).encode()
 
 
@@ -606,6 +624,11 @@ class Handler(BaseHTTPRequestHandler):
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
+        if url.path == "/_static/marked.min.js":
+            try:
+                return self.send(200, MARKED.read_bytes(), "text/javascript; charset=utf-8")
+            except OSError:
+                return self.send(404, b"marked.min.js missing; reinstall", "text/plain")
         rel, target = self.resolve(url.path)
         if target is None:
             self.send(404, page("Not found", "<div class='empty'>Not found. It may have been sent and removed.</div>"))
@@ -660,11 +683,8 @@ class Handler(BaseHTTPRequestHandler):
         st = load_state().get(relp, {})
         status = status_of(load_state(), relp, data)
         mentions = mention_map(info["draft"], info["platform"]) if platform == "slack" else {}
-        md = lambda s: re.sub(
-            r'(<a href="(https://github\.com/[^/"]+/[^/"]+/(?:pull|issues)/(\d+))[^"]*">)[^<]*(</a>)',
-            lambda m: f"{m.group(1)}#{m.group(3)}{m.group(4)}",
-            markdown.markdown(autolink(s), extensions=["fenced_code", "tables", "sane_lists", "nl2br"]),
-        )
+        # the source, escaped; renderMd() in the page turns it into HTML (shown as text without JS)
+        md = lambda s: f"<div class='md'><pre class='md-src'>{esc(autolink(s))}</pre></div>"
 
         pend = [d["rel"] for d in items if d["status"] == "pending" and d["rel"] != relp]
         order = [d["rel"] for d in items]
