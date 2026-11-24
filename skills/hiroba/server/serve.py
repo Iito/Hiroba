@@ -16,6 +16,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9, the old
 
 import difflib
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -58,6 +59,9 @@ PORT = int(_setting("port", 8790))
 # Other LAN devices allowed, by MAC (ARP lookup per client IP) or by IP. Empty = this machine only.
 ALLOWED_MACS = _set(_setting("allowed_macs", []))
 ALLOWED_IPS = _set(_setting("allowed_ips", []))
+# Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
+# so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
+TOKEN = _setting("token", "")
 
 REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
@@ -146,6 +150,17 @@ def mac_of(ip: str) -> str:
 
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def sanitize_seg(s: str) -> str:
+    # Collapse one path segment to something safe: no separators or colons (the title convention),
+    # and no leading/trailing dot so it can't become a dotfile, "." or ".." traversal.
+    return re.sub(r"[/:\\]", "-", s).strip().strip(".").strip()
+
+
+# A clean segment after sanitizing: starts alphanumeric, no "..". Anything else is rejected (400)
+# rather than mangled into a junk folder like "-..-etc".
+SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
 
 
 def visible(p: Path) -> bool:
@@ -1718,19 +1733,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
+        path = urllib.parse.urlparse(self.path).path
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        if urllib.parse.urlparse(self.path).path == "/api/settings":
+        if path == "/api/settings":
             try:
                 save_settings(clean_settings(body))
             except ValueError as e:
                 return self.send(400, str(e).encode(), "text/plain")
             return self.send(200, b"ok", "text/plain")
+        if path == "/api/draft":
+            return self.create_draft(body)
         try:
             rel, target = self.resolve(body["path"])
-        except (ValueError, KeyError):
+        except KeyError:
             return self.send(400, b"bad request", "text/plain")
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
@@ -1738,7 +1756,6 @@ class Handler(BaseHTTPRequestHandler):
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
-        path = urllib.parse.urlparse(self.path).path
         if path == "/api/decision" and body.get("action") in SIGNAL:
             record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
         elif path == "/api/save":
@@ -1757,6 +1774,37 @@ class Handler(BaseHTTPRequestHandler):
         else:
             return self.send(400, b"bad request", "text/plain")
         self.send(200, b"ok", "text/plain")
+
+    def create_draft(self, body: dict) -> None:
+        # Token-gated write path so agents on other machines can post a draft over HTTP.
+        # Fail closed: with no TOKEN set the endpoint is off, never an open write hole.
+        auth = self.headers.get("Authorization", "")
+        sent = auth[7:] if auth.startswith("Bearer ") else ""
+        if not TOKEN or not hmac.compare_digest(sent, TOKEN):
+            return self.send(401, b"unauthorized", "text/plain")
+        raw_platform = str(body.get("platform") or "others").strip()
+        raw_title = str(body.get("title") or "").strip()
+        platform = sanitize_seg(raw_platform)
+        title = sanitize_seg(raw_title)
+        content = body.get("content")
+        # Reject rather than mangle: a leading dot (.review, ..) or any residue that isn't a clean
+        # segment is a caller mistake, not something to silently coerce into a junk folder.
+        if not isinstance(content, str) or raw_platform.startswith(".") or raw_title.startswith(".") \
+                or ".." in platform or ".." in title \
+                or not SAFE_SEG.match(platform) or not SAFE_SEG.match(title):
+            return self.send(400, b"bad request", "text/plain")
+        rel = Path(platform) / f"{title}.md"
+        target = (ROOT / rel).resolve()
+        # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
+        if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
+            return self.send(400, b"bad request", "text/plain")
+        if target.exists() and not body.get("overwrite"):
+            return self.send(409, b"a draft with that title already exists", "text/plain")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.replace("\r\n", "\n").encode())
+        # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
+        # picks the new pending file up on its next refresh.
+        self.send(201, json.dumps({"path": rel.as_posix()}).encode(), "application/json")
 
     def draft(self, target: Path, rel: Path) -> bytes:
         items = drafts()

@@ -1,0 +1,61 @@
+# hiroba
+
+A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from my laptop or phone: **Accept**, **Reject**, **Edit**, or pick an option. Every click lands in a log the agent watches and acts on.
+
+![The Today page: decisions and messages waiting for review](docs/today.jpg)
+
+## Why
+
+Chat is a bad place to approve outgoing messages and make calls. It scrolls away, it interrupts, and it buries the one decision that mattered under everything else. The inbox gives each pending thing its own card I can act on in one tap, in my own time, from whatever device is nearby. The agent stays blocked on my answer only where it should.
+
+## What's in the queue
+
+Two kinds of cards.
+
+**Drafts** are messages going out under my name (a Slack reply, a GitHub comment, a Linear update). I see the rendered version and the exact text that will be sent, and I Accept, Reject, Edit, or ask for an Update.
+
+![A Slack draft: the readable version and the exact mrkdwn that gets sent](docs/draft-slack.jpg)
+
+**Decision cards** are calls that are mine to make. Each has the facts (with numbers and their time windows), mutually-exclusive options, and the agent's recommendation. One card can ask several questions, including "choose any" ones. I pick and hit Go; the agent does exactly what the card said it would.
+
+![A decision card with options, a recommendation, and a Go line](docs/decision-card.jpg)
+
+The **Inbox** view lists everything across platforms with a tab per status, when I'd rather scan than work the Today lane.
+
+![The Inbox list, grouped by platform](docs/inbox.jpg)
+
+## How it works
+
+- Drafts are plain Markdown files at `<root>/<platform>/<title>.md`. `<root>` defaults to `~/Documents/drafts`.
+- The server (`skills/hiroba/server/serve.py`) is a single stdlib-only Python file. It renders the pages, serving Markdown in the browser with a bundled copy of `marked`, so nothing loads from the internet.
+- Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `server/watch.sh`), which answers the moment a click lands, and acts on it.
+- Agents on **other machines** can post a draft over HTTP with the token-gated `POST /api/draft` endpoint, instead of needing disk access to `<root>`.
+
+The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md) — that's the file an agent reads.
+
+## Install (macOS)
+
+```bash
+bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
+```
+
+This copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. Requires Python 3.9+. See SKILL.md for the macOS firewall / TCC / Local-Network permission gotchas.
+
+## Try the demo
+
+Spin up a throwaway instance with sample drafts and decision cards (the ones in the screenshots above):
+
+```bash
+python3 demo/seed.py /tmp/inbox-demo
+HIROBA_ROOT=/tmp/inbox-demo HIROBA_HOST=127.0.0.1 HIROBA_PORT=8793 \
+    python3 skills/hiroba/server/serve.py
+open http://127.0.0.1:8793
+```
+
+Nothing in the seed data is real or machine-specific.
+
+## Access and security
+
+- Nothing on the LAN is allowed by default; only this machine is. Other devices are allowed by MAC or IP in `~/.config/hiroba/config.json` (kept out of this repo). A MAC is easy to spoof, so treat this as convenience, not strong security.
+- The `POST /api/draft` write endpoint needs a bearer token **on top of** the LAN allowlist, and is disabled until a token is set (fail closed). Setup is in SKILL.md.
+- A click is my go only for what the draft or card says. It never authorizes a production or destructive change on its own; those still need an explicit go in chat.

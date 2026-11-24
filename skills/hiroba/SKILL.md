@@ -162,6 +162,31 @@ Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separate
 - **Local Network:** reading MACs from the ARP table needs Local Network permission for that Python. Newer macOS hides the table from a launchd-run Python entirely; then run `arp -an > <file>` every minute from a process that has the permission and list that file in `arp_dumps`. Until it's granted, the log shows `mac=?` and MAC rules can't match. Allow it in System Settings → Privacy & Security → Local Network, or use `allowed_ips` meanwhile.
 - The log at `~/.local/share/hiroba/serve.log` shows each request's client IP and MAC.
 
+## Posting a draft from another machine
+
+An agent on a different machine can drop a draft into the queue over HTTP, instead of writing a file on the server's disk. One token-gated endpoint:
+
+```
+POST /api/draft
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "platform": "github", "title": "Fix OOM in acme-api", "content": "<full draft body>", "overwrite": false }
+```
+
+- `content` is the whole file, byte for byte, same format as a draft you'd write by hand (destination line, `## Draft`, platform section). It's saved to `<root>/<platform>/<title>.md`.
+- `platform` defaults to `others`. In both `platform` and `title`, `/` and `:` become `-`; a leading dot, `..`, or other junk is rejected (400), never coerced into a stray folder.
+- Replies: `201 {"path": "..."}`, `400` bad input, `401` bad/missing token, `403` the caller's IP/MAC isn't in the LAN allowlist, `409` a draft with that title exists (send `"overwrite": true` to replace).
+- Creating a draft writes **no** `decisions.jsonl` line, it's not a reviewer decision. The new pending file just appears on the Today page at its next refresh.
+
+**Set the token or the endpoint stays off.** With no token configured it returns `401` for every request (fail closed), so a server can't accidentally expose an open write path. Put it in `~/.config/hiroba/config.json` (kept out of any repo) or the env var `HIROBA_TOKEN`:
+
+```json
+{ "token": "<openssl rand -hex 32>" }
+```
+
+Restart after a change: `launchctl kickstart -k gui/$(id -u)/dev.hiroba`. Two gates apply: the poster must be in the LAN allowlist **and** present the token. Send the token in the `Authorization` header, never a query string, request paths are logged and a `?token=` would leak into `serve.log`.
+
 ## Using the page
 
 - **Settings** (`/settings`) switches features on and off (Sessions board, Sessions on Today, recent clicks, claims, backlog, last prompts, version history, the no-agent banner), sets the voice, and lists the platforms agents may draft for: each with its tab name, color, preview format and how it's sent. Every enabled platform has its tab in the menu before its first draft. Add your own (Discord, a CRM...) at the bottom; a folder nobody configured still gets a tab with a color of its own. The Confirm-prod-go step can't be switched off. Network access is not on this page: it stays in the config file.
