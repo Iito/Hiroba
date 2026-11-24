@@ -41,6 +41,26 @@ Options:
 **Recommendation: (a).** Cheaper.
 """
 
+MULTI = """Destination: https://github.com/o/r/pull/8
+
+## Decision
+
+**1. Which fix.**
+
+- **(a) Patch.** Small.
+- **(b) Rewrite.** Big.
+
+**Recommendation: (b), changed from (a).** It lasts.
+
+**2. Extras (choose any).**
+
+- **(a) Docs.** Write them.
+- **(b) Tests.** Add them.
+- **(c) Alert.** Page on it.
+
+**Recommendation: (a) and (b).** Cheap.
+"""
+
 
 class HirobaTest(unittest.TestCase):
     def setUp(self):
@@ -51,6 +71,7 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / ".review").mkdir()
         (self.tmp / "slack" / "[reply] fix.md").write_text(DRAFT)
         (self.tmp / "decisions" / "[decision] pr 7.md").write_text(CARD)
+        (self.tmp / "decisions" / "[decision] pr 8.md").write_text(MULTI)
         env = {"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"),
                "HIROBA_ALLOWED_IPS": "10.0.0.5"}
         self._old = {k: os.environ.get(k) for k in env}
@@ -193,6 +214,32 @@ class HirobaTest(unittest.TestCase):
         self.s.LISTENERS["agent"] = {"active": 1, "ts": 0}
         self.assertNotIn("id='deaf'", self.call("GET", "/slack")[1])
         self.assertEqual(self.api("/api/listening"), {"agent": True})
+
+    def test_multi_question_card_keeps_answers_per_question(self):
+        d = self.s.parse_decision(MULTI)
+        self.assertTrue(d["multi"])
+        self.assertEqual([g["title"] for g in d["groups"]], ["Which fix", "Extras (choose any)"])
+        self.assertEqual([o[0] for o in d["options"]], ["1a", "1b", "2a", "2b", "2c"])
+        self.assertEqual(d["recommended"], ["1b", "2a", "2b"])
+        self.assertEqual(self.s.fmt_choice(d["recommended"], True), "1:b 2:a+b")
+        self.assertEqual(self.s.fmt_choice(["10a", "2c", "2a"], True), "2:a+c 10:a")
+        self.assertEqual(self.s.fmt_choice(["c", "a"], False), "a+c")
+        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 8.md"))[1]
+        self.assertIn("Answer each question, then Go.", page)
+        self.assertIn("data-multi='1'", page)
+        self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", page)
+        self.assertIn("1:b 2:a+b", page)
+
+    def test_choose_any_makes_options_combinable(self):
+        d = self.s.parse_decision(MULTI)
+        self.assertEqual([g["combinable"] for g in d["groups"]], [False, True])
+        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 8.md"))[1]
+        self.assertIn("data-l='2a' data-q='2' data-combine='1'", page)
+        self.assertIn("data-l='1a' data-q='1' data-combine='0'", page)
+        self.assertFalse(self.s.parse_decision(CARD)["groups"][0]["combinable"])
+        self.assertIn("Pick one, then Go.", self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1])
+        any_card = CARD.replace("Options:", "Options (choose any):")
+        self.assertTrue(self.s.parse_decision(any_card)["groups"][0]["combinable"])
 
 
 if __name__ == "__main__":
