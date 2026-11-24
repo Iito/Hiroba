@@ -288,15 +288,65 @@ def mention_map(draft: str, platform: str) -> dict:
 
 OPTION = re.compile(r"^\s*[-*] \*\*\(([a-z])\)\s*([^*]+?)\.?\*\*", re.M)
 RECO = re.compile(r"\*\*Recommendation:\s*([^*]+)\*\*")
+QUESTION = re.compile(r"^\s*(?:#{2,4}\s*|\*\*)(\d+)\.\s*([^*\n]+?)\.?(?:\*\*.*)?$")
+COMBINE = re.compile(r"\b(choose any|pick any|select any|any that apply|combinable)\b", re.I)
 
 
 def parse_decision(text: str) -> dict:
-    """Options are bullets like `- **(a) Title.** ...`; the recommendation line names letters."""
-    opts = [(m.group(1), m.group(2).strip().rstrip(".")) for m in OPTION.finditer(text)]
-    rec = RECO.search(text)
-    letters = {o[0] for o in opts}
-    recommended = [l for l in re.findall(r"\(([a-z])\)", rec.group(1)) if l in letters] if rec else []
-    return {"options": opts, "recommended": recommended, "rec_text": rec.group(1).strip().rstrip(".") if rec else ""}
+    """Options are bullets like `- **(a) Title.** ...`; the recommendation line names letters.
+
+    A card can hold several questions, each opened by `**1. Title.**` or `### 1. Title`, with its
+    own options and recommendation. Option ids are then "1a", "2b"... so answers stay per question.
+    """
+    groups, cur = [], {"q": "", "title": "", "options": [], "recommended": [], "rec_text": ""}
+    for line in text.splitlines():
+        q = QUESTION.match(line)
+        if q and not OPTION.match(line):
+            if cur["options"] or cur["q"]:
+                groups.append(cur)
+            cur = {"q": q.group(1), "title": q.group(2).strip(), "options": [], "recommended": [], "rec_text": ""}
+            continue
+        o = OPTION.match(line)
+        if o:
+            cur["options"].append((o.group(1), o.group(2).strip().rstrip(".")))
+            continue
+        r = RECO.search(line)
+        if r and not cur["rec_text"]:
+            cur["rec_text"] = r.group(1).strip().rstrip(".")
+            # "(b), changed from (a)" recommends b only: read letters before the first clause break
+            head = re.split(r",|\b(?:changed|then|from|was|instead|rather|not|so|but|unless|after|before)\b", r.group(1), 1)[0]
+            cur["recommended"] = re.findall(r"\(([a-z])\)", head)
+    groups.append(cur)
+    groups = [g for g in groups if g["options"]]
+    multi = len(groups) > 1
+    first_opt = OPTION.search(text)
+    lead = text[: first_opt.start()] if first_opt else text
+    for g in groups:
+        letters = {l for l, _ in g["options"]}
+        g["recommended"] = [l for l in g["recommended"] if l in letters]
+        pre = g["q"] if multi else ""
+        g["ids"] = [(pre + l, l, t) for l, t in g["options"]]
+        g["rec_ids"] = [pre + l for l in g["recommended"]]
+        # Options are mutually exclusive (pick one) unless the question, or for a single-question
+        # card the text before its options, says "(choose any)".
+        g["combinable"] = bool(COMBINE.search((g["title"] if multi else lead) or ""))
+    return {
+        "groups": groups,
+        "multi": multi,
+        "options": [(i, t) for g in groups for i, _, t in g["ids"]],
+        "recommended": [i for g in groups for i in g["rec_ids"]],
+        "rec_text": " / ".join(g["rec_text"] for g in groups if g["rec_text"]),
+    }
+
+
+def fmt_choice(ids: list, multi: bool) -> str:
+    """Single question: "a+c". Several: "1:a 2:b+c"."""
+    if not multi:
+        return "+".join(sorted(ids))
+    per = {}
+    for i in ids:
+        per.setdefault(re.match(r"\d+", i).group(0), []).append(i.lstrip("0123456789"))
+    return " ".join(f"{q}:{'+'.join(sorted(v))}" for q, v in sorted(per.items(), key=lambda kv: int(kv[0])))
 
 
 def drafts() -> list:
@@ -367,6 +417,8 @@ h1{font-size:22px;line-height:1.3;margin:0 0 10px}
 .status.pending{background:var(--warnbg);color:var(--warn)}.status.decided{background:var(--okbg);color:var(--ok)}.status.dismissed{background:var(--code);color:var(--muted)}.status.updating{background:rgba(9,105,218,.12);color:var(--acc)}.status.accepted{background:var(--okbg);color:var(--ok)}.status.rejected{background:var(--nobg);color:var(--no)}
 .upd{background:rgba(9,105,218,.12);color:var(--acc);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:14px}
 .opts{display:flex;flex-wrap:wrap;gap:6px}
+.qgrp{margin-bottom:12px}.qgrp .qt{font-weight:600;margin-bottom:6px}
+.qhint{font-size:11px;font-weight:600;color:var(--warn);background:var(--warnbg);padding:1px 6px;border-radius:999px;margin-left:8px;vertical-align:middle}
 button.opt{font-weight:500;text-align:left;max-width:100%}
 button.opt b{font-family:ui-monospace,Menlo,monospace;margin-right:6px}
 button.opt.sel{background:var(--okbg);border-color:var(--ok);color:var(--ok)}
@@ -440,16 +492,27 @@ function go(url){location.href = url || location.href}
 let asked = '';
 const HINT = {rejected:'Why? (optional) Then press Reject again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again'};
 const picked = new Set(JSON.parse(B.rec||'[]'));
+// Same format as fmt_choice() in serve.py: "a+c", or "1:a 2:b+c" on a card with several questions.
+function fmtChoice(ids){if(B.multi!=='1')return ids.slice().sort().join('+');const per={};
+  ids.forEach(i=>{const q=i.match(/^\d+/)[0];(per[q]=per[q]||[]).push(i.slice(q.length))});
+  return Object.keys(per).sort((a,b)=>a-b).map(q=>q+':'+per[q].sort().join('+')).join(' ')}
+function missingQ(ids){if(B.multi!=='1')return null;const qs=JSON.parse(B.qs||'[]');return qs.find(q=>!ids.some(i=>i.match(/^\d+/)[0]===q))||null}
 function paint(){document.querySelectorAll('button.opt').forEach(b=>b.classList.toggle('sel',picked.has(b.dataset.l)));
-  const g=$('gosel'); if(g){const l=[...picked].sort(); g.textContent=l.length?'✓ Go '+l.join('+'):'Pick options ↓'; g.disabled=!l.length}}
+  const g=$('gosel'); if(g){const l=[...picked]; g.textContent=l.length?'✓ Go '+fmtChoice(l):'Pick options ↓'; g.disabled=!l.length}}
 function padBars(){const bars=[...document.querySelectorAll('.bar')].filter(b=>getComputedStyle(b).display!=='none');
   const h=Math.max(0,...bars.map(b=>b.offsetHeight)); const m=document.querySelector('main'); if(m) m.style.paddingBottom=(h+24)+'px'}
-function toggleOpt(l){picked.has(l)?picked.delete(l):picked.add(l);paint()}
+// Picking an option replaces the other picks of its question, unless that question is "(choose any)".
+function toggleOpt(l){
+  if(picked.has(l)){picked.delete(l);paint();return}
+  const btn=[...document.querySelectorAll('button.opt')].find(b=>b.dataset.l===l);
+  if(btn&&btn.dataset.combine!=='1'&&btn.dataset.q){document.querySelectorAll('button.opt[data-q="'+btn.dataset.q+'"]').forEach(b=>picked.delete(b.dataset.l))}
+  picked.add(l);paint()}
 async function choose(letters){
   const l=(letters||[...picked]).slice().sort(); if(!l.length && B.hasopts==='1'){toast('Pick an option first');return}
+  const miss=missingQ(l); if(miss){toast('Answer question '+miss+' too');return}
   const extra=[($('dnote')&&$('dnote').value.trim())||'', $('note').value.trim()].filter(Boolean).join(' / ');
-  const note=(l.length?l.join('+'):'go')+(extra?' | '+extra:'');
-  if(await post('/api/decision',{path:B.path,action:'chose',note,sha:B.sha})){toast(l.length?'Decided: '+l.map(x=>'('+x+')').join(' + '):'Go');setTimeout(()=>go(B.next||'/'),400)}
+  const note=(l.length?fmtChoice(l):'go')+(extra?' | '+extra:'');
+  if(await post('/api/decision',{path:B.path,action:'chose',note,sha:B.sha})){toast(l.length?'Decided: '+fmtChoice(l):'Go');setTimeout(()=>go(B.next||'/'),400)}
 }
 async function decide(action){
   if(action!=='accepted' && asked!==action){
@@ -828,15 +891,24 @@ class Handler(BaseHTTPRequestHandler):
             if st_note:
                 reason = f"<div class='upd'>{'Decided' if status == 'decided' else 'Set aside'}: {esc(st_note)}</div>" + reason
             rec = dec["recommended"]
-            optbtns = "".join(
-                f"<button class='opt{' rec' if l in rec else ''}' data-l='{l}' onclick=\"toggleOpt('{l}')\" title='{esc(t)}'>"
-                f"<b>({l})</b>{esc(t[:60])}{'<span class=rectag>recommended</span>' if l in rec else ''}</button>"
-                for l, t in dec["options"]
-            )
+
+            def btn(i, l, title, q, comb):
+                return (f"<button class='opt{' rec' if i in rec else ''}' data-l='{i}' data-q='{esc(q)}' data-combine='{'1' if comb else '0'}' onclick=\"toggleOpt('{i}')\" title='{esc(title)}'>"
+                        f"<b>({l})</b>{esc(title[:60])}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
+
+            if dec["multi"]:
+                optbtns = "".join(
+                    f"<div class='qgrp'><div class='qt'>{esc(g['q'])}. {esc(g['title'])}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
+                    + "".join(btn(i, l, t, g["q"], g["combinable"]) for i, l, t in g["ids"]) + "</div></div>"
+                    for g in dec["groups"]
+                )
+            else:
+                optbtns = "<div class='opts'>" + "".join(btn(i, l, t, "1", g["combinable"]) for g in dec["groups"] for i, l, t in g["ids"]) + "</div>"
             if dec["options"]:
-                main = (f"<button class='ok' onclick=\"choose({esc(json.dumps(rec))})\">✓<span class='lbl'> Recommended</span> {'+'.join(rec)}</button>" if rec else "")
+                hint = "Answer each question, then Go." if dec["multi"] else "Combine any that apply, then Go." if dec["groups"][0]["combinable"] else "Pick one, then Go."
+                main = (f"<button class='ok' onclick=\"choose({esc(json.dumps(rec))})\">✓<span class='lbl'> Recommended</span> {esc(fmt_choice(rec, dec['multi']))}</button>" if rec else "")
                 main += "<button class='pri' id='gosel' onclick='choose()'>Pick an option</button>"
-                decide_card = f"<div class='card' id='decide'><h3>Your decision</h3><div class='opts'>{optbtns}</div><p class='meta' style='margin:8px 0'>Tap options to combine them, then Go.</p><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
+                decide_card = f"<div class='card' id='decide'><h3>Your decision</h3>{optbtns}<p class='meta' style='margin:8px 0'>{hint}</p><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>" + main
                     + "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
@@ -876,7 +948,8 @@ class Handler(BaseHTTPRequestHandler):
             f"data-path='{esc(relp)}' data-sha='{sha(data)}' data-kind='{esc(platform)}' "
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
             f"data-mentions='{esc(json.dumps(mentions))}' "
-            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}'"
+            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}' "
+            f"data-multi='{'1' if dec and dec['multi'] else '0'}' data-qs='{esc(json.dumps([g['q'] for g in dec['groups']] if dec and dec['multi'] else []))}'"
         )
         edit_bar = (
             "<style>body.editing #vbar{display:none}body:not(.editing) .eb{display:none}</style>"
