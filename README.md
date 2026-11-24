@@ -58,4 +58,4 @@ Nothing in the seed data is real or machine-specific.
 
 - Nothing on the LAN is allowed by default; only this machine is. Other devices are allowed by MAC or IP in `~/.config/hiroba/config.json` (kept out of this repo). A MAC is easy to spoof, so treat this as convenience, not strong security.
 - The `POST /api/draft` write endpoint needs a bearer token **on top of** the LAN allowlist, and is disabled until a token is set (fail closed). Setup is in SKILL.md.
-- A click is my go only for what the draft or card says. It never authorizes a production or destructive change on its own; those still need an explicit go in chat.
+- A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change, and only a confirmed go authorizes it.
