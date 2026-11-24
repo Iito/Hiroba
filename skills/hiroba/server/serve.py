@@ -636,15 +636,21 @@ function preview(){
   const src = $('ed-plat') ? $('ed-plat').value : null;
   if(src!==null && $('ed-prev')) $('ed-prev').innerHTML = B.kind==='slack' ? slackHtml(src) : '<pre>'+esc(src)+'</pre>';
 }
+// Drafts quote outside text (Slack, GitHub), so raw HTML in them is shown as text, never run,
+// and only http(s)/mailto links and http(s) images survive: a script here could press Accept.
+const SAFE_URL=/^(https?:|mailto:)/i;
 function renderMd(){
   if(!window.marked) return;
+  marked.use({renderer:{html(t){return esc(t.text)}}});
   document.querySelectorAll('.md').forEach(e=>{
     const src=e.querySelector('.md-src'); if(!src) return;
     e.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
-    // a GitHub PR or issue link reads as its number; external links open in a new tab
+    e.querySelectorAll('img').forEach(i=>{if(!/^https?:/i.test(i.getAttribute('src')||'')) i.remove()});
+    // a GitHub PR or issue link reads as its number; web links open in a new tab
     e.querySelectorAll('a[href]').forEach(a=>{
       const h=a.getAttribute('href');
-      if(/^https?:\/\//.test(h)){a.target='_blank';a.rel='noopener'}
+      if(!SAFE_URL.test(h)){a.removeAttribute('href');return}
+      if(/^https?:\/\//i.test(h)){a.target='_blank';a.rel='noopener'}
       const m=h.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/);
       if(m) a.textContent='#'+m[1];
     });
