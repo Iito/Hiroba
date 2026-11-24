@@ -13,6 +13,7 @@ Dotfiles (.review, .obsidian, .DS_Store) are never served.
 
 from __future__ import annotations  # "list | None" hints on Python 3.9, the oldest macOS ships
 
+import difflib
 import hashlib
 import html
 import json
@@ -132,6 +133,63 @@ def status_of(state: dict, rel: str, data: bytes) -> str:
     return s["status"]
 
 
+VERSIONS = REVIEW / "versions"
+VERSION_LOG = REVIEW / "versions.jsonl"
+_last_version: dict = {}
+
+
+def _load_versions() -> None:
+    try:
+        for line in VERSION_LOG.read_text().splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            _last_version[e["path"]] = e["sha"]
+    except OSError:
+        pass
+
+
+def snapshot(rel: str, data: bytes) -> None:
+    """Keep every distinct version of a draft, so the page can show what changed between them."""
+    h = sha(data)
+    if _last_version.get(rel) == h:
+        return
+    with LOCK:
+        if _last_version.get(rel) == h:
+            return
+        VERSIONS.mkdir(parents=True, exist_ok=True)
+        snap = VERSIONS / f"{h}.md"
+        if not snap.exists():
+            snap.write_bytes(data)
+        with VERSION_LOG.open("a") as f:
+            f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "sha": h}) + "\n")
+        _last_version[rel] = h
+
+
+def versions(rel: str) -> list:
+    try:
+        lines = VERSION_LOG.read_text().splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("path") == rel and (not out or out[-1]["sha"] != e["sha"]):
+            out.append(e)
+    return out
+
+
+def version_text(h: str) -> str:
+    try:
+        return (VERSIONS / f"{h}.md").read_text()
+    except OSError:
+        return ""
+
+
 def history(rel: str) -> list:
     try:
         lines = DECISIONS.read_text().splitlines()
@@ -145,10 +203,11 @@ def history(rel: str) -> list:
             continue
         if e.get("path") == rel:
             out.append(e)
-    return out[-10:]
+    return out
 
 
 def record(rel: str, action: str, note: str, data: bytes) -> None:
+    snapshot(rel, data)
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
@@ -357,6 +416,7 @@ def drafts() -> list:
             continue
         rel = f.relative_to(ROOT).as_posix()
         data = f.read_bytes()
+        snapshot(rel, data)
         info = parse(data.decode("utf-8", errors="replace"))
         items.append(
             {
@@ -453,6 +513,7 @@ textarea{width:100%;background:var(--code);color:var(--fg);border:1px solid var(
 textarea:focus{outline:2px solid var(--acc);outline-offset:-1px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 #edit{display:none}body.editing #edit{display:block}body.editing #view{display:none}
+.diff{font:12.5px/1.5 ui-monospace,Menlo,monospace;overflow-x:auto;white-space:pre-wrap;word-break:break-word}.diff .add{background:var(--okbg);color:var(--ok)}.diff .del{background:var(--nobg);color:var(--no);text-decoration:line-through}.diff .hunk,.diff .ctx{color:var(--muted)}
 .hist{font-size:13px;color:var(--muted)}.hist div{padding:3px 0;border-bottom:1px dashed var(--line)}
 #deaf{margin-left:250px;background:#bc4c00;color:#fff;font-size:13px;padding:7px 28px}
 .banner{display:none;background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-weight:600}
@@ -874,14 +935,42 @@ class Handler(BaseHTTPRequestHandler):
             if extra:
                 view = f"<div class='card'><h3>Notes</h3>{md(extra)}</div>" + view
 
+        snapshot(relp, data)
         hist = history(relp)
-        hist_html = ""
-        if hist:
-            lines = "".join(
-                f"<div>{esc(h['ts'].replace('T', ' '))} · <b>{esc(h['action'])}</b>{' · ' + esc(h['note']) if h.get('note') else ''}</div>"
-                for h in reversed(hist)
-            )
-            hist_html = f"<div class='card hist'><h3>History</h3>{lines}</div>"
+        vers = versions(relp)
+        cur_sha = sha(data)
+        acted = [h for h in hist if h.get("action") in CLICKS]
+        last_act = acted[-1] if acted else None
+        vnum = {v["sha"]: n for n, v in enumerate(vers, 1)}
+        diff_html = hist_html = ""
+        # Diff against the version the reviewer last acted on, else against the previous version.
+        base_sha = None
+        if last_act and last_act.get("sha") != cur_sha and version_text(last_act.get("sha", "")):
+            base_sha = last_act["sha"]
+            label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now"}[last_act["action"]]
+            reason = (f"<div class='upd'>Revised after your {label}"
+                      + (f" (\u201c{esc(last_act['note'])}\u201d)" if last_act.get("note") else "")
+                      + " · <a href='#changes'>see what changed</a></div>") + reason
+        elif len(vers) > 1:
+            base_sha = vers[-2]["sha"]
+        if base_sha and base_sha != cur_sha:
+            d = list(difflib.unified_diff(version_text(base_sha).splitlines(), text.splitlines(), lineterm="", n=1))[2:]
+            if d:
+                rows = []
+                for line in d:
+                    cls = "add" if line.startswith("+") else "del" if line.startswith("-") else "hunk" if line.startswith("@@") else "ctx"
+                    rows.append(f"<div class='{cls}'>{esc(line) or '&nbsp;'}</div>")
+                diff_html = (f"<div class='card' id='changes'><h3>What changed (v{vnum.get(base_sha, '?')} → v{vnum.get(cur_sha, len(vers))})</h3>"
+                             f"<div class='diff'>{''.join(rows)}</div></div>")
+        if vers or hist:
+            ev = [(v["ts"], f"<b>v{n}</b> {'created' if n == 1 else 'revised'}") for n, v in enumerate(vers, 1)]
+            ev += [(h["ts"], f"you: <b>{esc(h['action'])}</b> on v{vnum.get(h.get('sha'), '?')}" + (f" · {esc(h['note'])}" if h.get("note") else ""))
+                   for h in hist if h.get("action") != "edited"]
+            ev += [(h["ts"], f"you edited the text (v{vnum.get(h.get('sha'), '?')})") for h in hist if h.get("action") == "edited"]
+            ev.sort(key=lambda e: e[0], reverse=True)
+            lines = "".join(f"<div>{esc(ts.replace('T', ' '))} · {txt}</div>" for ts, txt in ev[:30])
+            hist_html = f"<div class='card hist'><h3>History · v{vnum.get(cur_sha, len(vers))} of {len(vers)}</h3>{lines}</div>"
+        hist_html = diff_html + hist_html
 
         crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
@@ -988,5 +1077,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    _load_versions()
     print(f"Serving {ROOT} on http://{HOST}:{PORT}", flush=True)
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()

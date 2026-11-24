@@ -241,6 +241,32 @@ class HirobaTest(unittest.TestCase):
         any_card = CARD.replace("Options:", "Options (choose any):")
         self.assertTrue(self.s.parse_decision(any_card)["groups"][0]["combinable"])
 
+    def test_versions_keep_each_distinct_text_and_show_the_diff(self):
+        rel = "slack/[reply] fix.md"
+        url = "/" + urllib.parse.quote(rel)
+        self.call("GET", url)
+        self.call("GET", url)  # same text: no new version
+        self.assertEqual(len(self.s.versions(rel)), 1)
+        self.assertNotIn("id='changes'", self.call("GET", url)[1])
+        (self.tmp / rel).write_text(DRAFT.replace("the fix is in", "the fix is out"))
+        page = self.call("GET", url)[1]
+        vers = self.s.versions(rel)
+        self.assertEqual(len(vers), 2)
+        self.assertEqual(self.s.version_text(vers[0]["sha"]), DRAFT)
+        self.assertIn("What changed (v1 → v2)", page)
+        self.assertIn("<div class='del'>-@Ana the fix is in", page)
+        self.assertIn("<div class='add'>+@Ana the fix is out", page)
+        self.assertIn("History · v2 of 2", page)
+
+    def test_revised_after_a_click_diffs_against_the_version_clicked(self):
+        rel = "slack/[reply] fix.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "rejected", "note": "too short", "sha": self.sha(rel)})
+        (self.tmp / rel).write_text(DRAFT.replace("see", "details in"))
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("Revised after your Reject (\u201ctoo short\u201d)", page)
+        self.assertIn("<a href='#changes'>see what changed</a>", page)
+        self.assertIn("you: <b>rejected</b> on v1", page)
+
 
 if __name__ == "__main__":
     unittest.main()
