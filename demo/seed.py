@@ -10,7 +10,9 @@ Spin up a throwaway demo instance (for screenshots or a look around):
 
 It only writes the sample files; nothing here is secret or machine-specific.
 """
+import json
 import sys
+import time
 from pathlib import Path
 
 SAMPLES = {
@@ -97,6 +99,41 @@ Destination: https://linear.app/example/project/incident-2026-11-24
 }
 
 
+# Sessions on three machines for the board: (sid, name, host or "" for the server's own, state,
+# minutes ago, cwd, branch, task, points, blocker). Hosts set = reported over HTTP from elsewhere.
+SESSIONS = [
+    ("a1", "payments-canary", "", "working", 1, "~/work/acme-api", "canary-408", "Watch the payments canary and roll back if asked",
+     ["Error rate 1.8% vs the 0.5% gate", "Rollback card is in the inbox"], ""),
+    ("b2", "auth-refactor", "laptop", "working", 3, "~/src/acme-api", "auth-split", "Split auth into token and session modules",
+     ["Token module done", "Tests half handed to pi-agent"], ""),
+    ("c3", "pi-agent", "pi", "waiting", 6, "~/acme-api", "auth-split", "Write tests for the session module",
+     [], "Needs the fixture DB from auth-refactor"),
+]
+
+
+def seed_board(base: Path) -> None:
+    now = int(time.time())
+    sess = base / ".sessions"
+    (sess / "by-name").mkdir(parents=True, exist_ok=True)
+    for sid, name, host, state, ago, cwd, branch, task, points, blocker in SESSIONS:
+        ts = now - ago * 60
+        beat = {"sid": sid, "name": name, "state": state, "ts": ts, "cwd": cwd, "branch": branch, "detail": ""}
+        if host:
+            beat["host"] = host
+        (sess / f"{sid}.json").write_text(json.dumps(beat))
+        stat = {"name": name, "ts": ts, "task": task, "task_since": ts - 1800, "points": [{"ts": ts, "text": p} for p in points]}
+        if blocker:
+            stat["blocker"] = blocker
+        (sess / "by-name" / f"{name}.json").write_text(json.dumps(stat))
+    (base / ".claims").mkdir(exist_ok=True)
+    claim = {"card": "decisions/[decision] Roll back the payments canary.md", "owner": "payments-canary",
+             "since": now - 600, "expires": now + 3600, "note": "watching it"}
+    (base / ".claims" / "demo.json").write_text(json.dumps(claim))
+    (base / "backlog").mkdir(exist_ok=True)
+    (base / "backlog" / "Add a retry-budget dashboard panel.md").write_text(
+        "Per-tenant retry budget usage, from the postmortem follow-ups.\n")
+
+
 def main(root: str) -> None:
     base = Path(root).expanduser()
     for rel, text in SAMPLES.items():
@@ -104,7 +141,8 @@ def main(root: str) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
         print(f"wrote {p}")
-    print(f"\n{len(SAMPLES)} sample files under {base}")
+    seed_board(base)
+    print(f"\n{len(SAMPLES)} sample files, {len(SESSIONS)} sessions on the board, under {base}")
 
 
 if __name__ == "__main__":

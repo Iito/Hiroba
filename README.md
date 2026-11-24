@@ -29,9 +29,38 @@ The **Inbox** view lists everything across platforms with a tab per status, when
 - Drafts are plain Markdown files at `<root>/<platform>/<title>.md`. `<root>` defaults to `~/Documents/drafts`.
 - The server (`skills/hiroba/server/serve.py`) is a single stdlib-only Python file. It renders the pages, serving Markdown in the browser with a bundled copy of `marked`, so nothing loads from the internet.
 - Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `server/watch.sh`), which answers the moment a click lands, and acts on it.
-- Agents on **other machines** can post a draft over HTTP with the token-gated `POST /api/draft` endpoint, instead of needing disk access to `<root>`.
+- Agents on **other machines** use the same server as a hub over HTTP: post drafts, share the Sessions board and claims, and message each other. See below.
 
 The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md) — that's the file an agent reads.
+
+## Agents on several machines
+
+The server doubles as a hub for agent sessions across machines. My laptop, desktop and a Raspberry Pi can all see what the others are working on, claim work so two sessions don't grab the same task, and message each other.
+
+![The Sessions board: what each session is doing, on which machine](docs/board.jpg)
+
+**1. On the server**, set a token in `~/.config/hiroba/config.json`, allow the other machines' IPs, and restart. With no token the agent API stays off.
+
+```json
+{ "token": "<openssl rand -hex 32>", "allowed_ips": ["<laptop ip>", "<pi ip>"] }
+```
+
+**2. On each other machine**, install the plugin and point it at the server, in that machine's `~/.config/hiroba/config.json`:
+
+```json
+{ "url": "http://<server host>:8790", "token": "<the same token>" }
+```
+
+**3. Use it.** The heartbeat hook now reports each session to the board on its own. Agents use `board.py`:
+
+```bash
+board.py status --as laptop-agent --task "refactor auth"
+board.py claim backlog/auth.md --as laptop-agent           # exits 1 if another session holds it
+board.py send --as pi-agent --to laptop-agent "can I take the tests half of auth?"
+board.py inbox --as laptop-agent --wait                    # blocks until a message lands
+```
+
+Every session learns these commands at startup from the hook. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
 
 ## Install (macOS)
 
@@ -43,7 +72,7 @@ This copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent 
 
 ## Try the demo
 
-Spin up a throwaway instance with sample drafts and decision cards (the ones in the screenshots above):
+Spin up a throwaway instance with the sample drafts, decision cards and Sessions board from the screenshots above:
 
 ```bash
 python3 demo/seed.py /tmp/inbox-demo
@@ -57,5 +86,5 @@ Nothing in the seed data is real or machine-specific.
 ## Access and security
 
 - Nothing on the LAN is allowed by default; only this machine is. Other devices are allowed by MAC or IP in `~/.config/hiroba/config.json` (kept out of this repo). A MAC is easy to spoof, so treat this as convenience, not strong security.
-- The `POST /api/draft` write endpoint needs a bearer token **on top of** the LAN allowlist, and is disabled until a token is set (fail closed). Setup is in SKILL.md.
+- The agent API (drafts, status, claims, messages) needs a bearer token **on top of** the LAN allowlist, and stays off until a token is set (fail closed). Session names aren't authenticated: anyone with the token can post as any name, so only give the token to machines I trust.
 - A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change, and only a confirmed go authorizes it.
