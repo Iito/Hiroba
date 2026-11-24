@@ -4,6 +4,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -301,7 +302,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-act='accepted'", page)
         self.assertIn("&lt;@U9&gt; the fix is in", page)  # the platform text, escaped
         self.assertIn("<div id='lane' class='lane'>", page)
-        self.assertIn("<div id='rail' class='lane'>", page)
+        self.assertIn("<div id='rail' class='lane rail'>", page)
         self.assertEqual(self.call("GET", "/today")[1], page)
         self.assertIn("<h1>Inbox</h1>", self.call("GET", "/?show=pending")[1])
 
@@ -324,6 +325,263 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("scrollBy(0,a.getBoundingClientRect().top-anchor.top)", js)
         self.assertIn("focus({preventScroll:true})", js)
         self.assertIn("},15000);", js)
+
+    # ---------- ported from the live server: prod go confirmation, board, claims ----------
+
+    def go_card(self):
+        rel = "decisions/[go] restart api.md"
+        (self.tmp / rel).write_text("Destination: https://github.com/o/r/pull/9\n\n**Go = restart.** Go line: \"restart api-server in prod\".\n\n## Decision\n\nRestart it.\n")
+        return rel
+
+    def test_go_card_needs_a_confirm_step(self):
+        rel = self.go_card()
+        page = self.call("GET", "/")[1]
+        self.assertIn("PROD GO", page)
+        self.assertIn("Prod gos (1)", page)
+        self.assertLess(page.index("Prod gos (1)"), page.index("Decisions (2)"))
+        self.assertIn("data-goline='restart api-server in prod'", page)
+        self.assertIn("Confirm prod go", page)  # the second step lives in the page script
+        draft = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("data-isgo='1'", draft)
+        self.assertIn("✓ Authorize", draft)
+        self.assertIn("id='goconfirm'", draft)
+        # the server still records only what the confirm step posts, with the exact sha
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.log()[-1]["path"], rel)
+
+    def test_go_line_ignores_kubectl_type_flags(self):
+        rel = "decisions/[go] mesh mode.md"
+        (self.tmp / rel).write_text("Destination: prd\n\n## Commands\n\n```\nkubectl patch cm config-network --type merge -p '{\"mesh-compatibility-mode\":\"disabled\"}'\n```\n")
+        page = self.call("GET", "/")[1]
+        self.assertIn("data-goline='mesh mode'", page)  # no go line: the title, not a kubectl fragment
+        (self.tmp / rel).write_text("Go line to type in my tab: `go for the mesh mode on prd`\n\nkubectl --type merge -p '{\"x\":1}'\n")
+        self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/")[1])
+
+    def test_decision_card_shows_what_it_is_about(self):
+        page = self.call("GET", "/")[1]
+        self.assertIn("GitHub r#7</span>", page)
+        self.assertIn("GitHub r#8</span>", page)
+
+    def test_today_message_card_takes_its_platform_color(self):
+        page = self.call("GET", "/")[1]
+        card = page[page.index("data-path='slack/[reply] fix.md'"):][:200]
+        self.assertIn(f"--pc:{self.s.pinfo('slack')[1]}", card)
+        self.assertEqual(self.s.pinfo("slack"), ("Slack", "#611f69"))
+
+    def beat(self, name, **kw):
+        d = self.tmp / ".sessions"
+        (d / "by-name").mkdir(parents=True, exist_ok=True)
+        now = int(time.time())
+        (d / f"{name}.json").write_text(json.dumps({"sid": name, "name": name, "state": "working", "ts": now, "cwd": "/w", "branch": "b1", "last_prompt": "secret prompt", **kw}))
+        (d / "by-name" / f"{name}.json").write_text(json.dumps({"name": name, "ts": now, "task": "fix the thing", "points": [{"ts": now, "text": "half done"}]}))
+
+    def test_board_shows_sessions_tasks_and_claims(self):
+        self.beat("alpha")
+        (self.tmp / ".claims").mkdir()
+        (self.tmp / ".claims" / "c.json").write_text(json.dumps({"card": "decisions/[decision] pr 7.md", "owner": "alpha", "expires": time.time() + 600}))
+        code, page = self.call("GET", "/board")
+        self.assertEqual(code, 200)
+        self.assertIn("alpha", page)
+        self.assertIn("fix the thing", page)
+        self.assertIn("holds: <a", page)
+        self.assertNotIn("secret prompt", page)  # prompts are off by default
+        self.assertNotIn("secret prompt", self.call("GET", "/api/board")[1])
+        today = self.call("GET", "/")[1]
+        self.assertIn("Sessions · <a href='/board'>board</a>", today)
+
+    def test_board_cli_claims_are_exclusive(self):
+        cli = [sys.executable, str(SERVER / "board.py")]
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp)}
+        run = lambda *a: subprocess.run(cli + list(a), env=env, capture_output=True, text=True)
+        card = str(self.tmp / "decisions" / "[decision] pr 7.md")
+        self.assertEqual(run("claim", card, "--as", "alpha").returncode, 0)
+        r = run("claim", card, "--as", "beta")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("held by alpha", r.stdout)
+        self.assertNotEqual(run("release", card, "--as", "beta").returncode, 0)
+        self.assertEqual(run("release", card, "--as", "alpha").returncode, 0)
+        self.assertEqual(run("claim", card, "--as", "beta").returncode, 0)
+        self.assertEqual(run("status", "--as", "beta", "--task", "t1", "--point", "p1").returncode, 0)
+        self.assertIn("beta: ? | t1", run("list").stdout)
+
+    def test_heartbeat_hook_keeps_prompts_only_when_enabled(self):
+        if not shutil.which("jq"):
+            self.skipTest("jq not installed")
+        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}
+        ev = lambda: json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret", "cwd": str(self.tmp)})
+        out = lambda: json.loads((self.tmp / ".sessions" / "s1.json").read_text())
+        subprocess.run(["bash", str(hook)], input=ev(), env=env, check=True, capture_output=True, text=True)
+        self.assertEqual(out()["state"], "working")
+        self.assertEqual(out()["last_prompt"], "")
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"features": {"prompts": True}}))
+        subprocess.run(["bash", str(hook)], input=ev(), env=env, check=True, capture_output=True, text=True)
+        self.assertEqual(out()["last_prompt"], "my secret")
+        r = subprocess.run(["bash", str(hook)], input=json.dumps({"session_id": "s1", "hook_event_name": "SessionStart"}), env=env, capture_output=True, text=True)
+        self.assertIn("board.py", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    # ---------- settings ----------
+
+    def test_settings_defaults_and_page(self):
+        st = self.api("/api/settings")
+        self.assertTrue(st["features"]["board"])
+        self.assertFalse(st["features"]["prompts"])
+        self.assertEqual(st["voice"]["tone"], "persona")
+        self.assertIn("slack", st["enabled_platforms"])
+        self.assertNotIn("jira", st["enabled_platforms"])
+        self.assertEqual(st["platform_info"]["whatsapp"]["format"], "whatsapp")
+        code, page = self.call("GET", "/settings")
+        self.assertEqual(code, 200)
+        for s_ in ("Sessions board", "Prod go confirmation", "Tone", "Microsoft Teams", "WhatsApp", "Jira", "Email"):
+            self.assertIn(s_, page)
+        self.assertIn("data-k='locked' checked disabled", page)  # the confirm step can't be switched off
+
+    def test_settings_save_validates_and_applies(self):
+        body = {"features": {"board": False, "history": False}, "voice": {"sender": "Sam", "tone": "formal"},
+                "platforms": {"jira": {"enabled": True, "connection": "Jira MCP"}, "slack": {"enabled": False}}}
+        self.assertEqual(self.call("POST", "/api/settings", body)[0], 200)
+        st = self.api("/api/settings")
+        self.assertFalse(st["features"]["board"])
+        self.assertEqual(st["voice"]["sender"], "Sam")
+        self.assertEqual(st["platforms"]["jira"]["connection"], "Jira MCP")
+        self.assertIn("jira", st["enabled_platforms"])
+        # board off: page 404s and leaves the menu
+        self.assertEqual(self.call("GET", "/board")[0], 404)
+        self.assertNotIn("href='/board'", self.call("GET", "/")[1])
+        # a switched-off platform with pending drafts stays in the menu; the sender shows in previews
+        draft = self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1]
+        self.assertIn("data-sender='Sam'", draft)
+        self.assertNotIn("<h3>History", draft)
+        for bad in ({"features": {"nope": True}}, {"voice": {"tone": "shouty"}}, {"platforms": {"fax": {"bogus": 1}}},
+                    {"features": {"board": "yes"}}, {"allowed_ips": ["1.2.3.4"]} if False else {"platforms": {"slack": {"enabled": 1}}}):
+            self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}}, ip="10.0.0.6")[0], 403)
+
+    def test_enabled_platforms_get_tabs_before_their_first_draft(self):
+        page = self.call("GET", "/")[1]
+        self.assertIn("<span class='lbl'>GitHub</span>", page)  # on by default, no github/ folder yet
+        self.assertNotIn("<span class='lbl'>Jira</span>", page)  # off by default
+        self.call("POST", "/api/settings", {"platforms": {"jira": {"enabled": True, "label": "Jira Cloud", "color": "#123456"}}})
+        page = self.call("GET", "/")[1]
+        self.assertIn("<span class='sw' style='background:#123456'></span><span class='lbl'>Jira Cloud</span>", page)
+        code, tab = self.call("GET", "/jira")
+        self.assertEqual(code, 200)
+        self.assertIn("<h1>Jira Cloud</h1>", tab)
+        self.assertEqual(self.call("GET", "/nope")[0], 404)
+
+    def test_custom_platform_add_style_and_remove(self):
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"discord": {"label": "Discord", "color": "#5865f2", "format": "markdown"}}})[0], 200)
+        (self.tmp / "discord").mkdir()
+        (self.tmp / "discord" / "[post] hi.md").write_text("Destination: #general\n\n## Draft (markdown)\n\nhi\n\n## Discord (markdown)\n\n**hi**\n")
+        today = self.call("GET", "/")[1]
+        self.assertIn("<span class='lbl'>Discord</span>", today)
+        self.assertIn("--pc:#5865f2", today)  # its card takes its color
+        self.assertIn(">DISCORD</span>", today)
+        draft = self.call("GET", "/" + urllib.parse.quote("discord/[post] hi.md"))[1]
+        self.assertIn("data-fmt='markdown'", draft)
+        st = self.api("/api/settings")
+        self.assertEqual(st["platform_info"]["discord"]["color"], "#5865f2")
+        self.assertIn("discord", st["enabled_platforms"])
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"discord": {"remove": True}}})[0], 200)
+        self.assertNotIn("discord", self.api("/api/settings")["platforms"])
+        # its folder still has a draft, so it keeps a tab, with a color of its own
+        self.assertIn("<span class='lbl'>Discord</span>", self.call("GET", "/")[1])
+        self.assertNotEqual(self.s.pinfo("discord")[1], "#6e7781")
+        for bad in ({"platforms": {"slack": {"remove": True}}}, {"platforms": {"decisions": {"label": "x"}}},
+                    {"platforms": {"Bad Key": {"label": "x"}}}, {"platforms": {"jira": {"color": "red"}}},
+                    {"platforms": {"jira": {"format": "pdf"}}}, {"platforms": {"jira": {"label": ""}}}):
+            self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
+
+    def test_settings_page_edits_platform_look(self):
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("data-k='platforms.slack.color' value='#611f69'", page)
+        self.assertIn("data-k='platforms.slack.label' value='Slack'", page)
+        self.assertIn("Add a platform", page)
+
+    def test_settings_never_touch_network_access(self):
+        self.call("POST", "/api/settings", {"features": {"board": True}, "allowed_ips": ["10.0.0.6"]})
+        self.assertNotIn("allowed_ips", (self.tmp / ".review" / "settings.json").read_text())
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
+
+    # ---------- fences and previews ----------
+
+    def test_tilde_fence_is_parsed_and_kept_on_save(self):
+        rel = "slack/[post] tilde.md"
+        (self.tmp / rel).write_text("Destination: #x (C1)\n\n## Draft (markdown)\n\nhi\n\n## Slack (mrkdwn)\n\n~~~\nhi *there*\n~~~\n")
+        info = self.s.parse((self.tmp / rel).read_text())
+        self.assertEqual(info["platform"], "hi *there*")
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("data-src='hi *there*'", page)
+        self.assertIn("data-fmt='slack'", page)
+        self.call("POST", "/api/save", {"path": rel, "sha": self.sha(rel), "draft": "yo", "platform": "yo *you*"})
+        self.assertIn("~~~\nyo *you*\n~~~", (self.tmp / rel).read_text())
+
+    def test_static_preview_script_is_served(self):
+        code, out = self.call("GET", "/_static/preview.js")
+        self.assertEqual(code, 200)
+        self.assertIn("slackRender", out)
+        self.assertEqual(self.call("GET", "/_static/../serve.py")[0], 404)
+
+    def test_no_personal_addresses_in_sources(self):
+        import re as _re
+        for f in list(SERVER.rglob("*.py")) + list(SERVER.rglob("*.sh")) + list((SERVER / "static").glob("*.js")):
+            t = f.read_text()
+            self.assertFalse(_re.search(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", t, _re.I), f)
+            ips = set(_re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", t)) - {"127.0.0.1", "0.0.0.0"}
+            self.assertFalse(ips, (f, ips))
+
+
+NODE = shutil.which("node")
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class PreviewJsTest(unittest.TestCase):
+    def render(self, fn, *args):
+        js = (f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
+              f"process.stdout.write(m.{fn}(...{json.dumps(list(args))}))")
+        return subprocess.run([NODE, "-e", js], capture_output=True, text=True, check=True).stdout
+
+    def slack(self, text, names=None):
+        return self.render("slackRender", text, {"names": names or {}, "sender": "Sam Lee"})
+
+    def test_slack_tokens_render_like_slack(self):
+        h = self.slack("<@U9> <!here> <#C1|sre> <!subteam^S1|@oncall> see <https://x.io/a?b=1&amp;c=2|*PR* #7>", {"U9": "Ana"})
+        self.assertIn('<span class="sl-m">@Ana</span>', h)
+        self.assertIn('<span class="sl-m sl-hi">@here</span>', h)
+        self.assertIn('<span class="sl-m">#sre</span>', h)
+        self.assertIn('<span class="sl-m">@oncall</span>', h)
+        self.assertIn('<a href="https://x.io/a?b=1&amp;c=2" target="_blank" rel="noopener"><b>PR</b> #7</a>', h)
+        self.assertIn('<div class="sl-av">SL</div>', h)
+        self.assertIn("<b>Sam Lee</b>", h)
+
+    def test_slack_styling_rules(self):
+        h = self.slack("*bold* _it_ ~gone~ snake_case_name 2*3*4 x*y* `a *b* <@U1>`")
+        self.assertIn("<b>bold</b> <i>it</i> <s>gone</s> snake_case_name 2*3*4 x*y*", h)
+        self.assertIn('<code class="sl-c">a *b* &lt;@U1&gt;</code>', h)
+
+    def test_slack_code_blocks_quotes_and_emoji(self):
+        h = self.slack("before\n```\n*raw* <@U1>\n```\nafter :eyes: :nope:\n> quoted\n&gt; also")
+        self.assertIn('before<pre class="sl-pre">*raw* &lt;@U1&gt;</pre>after', h)
+        self.assertIn('title=":eyes:">👀</span>', h)
+        self.assertIn('<span class="sl-ec">:nope:</span>', h)
+        self.assertIn('<blockquote class="sl-q">quoted<br>also</blockquote>', h)
+
+    def test_slack_thread_reply_is_its_own_message(self):
+        h = self.slack(":thread: parent\n--- thread reply ---\nchild")
+        self.assertEqual(h.count('class="sl-msg'), 2)
+        self.assertIn('class="sl-msg sl-reply"><div class="sl-lbl">Reply in thread</div>', h)
+
+    def test_slack_bare_links_and_unsafe_urls(self):
+        h = self.slack("go https://x.io/a_b_c. and <javascript:alert(1)|click>")
+        self.assertIn('<a href="https://x.io/a_b_c" target="_blank" rel="noopener">https://x.io/a_b_c</a>.', h)
+        self.assertNotIn('href="javascript', h)
+        self.assertNotIn("<script", self.slack("<script>alert(1)</script>"))
+
+    def test_whatsapp_and_text(self):
+        h = self.render("whatsappRender", "*hi* _there_\n```mono```")
+        self.assertIn("<b>hi</b> <i>there</i>", h)
+        self.assertIn('<span class="wa-mono">mono</span>', h)
+        self.assertEqual(self.render("platformRender", "text", "<b>x</b>", {}), '<pre class="txt">&lt;b&gt;x&lt;/b&gt;</pre>')
 
 
 if __name__ == "__main__":

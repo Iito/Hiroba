@@ -32,7 +32,9 @@ from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
 # needs only the standard library.
-MARKED = Path(__file__).resolve().parent / "vendor" / "marked.min.js"
+HERE = Path(__file__).resolve().parent
+# Served at /_static/<name>. preview.js renders each platform's text as that app shows it (tests run it under node).
+STATIC = {"marked.min.js": "vendor/marked.min.js", "preview.js": "static/preview.js"}
 
 CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
 try:
@@ -65,17 +67,32 @@ CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
 # Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
 # puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
 SIGNAL = CLICKS + ("asked", "reopened")
-# Agents blocked in /api/wait; a click wakes them at once instead of on their next poll.
+# Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
 CLICK = threading.Condition()
 LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}
+# watch.sh's cursor (a line count of decisions.jsonl); the Today feed shows ✓ for clicks it has passed.
+WATCH_CURSOR = _setting("watch_cursor", ".watch_cursor")
 
-# Folder name -> (label, color) for the menu and chips; unknown folders get a grey chip.
-PLATFORMS = {
-    "slack": ("Slack", "#611f69"),
-    "github": ("GitHub", "#57606a"),
-    "linear": ("Linear", "#5e6ad2"),
-    "decisions": ("Decisions", "#bf8700"),
+# Platforms a draft can go to: folder -> (label, color, preview format, on by default).
+# Formats: "slack" (mrkdwn, static/preview.js), "markdown" (GitHub-flavoured), "whatsapp", "text".
+# The inbox never sends anything itself; the agent sends through whatever the Settings page says.
+PLATFORM_DEFS = {
+    "slack": ("Slack", "#611f69", "slack", True),
+    "github": ("GitHub", "#57606a", "markdown", True),
+    "linear": ("Linear", "#5e6ad2", "markdown", True),
+    "jira": ("Jira", "#0052cc", "markdown", False),
+    "teams": ("Microsoft Teams", "#4b53bc", "markdown", False),
+    "whatsapp": ("WhatsApp", "#128c7e", "whatsapp", False),
+    "email": ("Email", "#c5221f", "text", False),
+    "others": ("Other", "#6e7781", "text", True),
 }
+# Folders that aren't platforms: the inbox's own queues.
+SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37")}
+FORMATS = ("slack", "markdown", "whatsapp", "text")
+# A folder nobody configured still gets a stable color of its own, picked from its name.
+AUTO_COLORS = ("#0e7490", "#7c3aed", "#b45309", "#be185d", "#15803d", "#1d4ed8", "#a16207", "#9333ea")
+PLATFORM_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}){1,2}$")
 
 _own = (0.0, set())
 
@@ -93,6 +110,11 @@ def own_addresses() -> set:
 _macs: dict = {}
 
 
+# Optional ARP table dumps (`arp -an` output, refreshed at least every minute) written by a process that
+# has Local Network access. Newer macOS hides the ARP table from a launchd-run Python.
+ARP_DUMPS = [Path(p).expanduser() for p in _set(_setting("arp_dumps", []))]
+
+
 def mac_of(ip: str) -> str:
     # arp prints octets without leading zeros (2:0:...); normalise to 02:00:...
     hit = _macs.get(ip)
@@ -105,7 +127,17 @@ def mac_of(ip: str) -> str:
             u.sendto(b"", (ip, 9))
     except OSError:
         pass
-    out = subprocess.run(["/usr/sbin/arp", "-n", ip], capture_output=True, text=True).stdout
+    out = ""
+    for dump in ARP_DUMPS:
+        try:
+            if time.time() - dump.stat().st_mtime < 60:
+                out = next((l for l in dump.read_text().splitlines() if f"({ip}) at " in l), "")
+        except OSError:
+            continue
+        if out:
+            break
+    if not out:
+        out = subprocess.run(["/usr/sbin/arp", "-n", ip], capture_output=True, text=True).stdout
     m = re.search(r" at ([0-9a-f:]+) ", out)
     mac = ":".join(f"{int(o, 16):02x}" for o in m.group(1).split(":")) if m else ""
     _macs[ip] = (time.time(), mac)
@@ -214,7 +246,7 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
-        if action in CLICKS:
+        if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         elif action == "reopened":
@@ -228,7 +260,6 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
 
 
 def new_clicks(after: int) -> tuple:
-    """The log's line count, and the signal lines past line `after`."""
     try:
         lines = DECISIONS.read_text().splitlines()
     except OSError:
@@ -274,12 +305,14 @@ def listening(who: str | None = None) -> bool:
 # ---------- draft parsing ----------
 
 SECTION = re.compile(r"^## (.+)$", re.M)
+# "Slack (mrkdwn)", "GitHub (GFM)", "WhatsApp (text)": a section holding the exact text to send.
+PLATFORM_TITLE = re.compile(r"^[\w .-]+\s+\([\w .-]+\)$")
 
 
 def parse(text: str) -> dict:
     """Split a draft into header, the markdown draft and the platform-format copy.
 
-    Layout written by Claude: header lines (Destination: ...), "## Draft (markdown)",
+    Layout written by the agent: header lines (Destination: ...), "## Draft (markdown)",
     then "## Slack (mrkdwn)" / "## GitHub (GFM)" / ... whose body may be one ``` fence.
     """
     heads = list(SECTION.finditer(text))
@@ -290,6 +323,9 @@ def parse(text: str) -> dict:
         sections.append({"title": m.group(1).strip(), "start": m.start(), "body_start": m.end(), "end": end})
     draft = next((s for s in sections if s["title"].lower().startswith("draft")), None)
     plat = next((s for s in sections if draft and s["start"] > draft["start"]), None)
+    # No Draft section: the first "## <Platform> (<format>)" section is still the text that gets sent.
+    if not draft:
+        plat = next((s for s in sections if PLATFORM_TITLE.match(s["title"])), None)
     urls = re.findall(r"https?://[^\s)>\]]+", header)
     dest_line = next((l for l in header.splitlines() if l.lower().startswith("destination:")), "")
     info = {
@@ -298,6 +334,7 @@ def parse(text: str) -> dict:
         "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (header.strip().splitlines()[0] if header.strip() and urls and header.strip().splitlines()[0].startswith("http") else ""),
         "dest_label": re.sub(r"https?://\S+", "", dest_line.split(":", 1)[1]).strip(" ,") if dest_line else "",
         "structured": bool(draft and plat),
+        "platform_only": bool(plat and not draft),
         "draft": "",
         "platform_title": "",
         "platform": "",
@@ -305,15 +342,22 @@ def parse(text: str) -> dict:
         "mirror": False,
     }
     if draft:
-        info["draft"] = text[draft["body_start"] : draft["end"]].strip("\n")
+        dbody = text[draft["body_start"] : draft["end"]].strip("\n")
+        dfence = FENCE.fullmatch(dbody.strip())
+        info["draft_fenced"] = dfence.group(1) if dfence else ""
+        info["draft"] = dfence.group(2) if dfence else dbody
     if plat:
         body = text[plat["body_start"] : plat["end"]].strip("\n")
-        fence = re.fullmatch(r"```[a-z]*\n(.*?)\n```", body.strip(), re.S)
+        fence = FENCE.fullmatch(body.strip())
         info["platform_title"] = plat["title"]
-        info["fenced"] = bool(fence)
-        info["platform"] = fence.group(1) if fence else body.strip()
+        info["fenced"] = fence.group(1) if fence else ""
+        info["platform"] = fence.group(2) if fence else body.strip()
         info["mirror"] = info["platform"].strip().lower().startswith("same text as above")
     return info
+
+
+# A fenced section body: ``` or ~~~ (optionally with a language), closed by the same marker.
+FENCE = re.compile(r"(```|~~~)[a-z]*\n(.*?)\n\1", re.S)
 
 
 def rebuild(text: str, draft: str, platform: str) -> str:
@@ -328,13 +372,18 @@ def rebuild(text: str, draft: str, platform: str) -> str:
         title = m.group(1).strip()
         out.append(text[last : m.end()])
         if title.lower().startswith("draft"):
-            out.append("\n\n" + draft.strip("\n") + "\n\n")
+            body = draft.strip("\n")
+            f = FENCE.fullmatch(body)
+            body = f.group(2) if f else body
+            if info.get("draft_fenced"):
+                body = info["draft_fenced"] + "\n" + body + "\n" + info["draft_fenced"]
+            out.append("\n\n" + body + "\n\n")
         elif title == info["platform_title"]:
             body = platform.strip("\n")
             if info["mirror"]:
                 body = text[m.end() : end].strip("\n")
             elif info["fenced"]:
-                body = "```\n" + body + "\n```"
+                body = info["fenced"] + "\n" + body + "\n" + info["fenced"]
             out.append("\n\n" + body + "\n" + ("\n" if i + 1 < len(heads) else ""))
         else:
             out.append(text[m.end() : end])
@@ -376,7 +425,6 @@ def parse_decision(text: str) -> dict:
         r = RECO.search(line)
         if r and not cur["rec_text"]:
             cur["rec_text"] = r.group(1).strip().rstrip(".")
-            # "(b), changed from (a)" recommends b only: read letters before the first clause break
             head = re.split(r",|\b(?:changed|then|from|was|instead|rather|not|so|but|unless|after|before)\b", r.group(1), 1)[0]
             cur["recommended"] = re.findall(r"\(([a-z])\)", head)
     groups.append(cur)
@@ -390,9 +438,10 @@ def parse_decision(text: str) -> dict:
         pre = g["q"] if multi else ""
         g["ids"] = [(pre + l, l, t) for l, t in g["options"]]
         g["rec_ids"] = [pre + l for l in g["recommended"]]
-        # Options are mutually exclusive (pick one) unless the question, or for a single-question
-        # card the text before its options, says "(choose any)".
-        g["combinable"] = bool(COMBINE.search((g["title"] if multi else lead) or ""))
+        # Options are mutually exclusive (pick one) unless the question says so, or the
+        # recommendation itself names more than one option (e.g. "(c), with (d)").
+        scope = g["title"] if multi else lead
+        g["combinable"] = bool(COMBINE.search(scope or ""))
     return {
         "groups": groups,
         "multi": multi,
@@ -483,18 +532,34 @@ h1{font-size:22px;line-height:1.3;margin:0 0 10px}
 .upd{background:rgba(9,105,218,.12);color:var(--acc);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:14px}
 .opts{display:flex;flex-wrap:wrap;gap:6px}
 .qgrp{margin-bottom:12px}.qgrp .qt{font-weight:600;margin-bottom:6px}
-.qhint{font-size:11px;font-weight:600;color:var(--warn);background:var(--warnbg);padding:1px 6px;border-radius:999px;margin-left:8px;vertical-align:middle}
 button.opt{font-weight:500;text-align:left;max-width:100%}
 button.opt b{font-family:ui-monospace,Menlo,monospace;margin-right:6px}
 button.opt.sel{background:var(--okbg);border-color:var(--ok);color:var(--ok)}
 button.opt.rec:not(.sel){border-color:var(--ok)}
-.parked{color:var(--warn);font-weight:600;font-size:14px}
 .rectag{font-size:11px;font-weight:700;color:var(--ok);margin-left:6px}
 .dest{word-break:break-word}
 #dnote{margin-top:4px}
 .reason{background:var(--nobg);color:var(--no);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-size:14px}
-.slackprev{white-space:pre-wrap;word-break:break-word;font-size:15px}
-.slackprev .m{background:rgba(29,155,209,.12);color:#1d9bd1;border-radius:4px;padding:0 3px;font-weight:600}
+/* Slack message look (static/preview.js): Lato-like type, 15px/1.46668, Slack's light and dark colors */
+.slackprev{--sl-fg:#1d1c1d;--sl-mut:#616061;--sl-link:#1264a3;--sl-mbg:rgba(29,155,208,.1);--sl-mfg:#1264a3;--sl-hibg:rgba(242,199,68,.4);--sl-hifg:#1d1c1d;--sl-cbg:rgba(29,28,29,.04);--sl-cbd:rgba(29,28,29,.13);--sl-cfg:#e01e5a;--sl-q:#dddddd;--sl-bg:#fff;
+ background:var(--sl-bg);color:var(--sl-fg);border-radius:8px;padding:4px 0;font:15px/1.46668 Lato,"Slack-Lato",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;word-break:break-word}
+@media (prefers-color-scheme:dark){.slackprev{--sl-fg:#d1d2d3;--sl-mut:#ababad;--sl-link:#1d9bd1;--sl-mbg:rgba(29,155,209,.1);--sl-mfg:#1d9bd1;--sl-hibg:rgba(242,199,68,.25);--sl-hifg:#e8e8e8;--sl-cbg:rgba(232,232,232,.04);--sl-cbd:rgba(232,232,232,.13);--sl-cfg:#e8912d;--sl-q:#565856;--sl-bg:#1a1d21}}
+.sl-msg{display:grid;grid-template-columns:36px 1fr;gap:0 8px;padding:8px 16px}
+.sl-msg.sl-reply{margin-left:28px;border-left:2px solid var(--sl-q);padding-left:14px}
+.sl-lbl{grid-column:1/-1;font-size:12px;color:var(--sl-mut);margin-bottom:2px}
+.sl-av{width:36px;height:36px;border-radius:6px;background:#4a154b;color:#fff;font:700 13px/36px Lato,sans-serif;text-align:center}
+.sl-hd{display:flex;gap:8px;align-items:baseline}.sl-hd b{font-weight:900;color:var(--sl-fg)}.sl-hd span{font-size:12px;color:var(--sl-mut)}
+.sl-body a{color:var(--sl-link)}.sl-body b{font-weight:700}
+.sl-m{background:var(--sl-mbg);color:var(--sl-mfg);border-radius:3px;padding:0 2px}.sl-m.sl-hi{background:var(--sl-hibg);color:var(--sl-hifg)}
+.sl-c{background:var(--sl-cbg);border:1px solid var(--sl-cbd);color:var(--sl-cfg);border-radius:3px;padding:2px 3px;font:12px/1.5 Monaco,Menlo,Consolas,monospace}
+.sl-pre{background:var(--sl-cbg);border:1px solid var(--sl-cbd);border-radius:4px;padding:8px;margin:4px 0;white-space:pre-wrap;font:12px/1.5 Monaco,Menlo,Consolas,monospace;color:var(--sl-fg)}
+.sl-q{border-left:4px solid var(--sl-q);margin:4px 0;padding:0 0 0 12px}
+.sl-e{font-size:1.15em;line-height:1}.sl-ec{color:var(--sl-mut)}
+.pv-lbl{font-size:11px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--sl-mut);padding:10px 16px 0}
+.platprev .md{padding:8px 16px}.platprev pre.txt{margin:0;padding:8px 16px;white-space:pre-wrap;background:none;border:0;font:14px/1.5 -apple-system,sans-serif}
+.wa-msg{background:#d9fdd3;color:#111b21;border-radius:8px;padding:6px 9px 8px;margin:8px 16px;max-width:85%;font:14.2px/1.45 -apple-system,"Segoe UI",Helvetica,sans-serif;position:relative}
+.wa-t{float:right;font-size:11px;color:#667781;margin:6px 0 -4px 10px}.wa-mono,.wa-c{font-family:Menlo,Consolas,monospace;font-size:13px}.wa-q{display:block;border-left:3px solid #06cf9c;padding-left:6px;color:#54656f}
+@media (prefers-color-scheme:dark){.wa-msg{background:#005c4b;color:#e9edef}.wa-t{color:#8696a0}}
 .empty{color:var(--muted);text-align:center;padding:48px 0}
 
 .inbox{display:grid;gap:12px}
@@ -519,9 +584,8 @@ textarea{width:100%;background:var(--code);color:var(--fg);border:1px solid var(
 textarea:focus{outline:2px solid var(--acc);outline-offset:-1px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 #edit{display:none}body.editing #edit{display:block}body.editing #view{display:none}
-.diff{font:12.5px/1.5 ui-monospace,Menlo,monospace;overflow-x:auto;white-space:pre-wrap;word-break:break-word}.diff .add{background:var(--okbg);color:var(--ok)}.diff .del{background:var(--nobg);color:var(--no);text-decoration:line-through}.diff .hunk,.diff .ctx{color:var(--muted)}
+.diff{font:12.5px/1.5 ui-monospace,Menlo,monospace;overflow-x:auto;white-space:pre-wrap;word-break:break-word}.diff .add{background:var(--okbg);color:var(--ok)}.diff .del{background:var(--nobg);color:var(--no);text-decoration:line-through}.diff .hunk{color:var(--muted)}.diff .ctx{color:var(--muted)}
 .hist{font-size:13px;color:var(--muted)}.hist div{padding:3px 0;border-bottom:1px dashed var(--line)}
-#deaf{margin-left:250px;background:#bc4c00;color:#fff;font-size:13px;padding:7px 28px}
 .banner{display:none;background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-weight:600}
 #toast{position:fixed;top:16px;right:16px;background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-weight:600;opacity:0;transition:opacity .2s;z-index:9;pointer-events:none}
 #toast.show{opacity:.95}
@@ -542,8 +606,33 @@ td,th{vertical-align:top}
  td,th{padding:6px 8px;font-size:14px}
  .side{position:sticky;inset:auto;top:0;width:auto;height:auto;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line);z-index:5}
  .side .sub,.side h6,.side .keys,.brand .txt{display:none}.brand{padding:0 6px 0 0}.side a.it{flex:none}
- #deaf{margin-left:0;padding:7px 16px}
  main{margin-left:0;padding:16px 16px 140px}.bar{left:0}.bar .in{padding:10px 16px}.grid2{grid-template-columns:1fr}
+}
+
+#hb{position:fixed;top:12px;left:12px;z-index:40;width:38px;height:38px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;box-shadow:var(--shadow)}
+#hb svg{display:block}
+#hb:hover{border-color:var(--acc)}
+#deaf{position:sticky;top:0;z-index:35;background:#bc4c00;color:#fff;font-size:13px;padding:7px 16px 7px 64px;text-align:left}
+.goconfirm{display:none;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:10px 14px;border-radius:9px;margin:10px 0;font-size:14px}
+.goconfirm code,.confirmgo code{background:rgba(255,255,255,.18);padding:2px 7px;border-radius:5px;color:#fff}
+.goconfirm .ok{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
+.confirmgo{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:9px 12px;border-radius:8px;margin-top:8px;font-size:14px}
+.confirmgo .pri{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
+.resolved-tag{color:#1a7f37;font-weight:600;font-size:14px}
+.parked-tag{color:#9a6700;font-weight:600;font-size:14px}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .resolved-tag{color:#4ac26b}}
+.qhint,.qhint2{font-size:11px;font-weight:600;color:#7a5200;background:#fff3d6;border:1px solid #f0d58a;padding:1px 6px;border-radius:999px;margin-left:8px;vertical-align:middle}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .qhint,:root:not([data-theme=light]) .qhint2{color:#f0d58a;background:#3a2e00;border-color:#6b5500}}
+.side{z-index:30;padding-top:60px!important;transition:transform .2s ease}
+main,.tw{transition:margin-left .2s ease}
+body.nav-closed .side{transform:translateX(-100%)}
+body.nav-closed main,body.nav-closed .tw{margin-left:0!important;padding-left:64px!important}
+#scrim{display:none}
+@media (max-width:900px){
+.side{display:block!important;position:fixed!important;top:0!important;bottom:0!important;left:0!important;right:auto!important;width:270px!important;height:100vh!important;overflow-y:auto!important;transform:translateX(-100%);box-shadow:0 0 24px rgba(0,0,0,.25)}.side .brand .txt{display:inline!important}
+body.nav-open .side{transform:none}
+body.nav-open #scrim{display:block;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:25}
+main,.tw{margin-left:0!important;padding-top:60px!important}
 }
 """
 
@@ -557,46 +646,55 @@ async function post(url, body){
 }
 function go(url){location.href = url || location.href}
 async function reopen(){if(await post('/api/decision',{path:B.path,action:'reopened',note:'',sha:B.sha})){toast('Reopened');setTimeout(()=>go(),400)}}
+async function ack(){if(await post('/api/decision',{path:B.path,action:'dismissed',note:'',sha:B.sha})){toast('Done');setTimeout(()=>go(B.next||'/'),400)}}
 let asked = '';
 const HINT = {rejected:'Why? (optional) Then press Reject again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again', asked:'Your question or instruction, then press Ask again'};
 const picked = new Set(JSON.parse(B.rec||'[]'));
-// Same format as fmt_choice() in serve.py: "a+c", or "1:a 2:b+c" on a card with several questions.
 function fmtChoice(ids){if(B.multi!=='1')return ids.slice().sort().join('+');const per={};
   ids.forEach(i=>{const q=i.match(/^\d+/)[0];(per[q]=per[q]||[]).push(i.slice(q.length))});
   return Object.keys(per).sort((a,b)=>a-b).map(q=>q+':'+per[q].sort().join('+')).join(' ')}
 function missingQ(ids){if(B.multi!=='1')return null;const qs=JSON.parse(B.qs||'[]');return qs.find(q=>!ids.some(i=>i.match(/^\d+/)[0]===q))||null}
 function paint(){document.querySelectorAll('button.opt').forEach(b=>b.classList.toggle('sel',picked.has(b.dataset.l)));
-  const g=$('gosel'); if(g){const l=[...picked]; g.textContent=l.length?'✓ Go '+fmtChoice(l):'Pick options ↓'; g.disabled=!l.length}}
+  const g=$('gosel'); if(g){const l=[...picked]; g.textContent=l.length?(B.isgo==='1'?'✓ Authorize ':'✓ Go ')+fmtChoice(l):'Pick options ↓'; g.disabled=!l.length}}
 function padBars(){const bars=[...document.querySelectorAll('.bar')].filter(b=>getComputedStyle(b).display!=='none');
   const h=Math.max(0,...bars.map(b=>b.offsetHeight)); const m=document.querySelector('main'); if(m) m.style.paddingBottom=(h+24)+'px'}
-// Picking an option replaces the other picks of its question, unless that question is "(choose any)".
 function toggleOpt(l){
   if(picked.has(l)){picked.delete(l);paint();return}
   const btn=[...document.querySelectorAll('button.opt')].find(b=>b.dataset.l===l);
   if(btn&&btn.dataset.combine!=='1'&&btn.dataset.q){document.querySelectorAll('button.opt[data-q="'+btn.dataset.q+'"]').forEach(b=>picked.delete(b.dataset.l))}
-  picked.add(l);paint()}
+  picked.add(l);paint();}
+let pendingGo=null;
+function armGo(action,note){pendingGo={action,note};const p=$('goconfirm');p.querySelector('.gl').textContent=B.goline||'the change on this card';p.style.display='flex';setTimeout(padBars,0);p.scrollIntoView({block:'center'})}
+function cancelGo(){pendingGo=null;$('goconfirm').style.display='none'}
+async function confirmGo(){if(!pendingGo)return;const g=pendingGo;pendingGo=null;$('goconfirm').style.display='none';
+  if(await post('/api/decision',{path:B.path,action:g.action,note:g.note,sha:B.sha})){toast('Prod go confirmed');setTimeout(()=>go(B.next||'/'),500)}}
 async function choose(letters){
   const l=(letters||[...picked]).slice().sort(); if(!l.length && B.hasopts==='1'){toast('Pick an option first');return}
   const miss=missingQ(l); if(miss){toast('Answer question '+miss+' too');return}
   const extra=[($('dnote')&&$('dnote').value.trim())||'', $('note').value.trim()].filter(Boolean).join(' / ');
   const note=(l.length?fmtChoice(l):'go')+(extra?' | '+extra:'');
+  if(B.isgo==='1'){armGo('chose',note);return}
   if(await post('/api/decision',{path:B.path,action:'chose',note,sha:B.sha})){toast(l.length?'Decided: '+fmtChoice(l):'Go');setTimeout(()=>go(B.next||'/'),400)}
 }
 async function decide(action){
   if(action!=='accepted' && asked!==action){
     asked=action; $('reasonbox').style.display='block'; setTimeout(padBars,0); $('note').placeholder=HINT[action]; $('note').focus(); return}
-  const q=$('note').value.trim(), dn=($('dnote')&&$('dnote').value.trim())||'';
-  // A question doesn't decide anything; it says which picks it's about, if any.
+  const q=$('note').value.trim();
+  if(action==='accepted'&&B.isgo==='1'){armGo('accepted',q||'go');return}
   if(action==='asked'){
     if(!q){toast('Type your question first');return}
     const picks=(B.hasopts==='1'&&picked.size)?'About '+fmtChoice([...picked])+': ':'';
-    if(await post('/api/decision',{path:B.path,action:'asked',note:picks+q+(dn?' / '+dn:''),sha:B.sha})){toast('Question sent');setTimeout(()=>go(B.next||'/'),500)}
+    const dn=($('dnote')&&$('dnote').value.trim())||'';
+    if(await post('/api/decision',{path:B.path,action:'asked',note:picks+q+(dn?' / '+dn:''),sha:B.sha})){
+      toast('Question sent');setTimeout(()=>go(B.next||'/'),500)}
     return}
-  if(await post('/api/decision',{path:B.path,action,note:[q,dn].filter(Boolean).join(' / '),sha:B.sha})){
+  if(await post('/api/decision',{path:B.path,action,note:[q, ($('dnote')&&$('dnote').value.trim())||''].filter(Boolean).join(' / '),sha:B.sha})){
     toast({accepted:'Accepted',rejected:'Rejected',refresh:'Update requested',dismissed:'Set aside'}[action]); setTimeout(()=>go(B.next||'/'),400)}
 }
 function edit(on){document.body.classList.toggle('editing',on!==false);setTimeout(padBars,0);if(on!==false){($('ed-draft')||$('ed-raw')).focus();preview()}}
 async function save(){
+  const d=$('ed-draft'), p=$('ed-plat');
+  if(d&&p&&d.value!==d.defaultValue&&p.value===p.defaultValue) p.value = B.kind==='slack' ? toMrkdwn(d.value) : d.value;
   const body = $('ed-raw') ? {path:B.path,sha:B.sha,content:$('ed-raw').value}
                            : {path:B.path,sha:B.sha,draft:$('ed-draft').value,platform:$('ed-plat')?$('ed-plat').value:''};
   if(await post('/api/save',body)){toast('Saved, now pending');setTimeout(()=>go(),400)}
@@ -617,24 +715,14 @@ function sync(){
   preview(); toast('Platform text updated from draft');
 }
 function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}
-function slackHtml(t){
+// static/preview.js renders the text as the destination app shows it (format from Settings).
+function platHtml(t){
   const names = Object.fromEntries(Object.entries(JSON.parse(B.mentions||'{}')).map(([n,i])=>[i,n]));
-  const blocks = [];
-  t = t.replace(/```([\s\S]*?)```/g,(m,c)=>{blocks.push(c);return '\u0000'+(blocks.length-1)+'\u0000'});
-  let h = esc(t)
-    .replace(/&lt;@(U[A-Z0-9]+)(\|[^&]*)?&gt;/g,(m,i)=>'<span class="m">@'+(names[i]||i)+'</span>')
-    .replace(/&lt;!subteam\^[^|&]+\|?([^&]*)&gt;/g,'<span class="m">@$1</span>')
-    .replace(/&lt;(https?:[^|&]+)\|([^&]+)&gt;/g,'<a href="$1" target="_blank">$2</a>')
-    .replace(/&lt;(https?:[^&]+)&gt;/g,'<a href="$1" target="_blank">$1</a>')
-    .replace(/`([^`\n]+)`/g,'<code>$1</code>')
-    .replace(/(^|[\s(])\*([^*\n]+)\*/g,'$1<b>$2</b>')
-    .replace(/(^|[\s(])_([^_\n]+)_/g,'$1<i>$2</i>')
-    .replace(/^&gt; ?(.*)$/gm,'<blockquote>$1</blockquote>');
-  return h.replace(/\u0000(\d+)\u0000/g,(m,i)=>'<pre>'+esc(blocks[i])+'</pre>');
+  return window.platformRender ? platformRender(B.fmt||'text',t,{names,sender:B.sender||'You'}) : '<pre>'+esc(t)+'</pre>';
 }
 function preview(){
   const src = $('ed-plat') ? $('ed-plat').value : null;
-  if(src!==null && $('ed-prev')) $('ed-prev').innerHTML = B.kind==='slack' ? slackHtml(src) : '<pre>'+esc(src)+'</pre>';
+  if(src!==null && $('ed-prev')) $('ed-prev').innerHTML = platHtml(src);
 }
 // Drafts quote outside text (Slack, GitHub), so raw HTML in them is shown as text, never run,
 // and only http(s)/mailto links and http(s) images survive: a script here could press Accept.
@@ -660,7 +748,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   renderMd();
   paint(); padBars(); window.addEventListener('resize',padBars);
   if(window.ResizeObserver) document.querySelectorAll('.bar').forEach(b=>new ResizeObserver(padBars).observe(b));
-  document.querySelectorAll('.slackprev[data-src]').forEach(e=>e.innerHTML=slackHtml(e.dataset.src));
+  document.querySelectorAll('.platprev[data-src]').forEach(e=>e.innerHTML=platHtml(e.dataset.src));
   ['ed-plat','ed-draft'].forEach(i=>$(i)&&$(i).addEventListener('input',preview));
   if(B.sha) setInterval(async()=>{
     try{const r=await fetch('/api/sha?path='+encodeURIComponent(B.path));const j=await r.json();
@@ -698,7 +786,7 @@ def esc(s: str) -> str:
 
 
 def chip(platform: str) -> str:
-    name, color = PLATFORMS.get(platform, (platform.title() or "Other", "#6e7781"))
+    name, color = pinfo(platform)
     return f"<span class='chip' style='background:{color}'>{esc(name)}</span>"
 
 
@@ -710,19 +798,35 @@ def sidebar(active: str, items: list) -> str:
     cur = active.split("/")[0] if active else ""
     pend = sum(1 for d in items if d["status"] == "pending")
     out = [
-        "<aside class='side'><a class='brand' href='/'><span class='logo'>D</span><span class='txt'>Draft review</span></a>",
+        "<button id='hb' aria-label='Menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button><div id='scrim'></div>"
+        "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
+        "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
+        "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
+        "document.getElementById('hb').onclick=t;document.getElementById('scrim').onclick=()=>b.classList.remove('nav-open');"
+        "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
+        "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
+        + deaf()
+        + "<aside class='side'><a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a>",
         f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
-        f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>Inbox</span>"
+        f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
-        + "</a><h6>Platforms</h6>",
+        + "</a>",
+        (f"<a class='it{' on' if active == 'board' else ''}' href='/board'><span class='lbl'>Sessions</span></a>" if feature("board") else "")
+        + f"<a class='it{' on' if active == 'settings' else ''}' href='/settings'><span class='lbl'>Settings</span></a><h6>Platforms</h6>",
     ]
-    for d in sorted(p.name for p in ROOT.iterdir() if p.is_dir() and visible(p)):
+    table = platform_table()
+    # Queues first, then every enabled platform, ready before its first draft; a switched-off one
+    # only while it still has something pending.
+    keys = [k for k in SYSTEM_FOLDERS] + sorted((k for k in table if k not in SYSTEM_FOLDERS), key=lambda k: table[k]["label"].lower())
+    for d in keys:
         mine = [x for x in items if x["platform"] == d]
         n = sum(1 for x in mine if x["status"] == "pending")
-        color = PLATFORMS.get(d, ("", "#6e7781"))[1]
+        t = table[d]
+        if (t["system"] and not (ROOT / d).is_dir()) or (not t["enabled"] and not n):
+            continue
         out.append(
-            f"<a class='it{' on' if d == cur and '/' not in active else ''}' href='{href(d)}'><span class='sw' style='background:{color}'></span>"
-            f"<span class='lbl'>{esc(PLATFORMS.get(d, (d.title(),))[0])}</span>" + (f"<span class='pill n'>{n}</span>" if n else "") + "</a>"
+            f"<a class='it{' on' if d == cur and '/' not in active else ''}' href='{href(d)}'><span class='sw' style='background:{t['color']}'></span>"
+            f"<span class='lbl'>{esc(t['label'])}</span>" + (f"<span class='pill n'>{n}</span>" if n else "") + "</a>"
         )
         if d == cur and mine:
             out.append("<div class='sub'>")
@@ -730,7 +834,7 @@ def sidebar(active: str, items: list) -> str:
                 on = " on" if x["rel"] == active else ""
                 out.append(f"<a class='it{on}' href='{href(x['rel'])}' title='{esc(x['name'])}'><span class='dot {x['status']}'></span><span class='lbl'>{esc(x['name'])}</span></a>")
             out.append("</div>")
-    if active == "today":  # the Today page lists its own keys
+    if active == "today":
         out.append("</aside>")
         return "".join(out)
     out.append(
@@ -745,13 +849,13 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head>"
-        f"<body {attrs}>{deaf()}{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
-        f"<script src='/_static/marked.min.js'></script><script>{JS}</script></body></html>"
+        f"<body {attrs}>{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
+        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script><script>{JS}</script></body></html>"
     ).encode()
 
 
 def deaf() -> str:
-    if listening():
+    if listening() or not feature("listening_banner"):
         return ""
     return "<div id='deaf'>No agent is listening right now. Your clicks are saved and get picked up when one is back.</div>"
 
@@ -806,37 +910,434 @@ def row(d: dict) -> str:
     )
 
 
-# ---------- today page (home) ----------
+# ---------- settings ----------
+
+# Reviewer preferences, edited on /settings and read by agents from GET /api/settings. Network access
+# (allowed MACs/IPs, host, port) is deliberately NOT here: it stays in the config file on this machine.
+SETTINGS = REVIEW / "settings.json"
+FEATURES = {
+    "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
+    "today_sessions": ("Sessions on Today", "The column of sessions next to the Today lane.", True),
+    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the agent picked them up.", True),
+    "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
+    "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
+    "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
+    "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
+    "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
+}
+TONES = {
+    "persona": "Write as me, using my voice/persona skill if there is one",
+    "concise": "Short and direct, no filler",
+    "friendly": "Warm and casual",
+    "formal": "Polite and formal",
+    "custom": "Only the instructions below",
+}
+
+
+def default_settings() -> dict:
+    return {
+        "features": {k: v[2] for k, v in FEATURES.items()},
+        "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
+        "platforms": {k: {"label": v[0], "color": v[1], "format": v[2], "enabled": v[3], "connection": "", "notes": "", "custom": False}
+                      for k, v in PLATFORM_DEFS.items()},
+    }
+
+
+def load_settings() -> dict:
+    out = default_settings()
+    saved = _read_json(SETTINGS)
+    for k in out["features"]:
+        if isinstance(saved.get("features", {}).get(k), bool):
+            out["features"][k] = saved["features"][k]
+    for k in out["voice"]:
+        v = saved.get("voice", {}).get(k)
+        if isinstance(v, str):
+            out["voice"][k] = v
+    if out["voice"]["tone"] not in TONES:
+        out["voice"]["tone"] = "persona"
+    for k, got in (saved.get("platforms") or {}).items():
+        if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+            continue
+        if k not in out["platforms"]:  # one the reviewer added
+            out["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
+                                   "connection": "", "notes": "", "custom": True}
+        _apply_platform(out["platforms"][k], got, strict=False)
+    return out
+
+
+def auto_color(key: str) -> str:
+    return AUTO_COLORS[int(hashlib.sha256(key.encode()).hexdigest(), 16) % len(AUTO_COLORS)]
+
+
+def _apply_platform(cur: dict, got: dict, strict: bool) -> None:
+    """Copy valid fields of `got` into a platform's settings; with strict, a bad field raises ValueError."""
+    for f, val in got.items():
+        ok = (
+            (f == "enabled" and isinstance(val, bool))
+            or (f in ("connection", "notes") and isinstance(val, str))
+            or (f == "label" and isinstance(val, str) and 0 < len(val.strip()) <= 40)
+            or (f == "color" and isinstance(val, str) and bool(COLOR.match(val)))
+            or (f == "format" and val in FORMATS)
+        )
+        if ok:
+            cur[f] = val.strip()[:500] if isinstance(val, str) else val
+        elif strict and f not in ("custom", "remove"):
+            raise ValueError(f"bad field {f}")
+
+
+def platform_table(st: dict | None = None) -> dict:
+    """Every folder the inbox knows: configured platforms (enabled or not), the system queues, and any
+    other folder on disk. key -> {label, color, format, enabled, system}."""
+    st = st or load_settings()
+    out = {k: {"label": v["label"], "color": v["color"], "format": v["format"], "enabled": v["enabled"], "system": False}
+           for k, v in st["platforms"].items()}
+    for k, (lbl, color) in SYSTEM_FOLDERS.items():
+        out[k] = {"label": lbl, "color": color, "format": "markdown", "enabled": True, "system": True}
+    try:
+        on_disk = [p.name for p in ROOT.iterdir() if p.is_dir() and visible(p)]
+    except OSError:
+        on_disk = []
+    for k in on_disk:
+        out.setdefault(k, {"label": k.replace("-", " ").title(), "color": auto_color(k), "format": "text", "enabled": True, "system": False})
+    return out
+
+
+def pinfo(key: str) -> tuple:
+    """(label, color) for a platform folder, for chips and tabs."""
+    t = platform_table().get(key)
+    return (t["label"], t["color"]) if t else ((key.title() or "Other"), auto_color(key or "other"))
+
+
+def feature(name: str) -> bool:
+    return load_settings()["features"].get(name, True)
+
+
+def clean_settings(body) -> dict:
+    """Validate a settings POST: known keys only, bounded strings. Raises ValueError."""
+    if not isinstance(body, dict):
+        raise ValueError("settings must be an object")
+    cur = load_settings()
+    for k, v in (body.get("features") or {}).items():
+        if k not in FEATURES or not isinstance(v, bool):
+            raise ValueError(f"unknown feature {k}")
+        cur["features"][k] = v
+    for k, v in (body.get("voice") or {}).items():
+        if k not in cur["voice"] or not isinstance(v, str):
+            raise ValueError(f"unknown voice field {k}")
+        cur["voice"][k] = v[:2000]
+    if cur["voice"]["tone"] not in TONES:
+        raise ValueError("unknown tone")
+    for k, v in (body.get("platforms") or {}).items():
+        if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+            raise ValueError(f"bad platform {k}")
+        if v.get("remove") is True:
+            if k in PLATFORM_DEFS:
+                raise ValueError(f"{k} is built in: switch it off instead")
+            cur["platforms"].pop(k, None)
+            continue
+        if k not in cur["platforms"]:  # adding one
+            cur["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
+                                   "connection": "", "notes": "", "custom": True}
+        try:
+            _apply_platform(cur["platforms"][k], v, strict=True)
+        except ValueError as e:
+            raise ValueError(f"{k}: {e}") from None
+    return cur
+
+
+def save_settings(new: dict) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(SETTINGS)
+
+
+def settings_api() -> dict:
+    """What an agent reads before writing a draft: voice, enabled platforms and how to send there."""
+    st = load_settings()
+    return {
+        **st,
+        "tone_text": TONES[st["voice"]["tone"]],
+        "platform_info": {k: {"label": v["label"], "color": v["color"], "format": v["format"], "folder": k + "/"}
+                          for k, v in st["platforms"].items()},
+        "enabled_platforms": [k for k, v in st["platforms"].items() if v["enabled"]],
+    }
+
+
+SET_CSS = """
+.set h2{margin:26px 0 8px}.set .card{padding:6px 16px}
+.set .row2{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.set .row2:last-child{border:0}.set .row2 .t{flex:1;min-width:0}.set .row2 .t b{display:block}
+.set .row2 .t span{color:var(--muted);font-size:13px}
+.set input[type=text],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
+.set label.f{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+.set .sw2{position:relative;width:40px;height:22px;flex:none}.set .sw2 input{opacity:0;width:0;height:0}
+.set .sw2 span{position:absolute;inset:0;background:var(--line);border-radius:999px;cursor:pointer;transition:.15s}
+.set .sw2 span:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}
+.set .sw2 input:checked+span{background:var(--ok)}.set .sw2 input:checked+span:before{transform:translateX(18px)}
+.set .sw2 input:disabled+span{opacity:.6;cursor:default}
+.set .pc{width:34px;height:34px;padding:0;border:1px solid var(--line);border-radius:8px;background:none;cursor:pointer;flex:none}
+.set .pl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.set .pl .pn{flex:1;min-width:140px;font-weight:600}
+.set .pl .pk{width:150px}.set .pl select{width:auto}.set .pl .meta{margin:0;font-size:12px}
+.set .lock{font-size:12px;color:var(--muted)}
+.set .savebar{position:sticky;bottom:0;background:var(--bg);padding:12px 0;display:flex;gap:10px;align-items:center}
+"""
+
+
+def _switch(name: str, on: bool, disabled: bool = False) -> str:
+    return (f"<label class='sw2'><input type='checkbox' data-k='{esc(name)}'{' checked' if on else ''}{' disabled' if disabled else ''}>"
+            "<span></span></label>")
+
+
+def settings_page() -> bytes:
+    st = load_settings()
+    feats = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(lbl)}</b><span>{esc(help_)}</span></div>{_switch('features.' + k, st['features'][k])}</div>"
+        for k, (lbl, help_, _) in FEATURES.items()
+    ) + (
+        "<div class='row2'><div class='t'><b>Prod go confirmation</b><span>A [go] card needs Go, then Confirm prod go. "
+        "Always on: agents treat only a confirmed go as authorization.</span></div>"
+        + _switch("locked", True, True) + "</div>"
+    )
+    v = st["voice"]
+    tones = "".join(f"<option value='{k}'{' selected' if v['tone'] == k else ''}>{esc(t)}</option>" for k, t in TONES.items())
+    voice = (
+        "<label class='f'>Sender name in previews</label>"
+        f"<input type='text' data-k='voice.sender' value='{esc(v['sender'])}' placeholder='e.g. your name as it shows in Slack'>"
+        f"<label class='f'>Tone</label><select data-k='voice.tone'>{tones}</select>"
+        "<label class='f'>Language</label>"
+        f"<input type='text' data-k='voice.language' value='{esc(v['language'])}' placeholder='Default: the language of the conversation'>"
+        "<label class='f'>Instructions for agents</label>"
+        f"<textarea data-k='voice.instructions' rows='4' placeholder='e.g. no em dashes, no sign-off, link PRs, keep it under 3 lines'>{esc(v['instructions'])}</textarea>"
+    )
+    fmt_opts = lambda cur: "".join(f"<option value='{f}'{' selected' if f == cur else ''}>{f}</option>" for f in FORMATS)
+    plats = ""
+    for k, p in st["platforms"].items():
+        plats += (
+            f"<div class='row2 prow' data-p='{esc(k)}'>"
+            f"<input type='color' class='pc' data-k='platforms.{esc(k)}.color' value='{esc(p['color'])}' title='Tab and chip color'>"
+            "<div class='t'><div class='pl'>"
+            f"<input type='text' class='pn' data-k='platforms.{esc(k)}.label' value='{esc(p['label'])}' title='Name shown on the tab'>"
+            f"<span class='meta'>folder <code>{esc(k)}/</code> · preview</span>"
+            f"<select data-k='platforms.{esc(k)}.format' title='How the preview renders it'>{fmt_opts(p['format'])}</select>"
+            + (f"<button class='sm' onclick=\"removePlat('{esc(k)}')\">Remove</button>" if p.get("custom") else "")
+            + "</div>"
+            f"<input type='text' data-k='platforms.{esc(k)}.connection' value='{esc(p['connection'])}' placeholder='How the agent sends it, e.g. Slack MCP, gh CLI, Jira MCP, Graph API, SMTP'>"
+            f"<input type='text' style='margin-top:6px' data-k='platforms.{esc(k)}.notes' value='{esc(p['notes'])}' placeholder='Notes for agents (channels, recipients, formatting rules)'>"
+            f"</div>{_switch('platforms.' + k + '.enabled', p['enabled'])}</div>"
+        )
+    plats += (
+        "<div class='row2' id='addp'><input type='color' class='pc' id='np-color' value='#0e7490'><div class='t'><b>Add a platform</b><div class='pl'>"
+        "<input type='text' class='pn' id='np-label' placeholder='Name, e.g. Discord'>"
+        "<input type='text' class='pk' id='np-key' placeholder='folder, e.g. discord'>"
+        f"<select id='np-format'>{fmt_opts('markdown')}</select>"
+        "<button class='sm' onclick='addPlat()'>Add</button></div></div></div>"
+    )
+    body = (
+        f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
+        "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
+        "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
+        f"<h2>Features</h2><div class='card'>{feats}</div>"
+        f"<h2>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
+        "<h2>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
+        "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
+        "so a platform with no connection stays draft-only.</p>"
+        f"<div class='card'>{plats}</div>"
+        "<div class='savebar'><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'></span></div></div>"
+        "<script>"
+        "function collect(){const out={features:{},voice:{},platforms:{}};"
+        "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
+        "const v=e.type==='checkbox'?e.checked:e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
+        "else if(out[k[0]])out[k[0]][k[1]]=v});return out}"
+        "async function post(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
+        "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
+        "function saveSettings(){post(collect())}"
+        "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
+        "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
+        "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};post(out)}"
+        "function removePlat(k){const out=collect();out.platforms[k]={remove:true};post(out)}"
+        "document.getElementById('np-label').addEventListener('input',e=>{const k=document.getElementById('np-key');"
+        "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
+        "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1');"
+        "</script>"
+    )
+    return page("Settings", body, "settings", "", drafts())
+
+
+def context_chip(dest: str) -> str:
+    """For a decision card: what it is about, read from its Destination line (GitHub #N, Linear ABC-1...)."""
+    m = re.search(r"github\.com/[^/\s)]+/([^/\s)]+)/(?:pull|issues)/(\d+)", dest or "")
+    if m:
+        return f"<span class='chip' style='background:{pinfo('github')[1]}'>GitHub {esc(m.group(1))}#{m.group(2)}</span>"
+    m = re.search(r"linear\.app/[^\s)]*/issue/([A-Z][A-Z0-9]*-\d+)", dest or "")
+    if m:
+        return f"<span class='chip' style='background:{pinfo('linear')[1]}'>Linear {esc(m.group(1))}</span>"
+    m = re.search(r"atlassian\.net/browse/([A-Z][A-Z0-9]*-\d+)", dest or "")
+    if m:
+        return f"<span class='chip' style='background:{pinfo('jira')[1]}'>Jira {esc(m.group(1))}</span>"
+    if re.search(r"slack\.com/archives/|(?<![\w-])#[a-z][\w-]+ \(C[A-Z0-9]+\)", dest or ""):
+        return f"<span class='chip' style='background:{pinfo('slack')[1]}'>Slack</span>"
+    return ""
+
+
+# ---------- session board ----------
+
+SESSIONS = ROOT / ".sessions"
+CLAIMS = ROOT / ".claims"
+BOARD_CSS = """
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin:10px 0 24px}
+.sc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);border-left:4px solid var(--muted)}
+.sc.working{border-left-color:var(--ok)}.sc.waiting{border-left-color:var(--warn)}.sc.blocked{border-left-color:var(--no)}.sc.stale{opacity:.65}
+.sc h3{margin:0;font-size:15px;display:flex;gap:8px;align-items:center}.sc h3 span.st{margin-left:auto;font-size:12px;font-weight:600}
+.st.working{color:var(--ok)}.st.waiting{color:var(--warn)}.st.idle,.st.stale{color:var(--muted)}
+.sc .meta{color:var(--muted);font-size:12px;word-break:break-all}.sc .task{margin:6px 0 2px;font-weight:600}
+.sc ul{margin:4px 0 0;padding-left:18px;font-size:13px}.sc .blk{color:var(--no);font-size:13px;margin-top:4px}
+.sc .ask{font-size:12px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.summary{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px}.summary span{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:2px 12px;font-size:13px}
+table.cl{display:table;width:100%;font-size:13px;background:var(--card)}
+"""
+
+
+def _read_json(p: Path) -> dict:
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {}
+
+
+def board_data() -> dict:
+    now = time.time()
+    beats = {}
+    for f in SESSIONS.glob("*.json"):
+        d = _read_json(f)
+        if not d.get("ts") or now - d["ts"] > 3 * 86400:
+            continue
+        if d.get("state") == "ended" and now - d["ts"] > 3600:
+            continue
+        key = d.get("name") or d.get("sid", "")[:8]
+        if d["ts"] > beats.get(key, {}).get("ts", 0):
+            beats[key] = d
+    stats = {}
+    for f in (SESSIONS / "by-name").glob("*.json"):
+        d = _read_json(f)
+        if d.get("name"):
+            stats[d["name"]] = d
+    claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
+    return {"beats": beats, "stats": stats, "claims": claims, "now": now}
+
+
+def session_state(b: dict, s: dict, now: float) -> str:
+    if not b:
+        return "stale"
+    age = now - b["ts"]
+    st = b.get("state", "idle")
+    if st == "working" and age > 2 * 3600:
+        return "stale"
+    if st == "waiting" and "waiting for your input" in (b.get("detail") or ""):
+        return "idle"
+    return st
+
+
+def board_page() -> bytes:
+    d = board_data()
+    now, beats, stats, claims = d["now"], d["beats"], d["stats"], d["claims"]
+    names = sorted(set(beats) | set(stats))
+    f = load_settings()["features"]
+    by_owner = {}
+    for c in claims:
+        by_owner.setdefault(c["owner"], []).append(c)
+    order = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "ended": 4}
+    rows = []
+    for n in names:
+        b, s = beats.get(n, {}), stats.get(n, {})
+        st = session_state(b, s, now)
+        rows.append((order.get(st, 5), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
+    rows.sort()
+    counts = {}
+    cards = []
+    for _, _, n, b, s, st in rows:
+        counts[st] = counts.get(st, 0) + 1
+        cls = st + (" blocked" if s.get("blocker") else "")
+        label = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}.get(st, st)
+        since = ago(b["ts"]) if b else (ago(s["ts"]) if s.get("ts") else "")
+        where = ""
+        if b.get("cwd"):
+            where = esc(b["cwd"].replace(str(Path.home()), "~")) + (f" @ <code>{esc(b['branch'])}</code>" if b.get("branch") else "")
+        task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
+        card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
+        held = "" if not f["claims"] else "".join(f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>" for c in by_owner.get(n, []))
+        pts = "".join(f"<li>{autolink(esc(p['text']))}</li>" for p in reversed(s.get("points", [])[-3:]))
+        pts = f"<ul>{pts}</ul>" if pts else ""
+        blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
+        wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
+        ask = f"<div class='ask' title='{esc(b['last_prompt'])}'>last ask: {esc(b['last_prompt'])}</div>" if f["prompts"] and b.get("last_prompt") else ""
+        cards.append(
+            f"<div class='sc {cls}'><h3>{esc(n)}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
+            f"<div class='meta'>{where}</div>{task}{card}{held}{pts}{blk}{wait}{ask}</div>"
+        )
+    summary = "".join(f"<span>{k}: <b>{v}</b></span>" for k, v in sorted(counts.items(), key=lambda kv: order.get(kv[0], 9)))
+    items = drafts()
+    pending = [x for x in items if x["status"] == "pending"]
+    owner_of = {c["card"]: c["owner"] for c in claims}
+    inbox = "".join(
+        f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td><td>{esc(owner_of.get(x['rel'], ''))}</td><td>{ago(x['mtime'])}</td></tr>"
+        for x in pending
+    ) or "<tr><td colspan=4>Nothing pending.</td></tr>"
+    backlog = [x for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating")]
+    bl = "".join(
+        f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td><td>{esc(owner_of.get(x['rel'], 'open'))}</td><td>{ago(x['mtime'])}</td></tr>"
+        for x in backlog
+    ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
+    other = [c for c in claims if c["card"] not in {x["rel"] for x in items}]
+    oc = "".join(f"<tr><td>{esc(c['card'])}</td><td>{esc(c['owner'])}</td><td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
+    body = (
+        f"<style>{BOARD_CSS}</style><h1>Sessions</h1><div class='summary'>{summary}</div>"
+        f"<div class='grid'>{''.join(cards) or '<div class=empty>No session has reported yet.</div>'}</div>"
+        f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Claimed by</th><th>Updated</th></tr>{inbox}</table>"
+        + (f"<h2>Ready backlog</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table>" if f["backlog"] else "")
+        + (f"<h2>Other claims</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table>" if oc and f["claims"] else "")
+        + "<script>setTimeout(()=>{if(!document.activeElement||document.activeElement===document.body)location.reload()},20000)</script>"
+    )
+    return page("Sessions", body, "board", "", items)
+
+
+# ---------- today view (v2 home) ----------
 
 T_CSS = r"""
 .tw{margin-left:250px;padding:20px 24px 80px;display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;max-width:1400px}
 @media (max-width:1100px){.tw{grid-template-columns:minmax(0,1fr)}}
-@media (max-width:900px){.tw{margin-left:0;padding:12px}.kpi{padding:4px 10px}.top h1{font-size:19px}.acts input{flex-basis:100%}}
+@media (max-width:760px){.side{display:none}.tw{margin-left:0;padding:12px}.kpi{padding:4px 10px}.top h1{font-size:19px}.acts input{flex-basis:100%}}
 .top{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;grid-column:1/-1}
 .top h1{margin:0 12px 0 0;font-size:22px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 14px;font-size:13px;color:var(--muted)}
 .kpi b{font-size:18px;color:var(--fg);margin-right:4px}.kpi.hot{border-color:var(--warn)}.kpi.hot b{color:var(--warn)}
 .lane h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:18px 0 8px}
 .c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px;box-shadow:var(--shadow);border-left:5px solid var(--line);outline:none;transition:opacity .3s}
-.c:focus{box-shadow:0 0 0 2px var(--acc)}.c.decision{border-left-color:var(--warn)}.c.draft{border-left-color:var(--acc)}
-.c.done{opacity:.45}
+.c:focus{box-shadow:0 0 0 2px var(--acc)}.c.go{border-left-color:var(--no)}.c.decision{border-left-color:var(--warn)}.c.draft{border-left-color:var(--pc,var(--acc))}.c.rec{border-left-color:var(--muted)}
+.c.done{opacity:.45}.c.resolved{border-left-color:var(--ok);padding:10px 14px}.c.resolved .kind{background:var(--ok)}.res summary{cursor:pointer;list-style:none}.res summary::-webkit-details-marker{display:none}
 .c .hd{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 .c .kind{font-size:11px;font-weight:700;letter-spacing:.05em;border-radius:5px;padding:1px 7px;color:#fff;background:var(--muted)}
-.c.decision .kind{background:var(--warn)}.c.draft .kind{background:var(--acc)}
+.c.go .kind{background:var(--no)}.c.decision .kind{background:var(--warn)}.c.draft .kind{background:var(--pc,var(--acc))}.c .hd .chip{font-size:11px;padding:1px 8px}
 .c .t{font-weight:650;font-size:15px;flex:1;min-width:200px}.c .t a{color:var(--fg)}
 .c .age{font-size:12px;color:var(--muted)}
 .c .dest{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}
+.c .warn{background:var(--nobg);color:var(--no);border-radius:8px;padding:8px 10px;font-size:13px;margin:10px 0}
+.c .goline{display:flex;gap:8px;align-items:center;margin-top:6px}.c .goline code{flex:1;padding:6px 8px;color:var(--fg)}
 .c .q{margin-top:10px}.c .q .qt{font-size:13px;font-weight:600;margin-bottom:6px}
-.c .opts{display:flex;flex-direction:column;gap:6px}
-.c .opt{display:flex;gap:10px;align-items:flex-start;text-align:left;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;cursor:pointer;color:var(--fg);font:inherit;font-size:14px}
-.c .opt:hover{border-color:var(--acc)}.c .opt .k{font:600 12px ui-monospace,Menlo,monospace;color:var(--muted);min-width:18px}
-.c .opt.recd{border-color:var(--ok)}.c .opt.recd .k{color:var(--ok)}.c .opt.sel{background:var(--okbg);border-color:var(--ok)}
+.opts{display:flex;flex-direction:column;gap:6px}
+.opt{display:flex;gap:10px;align-items:flex-start;text-align:left;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;cursor:pointer;color:var(--fg);font:inherit;font-size:14px}
+.opt:hover{border-color:var(--acc)}.opt .k{font:600 12px ui-monospace,Menlo,monospace;color:var(--muted);min-width:18px}
+.opt.recd{border-color:var(--ok)}.opt.recd .k{color:var(--ok)}.opt.sel{background:var(--okbg);border-color:var(--ok)}
 .bubble{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px;font-size:14px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
 .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
 .acts input{flex:1;min-width:160px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px}
 .b{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:7px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .b:hover{border-color:var(--acc)}.b.pri{background:var(--ok);border-color:var(--ok);color:#fff}.b.dng{color:var(--no)}.b:disabled{opacity:.4;cursor:default}
 .empty2{background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:20px;text-align:center;color:var(--muted)}
+.rail .s{display:flex;gap:10px;padding:8px 0;border-bottom:1px solid var(--line)}
+.rail .s:last-child{border:0}.rail .s .d{width:9px;height:9px;border-radius:50%;margin-top:6px;flex:none;background:var(--muted)}
+.rail .s .d.working{background:var(--ok)}.rail .s .d.waiting{background:var(--warn)}.rail .s .d.stale{background:transparent;border:1px solid var(--muted)}
+.rail .s .nm{font-weight:600;font-size:14px}.rail .s .x{font-size:12px;color:var(--muted)}.rail .s .p{font-size:12px}
 .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 14px;box-shadow:var(--shadow)}
 .feed{font-size:12px}.feed div{display:flex;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}.feed div:last-child{border:0}
 .feed .ok{color:var(--ok)}.feed .q{color:var(--warn)}.feed .w{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -849,20 +1350,16 @@ T_JS = r"""
 const $$=s=>[...document.querySelectorAll(s)];
 function toast(t){const e=document.getElementById('toast2');e.textContent=t;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2000)}
 let busy=false;
-async function post(card,action,note){
+async function send(card,action,note){
   busy=true;
   const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action,note})});
   busy=false;
-  if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900)}
-  return r.ok}
-async function send(card,action,note){
-  if(!await post(card,action,note))return;
+  if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
   card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
-  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Set aside'}[action]||'Done');
+  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Cleared'}[action]||'Done');
   setTimeout(()=>{card.remove();next()},700)
 }
-// Same format as fmt_choice() in serve.py; "MISSING:n" while question n has no pick.
 function fmt(card){const multi=card.dataset.multi==='1';const per={};
   card.querySelectorAll('.opt.sel').forEach(b=>{(per[b.dataset.q]=per[b.dataset.q]||[]).push(b.dataset.l)});
   const qs=Object.keys(per).sort((a,b)=>a-b);
@@ -871,24 +1368,40 @@ function fmt(card){const multi=card.dataset.multi==='1';const per={};
   const need=JSON.parse(card.dataset.qs);const miss=need.find(q=>!per[q]);if(miss)return 'MISSING:'+miss;
   return qs.map(q=>q+':'+per[q].sort().join('+')).join(' ')}
 function paint(card){const v=fmt(card);const b=card.querySelector('.sendsel');if(!b)return;
-  b.disabled=!v||v.startsWith('MISSING');b.textContent=!v?'Pick an option':v.startsWith('MISSING')?'Answer question '+v.slice(8):'Send '+v}
+  b.disabled=!v||v.startsWith('MISSING');b.textContent=!v?'Pick an option':v.startsWith('MISSING')?'Answer question '+v.slice(8):(card.classList.contains('go')?'Authorize ':'Send ')+v}
 function note(card){const i=card.querySelector('input.nt');return i?i.value.trim():''}
-function withNote(card,v){const n=note(card);return v+(n?' | '+n:'')}
 document.addEventListener('click',e=>{
   const o=e.target.closest('.opt');const card=e.target.closest('.c');if(!card)return;
   if(o){const q=o.dataset.q,comb=o.dataset.combine==='1';
     if(!o.classList.contains('sel')&&!comb&&q){card.querySelectorAll('.opt[data-q="'+q+'"]').forEach(b=>b.classList.remove('sel'))}
     o.classList.toggle('sel');paint(card);return}
   const a=e.target.closest('[data-act]');if(!a)return;const act=a.dataset.act;
-  if(act==='sendsel'){const v=fmt(card);if(!v||v.startsWith('MISSING'))return;send(card,'chose',withNote(card,v));return}
-  if(act==='rec'){send(card,'chose',withNote(card,card.dataset.rec));return}
-  if(act==='go'){send(card,'chose',withNote(card,'go'));return}
+  if(act==='copy'){navigator.clipboard.writeText(a.dataset.v).then(()=>toast('Copied the go line'));return}
+  if(act==='sendsel'){const v=fmt(card);if(!v||v.startsWith('MISSING'))return;const n=note(card);goOrSend(card,'chose',v+(n?' | '+n:''));return}
+  if(act==='rec'){const v=card.dataset.rec;const n=note(card);goOrSend(card,'chose',v+(n?' | '+n:''));return}
   if(act==='asked'){const i=card.querySelector('input.nt');const q=i?i.value.trim():'';if(!q){if(i){i.placeholder='Type your question, then Ask again';i.focus()}return}ask(card,q);return}
+  if(act==='accepted'&&card.classList.contains('go')){goOrSend(card,'accepted',note(card));return}
   send(card,act,note(card))
 });
-async function ask(card,q){
+function goOrSend(card,action,value){
+  if(!card.classList.contains('go')){send(card,action,value);return}
+  if(card.querySelector('.confirmgo'))return;
+  const acts=card.querySelector('.acts');acts.style.display='none';
+  const bar=document.createElement('div');bar.className='confirmgo';
+  const lbl=document.createElement('span');lbl.innerHTML='\u26a0 <b>Confirm prod go.</b> This authorizes: ';
+  const code=document.createElement('code');code.textContent=card.dataset.goline||'the change on this card';lbl.appendChild(code);
+  const ok=document.createElement('button');ok.className='b pri';ok.textContent='Confirm prod go';
+  const no=document.createElement('button');no.className='b';no.textContent='Cancel';
+  bar.appendChild(lbl);bar.appendChild(ok);bar.appendChild(no);acts.after(bar);
+  ok.onclick=()=>send(card,action,value);
+  no.onclick=()=>{bar.remove();acts.style.display=''};
+}
+async function ask(card,q){busy=true;
   const sel=fmt(card);const pre=(sel&&!sel.startsWith('MISSING'))?'About '+sel+': ':'';
-  if(!await post(card,'asked',pre+q))return;
+  const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action:'asked',note:pre+q})});
+  busy=false;
+  if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
   const i=card.querySelector('input.nt');if(i){i.value='';i.placeholder='Question sent ✓'}
   toast('Question sent, card stays open')}
 function cards(){return $$('.c:not(.done)')}
@@ -899,7 +1412,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='j'||e.key==='k'){const i=c.indexOf(card);const n=e.key==='j'?c[i+1]||c[0]:c[i-1]||c[c.length-1];n?.focus();e.preventDefault();return}
   if(!card)return;
   if(/^[1-9]$/.test(e.key)){const b=card.querySelectorAll('.opt')[+e.key-1];b?.click();return}
-  const map={g:'[data-act=rec],[data-act=go]',a:'[data-act=accepted]',s:'[data-act=sendsel]',x:'[data-act=dismissed]',u:'[data-act=refresh]'};
+  const map={g:'[data-act=rec]',a:'[data-act=accepted]',s:'[data-act=sendsel]',x:'[data-act=dismissed]',u:'[data-act=refresh]'};
   if(map[e.key]){card.querySelector(map[e.key])?.click();return}
   if(e.key==='r'){const i=card.querySelector('input.nt');if(i&&!i.value){i.placeholder='Why reject? Then press r again';i.focus();return}card.querySelector('[data-act=rejected]')?.click();return}
   if(e.key==='n'){card.querySelector('input.nt')?.focus();e.preventDefault();return}
@@ -923,36 +1436,78 @@ setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.n
 window.addEventListener('load',()=>{if(location.hash!=='#nofocus')cards()[0]?.focus({preventScroll:true})});
 """
 
+# The exact go a [go] card asks for: "Go line: "..."" or "Go line to type in my tab: `...`". Only the words
+# "go line" count: a bare "type" also matches kubectl's --type and picked up command fragments.
+GO_LINE = re.compile(r"""\bgo line\b[^"“`\n]*["“`]([^"”`\n]{6,200})["”`]""", re.I)
+
+
+def go_line(text: str, title: str) -> str:
+    """What the confirm step says it authorizes: the card's go line, else its title."""
+    m = GO_LINE.search(text)
+    return m.group(1).strip() if m else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
+
+
+RESOLVED = re.compile(r"^\*\*(outcome|decision|resolved|moot|done|applied)\b", re.M | re.I)
+
+
+def resolved_line(text: str):
+    """The card's own outcome line, read only from the lead (before the first ## section),
+    so an "**Outcome:**" inside a sub-check section doesn't mark a live card resolved."""
+    return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
+
 
 def _kind(d: dict) -> str:
-    return "decision" if d["platform"] == "decisions" else "draft"
+    n = d["name"].lower()
+    if d["platform"] == "decisions":
+        try:
+            if resolved_line((ROOT / d["rel"]).read_text(errors="replace")):
+                return "resolved"
+        except OSError:
+            pass
+    if n.startswith("[go]"):
+        return "go"
+    if n.startswith("[done]"):
+        return "rec"
+    if d["platform"] == "decisions":
+        return "decision"
+    return "draft"
 
 
 def _card(d: dict) -> str:
-    raw = (ROOT / d["rel"]).read_bytes()
+    target = ROOT / d["rel"]
+    raw = target.read_bytes()
     text = raw.decode("utf-8", errors="replace")
     k = _kind(d)
-    label = "DECISION" if k == "decision" else PLATFORMS.get(d["platform"], (d["platform"].title() or "Draft",))[0].upper()
+    title = re.sub(r"^\[(go|done|decision)\]\s*", "", d["name"], flags=re.I)
+    label = {"go": "PROD GO", "rec": "RECORD", "decision": "DECISION", "resolved": "RESOLVED"}.get(k) or pinfo(d["platform"])[0].upper()
     attrs = f"data-path='{esc(d['rel'])}' data-sha='{sha(raw)}'"
+    if k == "draft":  # a message card takes its platform's color, as in the menu
+        attrs += f" style='--pc:{pinfo(d['platform'])[1]}'"
+    ctx = context_chip(d.get("dest", "")) if k in ("go", "decision", "resolved", "rec") else ""
     head = (
-        f"<div class='hd'><span class='kind'>{esc(label)}</span><span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+        f"<div class='hd'><span class='kind'>{esc(label)}</span>{ctx}<span class='t'><a href='{href(d['rel'])}'>{esc(title)}</a></span>"
         f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div>"
     )
     if d.get("dest"):
         head += f"<div class='dest'>→ {dest_html(d['dest'], links=False)}</div>"
-    body = ""
+    body, acts = "", ""
     nt = "<input class='nt' placeholder='Note, or a question then Ask (n)'>"
-    if k == "decision":
+    if k in ("go", "decision"):
         dec = parse_decision(text)
+        if k == "go":
+            gl = go_line(text, d["name"])
+            body += ("<div class='warn'><b>Prod change.</b> Pick or Go, then <b>Confirm prod go</b> to authorize it. Your confirmed go is relayed to the session that runs it.</div>")
+            if gl:
+                body += f"<div class='goline'><code>{esc(gl)}</code><button class='b' data-act='copy' data-v='{esc(gl)}'>Copy</button></div>"
+            attrs += f" data-goline='{esc(gl)}'"
         qs = []
         for g in dec["groups"]:
             qs.append(g["q"] or "1")
             opts = "".join(
-                f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'>"
-                f"<span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
+                f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'><span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
                 for i, l, t in g["ids"]
             )
-            hint = "<span class='qhint'>choose any that apply</span>" if g["combinable"] else ""
+            hint = "<span class='qhint2'>choose any that apply</span>" if g["combinable"] else ""
             qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
             body += f"<div class='q'>{qt}<div class='opts'>{opts}</div></div>"
         rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
@@ -961,64 +1516,123 @@ def _card(d: dict) -> str:
             acts = (
                 (f"<button class='b pri' data-act='rec'>★ Recommended ({esc(rec)})</button>" if rec else "")
                 + "<button class='b sendsel' data-act='sendsel' disabled>Pick an option</button>"
+                + "<button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
             )
         else:
-            acts = "<button class='b pri' data-act='go'>Go ahead</button>"
-        acts += "<button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
+            acts = "<button class='b pri' data-act='accepted'>Authorize</button><button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
+    elif k == "resolved":
+        m = resolved_line(text)
+        line = text[m.start():].splitlines()[0] if m else ""
+        body = f"<div class='dest'>{esc(re.sub(r'[*]', '', line)[:400])}</div>"
+        acts = "<button class='b pri' data-act='dismissed'>Done</button>"
+        nt = ""
+    elif k == "rec":
+        info = parse(text)
+        body = f"<div class='bubble'>{esc((info['header'] or text)[:700])}</div>"
+        acts = "<button class='b pri' data-act='dismissed'>Got it</button>"
+        nt = ""
     else:
         info = parse(text)
         msg = info["platform"] if info["platform"] and not info["mirror"] else info["draft"] or text
-        body = f"<div class='bubble'>{esc(msg)}</div>"
-        acts = "<button class='b pri' data-act='accepted'>Accept</button><button class='b dng' data-act='rejected'>Reject</button><button class='b' data-act='refresh'>Ask update</button><button class='b' data-act='asked'>Ask</button>"
+        body = f"<div class='bubble'>{autolink(esc(msg))}</div>"
+        acts = "<button class='b pri' data-act='accepted'>Accept &amp; send</button><button class='b dng' data-act='rejected'>Reject</button><button class='b' data-act='refresh'>Ask update</button><button class='b' data-act='asked'>Ask</button>"
     return f"<article class='c {k}' tabindex='0' {attrs}>{head}{body}<div class='acts'>{nt}{acts}</div></article>"
 
 
 def _feed() -> str:
-    """The last clicks; ✓ once watch.sh has handed them to the agent (its cursor is past them)."""
     try:
         lines = DECISIONS.read_text().splitlines()
-    except OSError:
+    except FileNotFoundError:
         return ""
     try:
-        cursor = int((REVIEW / ".watch_cursor").read_text().strip() or 0)
-    except (OSError, ValueError):
+        cursor = int((REVIEW / WATCH_CURSOR).read_text().strip() or 0)
+    except Exception:
         cursor = 0
     out = []
     for n in range(len(lines), max(0, len(lines) - 12), -1):
         try:
             e = json.loads(lines[n - 1])
-        except ValueError:
+        except Exception:
             continue
         ok = n <= cursor
         what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
+        name = re.sub(r"^\[(go|done|decision)\]\s*", "", Path(e["path"]).stem, flags=re.I)
         out.append(
             f"<div title='{esc(e.get('note', ''))}'><span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
-            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(Path(e['path']).stem)}</span></div>"
+            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(name)}</span></div>"
         )
     return "".join(out)
 
 
 def today_page() -> bytes:
     items = drafts()
-    pend = sorted((d for d in items if d["status"] == "pending"), key=lambda d: (_kind(d) != "decision", -d["mtime"]))
+    pend = [d for d in items if d["status"] in ("pending",)]
+    rank = {"go": 0, "decision": 1, "draft": 2, "rec": 3, "resolved": 4}
+    pend.sort(key=lambda d: (rank[_kind(d)], -d["mtime"]))
+    bd = board_data()
+    now, beats, stats = bd["now"], bd["beats"], bd["stats"]
+    names = sorted(set(beats) | set(stats))
+    sess = []
+    for n in names:
+        b, s = beats.get(n, {}), stats.get(n, {})
+        st = session_state(b, s, now)
+        if st == "ended":
+            continue
+        sess.append(({"waiting": 0, "working": 1, "idle": 2, "stale": 3}.get(st, 4), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
+    sess.sort()
+    waiting = [x for x in sess if x[5] == "waiting"]
+    working = sum(1 for x in sess if x[5] == "working")
+    idle = sum(1 for x in sess if x[5] == "idle")
     lane = ""
-    for k, label in (("decision", "Decisions"), ("draft", "Messages to send")):
+    if waiting:
+        lane += "<h2>Waiting on you in a tab</h2>" + "".join(
+            f"<article class='c go' tabindex='0'><div class='hd'><span class='kind'>TAB</span><span class='t'>{esc(n)}</span><span class='age'>{ago(b['ts'])}</span></div>"
+            f"<div class='dest'>{esc(b.get('detail') or 'needs your input in its terminal')}</div></article>"
+            for _, _, n, b, s, st in waiting
+        )
+    groups = [("go", "Prod gos"), ("decision", "Decisions"), ("draft", "Messages to send"), ("rec", "Records to acknowledge")]
+    for k, label in groups:
         mine = [d for d in pend if _kind(d) == k]
         if mine:
             lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d) for d in mine)
-    if not pend:
-        lane += "<div class='empty2'>Nothing needs you. Cards show up here when an agent writes them.</div>"
+    done = [d for d in pend if _kind(d) == "resolved"]
+    if done:
+        lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d) for d in done) + "</details>"
+    pend = [d for d in pend if _kind(d) != "resolved"]
+    if not pend and not waiting:
+        lane += "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>"
     lane += "<div class='hint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
+    rail = "".join(
+        f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm'>{esc(n)}</div>"
+        f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
+        + (f" · <code>{esc(b['branch'])}</code>" if b.get("branch") and b["branch"] != "main" else "") + "</div>"
+        + (f"<div class='p'>{esc(s['task'])}</div>" if s.get("task") else "")
+        + (f"<div class='x'>{autolink(esc(s['points'][-1]['text']))}</div>" if s.get("points") else "")
+        + (f"<div class='x' style='color:var(--no)'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else "")
+        + "</div></div>"
+        for _, _, n, b, s, st in sess
+    ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
+    kpis = (
+        f"<span class='kpi{' hot' if pend else ''}'><b>{len(pend)}</b>need you</span>"
+        f"<span class='kpi'><b>{working}</b>working</span><span class='kpi'><b>{idle}</b>idle</span>"
+        f"<span class='kpi'><b>{len(waiting)}</b>waiting in a tab</span>"
+    )
+    f = load_settings()["features"]
+    side = ""
+    if f["today_sessions"] and f["board"]:
+        side += f"<h2>Sessions · <a href='/board'>board</a></h2><div class='box'>{rail}</div>"
+    if f["feed"]:
+        side += f"<h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div><div class='hint'>✓ picked up by the agent · … not yet</div>"
+    side = f"<div id='rail' class='lane rail'>{side}"
     body = (
-        f"<div class='tw'><div class='top'><h1>Today</h1><span class='kpi{' hot' if pend else ''}'><b>{len(pend)}</b>need you</span></div>"
+        f"<div class='tw'><div class='top'><h1>Today</h1>{kpis}</div>"
         f"<div id='lane' class='lane'>{lane}</div>"
-        f"<div id='rail' class='lane'><h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div>"
-        "<div class='hint'>✓ picked up by the agent · … not yet</div></div></div>"
+        + side + "</div></div>"
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>Today ({len(pend)})</title><style>{CSS}{T_CSS}</style></head>"
-        f"<body>{deaf()}{sidebar('today', items)}{body}<div id='toast2'></div><script>{T_JS}</script></body></html>"
+        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div><script>{T_JS}</script></body></html>"
     ).encode()
 
 
@@ -1047,8 +1661,31 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         url = urllib.parse.urlparse(self.path)
+        if url.path.startswith("/_static/") and url.path[9:] in STATIC:
+            try:
+                return self.send(200, (HERE / STATIC[url.path[9:]]).read_bytes(), "text/javascript; charset=utf-8")
+            except OSError:
+                return self.send(404, b"static file missing; reinstall", "text/plain")
+        if url.path == "/favicon.ico":
+            return self.send(204, b"", "image/x-icon")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
             return self.send(200, today_page())
+        if url.path in ("/settings", "/settings/"):
+            return self.send(200, settings_page())
+        if url.path == "/api/settings":
+            return self.send(200, json.dumps(settings_api(), ensure_ascii=False).encode(), "application/json")
+        if url.path in ("/board", "/board/"):
+            if not feature("board"):
+                return self.send(404, page("Not found", "<div class='empty'>The Sessions board is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
+            return self.send(200, board_page())
+        if url.path == "/api/board":
+            if not feature("board"):
+                return self.send(404, b"board is off", "text/plain")
+            d = board_data()
+            if not feature("prompts"):
+                for b in d["beats"].values():
+                    b.pop("last_prompt", None)
+            return self.send(200, json.dumps(d, default=str).encode(), "application/json")
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
             try:
@@ -1058,38 +1695,47 @@ class Handler(BaseHTTPRequestHandler):
             d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
             return self.send(200, json.dumps(d).encode(), "application/json")
         if url.path == "/api/listening":
-            return self.send(200, json.dumps({k: listening(k) for k in list(LISTENERS)}).encode(), "application/json")
+            return self.send(200, json.dumps({k: listening(k) for k in LISTENERS}).encode(), "application/json")
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
-        if url.path == "/_static/marked.min.js":
-            try:
-                return self.send(200, MARKED.read_bytes(), "text/javascript; charset=utf-8")
-            except OSError:
-                return self.send(404, b"marked.min.js missing; reinstall", "text/plain")
         rel, target = self.resolve(url.path)
-        if target is None:
+        key = urllib.parse.unquote(url.path).strip("/")
+        if target is None and key in platform_table():
+            # a platform set up in Settings whose folder doesn't exist yet: an empty tab, ready for drafts
+            self.send(200, self.listing(Path(key), urllib.parse.parse_qs(url.query).get("show", ["pending"])[0]))
+        elif target is None:
             self.send(404, page("Not found", "<div class='empty'>Not found. It may have been sent and removed.</div>"))
         elif target.is_dir():
             self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query).get("show", ["pending"])[0]))
         elif target.suffix.lower() == ".md":
             self.send(200, self.draft(target, rel))
         else:
-            self.send(200, target.read_bytes(), "application/octet-stream")
+            ctype = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml"}.get(target.suffix.lower(), "application/octet-stream")
+            self.send(200, target.read_bytes(), ctype)
 
     def do_POST(self):
         if not self.allowed():
             return
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+        except ValueError:
+            return self.send(400, b"bad request", "text/plain")
+        if urllib.parse.urlparse(self.path).path == "/api/settings":
+            try:
+                save_settings(clean_settings(body))
+            except ValueError as e:
+                return self.send(400, str(e).encode(), "text/plain")
+            return self.send(200, b"ok", "text/plain")
+        try:
             rel, target = self.resolve(body["path"])
         except (ValueError, KeyError):
             return self.send(400, b"bad request", "text/plain")
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
         data = target.read_bytes()
-        # Refuse to act on a version the reviewer didn't see (e.g. Claude revised it meanwhile).
+        # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         path = urllib.parse.urlparse(self.path).path
@@ -1144,18 +1790,13 @@ class Handler(BaseHTTPRequestHandler):
         if info["structured"]:
             if info["mirror"] or not info["platform"]:
                 plat_view = ""
-            elif platform == "slack":
-                plat_view = (
-                    f"<div class='card'><h3>{esc(info['platform_title'])}<span class='sp'></span>"
-                    "<button class='sm' onclick='copyText()'>Copy</button></h3>"
-                    f"<div class='slackprev' data-src='{esc(info['platform'])}'></div>"
-                    f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
-                )
             else:
+                # rendered as the destination app shows it (static/preview.js); the raw text stays for Copy
                 plat_view = (
                     f"<div class='card'><h3>{esc(info['platform_title'])}<span class='sp'></span>"
                     "<button class='sm' onclick='copyText()'>Copy</button></h3>"
-                    f"<pre id='plat-src'>{esc(info['platform'])}</pre></div>"
+                    f"<div class='slackprev platprev' data-src='{esc(info['platform'])}'></div>"
+                    f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
                 )
             view = f"<div class='card'><h3>Draft</h3>{md(info['draft'])}</div>{plat_view}"
             plat_editor = "" if info["mirror"] else (
@@ -1168,6 +1809,16 @@ class Handler(BaseHTTPRequestHandler):
                 "<div class='grid2'><div class='card'><h3>Draft (markdown)</h3>"
                 f"<textarea id='ed-draft' rows='16'>{esc(info['draft'])}</textarea></div>{plat_editor}</div>"
             )
+        elif info["platform_only"]:
+            # notes + the text to send, previewed as the app shows it; edited as the raw file
+            pre = text[: text.index("## " + info["platform_title"])].strip()
+            view = (f"<div class='card'>{md(pre)}</div>" if pre else "") + (
+                f"<div class='card'><h3>{esc(info['platform_title'])}<span class='sp'></span>"
+                "<button class='sm' onclick='copyText()'>Copy</button></h3>"
+                f"<div class='slackprev platprev' data-src='{esc(info['platform'])}'></div>"
+                f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
+            )
+            editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
         else:
             view = f"<div class='card'>{md(text)}</div>"
             editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
@@ -1181,22 +1832,21 @@ class Handler(BaseHTTPRequestHandler):
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)
-        acted = [h for h in hist if h.get("action") in CLICKS]
+        acted = [h for h in hist if h.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed")]
         last_act = acted[-1] if acted else None
         vnum = {v["sha"]: n for n, v in enumerate(vers, 1)}
-        diff_html = hist_html = ""
-        # Diff against the version the reviewer last acted on, else against the previous version.
+        revised_banner = diff_html = hist_html = ""
         base_sha = None
         if last_act and last_act.get("sha") != cur_sha and version_text(last_act.get("sha", "")):
             base_sha = last_act["sha"]
             label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now"}[last_act["action"]]
-            reason = (f"<div class='upd'>Revised after your {label}"
-                      + (f" (\u201c{esc(last_act['note'])}\u201d)" if last_act.get("note") else "")
-                      + " · <a href='#changes'>see what changed</a></div>") + reason
+            revised_banner = (f"<div class='upd'>Revised after your {label}"
+                              + (f" (\u201c{esc(last_act['note'])}\u201d)" if last_act.get("note") else "")
+                              + " · <a href='#changes'>see what changed</a></div>")
         elif len(vers) > 1:
             base_sha = vers[-2]["sha"]
         if base_sha and base_sha != cur_sha:
-            d = list(difflib.unified_diff(version_text(base_sha).splitlines(), text.splitlines(), lineterm="", n=1))[2:]
+            d = list(difflib.unified_diff(version_text(base_sha).splitlines(), data.decode("utf-8", "replace").splitlines(), lineterm="", n=1))[2:]
             if d:
                 rows = []
                 for line in d:
@@ -1212,18 +1862,30 @@ class Handler(BaseHTTPRequestHandler):
             ev.sort(key=lambda e: e[0], reverse=True)
             lines = "".join(f"<div>{esc(ts.replace('T', ' '))} · {txt}</div>" for ts, txt in ev[:30])
             hist_html = f"<div class='card hist'><h3>History · v{vnum.get(cur_sha, len(vers))} of {len(vers)}</h3>{lines}</div>"
-        hist_html = diff_html + hist_html
+        reason = revised_banner + reason
+        hist_html = diff_html + hist_html if feature("history") else ""
 
-        crumbs = f"<div class='crumbs'><a href='/?show=pending'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
+        crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
         decide_card = ""
-        if dec is not None and status == "dismissed":
-            parked = st.get("note", "")
+        resolved = dec is not None and (bool(resolved_line(text)) or status == "dismissed")
+        if dec is not None and resolved and not resolved_line(text):
+            parked_note = st.get("note", "")
             decision_bar = (
                 "<div class='bar' id='vbar'><div class='in'>"
-                "<span class='parked'>⏸ Set aside (Not now)" + (f": {esc(parked[:140])}" if parked else "") + "</span><span class='sp'></span>"
-                "<button onclick='edit(true)'>Edit</button><button class='ok' onclick='reopen()'>Reopen</button>"
-                + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
+                "<span class='parked-tag'>\u23f8 Set aside (Not now)" + (f": {esc(parked_note[:140])}" if parked_note else "") + "</span><span class='sp'></span>"
+                "<button onclick='edit(true)'>Edit</button>"
+                "<button class='ok' onclick='reopen()'>Reopen</button>"
+                + (f"<button onclick=\"go('{href(nxt)}')\">Next \u2192</button>" if nxt else "")
+                + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
+            )
+        elif dec is not None and resolved:
+            decision_bar = (
+                "<div class='bar' id='vbar'><div class='in'>"
+                "<span class='resolved-tag'>\u2713 Resolved \u2014 no action needed</span><span class='sp'></span>"
+                "<button onclick='edit(true)'>Edit</button>"
+                "<button class='ok' onclick='ack()'>Done</button>"
+                + (f"<button onclick=\"go('{href(nxt)}')\">Next \u2192</button>" if nxt else "")
                 + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
             )
         elif dec is not None:
@@ -1231,29 +1893,25 @@ class Handler(BaseHTTPRequestHandler):
             if st_note:
                 reason = f"<div class='upd'>{'Decided' if status == 'decided' else 'Set aside'}: {esc(st_note)}</div>" + reason
             rec = dec["recommended"]
-
-            def btn(i, l, title, q, comb):
+            def _btn(i, l, title, q, comb):
                 return (f"<button class='opt{' rec' if i in rec else ''}' data-l='{i}' data-q='{esc(q)}' data-combine='{'1' if comb else '0'}' onclick=\"toggleOpt('{i}')\" title='{esc(title)}'>"
                         f"<b>({l})</b>{esc(title[:60])}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
-
             if dec["multi"]:
                 optbtns = "".join(
                     f"<div class='qgrp'><div class='qt'>{esc(g['q'])}. {esc(g['title'])}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
-                    + "".join(btn(i, l, t, g["q"], g["combinable"]) for i, l, t in g["ids"]) + "</div></div>"
+                    + "".join(_btn(i, l, tt, g['q'], g['combinable']) for i, l, tt in g["ids"]) + "</div></div>"
                     for g in dec["groups"]
                 )
             else:
-                optbtns = "<div class='opts'>" + "".join(btn(i, l, t, "1", g["combinable"]) for g in dec["groups"] for i, l, t in g["ids"]) + "</div>"
+                optbtns = "<div class='opts'>" + "".join(_btn(i, l, tt, (g['q'] or '1'), g['combinable']) for g in dec["groups"] for i, l, tt in g["ids"]) + "</div>"
             if dec["options"]:
-                hint = "Answer each question, then Go." if dec["multi"] else "Combine any that apply, then Go." if dec["groups"][0]["combinable"] else "Pick one, then Go."
                 main = (f"<button class='ok' onclick=\"choose({esc(json.dumps(rec))})\">✓<span class='lbl'> Recommended</span> {esc(fmt_choice(rec, dec['multi']))}</button>" if rec else "")
                 main += "<button class='pri' id='gosel' onclick='choose()'>Pick an option</button>"
-                decide_card = f"<div class='card' id='decide'><h3>Your decision</h3>{optbtns}<p class='meta' style='margin:8px 0'>{hint}</p><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
+                decide_card = f"<div class='card' id='decide'><h3>Your decision</h3>{optbtns}<p class='meta' style='margin:8px 0'>{'Answer each question, then Go.' if dec['multi'] else ('Combine any that apply, then Go.' if dec['groups'][0]['combinable'] else 'Pick one, then Go.')}</p><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>" + main
                     + "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
-                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>"
-                    "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
+                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
                 )
@@ -1261,10 +1919,9 @@ class Handler(BaseHTTPRequestHandler):
                 decide_card = "<div class='card' id='decide'><h3>Your decision</h3><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>"
-                    "<button class='ok' onclick='choose([])'>✓ Go ahead</button>"
+                    f"<button class='ok' onclick='choose([])'>{'✓ Authorize' if rel.name.startswith('[go]') else '✓ Go ahead'}</button>"
                     "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
-                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>"
-                    "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
+                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
                 )
@@ -1274,13 +1931,14 @@ class Handler(BaseHTTPRequestHandler):
             "<div id='changed' class='banner'>This draft changed since you opened it. <a href='javascript:go()'>Reload</a></div>"
             f"{reason}<div id='view'>{view}{decide_card if dec is not None else ''}{hist_html}</div><div id='edit'>{editor}</div>"
         )
+        body += ("<div id='goconfirm' class='goconfirm'>\u26a0 <b>Confirm prod go.</b> This authorizes: <code class='gl'></code>"
+            "<button class='ok' onclick='confirmGo()'>Confirm prod go</button><button onclick='cancelGo()'>Cancel</button></div>")
         body += decision_bar if dec is not None else (
             "<div class='bar' id='vbar'><div class='in'>"
             "<button class='ok' onclick=\"decide('accepted')\">Accept</button>"
             "<button class='no' onclick=\"decide('rejected')\">Reject</button>"
             "<button onclick='edit(true)'>Edit</button>"
-            "<button onclick=\"decide('refresh')\" title='Ask the agent to re-check the data and rewrite this draft'>↻<span class='lbl'> Update</span></button>"
-            "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button>"
+            "<button onclick=\"decide('refresh')\" title='Ask the agent to re-check the data and rewrite this draft'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button>"
             "<span class='sp'></span>"
             + (f"<button onclick=\"go('{href(prv)}')\">← Prev</button>" if prv else "")
             + (f"<button onclick=\"go('{href(nxt)}')\">Next pending →</button>" if nxt else "")
@@ -1289,10 +1947,11 @@ class Handler(BaseHTTPRequestHandler):
         )
         attrs = (
             f"data-path='{esc(relp)}' data-sha='{sha(data)}' data-kind='{esc(platform)}' "
+            f"data-isgo='{'1' if rel.name.startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
-            f"data-mentions='{esc(json.dumps(mentions))}' "
-            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}' "
-            f"data-multi='{'1' if dec and dec['multi'] else '0'}' data-qs='{esc(json.dumps([g['q'] for g in dec['groups']] if dec and dec['multi'] else []))}'"
+            f"data-mentions='{esc(json.dumps(mentions))}' data-fmt='{esc(platform_table().get(platform, {}).get('format', 'text'))}' "
+            f"data-sender='{esc(load_settings()['voice']['sender'] or 'You')}' "
+            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}' data-multi='{'1' if dec and dec['multi'] else '0'}' data-qs='{esc(json.dumps([g['q'] for g in dec['groups']] if dec and dec['multi'] else []))}'"
         )
         edit_bar = (
             "<style>body.editing #vbar{display:none}body:not(.editing) .eb{display:none}</style>"
@@ -1313,7 +1972,7 @@ class Handler(BaseHTTPRequestHandler):
             f"<a class='{'on' if show == s else ''}' href='{base}?show={s}'>{s.title()} {counts.get(s, len(mine))}</a>"
             for s in [x for x in order if x == "pending" or counts[x] or show == x] + ["all"]
         )
-        title = PLATFORMS.get(plat, (plat.title(),))[0] if plat else "Inbox"
+        title = pinfo(plat)[0] if plat else "Inbox"
         rows = "".join(row(d) for d in shown) or "<div class='empty'>Nothing here. All caught up.</div>"
         body = f"<h1>{esc(title)}</h1><div class='tabs'>{tabs}</div><div class='inbox'>{rows}</div>"
         return page(title, body, plat, "", items)

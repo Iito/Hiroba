@@ -9,6 +9,15 @@ A folder of Markdown files, `<root>/<platform>/<title>.md`, served on the LAN as
 
 `<root>` is `$HIROBA_ROOT`, or `root` in `~/.config/hiroba/config.json`, default `~/Documents/drafts`.
 
+## Before writing: read the settings
+
+`GET http://127.0.0.1:<port>/api/settings` returns what the reviewer set on the Settings page:
+
+- `voice`: `sender`, `tone` (with `tone_text`), `language` and free-text `instructions`. Write every draft in that voice. Tone `persona` means: use the user's own voice/persona skill if there is one.
+- `enabled_platforms`, and `platform_info` (label, color, preview format, folder) for each. Write a draft into the folder of its platform; a platform the reviewer added (say `discord/`) works the same as a built-in one.
+- Per platform, `connection` (how you send there: an MCP server, a CLI, an API) and `notes`. Only draft for an enabled platform. One with no connection is draft-only: say so instead of sending.
+- `features`: what the pages show. They don't change the protocol below.
+
 ## Writing a draft
 
 One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`.
@@ -31,6 +40,10 @@ The exact text that gets sent, in the platform's format (<url|text> links, <@U12
 
 - The **first line** is the destination. Every URL in it becomes a link. GitHub PRs show as `#N`.
 - The **platform section** is what you send, byte for byte. For GitHub or Linear it can say `Same text as above.`, and then the draft section is sent.
+- Fence the platform text with ``` or `~~~`. Use `~~~` when the message itself contains ``` code blocks.
+- **Several messages** in one draft: put each under `### Message 1`, `### Message 2`... inside the platform section, each in its own fence. Or, in a single Slack fence, a line `--- thread reply ---` (or `--- next message ---`) starts the next message. The preview shows each one as a separate Slack message.
+- A file with no `## Draft` section still works: its first `## <Platform> (<format>)` section is the text to send.
+- The preview renders the platform text as the app shows it: Slack mrkdwn with mentions, channels, `<!here>`, emoji, code and quotes; WhatsApp formatting; Markdown for GitHub, Linear, Jira and Teams; plain text for email.
 - The editor's "Sync from draft" turns Markdown into Slack mrkdwn, and pairs `@Name` with the `<@ID>` mentions already in the Slack section, in order.
 
 ## Writing a decision card
@@ -61,6 +74,9 @@ Related cards, caveats.
 - Options are **mutually exclusive** by default: the user picks one. If they're meant to be combined, put `(choose any)` in the text before the options.
 - Every letter in the `**Recommendation: ...**` line gets preselected, so name only the letters you want. Letters after a clause break ("(b), changed from (a)") don't count. Put "later" items in the sentence after it.
 - A card with no options gets **Go ahead** / **Not now**.
+- The Destination line's link shows as a chip on the card (`GitHub repo#123`, `Linear ABC-1`, `Jira ABC-1`, `Slack`), so the reviewer sees what a decision is about.
+
+**Production changes** get a go card: a file in `decisions/` named `[go] <title>.md`. Give it a line `Go line: "<the exact change, in one line>"`. The page shows it in red at the top of Today, and a pick or Go needs a second click, **Confirm prod go**, which names that line. Without a go line it names the card's title. A `[done] <title>.md` file is a record the reviewer only acknowledges. A card whose lead has `**Outcome:**` / `**Resolved:**` / `**Done:**` is listed as already resolved.
 - The user can add free text in "Changes or conditions". It arrives after `|` in the note.
 
 A card can ask several questions. Open each one with `**1. Question.**` on its own line, followed by its own options and its own Recommendation line:
@@ -106,6 +122,15 @@ Rules:
 - If context changed since the draft was written (someone replied, the fix already shipped), don't send stale text. Revise it and leave it pending, with a note explaining why.
 - Don't write the outcome into a card you've acted on and leave it in place. Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
 
+## Session board and claims
+
+With several agent sessions at once, the Sessions page (`/board`) shows what each one is doing.
+
+- The plugin's `hooks/session-heartbeat.sh` writes each session's state (working, idle, waiting, ended), cwd and branch to `<root>/.sessions/` on every turn. It keeps the last prompt only when Settings → "Show last prompts" is on, since every allowed device can read the board.
+- Report your task with `python3 <skill dir>/server/board.py status --as <session name> --task "<task>" [--card <path>] [--point "<key point>"] [--blocker "<what you wait on>"]`.
+- Before taking a card or task another session might own, `board.py claim <card path> --as <name> [--ttl 2h]`. It exits 1 if someone else holds it: team up instead. `board.py release` when done, `board.py list` to see everyone.
+- Ready tasks can wait in `<root>/backlog/` as Markdown files; the board lists them with their owner.
+
 ## Watching
 
 Run `server/watch.sh [root]` in the background. It exits with the new decision lines, so you get one notification per decision. Re-run it after handling each one. Prefer it to 30-minute monitors that expire and need re-arming.
@@ -126,7 +151,7 @@ It copies `serve.py` and `vendor/` to `~/.local/share/hiroba/` and installs the 
 **Access control.** Nothing on the LAN is allowed by default; only this machine is. Allow devices in `~/.config/hiroba/config.json`, kept out of any repo:
 
 ```json
-{ "allowed_macs": ["aa:bb:cc:dd:ee:ff"], "allowed_ips": [] }
+{ "allowed_macs": ["aa:bb:cc:dd:ee:ff"], "allowed_ips": [], "arp_dumps": [] }
 ```
 
 Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separated). Use a phone's **fixed** private Wi-Fi address, not a rotating one. A MAC is easy to spoof, so this is convenience, not strong security. Restart after a change with `launchctl kickstart -k gui/$(id -u)/dev.hiroba`.
@@ -134,12 +159,13 @@ Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separate
 **macOS gotchas** (each one shows up as a page that loads forever, or a 403):
 - **Firewall:** an interpreter the firewall doesn't know gets connections silently dropped. Use a Python already in the firewall list; the installer prefers Homebrew's.
 - **Documents folder (TCC):** the first request blocks until you allow "python … Documents folder". Requests hang until then.
-- **Local Network:** reading MACs from the ARP table needs Local Network permission for that Python. Until it's granted, the log shows `mac=?` and MAC rules can't match. Allow it in System Settings → Privacy & Security → Local Network, or use `allowed_ips` meanwhile.
+- **Local Network:** reading MACs from the ARP table needs Local Network permission for that Python. Newer macOS hides the table from a launchd-run Python entirely; then run `arp -an > <file>` every minute from a process that has the permission and list that file in `arp_dumps`. Until it's granted, the log shows `mac=?` and MAC rules can't match. Allow it in System Settings → Privacy & Security → Local Network, or use `allowed_ips` meanwhile.
 - The log at `~/.local/share/hiroba/serve.log` shows each request's client IP and MAC.
 
 ## Using the page
 
-- **Today** (`/`) is a lane of every pending card, decisions first, to decide or accept without opening them. It refreshes every 15s, but never while you scroll, type or have options picked, and it keeps the card you're reading in place. "Your recent clicks" shows ✓ once `watch.sh` has picked a click up.
+- **Settings** (`/settings`) switches features on and off (Sessions board, Sessions on Today, recent clicks, claims, backlog, last prompts, version history, the no-agent banner), sets the voice, and lists the platforms agents may draft for: each with its tab name, color, preview format and how it's sent. Every enabled platform has its tab in the menu before its first draft. Add your own (Discord, a CRM...) at the bottom; a folder nobody configured still gets a tab with a color of its own. The Confirm-prod-go step can't be switched off. Network access is not on this page: it stays in the config file.
+- **Today** (`/`) is a lane of every pending card, prod gos first, then decisions, to decide or accept without opening them. It refreshes every 15s, but never while you scroll, type or have options picked, and it keeps the card you're reading in place. "Your recent clicks" shows ✓ once `watch.sh` has picked a click up.
 - **Inbox** (`/?show=pending`) lists drafts across platforms, with tabs per status. The side menu shows each platform with its pending count.
 - **Ask** sends a question without deciding. **Reopen** brings back a card set aside with Not now.
 - Every distinct version of a draft is kept in `.review/versions/`. When you revise a draft after a click, its page says "Revised after your Reject" and shows what changed since the version that was clicked.
