@@ -578,6 +578,200 @@ class HirobaTest(unittest.TestCase):
         # Creating a draft is not a reviewer decision: no decisions.jsonl line is written.
         self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
 
+    # ---------- agent hub: presence and claims over HTTP ----------
+
+    def live(self):
+        """A real server on a free port, for tests that drive it the way another machine would."""
+        class Quiet(self.s.Handler):
+            def log_message(h, *a):
+                pass
+        srv = self.s.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def agent(self, method, path, body=None, token="secret-abc", **kw):
+        code, out = self.call(method, path, body, headers={"Authorization": f"Bearer {token}"}, **kw)
+        try:
+            return code, json.loads(out.split("\r\n\r\n", 1)[1])
+        except ValueError:
+            return code, out.split("\r\n\r\n", 1)[1]
+
+    def test_presence_api_is_token_gated(self):
+        for path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
+            self.assertEqual(self.agent("POST", path, {"as": "alpha"})[0], 401, path)  # no token configured
+        self.s.TOKEN = "secret-abc"
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, token="nope")[0], 401)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, ip="10.0.0.6")[0], 403)
+
+    def test_presence_status_claim_release_over_http(self):
+        self.s.TOKEN = "secret-abc"
+        code, d = self.agent("POST", "/api/status", {"as": "remote-a", "task": "port the parser", "points": ["half done"],
+                                                     "card": "decisions/[decision] pr 7.md", "blocker": "waiting on CI"})
+        self.assertEqual(code, 200)
+        self.assertEqual((d["task"], d["card"], d["blocker"]), ("port the parser", "decisions/[decision] pr 7.md", "waiting on CI"))
+        page = self.call("GET", "/board")[1]
+        self.assertIn("remote-a", page)
+        self.assertIn("port the parser", page)
+        card = {"as": "remote-a", "card": "decisions/[decision] pr 7.md", "note": "on it"}
+        self.assertEqual(self.agent("POST", "/api/claim", card)[0], 200)
+        code, d = self.agent("POST", "/api/claim", {**card, "as": "remote-b"})
+        self.assertEqual((code, d["claimed"], d["claim"]["owner"]), (409, False, "remote-a"))
+        self.assertEqual(self.agent("POST", "/api/release", {**card, "as": "remote-b"})[0], 409)
+        # The local CLI sees the same lease: one board for both kinds of agents.
+        cli = subprocess.run([sys.executable, str(SERVER / "board.py"), "claim", "decisions/[decision] pr 7.md", "--as", "local-c"],
+                             env={**os.environ, "HIROBA_ROOT": str(self.tmp)}, capture_output=True, text=True, cwd=self.tmp)
+        self.assertEqual(cli.returncode, 1)
+        self.assertIn("held by remote-a", cli.stdout)
+        self.assertEqual(self.agent("POST", "/api/release", card)[1]["result"], "released")
+        self.assertEqual(self.agent("POST", "/api/claim", {**card, "as": "remote-b", "ttl": "30m"})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/claim", {**card, "ttl": "soon"})[0], 400)
+
+    def test_presence_rejects_bad_input(self):
+        self.s.TOKEN = "secret-abc"
+        for body in ({"as": "../etc"}, {"as": ""}, {"as": "a b"}, {"as": "x" * 80}):
+            self.assertEqual(self.agent("POST", "/api/status", body)[0], 400, body)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "ok", "points": "not a list"})[0], 400)
+        self.assertEqual(self.agent("POST", "/api/claim", {"as": "ok", "card": ""})[0], 400)
+        for beat in ({"sid": "../x", "state": "working"}, {"sid": "s1", "state": "sleeping"}, {"sid": "s1", "state": "idle", "name": "../x"}):
+            self.assertEqual(self.agent("POST", "/api/beat", beat)[0], 400, beat)
+        self.assertEqual(list((self.tmp / ".sessions").glob("*.json")) if (self.tmp / ".sessions").exists() else [], [])
+
+    def test_beat_shows_the_machine_and_keeps_prompts_only_when_enabled(self):
+        self.s.TOKEN = "secret-abc"
+        beat = {"sid": "s9", "name": "remote-a", "state": "working", "cwd": "/w/app", "branch": "main",
+                "host": "studio", "last_prompt": "my secret"}
+        self.assertEqual(self.agent("POST", "/api/beat", beat)[0], 200)
+        saved = json.loads((self.tmp / ".sessions" / "s9.json").read_text())
+        self.assertEqual((saved["state"], saved["host"]), ("working", "studio"))
+        self.assertNotIn("last_prompt", saved)  # prompts are off by default
+        self.assertIn("<b>studio</b>: /w/app", self.call("GET", "/board")[1])
+        self.call("POST", "/api/settings", {"features": {"prompts": True}})
+        self.agent("POST", "/api/beat", beat)
+        self.assertEqual(json.loads((self.tmp / ".sessions" / "s9.json").read_text())["last_prompt"], "my secret")
+
+    def test_board_cli_and_heartbeat_hook_work_against_a_remote_inbox(self):
+        self.s.TOKEN = "secret-abc"
+        url = self.live()
+        elsewhere = Path(tempfile.mkdtemp())  # the "other machine": no inbox folder of its own
+        self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
+        env = {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc",
+               "HIROBA_ROOT": str(elsewhere / "nothing-here"), "XDG_STATE_HOME": str(elsewhere / "state"),
+               "CLAUDE_CONFIG_DIR": str(elsewhere / "cc")}
+        cli = lambda *a, **kw: subprocess.run([sys.executable, str(SERVER / "board.py"), *a], env={**env, **kw},
+                                              capture_output=True, text=True)
+        self.assertEqual(cli("status", "--as", "laptop-1", "--task", "triage flakes").returncode, 0)
+        self.assertEqual(cli("claim", "decisions/[decision] pr 8.md", "--as", "laptop-1").returncode, 0)
+        r = cli("claim", "decisions/[decision] pr 8.md", "--as", "laptop-2")
+        self.assertEqual((r.returncode, "held by laptop-1" in r.stdout), (1, True))
+        listing = cli("list").stdout
+        self.assertIn("laptop-1: ? | triage flakes", listing)
+        self.assertIn("claim: decisions/[decision] pr 8.md -> laptop-1", listing)
+        self.assertEqual(cli("release", "decisions/[decision] pr 8.md", "--as", "laptop-1").returncode, 0)
+        self.assertFalse((elsewhere / "nothing-here").exists())  # nothing written locally
+        r = cli("list", HIROBA_TOKEN="wrong")
+        self.assertEqual(r.returncode, 0)  # the board read is allowlist-only, like the page
+        r = cli("status", "--as", "laptop-1", "--task", "x", HIROBA_TOKEN="wrong")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refused the token", r.stderr)
+        self.assertIn("can't reach the inbox", cli("list", HIROBA_URL="http://127.0.0.1:9").stderr)
+        if not shutil.which("jq"):
+            return
+        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        ev = json.dumps({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret",
+                         "session_title": "laptop-1", "cwd": str(elsewhere)})
+        subprocess.run(["bash", str(hook)], input=ev, env=env, check=True, capture_output=True, text=True, timeout=10)
+        f = self.tmp / ".sessions" / "r1.json"
+        for _ in range(50):  # the hook posts in the background
+            if f.exists():
+                break
+            time.sleep(0.1)
+        saved = json.loads(f.read_text())
+        self.assertEqual((saved["name"], saved["state"]), ("laptop-1", "working"))
+        self.assertTrue(saved["host"])
+        self.assertNotIn("my secret", f.read_text())
+
+    # ---------- agent hub: messages ----------
+
+    def test_messages_are_token_gated_and_validated(self):
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "a", "to": "b", "body": "hi"})[0], 401)
+        self.assertEqual(self.agent("GET", "/api/inbox?as=b")[0], 401)
+        self.s.TOKEN = "secret-abc"
+        for body in ({"from": "a", "to": "b"}, {"from": "a", "to": "b", "body": "  "}, {"from": "../a", "to": "b", "body": "x"},
+                     {"from": "a", "to": "b c", "body": "x"}, {"from": "a", "to": "b", "body": "x" * 8001},
+                     {"from": "a", "to": "b", "body": "x", "re": "7"}, {"from": "a", "to": "b", "body": "x", "re": True}):
+            self.assertEqual(self.agent("POST", "/api/message", body)[0], 400, body)
+        self.assertEqual(self.agent("GET", "/api/inbox?as=../b")[0], 400)
+        self.assertEqual(self.agent("GET", "/api/inbox?as=b&after=x")[0], 400)
+
+    def test_inbox_gets_direct_messages_and_broadcasts_from_others(self):
+        self.s.TOKEN = "secret-abc"
+        send = lambda frm, to, body, **kw: self.agent("POST", "/api/message", {"from": frm, "to": to, "body": body, **kw})
+        self.assertEqual(send("alpha", "beta", "parser is yours")[1], {"id": 1})
+        send("alpha", "gamma", "not for beta")
+        send("beta", "*", "deploying at 18:00")
+        self.assertEqual(send("gamma", "beta", "ack   with a line separator", re=1)[1], {"id": 4})
+        code, d = self.agent("GET", "/api/inbox?as=beta")
+        self.assertEqual(code, 200)
+        self.assertEqual(d["lines"], 4)
+        self.assertEqual([(m["id"], m["from"]) for m in d["messages"]], [(1, "alpha"), (4, "gamma")])  # not its own broadcast
+        self.assertEqual(d["messages"][1]["re"], 1)
+        self.assertEqual([m["id"] for m in self.agent("GET", "/api/inbox?as=alpha")[1]["messages"]], [3])  # the broadcast
+        self.assertEqual(self.agent("GET", "/api/inbox?as=beta&after=4")[1]["messages"], [])
+        # A log cleared or rotated under a cursor starts over instead of hiding new messages.
+        (self.tmp / ".messages" / "log.jsonl").unlink()
+        send("alpha", "beta", "after the rotation")
+        self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta&after=4")[1]["messages"]], ["after the rotation"])
+
+    def test_inbox_long_poll_wakes_the_moment_a_message_lands(self):
+        self.s.TOKEN = "secret-abc"
+        got = {}
+
+        def wait():
+            got.update(self.s.wait_messages("beta", 0, 30))
+        t = threading.Thread(target=wait)
+        start = time.time()
+        t.start()
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive())  # nothing yet: blocked
+        self.s.post_message("alpha", "gamma", "not for beta")  # wakes it, but it keeps waiting
+        time.sleep(0.3)
+        self.assertTrue(t.is_alive())
+        self.s.post_message("alpha", "beta", "now")
+        t.join(5)
+        self.assertLess(time.time() - start, 3)
+        self.assertEqual([m["body"] for m in got["messages"]], ["now"])
+
+    def test_two_agents_message_each_other_through_the_cli(self):
+        self.s.TOKEN = "secret-abc"
+        url = self.live()
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+        env = {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc", "XDG_STATE_HOME": str(state)}
+        board_py = [sys.executable, str(SERVER / "board.py")]
+        cli = lambda *a, inp=None: subprocess.run(board_py + list(a), env=env, capture_output=True, text=True, input=inp, timeout=20)
+        # beta waits in the background, the way an agent would run it
+        waiter = subprocess.Popen(board_py + ["inbox", "--as", "beta", "--wait", "15"], env=env,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: waiter.poll() is None and waiter.kill())
+        time.sleep(0.5)
+        start = time.time()
+        r = cli("send", "--as", "alpha", "--to", "beta", "-", inp="the parser is yours\nI'm on the lexer")
+        self.assertEqual(r.stdout.strip(), "sent #1 to beta")
+        out, _ = waiter.communicate(timeout=10)
+        self.assertLess(time.time() - start, 5)  # woken by the message, not by the 15s deadline
+        self.assertIn("#1 from alpha at", out)
+        self.assertIn("the parser is yours\n    I'm on the lexer", out)
+        self.assertEqual(cli("inbox", "--as", "beta").stdout.strip(), "no new messages")  # cursor moved on
+        self.assertIn("sent #2 to *", cli("send", "--as", "beta", "--to", "*", "--re", "1", "deal").stdout)
+        line = json.loads(cli("inbox", "--as", "alpha", "--json").stdout)
+        self.assertEqual((line["from"], line["to"], line["re"], line["body"]), ("beta", "*", 1, "deal"))
+        self.assertEqual(cli("inbox", "--as", "beta").stdout.strip(), "no new messages")  # not its own broadcast
+        r = cli("inbox", "--as", "beta", "--wait", "1")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "no new messages"))
+        self.assertTrue((state / "hiroba" / "inbox-beta.cursor").exists())
+
 
 NODE = shutil.which("node")
 

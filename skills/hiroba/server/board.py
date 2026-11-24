@@ -5,50 +5,66 @@
   board.py claim CARD --as NAME [--ttl 2h] [--note "..."]   # exit 1 if someone else holds it
   board.py release CARD --as NAME
   board.py list
+  board.py send --as NAME --to NAME|* "text" [--re ID]     # message another session, or everyone
+  board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
 HIROBA_ROOT or ~/.config/hiroba/config.json, as serve.py reads it.
+
+Remote mode: with a url (HIROBA_URL, or "url" in config.json) and a token (HIROBA_TOKEN,
+or "token"), every command goes to that inbox over HTTP instead, so agents on other machines share
+the same board. The core functions take the root explicitly so serve.py serves them too: one
+implementation for local agents (files) and remote ones (HTTP).
 """
+from __future__ import annotations  # "str | None" hints on Python 3.9, the oldest macOS ships
+
 import argparse
 import hashlib
 import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
-def _root() -> Path:
+
+def _config() -> dict:
     try:
-        cfg = json.loads(Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser().read_text())
+        return json.loads(Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser().read_text())
     except (OSError, ValueError):
-        cfg = {}
-    return Path(os.environ.get("HIROBA_ROOT") or cfg.get("root") or "~/Documents/drafts").expanduser()
+        return {}
 
 
-ROOT = _root()
-SESS = ROOT / ".sessions"
-CLAIMS = ROOT / ".claims"
+def _root() -> Path:
+    return Path(os.environ.get("HIROBA_ROOT") or _config().get("root") or "~/Documents/drafts").expanduser()
 
 
-def card_id(card: str) -> str:
+# ---------- shared core (also used by serve.py) ----------
+
+def card_id(root: Path, card: str, from_cwd: bool = True) -> str:
+    """A card as a path relative to root. The CLI resolves it against the cwd; the server
+    gets root-relative strings from remote agents and must not resolve against its own cwd."""
+    card = card.strip()
     p = Path(card).expanduser()
-    try:
-        rel = str(p.resolve().relative_to(ROOT.resolve()))
-    except ValueError:
-        rel = card.strip()
-    return rel
+    if from_cwd or p.is_absolute():
+        try:
+            return str(p.resolve().relative_to(root.resolve()))
+        except ValueError:
+            pass
+    return card.lstrip("/")
 
 
-def claim_file(rel: str) -> Path:
-    return CLAIMS / (hashlib.sha1(rel.encode()).hexdigest()[:16] + ".json")
+def claim_file(root: Path, rel: str) -> Path:
+    # Hashed name: a card string never becomes a path, so it can't escape .claims.
+    return root / ".claims" / (hashlib.sha1(rel.encode()).hexdigest()[:16] + ".json")
 
 
 def ttl_seconds(s: str) -> int:
-    m = re.fullmatch(r"(\d+)([mh]?)", s)
+    m = re.fullmatch(r"(\d+)([mh]?)", str(s))
     if not m:
-        sys.exit(f"bad --ttl {s!r}, use e.g. 30m or 2h")
+        raise ValueError(f"bad ttl {s!r}, use e.g. 30m or 2h")
     return int(m[1]) * (3600 if m[2] in ("h", "") else 60)
 
 
@@ -60,90 +76,271 @@ def read(p: Path) -> dict:
 
 
 def write(p: Path, d: dict) -> None:
-    tmp = p.with_suffix(f".{os.getpid()}.tmp")
+    # pid + thread id: the server writes from several threads of one process.
+    tmp = p.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1))
     tmp.replace(p)
 
 
-def cmd_status(a) -> None:
-    (SESS / "by-name").mkdir(parents=True, exist_ok=True)
-    f = SESS / "by-name" / (re.sub(r"[^\w.-]", "_", a.name) + ".json")
+def set_status(root: Path, name: str, task: str | None = None, card: str | None = None, points=(),
+               blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True) -> dict:
+    d_ = root / ".sessions" / "by-name"
+    d_.mkdir(parents=True, exist_ok=True)
+    f = d_ / (re.sub(r"[^\w.-]", "_", name) + ".json")
     d = read(f)
     now = int(time.time())
-    if a.task and a.task != d.get("task"):
-        d["task"], d["task_since"], d["points"] = a.task, now, []
-    if a.card is not None:
-        d["card"] = card_id(a.card) if a.card else ""
+    if task and task != d.get("task"):
+        d["task"], d["task_since"], d["points"] = task, now, []
+    if card is not None:
+        d["card"] = card_id(root, card, from_cwd) if card else ""
     pts = d.setdefault("points", [])
-    for p in a.point or []:
+    for p in points or []:
         pts.append({"ts": now, "text": p[:300]})
     d["points"] = pts[-5:]
-    if a.blocker:
-        d["blocker"] = a.blocker[:300]
-    if a.clear_blocker:
+    if blocker:
+        d["blocker"] = blocker[:300]
+    if clear_blocker:
         d.pop("blocker", None)
-    d.update(name=a.name, ts=now)
+    d.update(name=name, ts=now)
     write(f, d)
-    print(f"status saved for {a.name}")
+    return d
 
 
-def cmd_claim(a) -> None:
-    CLAIMS.mkdir(parents=True, exist_ok=True)
-    rel = card_id(a.card)
-    f = claim_file(rel)
+def claim(root: Path, card: str, name: str, ttl: int = 7200, note: str = "", from_cwd: bool = True) -> tuple:
+    """(True, claim) if `name` holds the card now; (False, current claim) if someone else does."""
+    (root / ".claims").mkdir(parents=True, exist_ok=True)
+    rel = card_id(root, card, from_cwd)
+    f = claim_file(root, rel)
     now = int(time.time())
-    new = {"card": rel, "owner": a.name, "since": now, "expires": now + ttl_seconds(a.ttl), "note": a.note or ""}
+    new = {"card": rel, "owner": name, "since": now, "expires": now + ttl, "note": note or ""}
     try:
         fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w") as h:
             json.dump(new, h, ensure_ascii=False)
-        print(f"claimed {rel} until {time.strftime('%H:%M', time.localtime(new['expires']))}")
-        return
+        return True, new
     except FileExistsError:
         pass
     cur = read(f)
-    if cur.get("owner") == a.name or cur.get("expires", 0) < now:
-        if cur.get("owner") == a.name:
+    if cur.get("owner") == name or cur.get("expires", 0) < now:
+        if cur.get("owner") == name:
             new["since"] = cur.get("since", now)
         write(f, new)
-        print(f"claimed {rel} until {time.strftime('%H:%M', time.localtime(new['expires']))}")
-        return
-    print(f"held by {cur.get('owner')} until {time.strftime('%H:%M', time.localtime(cur.get('expires', 0)))}"
-          + (f" ({cur['note']})" if cur.get("note") else "") + ". Team up with them instead.")
-    sys.exit(1)
+        return True, new
+    return False, cur
 
 
-def cmd_release(a) -> None:
-    rel = card_id(a.card)
-    f = claim_file(rel)
+def release(root: Path, card: str, name: str, from_cwd: bool = True) -> tuple:
+    """("released" | "not_claimed" | "held", claim)."""
+    rel = card_id(root, card, from_cwd)
+    f = claim_file(root, rel)
     cur = read(f)
     if not cur:
-        print("not claimed")
-    elif cur.get("owner") != a.name:
-        sys.exit(f"held by {cur.get('owner')}, not {a.name}")
-    else:
-        f.unlink()
-        print(f"released {rel}")
+        return "not_claimed", {}
+    if cur.get("owner") != name:
+        return "held", cur
+    f.unlink()
+    return "released", cur
 
 
-def cmd_list(a) -> None:
+def snapshot(root: Path) -> dict:
+    """Raw board data: heartbeats, statuses and live claims, the shape /api/board returns."""
     now = time.time()
     beats = {}
-    for f in SESS.glob("*.json"):
+    for f in (root / ".sessions").glob("*.json"):
         d = read(f)
-        if d.get("name") and d.get("state") != "ended" and now - d.get("ts", 0) < 86400:
-            if d["ts"] > beats.get(d["name"], {}).get("ts", 0):
-                beats[d["name"]] = d
-    stats = {read(f).get("name"): read(f) for f in (SESS / "by-name").glob("*.json")}
+        key = d.get("name") or d.get("sid", "")[:8]
+        if key and d.get("ts", 0) > beats.get(key, {}).get("ts", 0):
+            beats[key] = d
+    stats = {}
+    for f in (root / ".sessions" / "by-name").glob("*.json"):
+        d = read(f)
+        if d.get("name"):
+            stats[d["name"]] = d
+    claims = [c for c in (read(f) for f in (root / ".claims").glob("*.json")) if c.get("expires", 0) > now]
+    return {"beats": beats, "stats": stats, "claims": claims, "now": now}
+
+
+def format_list(data: dict) -> str:
+    now = time.time()
+    beats = {n: b for n, b in data.get("beats", {}).items()
+             if b.get("state") != "ended" and now - b.get("ts", 0) < 86400}
+    stats = data.get("stats", {})
+    lines = []
     for n in sorted(set(beats) | set(stats)):
         b, s = beats.get(n, {}), stats.get(n, {})
         age = int((now - b["ts"]) / 60) if b else None
-        print(f"{n}: {b.get('state', '?')}" + (f" {age}m" if age is not None else "") + f" | {s.get('task', '-')}"
-              + (f" | card {s['card']}" if s.get("card") else "") + (f" | BLOCKED: {s['blocker']}" if s.get("blocker") else ""))
-    for f in CLAIMS.glob("*.json"):
-        c = read(f)
+        lines.append(f"{n}: {b.get('state', '?')}" + (f" {age}m" if age is not None else "") + f" | {s.get('task', '-')}"
+                     + (f" | card {s['card']}" if s.get("card") else "") + (f" | BLOCKED: {s['blocker']}" if s.get("blocker") else ""))
+    for c in data.get("claims", []):
         if c.get("expires", 0) > now:
-            print(f"claim: {c['card']} -> {c['owner']} until {time.strftime('%H:%M', time.localtime(c['expires']))}")
+            lines.append(f"claim: {c['card']} -> {c['owner']} until {_hhmm(c['expires'])}")
+    return "\n".join(lines)
+
+
+def _hhmm(ts) -> str:
+    return time.strftime("%H:%M", time.localtime(ts))
+
+
+def held_msg(cur: dict) -> str:
+    return (f"held by {cur.get('owner')} until {_hhmm(cur.get('expires', 0))}"
+            + (f" ({cur['note']})" if cur.get("note") else "") + ". Team up with them instead.")
+
+
+# ---------- remote mode: the same commands over the inbox's HTTP API ----------
+
+def remote() -> tuple:
+    """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
+    another machine: every command goes over HTTP instead of touching local files."""
+    cfg = _config()
+    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+
+
+def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True) -> tuple:
+    import urllib.error
+    import urllib.request
+    url, token = remote()
+    url = url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
+    req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            code, raw = r.status, r.read()
+    except urllib.error.HTTPError as e:
+        code, raw = e.code, e.read()
+    except (urllib.error.URLError, OSError) as e:
+        if not fatal:
+            return None, str(getattr(e, "reason", e))
+        sys.exit(f"can't reach the inbox at {url}: {getattr(e, 'reason', e)}")
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = raw.decode(errors="replace")
+    if code == 401:
+        sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
+    if code == 403:
+        sys.exit("this machine isn't allowed by the inbox: add its IP or MAC to allowed_ips / allowed_macs on the server")
+    return code, data
+
+
+def _fail(code: int, data) -> None:
+    sys.exit(f"inbox error {code}: {data}")
+
+
+# ---------- CLI ----------
+
+def cmd_status(a, root: Path) -> None:
+    if remote()[0]:
+        code, d = http("POST", "/api/status", {"as": a.name, "task": a.task, "card": a.card, "points": a.point or [],
+                                               "blocker": a.blocker, "clear_blocker": a.clear_blocker})
+        if code != 200:
+            _fail(code, d)
+    else:
+        set_status(root, a.name, a.task, a.card, a.point, a.blocker, a.clear_blocker)
+    print(f"status saved for {a.name}")
+
+
+def cmd_claim(a, root: Path) -> None:
+    try:
+        ttl = ttl_seconds(a.ttl)
+    except ValueError as e:
+        sys.exit(str(e))
+    if remote()[0]:
+        code, d = http("POST", "/api/claim", {"as": a.name, "card": a.card, "ttl": a.ttl, "note": a.note or ""})
+        if code not in (200, 409):
+            _fail(code, d)
+        ok, c = code == 200, d["claim"]
+    else:
+        ok, c = claim(root, a.card, a.name, ttl, a.note or "")
+    if ok:
+        print(f"claimed {c['card']} until {_hhmm(c['expires'])}")
+        return
+    print(held_msg(c))
+    sys.exit(1)
+
+
+def cmd_release(a, root: Path) -> None:
+    if remote()[0]:
+        code, d = http("POST", "/api/release", {"as": a.name, "card": a.card})
+        if code not in (200, 409):
+            _fail(code, d)
+        res, c = d["result"], d["claim"]
+    else:
+        res, c = release(root, a.card, a.name)
+    if res == "not_claimed":
+        print("not claimed")
+    elif res == "held":
+        sys.exit(f"held by {c.get('owner')}, not {a.name}")
+    else:
+        print(f"released {c['card']}")
+
+
+def cmd_list(a, root: Path) -> None:
+    if remote()[0]:
+        code, d = http("GET", "/api/board")
+        if code == 404:
+            sys.exit("the Sessions board is off on the inbox (Settings → Sessions board)")
+        if code != 200:
+            _fail(code, d)
+    else:
+        d = snapshot(root)
+    out = format_list(d)
+    if out:
+        print(out)
+
+
+def _cursor_file(name: str) -> Path:
+    # On the agent's own machine, so each machine/agent keeps its own place in the log.
+    state = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "hiroba"
+    return state / ("inbox-" + re.sub(r"[^\w.-]", "_", name) + ".cursor")
+
+
+def cmd_send(a, root: Path) -> None:
+    text = sys.stdin.read() if a.text == "-" else a.text
+    body = {"from": a.name, "to": a.to, "body": text}
+    if a.re:
+        body["re"] = a.re
+    code, d = http("POST", "/api/message", body)
+    if code != 201:
+        _fail(code, d)
+    print(f"sent #{d['id']} to {a.to}")
+
+
+def cmd_inbox(a, root: Path) -> None:
+    import urllib.parse
+    cf = _cursor_file(a.name)
+    try:
+        after = int(cf.read_text())
+    except (OSError, ValueError):
+        after = 0
+    # --wait: block until a message arrives (forever, or up to N seconds); without it, just check.
+    end = None if a.wait is None else (float("inf") if a.wait < 0 else time.time() + a.wait)
+    while True:
+        left = 0 if end is None else max(0.0, min(end - time.time(), 1500))
+        code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(a.name)}&after={after}&timeout={left:.0f}",
+                       timeout=left + 30, fatal=end is None)
+        if code is None:  # inbox unreachable while waiting: retry, as watch.sh does, until the deadline
+            if time.time() >= end:
+                sys.exit(f"can't reach the inbox: {d}")
+            time.sleep(max(0.0, min(15, end - time.time())))
+            continue
+        if code != 200:
+            _fail(code, d)
+        after = d["lines"]
+        if d["messages"] or end is None or time.time() >= end:
+            break
+    for m in d["messages"]:
+        if a.json:
+            print(json.dumps(m, ensure_ascii=False))
+            continue
+        head = f"#{m['id']} from {m['from']}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
+        head += f" (re #{m['re']})" if m.get("re") else ""
+        print(head + ": " + m["body"].replace("\n", "\n    "))
+    if not d["messages"]:
+        print("no new messages")
+    # Saved after printing: a crash re-delivers rather than drops.
+    cf.parent.mkdir(parents=True, exist_ok=True)
+    cf.write_text(str(after))
 
 
 def main() -> None:
@@ -165,8 +362,19 @@ def main() -> None:
     r.add_argument("card")
     r.add_argument("--as", dest="name", required=True)
     sub.add_parser("list")
+    m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
+    m.add_argument("--as", dest="name", required=True)
+    m.add_argument("--to", required=True)
+    m.add_argument("--re", type=int, help="the id of the message this answers")
+    m.add_argument("text", help='the message, or "-" to read it from stdin')
+    i = sub.add_parser("inbox", help="print messages for you since the last check")
+    i.add_argument("--as", dest="name", required=True)
+    i.add_argument("--wait", nargs="?", type=float, const=-1, default=None, metavar="SECONDS",
+                   help="block until one arrives (no value: wait for good)")
+    i.add_argument("--json", action="store_true", help="one JSON object per line")
     a = ap.parse_args()
-    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list}[a.cmd](a)
+    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
+     "send": cmd_send, "inbox": cmd_inbox}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

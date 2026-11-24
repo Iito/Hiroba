@@ -29,6 +29,8 @@ import time
 import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import board  # board.py next to this file: the session-board core, shared with the CLI
 from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
@@ -62,6 +64,11 @@ ALLOWED_IPS = _set(_setting("allowed_ips", []))
 # Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
 # so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
 TOKEN = _setting("token", "")
+# Agent API inputs. A session name is what board.py and the heartbeat use as --as / name.
+AGENT_RE = re.compile(r"^[A-Za-z0-9][\w.-]{0,63}$")
+SID_RE = re.compile(r"^[\w-]{1,64}$")
+BEAT_STATES = ("working", "idle", "waiting", "ended")
+BOARD_LOCK = threading.Lock()
 
 REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
@@ -307,6 +314,61 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:
         with CLICK:
             LISTENERS[who]["active"] -= 1
             LISTENERS[who]["ts"] = time.time()
+
+
+# ---------- agent messages ----------
+# One append-only log; a message's id is its line number. Bytes, not str, for line counting:
+# str.splitlines() also splits on U+2028, which json.dumps(ensure_ascii=False) leaves raw.
+
+MSGLOG = ROOT / ".messages" / "log.jsonl"
+MSG = threading.Condition()  # held while appending; wakes agents blocked in /api/inbox
+
+
+def post_message(frm: str, to: str, body: str, re_: int | None = None) -> int:
+    with MSG:
+        MSGLOG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            n = len(MSGLOG.read_bytes().splitlines())
+        except OSError:
+            n = 0
+        m = {"id": n + 1, "ts": datetime.now().isoformat(timespec="seconds"), "from": frm, "to": to, "body": body}
+        if re_:
+            m["re"] = re_
+        with MSGLOG.open("a") as f:
+            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+        MSG.notify_all()
+    return n + 1
+
+
+def messages_for(name: str, after: int) -> tuple:
+    """(log line count, messages for `name` past line `after`): direct ones, and broadcasts from others."""
+    try:
+        lines = MSGLOG.read_bytes().splitlines()
+    except OSError:
+        return 0, []
+    if after > len(lines):  # the log was cleared or rotated: everything in it is new
+        after = 0
+    out = []
+    for raw in lines[after:]:
+        try:
+            m = json.loads(raw)
+        except ValueError:
+            continue
+        if m.get("to") == name or (m.get("to") == "*" and m.get("from") != name):
+            out.append(m)
+    return len(lines), out
+
+
+def wait_messages(name: str, after: int, timeout: float) -> dict:
+    end = time.time() + timeout
+    # Check and wait under the lock post_message holds, so a message can't land in between.
+    with MSG:
+        while True:
+            n, out = messages_for(name, after)
+            left = end - time.time()
+            if out or left <= 0:
+                return {"lines": n, "messages": out}
+            MSG.wait(min(left, 20))
 
 
 def listening(who: str | None = None) -> bool:
@@ -1278,6 +1340,8 @@ def board_page() -> bytes:
         where = ""
         if b.get("cwd"):
             where = esc(b["cwd"].replace(str(Path.home()), "~")) + (f" @ <code>{esc(b['branch'])}</code>" if b.get("branch") else "")
+        if b.get("host"):  # a session on another machine, reported over /api/beat
+            where = f"<b>{esc(b['host'])}</b>" + (f": {where}" if where else "")
         task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
         card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
         held = "" if not f["claims"] else "".join(f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>" for c in by_owner.get(n, []))
@@ -1701,6 +1765,8 @@ class Handler(BaseHTTPRequestHandler):
                 for b in d["beats"].values():
                     b.pop("last_prompt", None)
             return self.send(200, json.dumps(d, default=str).encode(), "application/json")
+        if url.path == "/api/inbox":
+            return self.inbox(url.query)
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
             try:
@@ -1746,6 +1812,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, b"ok", "text/plain")
         if path == "/api/draft":
             return self.create_draft(body)
+        if path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
+            return self.presence(path, body)
+        if path == "/api/message":
+            return self.post_msg(body)
         try:
             rel, target = self.resolve(body["path"])
         except KeyError:
@@ -1775,13 +1845,91 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         self.send(200, b"ok", "text/plain")
 
-    def create_draft(self, body: dict) -> None:
-        # Token-gated write path so agents on other machines can post a draft over HTTP.
-        # Fail closed: with no TOKEN set the endpoint is off, never an open write hole.
+    def token_ok(self) -> bool:
+        # The agent API (drafts, presence, claims, messages) needs the bearer token on top of the
+        # LAN allowlist. Fail closed: with no TOKEN set every agent endpoint answers 401.
         auth = self.headers.get("Authorization", "")
         sent = auth[7:] if auth.startswith("Bearer ") else ""
-        if not TOKEN or not hmac.compare_digest(sent, TOKEN):
-            return self.send(401, b"unauthorized", "text/plain")
+        if TOKEN and hmac.compare_digest(sent, TOKEN):
+            return True
+        self.send(401, b"unauthorized", "text/plain")
+        return False
+
+    def send_json(self, code: int, d) -> None:
+        self.send(code, json.dumps(d, ensure_ascii=False).encode(), "application/json")
+
+    def post_msg(self, body: dict) -> None:
+        # Names aren't authenticated: any token holder can send as anyone, as with board.py --as.
+        if not self.token_ok():
+            return
+        frm, to, text, re_ = str(body.get("from") or ""), str(body.get("to") or ""), body.get("body"), body.get("re")
+        if not AGENT_RE.match(frm) or not (to == "*" or AGENT_RE.match(to)) \
+                or not isinstance(text, str) or not text.strip() or len(text) > 8000 \
+                or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)):
+            return self.send(400, b"bad request: needs from, to (a session name or *), body (1-8000 chars)", "text/plain")
+        self.send_json(201, {"id": post_message(frm, to, text, re_)})
+
+    def inbox(self, query: str) -> None:
+        if not self.token_ok():
+            return
+        q = urllib.parse.parse_qs(query)
+        name = q.get("as", [""])[0]
+        try:
+            after = max(0, int(q.get("after", ["0"])[0]))
+            timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 3000)
+        except ValueError:
+            return self.send(400, b"bad request", "text/plain")
+        if not AGENT_RE.match(name):
+            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        self.send_json(200, wait_messages(name, after, timeout))
+
+    def presence(self, path: str, body: dict) -> None:
+        """Remote agents' side of board.py: status, claims and heartbeats, written to the same
+        files the CLI and the heartbeat hook write locally, so both kinds share one board."""
+        if not self.token_ok():
+            return
+        if path == "/api/beat":
+            sid, state, name = str(body.get("sid") or ""), body.get("state"), str(body.get("name") or "")
+            if not SID_RE.match(sid) or state not in BEAT_STATES or (name and not AGENT_RE.match(name)):
+                return self.send(400, b"bad request", "text/plain")
+            beat = {k: str(body.get(k) or "")[:200] for k in ("event", "cwd", "branch", "detail", "host")}
+            beat.update(sid=sid, name=name, state=state, ts=int(time.time()))
+            # Same rule as the local hook: the prompt is kept only when Settings allows it.
+            if feature("prompts") and body.get("last_prompt"):
+                beat["last_prompt"] = str(body["last_prompt"])[:200]
+            SESSIONS.mkdir(parents=True, exist_ok=True)
+            board.write(SESSIONS / f"{sid}.json", beat)
+            return self.send_json(200, {"ok": True})
+        name = str(body.get("as") or "")
+        if not AGENT_RE.match(name):
+            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        if path == "/api/status":
+            pts = body.get("points") or []
+            if not isinstance(pts, list) or not all(isinstance(p, str) for p in pts):
+                return self.send(400, b"bad request: points must be a list of strings", "text/plain")
+            opt = lambda k: str(body[k]) if body.get(k) is not None else None
+            d = board.set_status(ROOT, name, opt("task"), opt("card"), pts[:5], opt("blocker"),
+                                 bool(body.get("clear_blocker")), from_cwd=False)
+            return self.send_json(200, d)
+        card = str(body.get("card") or "").strip()
+        if not card or len(card) > 300:
+            return self.send(400, b"bad request: card", "text/plain")
+        # Serialized: taking over an expired claim is read-then-write, not atomic on its own.
+        with BOARD_LOCK:
+            if path == "/api/claim":
+                try:
+                    ttl = board.ttl_seconds(body.get("ttl") or "2h")
+                except ValueError as e:
+                    return self.send(400, str(e).encode(), "text/plain")
+                ok, c = board.claim(ROOT, card, name, ttl, str(body.get("note") or "")[:300], from_cwd=False)
+                return self.send_json(200 if ok else 409, {"claimed": ok, "claim": c})
+            res, c = board.release(ROOT, card, name, from_cwd=False)
+            return self.send_json(409 if res == "held" else 200, {"result": res, "claim": c})
+
+    def create_draft(self, body: dict) -> None:
+        # Token-gated write path so agents on other machines can post a draft over HTTP.
+        if not self.token_ok():
+            return
         raw_platform = str(body.get("platform") or "others").strip()
         raw_title = str(body.get("title") or "").strip()
         platform = sanitize_seg(raw_platform)
