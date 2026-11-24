@@ -1,9 +1,10 @@
 """Hiroba: serve a folder of Markdown drafts on the LAN as a review queue.
 
 Layout: <root>/<platform>/<title>.md (e.g. slack/, github/, linear/, decisions/).
-Each draft gets Accept / Reject / Edit / Update; decision cards get option buttons.
+Each draft gets Accept / Reject / Edit / Update / Ask; decision cards get option buttons,
+one set per question. The home page (Today) lists every pending card with inline actions.
 Every action is appended to <root>/.review/decisions.jsonl with the sha256 of the
-exact text decided on, so an agent can watch the log and act on it.
+exact text decided on, so an agent can watch the log, or long-poll /api/wait, and act on it.
 
 Access: this machine always; other LAN devices only if their MAC (looked up in the
 ARP table) or IP is listed in the config. Nothing is allowed by default.
