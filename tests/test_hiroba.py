@@ -90,14 +90,17 @@ class HirobaTest(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def call(self, method, path, body=None, ip="127.0.0.1"):
+    def call(self, method, path, body=None, ip="127.0.0.1", headers=None):
         s = self.s
+        extra = headers or {}
 
         class H(s.Handler):
             def __init__(h):
                 raw = json.dumps(body).encode() if body is not None else b""
                 h.path, h.client_address, h.wfile = path, (ip, 1), io.BytesIO()
-                h.rfile, h.headers = io.BytesIO(raw), {"Content-Length": str(len(raw))}
+                hdrs = {"Content-Length": str(len(raw))}
+                hdrs.update(extra)
+                h.rfile, h.headers = io.BytesIO(raw), hdrs
                 h.request_version, h.requestline, h.command, h.close_connection = "HTTP/1.1", method, method, True
                 h.mac = ""
 
@@ -529,6 +532,51 @@ class HirobaTest(unittest.TestCase):
             self.assertFalse(_re.search(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", t, _re.I), f)
             ips = set(_re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", t)) - {"127.0.0.1", "0.0.0.0"}
             self.assertFalse(ips, (f, ips))
+
+    def test_draft_endpoint_is_off_without_a_token(self):
+        # Fail closed: setUp configures no token, so the write path stays disabled even with a header.
+        self.assertEqual(self.s.TOKEN, "")
+        code, _ = self.call("POST", "/api/draft", {"platform": "github", "title": "X", "content": "hi"},
+                            headers={"Authorization": "Bearer anything"})
+        self.assertEqual(code, 401)
+
+    def test_draft_endpoint_token_gate(self):
+        self.s.TOKEN = "secret-abc"
+        body = {"platform": "github", "title": "A", "content": "hi"}
+        self.assertEqual(self.call("POST", "/api/draft", body)[0], 401)  # no header
+        self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "Bearer nope"})[0], 401)
+        self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "secret-abc"})[0], 401)  # no "Bearer "
+        # The LAN allowlist runs first: a blocked IP never reaches the token check.
+        self.assertEqual(self.call("POST", "/api/draft", body, ip="10.0.0.6",
+                                   headers={"Authorization": "Bearer secret-abc"})[0], 403)
+
+    def test_draft_endpoint_writes_and_guards_paths(self):
+        self.s.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        post = lambda b: self.call("POST", "/api/draft", b, headers=auth)
+        code, out = post({"platform": "github", "title": "Fix: OOM/acme-api",
+                          "content": "Destination: PR #5\n\n## Draft\n\nhi"})
+        self.assertEqual(code, 201)
+        rel = json.loads(out.split("\r\n\r\n", 1)[1])["path"]
+        self.assertEqual(rel, "github/Fix- OOM-acme-api.md")  # '/' and ':' collapsed to '-'
+        self.assertEqual((self.tmp / rel).read_text(), "Destination: PR #5\n\n## Draft\n\nhi")
+        # Duplicate refused; overwrite allowed.
+        self.assertEqual(post({"platform": "github", "title": "Fix: OOM/acme-api", "content": "x"})[0], 409)
+        self.assertEqual(post({"platform": "github", "title": "Fix: OOM/acme-api",
+                               "content": "x", "overwrite": True})[0], 201)
+        # Missing platform defaults to others/.
+        self.assertEqual(post({"title": "No platform", "content": "hi"})[0], 201)
+        self.assertTrue((self.tmp / "others" / "No platform.md").exists())
+        # Malformed input is rejected, not coerced into a junk folder.
+        for bad in ({"platform": "../../etc", "title": "passwd", "content": "x"},
+                    {"platform": ".review", "title": "x", "content": "x"},
+                    {"platform": "github", "title": ".hidden", "content": "x"},
+                    {"platform": "github", "title": "A"}):  # no content
+            self.assertEqual(post(bad)[0], 400)
+        self.assertFalse((self.tmp / ".review" / "passwd.md").exists())
+        self.assertFalse(list(self.tmp.glob("*etc*")))
+        # Creating a draft is not a reviewer decision: no decisions.jsonl line is written.
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
 
 
 NODE = shutil.which("node")
