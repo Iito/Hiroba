@@ -359,6 +359,21 @@ def messages_for(name: str, after: int) -> tuple:
     return len(lines), out
 
 
+def recent_messages(n: int = 30) -> list:
+    """The last n messages, newest first, for the Sessions page."""
+    try:
+        lines = MSGLOG.read_bytes().splitlines()[-n:]
+    except OSError:
+        return []
+    out = []
+    for raw in reversed(lines):
+        try:
+            out.append(json.loads(raw))
+        except ValueError:
+            pass
+    return out
+
+
 def wait_messages(name: str, after: int, timeout: float) -> dict:
     end = time.time() + timeout
     # Check and wait under the lock post_message holds, so a message can't land in between.
@@ -999,6 +1014,7 @@ FEATURES = {
     "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
     "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
     "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
+    "messages": ("Agent messages", "What sessions say to each other (board.py send), on the Sessions page. Every allowed device can read them.", True),
     "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
     "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
 }
@@ -1272,6 +1288,11 @@ BOARD_CSS = """
 .sc .ask{font-size:12px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .summary{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px}.summary span{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:2px 12px;font-size:13px}
 table.cl{display:table;width:100%;font-size:13px;background:var(--card)}
+.msgs{display:flex;flex-direction:column;gap:8px;margin:10px 0 24px;max-height:520px;overflow:auto}
+.msg{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;box-shadow:var(--shadow)}
+.msg:target{border-color:var(--acc)}
+.msg .mh{font-size:13px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}.msg .mt{margin-left:auto;color:var(--muted);font-size:12px}
+.msg .mb{margin-top:4px;font-size:14px;white-space:pre-wrap;word-break:break-word}
 """
 
 
@@ -1313,6 +1334,37 @@ def session_state(b: dict, s: dict, now: float) -> str:
     if st == "waiting" and "waiting for your input" in (b.get("detail") or ""):
         return "idle"
     return st
+
+
+MSG_LINK = re.compile(r"https?://[^\s<>\"'`]+")
+
+
+def linkify(text: str) -> str:
+    """Escaped text with its http(s) URLs as real links. Split first, then escape each piece:
+    linking already-escaped text would let a URL swallow entities like &#x27;."""
+    out, last = [], 0
+    for m in MSG_LINK.finditer(text):
+        url = m.group(0).rstrip(".,;:!?)")
+        out.append(esc(text[last:m.start()]))
+        out.append(f"<a href='{esc(url)}' target='_blank' rel='noopener'>{esc(short_url(url))}</a>")
+        last = m.start() + len(url)
+    out.append(esc(text[last:]))
+    return "".join(out)
+
+
+def message_html(m: dict) -> str:
+    try:
+        ts = datetime.fromisoformat(m["ts"]).timestamp()
+        when = f"<span title='{esc(m['ts'])}'>{esc(ago(ts))}</span>"
+    except (KeyError, ValueError):
+        when = ""
+    to = "<i>everyone</i>" if m.get("to") == "*" else "<b>" + esc(str(m.get("to", ""))) + "</b>"
+    re_ = m.get("re")
+    reply = f" · re <a href='#m{re_}'>#{re_}</a>" if isinstance(re_, int) else ""
+    mid = int(m.get("id", 0))
+    return (f"<div class='msg' id='m{mid}'><div class='mh'><b>{esc(str(m.get('from', '')))}</b> → {to}{reply}"
+            f"<span class='mt'>#{mid} · {when}</span></div>"
+            f"<div class='mb'>{linkify(str(m.get('body', '')))}</div></div>")
 
 
 def board_page() -> bytes:
@@ -1369,10 +1421,13 @@ def board_page() -> bytes:
     ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
     other = [c for c in claims if c["card"] not in {x["rel"] for x in items}]
     oc = "".join(f"<tr><td>{esc(c['card'])}</td><td>{esc(c['owner'])}</td><td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
+    msgs = "".join(message_html(m) for m in recent_messages()) if f["messages"] else ""
+    msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
     body = (
         f"<style>{BOARD_CSS}</style><h1>Sessions</h1><div class='summary'>{summary}</div>"
         f"<div class='grid'>{''.join(cards) or '<div class=empty>No session has reported yet.</div>'}</div>"
-        f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Claimed by</th><th>Updated</th></tr>{inbox}</table>"
+        + (f"<h2>Agent messages</h2><div class='msgs'>{msgs}</div>" if f["messages"] else "")
+        + f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Claimed by</th><th>Updated</th></tr>{inbox}</table>"
         + (f"<h2>Ready backlog</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table>" if f["backlog"] else "")
         + (f"<h2>Other claims</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table>" if oc and f["claims"] else "")
         + "<script>setTimeout(()=>{if(!document.activeElement||document.activeElement===document.body)location.reload()},20000)</script>"
