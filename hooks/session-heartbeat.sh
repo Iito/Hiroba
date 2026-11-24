@@ -72,13 +72,13 @@ jq -n --arg sid "$sid" --arg name "$name" --arg state "$state" --arg event "$eve
 
 if [ -n "$url" ]; then
   token="${HIROBA_TOKEN:-$(jq -r '.token // empty' "$cfgfile" 2>/dev/null)}"
-  post="$f.$$.post"
-  jq --arg host "$(hostname -s 2>/dev/null)" '. + {host: $host}' "$f" >"$post" 2>/dev/null || exit 0
+  host=$(hostname 2>/dev/null); host="${host%%.*}"  # not -s: Git Bash's hostname has no -s
+  body=$(jq -c --arg host "$host" '. + {host: $host}' "$f" 2>/dev/null) || exit 0
   # In the background with its own stdio: a slow or absent inbox never holds up the turn.
-  # The token goes in through a curl config on a file descriptor, never on the command line (ps).
-  ( curl -s --max-time 3 -X POST -H 'Content-Type: application/json' \
-      -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
-      --data-binary @"$post" "$url/api/beat"; rm -f "$post" ) </dev/null >/dev/null 2>&1 &
+  # The token goes in as a curl config on stdin (-K -): never on the command line (ps), and not
+  # through <(...), which Git Bash's curl (a native Windows program) can't open.
+  ( printf 'header = "Authorization: Bearer %s"\n' "$token" | curl -s --max-time 3 -X POST \
+      -H 'Content-Type: application/json' -K - --data-binary "$body" "$url/api/beat" ) </dev/null >/dev/null 2>&1 &
 fi
 
 if [ "$event" = SessionStart ]; then
