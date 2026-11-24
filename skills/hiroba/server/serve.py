@@ -61,8 +61,9 @@ STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
 LOCK = threading.Lock()
 CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
-# Actions an agent is woken for. "edited" is left out: it only waits for a decision on the new sha.
-SIGNAL = CLICKS
+# Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
+# puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
+SIGNAL = CLICKS + ("asked", "reopened")
 # Agents blocked in /api/wait; a click wakes them at once instead of on their next poll.
 CLICK = threading.Condition()
 LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}
@@ -215,6 +216,8 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
         if action in CLICKS:
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+        elif action == "reopened":
+            state.pop(rel, None)
         STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False))
         with DECISIONS.open("a") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -483,6 +486,7 @@ button.opt{font-weight:500;text-align:left;max-width:100%}
 button.opt b{font-family:ui-monospace,Menlo,monospace;margin-right:6px}
 button.opt.sel{background:var(--okbg);border-color:var(--ok);color:var(--ok)}
 button.opt.rec:not(.sel){border-color:var(--ok)}
+.parked{color:var(--warn);font-weight:600;font-size:14px}
 .rectag{font-size:11px;font-weight:700;color:var(--ok);margin-left:6px}
 .dest{word-break:break-word}
 #dnote{margin-top:4px}
@@ -550,8 +554,9 @@ async function post(url, body){
   if(!r.ok){toast(await r.text());return false} return true;
 }
 function go(url){location.href = url || location.href}
+async function reopen(){if(await post('/api/decision',{path:B.path,action:'reopened',note:'',sha:B.sha})){toast('Reopened');setTimeout(()=>go(),400)}}
 let asked = '';
-const HINT = {rejected:'Why? (optional) Then press Reject again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again'};
+const HINT = {rejected:'Why? (optional) Then press Reject again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again', asked:'Your question or instruction, then press Ask again'};
 const picked = new Set(JSON.parse(B.rec||'[]'));
 // Same format as fmt_choice() in serve.py: "a+c", or "1:a 2:b+c" on a card with several questions.
 function fmtChoice(ids){if(B.multi!=='1')return ids.slice().sort().join('+');const per={};
@@ -578,7 +583,14 @@ async function choose(letters){
 async function decide(action){
   if(action!=='accepted' && asked!==action){
     asked=action; $('reasonbox').style.display='block'; setTimeout(padBars,0); $('note').placeholder=HINT[action]; $('note').focus(); return}
-  if(await post('/api/decision',{path:B.path,action,note:[$('note').value.trim(), ($('dnote')&&$('dnote').value.trim())||''].filter(Boolean).join(' / '),sha:B.sha})){
+  const q=$('note').value.trim(), dn=($('dnote')&&$('dnote').value.trim())||'';
+  // A question doesn't decide anything; it says which picks it's about, if any.
+  if(action==='asked'){
+    if(!q){toast('Type your question first');return}
+    const picks=(B.hasopts==='1'&&picked.size)?'About '+fmtChoice([...picked])+': ':'';
+    if(await post('/api/decision',{path:B.path,action:'asked',note:picks+q+(dn?' / '+dn:''),sha:B.sha})){toast('Question sent');setTimeout(()=>go(B.next||'/'),500)}
+    return}
+  if(await post('/api/decision',{path:B.path,action,note:[q,dn].filter(Boolean).join(' / '),sha:B.sha})){
     toast({accepted:'Accepted',rejected:'Rejected',refresh:'Update requested',dismissed:'Set aside'}[action]); setTimeout(()=>go(B.next||'/'),400)}
 }
 function edit(on){document.body.classList.toggle('editing',on!==false);setTimeout(padBars,0);if(on!==false){($('ed-draft')||$('ed-raw')).focus();preview()}}
@@ -975,7 +987,16 @@ class Handler(BaseHTTPRequestHandler):
         crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
         decide_card = ""
-        if dec is not None:
+        if dec is not None and status == "dismissed":
+            parked = st.get("note", "")
+            decision_bar = (
+                "<div class='bar' id='vbar'><div class='in'>"
+                "<span class='parked'>⏸ Set aside (Not now)" + (f": {esc(parked[:140])}" if parked else "") + "</span><span class='sp'></span>"
+                "<button onclick='edit(true)'>Edit</button><button class='ok' onclick='reopen()'>Reopen</button>"
+                + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
+                + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
+            )
+        elif dec is not None:
             st_note = st.get("note", "") if status in ("decided", "dismissed") else ""
             if st_note:
                 reason = f"<div class='upd'>{'Decided' if status == 'decided' else 'Set aside'}: {esc(st_note)}</div>" + reason
@@ -1001,7 +1022,8 @@ class Handler(BaseHTTPRequestHandler):
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>" + main
                     + "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
-                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><span class='sp'></span>"
+                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>"
+                    "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
                 )
@@ -1011,7 +1033,8 @@ class Handler(BaseHTTPRequestHandler):
                     "<div class='bar' id='vbar'><div class='in'>"
                     "<button class='ok' onclick='choose([])'>✓ Go ahead</button>"
                     "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
-                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><span class='sp'></span>"
+                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>"
+                    "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
                 )
@@ -1027,6 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
             "<button class='no' onclick=\"decide('rejected')\">Reject</button>"
             "<button onclick='edit(true)'>Edit</button>"
             "<button onclick=\"decide('refresh')\" title='Ask the agent to re-check the data and rewrite this draft'>↻<span class='lbl'> Update</span></button>"
+            "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button>"
             "<span class='sp'></span>"
             + (f"<button onclick=\"go('{href(prv)}')\">← Prev</button>" if prv else "")
             + (f"<button onclick=\"go('{href(nxt)}')\">Next pending →</button>" if nxt else "")

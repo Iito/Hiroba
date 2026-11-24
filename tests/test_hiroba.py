@@ -267,6 +267,30 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<a href='#changes'>see what changed</a>", page)
         self.assertIn("you: <b>rejected</b> on v1", page)
 
+    def test_asked_wakes_the_agent_and_leaves_the_status(self):
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "asked", "note": "About a: does it need a migration?", "sha": self.sha(rel)}
+        self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
+        self.assertEqual(self.log()[-1]["action"], "asked")
+        self.assertEqual(json.loads(self.api("/api/wait?after=0&timeout=0")["clicks"][0])["note"], body["note"])
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("status pending", page)
+        self.assertIn("decide('asked')", page)
+        self.assertIn("decide('asked')", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+
+    def test_reopened_puts_a_set_aside_card_back_to_pending(self):
+        rel = "decisions/[decision] pr 7.md"
+        url = "/" + urllib.parse.quote(rel)
+        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
+        page = self.call("GET", url)[1]
+        self.assertIn("status dismissed", page)
+        self.assertIn("Set aside (Not now): next week", page)
+        self.assertIn("onclick='reopen()'", page)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
+        self.assertNotIn(rel, json.loads((self.tmp / ".review" / "state.json").read_text()))
+        self.assertIn("status pending", self.call("GET", url)[1])
+        self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]], ["dismissed", "reopened"])
+
 
 if __name__ == "__main__":
     unittest.main()
