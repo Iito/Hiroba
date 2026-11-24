@@ -778,6 +778,44 @@ class HirobaTest(unittest.TestCase):
                       "https://github.com/o/r/pull/42</a>|#42&gt;", page)
         self.assertNotIn("[#42](https://github.com/o/r/pull/42)", page)
 
+    def test_click_log_counts_lines_like_watch_sh(self):
+        # json.dumps(ensure_ascii=False) leaves U+2028/U+2029/U+0085 raw in a note. str.splitlines()
+        # splits on them, wc -l and sed don't: the server dropped the click and its line numbers drifted.
+        rel = "decisions/[decision] pr 7.md"
+        for note in ("a | after 18:00 then ping me", "b ", "a\x85"):
+            body = {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)}
+            self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
+        log = self.tmp / ".review" / "decisions.jsonl"
+        wc = log.read_bytes().count(b"\n")
+        self.assertEqual(wc, 3)
+        n, clicks = self.s.new_clicks(0)
+        self.assertEqual((n, len(clicks)), (3, 3))  # none dropped, same count as wc -l
+        self.assertEqual(json.loads(clicks[0])["note"], "a | after 18:00 then ping me")
+        self.assertEqual(self.s.new_clicks(2)[1], [clicks[2]])  # a cursor from watch.sh lands on the right line
+        d = self.api("/api/wait?after=0&timeout=0")
+        self.assertEqual((d["lines"], len(d["clicks"])), (3, 3))
+        # Today's "picked up" ticks compare line numbers with the watch cursor.
+        (self.tmp / ".review" / ".watch_cursor").write_text("3\n")
+        self.assertEqual(self.call("GET", "/")[1].count("<span class='ok'>✓</span>"), 3)
+
+    def test_watch_sh_neither_skips_nor_repeats_after_a_separator_in_a_note(self):
+        url = self.live()
+        port = url.rsplit(":", 1)[1]
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_PORT": port}
+        watch = lambda: subprocess.run(["bash", str(SERVER / "watch.sh")], env=env, capture_output=True, text=True, timeout=20)
+        rel = "decisions/[decision] pr 7.md"
+        cursor = self.tmp / ".review" / ".watch_cursor"
+        cursor.parent.mkdir(exist_ok=True)
+        cursor.write_text("0\n")
+        self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "line sep?", "sha": self.sha(rel)})
+        out = watch().stdout.strip().split("\n")  # not splitlines(): the note holds a U+2028
+        self.assertEqual([json.loads(l)["note"] for l in out], ["line sep?"])
+        self.assertEqual(int(cursor.read_text()), 1)  # what wc -l says, not 2
+        self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)})
+        out = watch().stdout.strip().split("\n")  # not splitlines(): the note holds a U+2028
+        self.assertEqual([json.loads(l)["note"] for l in out], ["a"])  # the next click: not skipped, not repeated
+        self.assertEqual(int(cursor.read_text()), 2)
+
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])
         self.s.post_message("alpha", "beta", "hello")
