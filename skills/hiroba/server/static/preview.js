@@ -252,6 +252,23 @@
     return out.filter((x) => x.text.trim());
   }
 
+  // Drafts quote outside text, so raw HTML shows as text and only http(s)/mailto links and http(s)
+  // images survive, as in the page's renderMd(): a script run here could press Accept.
+  function safeMarkdown(src) {
+    const M = root.marked;
+    const html = M.Marked ? new M.Marked({ renderer: { html: (t) => esc(t.text) } }).parse(src, { gfm: true, breaks: true })
+                          : esc(src);
+    if (typeof document === "undefined") return html;
+    const tpl = document.createElement("template");
+    tpl.innerHTML = html;
+    tpl.content.querySelectorAll("img").forEach((i) => { if (!/^https?:/i.test(i.getAttribute("src") || "")) i.remove(); });
+    tpl.content.querySelectorAll("a[href]").forEach((a) => {
+      if (!safeUrl(a.getAttribute("href"))) a.removeAttribute("href");
+      else { a.target = "_blank"; a.rel = "noopener"; }
+    });
+    return tpl.innerHTML;
+  }
+
   function platformRender(fmt, text, opts) {
     const msgs = splitMessages(text);
     if (msgs.length > 1 || msgs[0].title) {
@@ -260,7 +277,7 @@
     text = msgs[0].text;
     if (fmt === "slack") return slackRender(text, opts);
     if (fmt === "whatsapp") return whatsappRender(text);
-    if (fmt === "markdown" && root.marked) return `<div class="md">${root.marked.parse(String(text || ""), { gfm: true, breaks: true })}</div>`;
+    if (fmt === "markdown" && root.marked) return `<div class="md">${safeMarkdown(String(text || ""))}</div>`;
     return `<pre class="txt">${esc(text)}</pre>`;
   }
 
