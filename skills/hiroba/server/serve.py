@@ -59,6 +59,12 @@ REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
 LOCK = threading.Lock()
+CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
+# Actions an agent is woken for. "edited" is left out: it only waits for a decision on the new sha.
+SIGNAL = CLICKS
+# Agents blocked in /api/wait; a click wakes them at once instead of on their next poll.
+CLICK = threading.Condition()
+LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}
 
 # Folder name -> (label, color) for the menu and chips; unknown folders get a grey chip.
 PLATFORMS = {
@@ -147,12 +153,59 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
-        if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
+        if action in CLICKS:
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False))
         with DECISIONS.open("a") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    if action in SIGNAL:
+        with CLICK:
+            CLICK.notify_all()
+
+
+def new_clicks(after: int) -> tuple:
+    """The log's line count, and the signal lines past line `after`."""
+    try:
+        lines = DECISIONS.read_text().splitlines()
+    except OSError:
+        return after, []
+    out = []
+    for line in lines[after:]:
+        try:
+            if json.loads(line).get("action") in SIGNAL:
+                out.append(line)
+        except ValueError:
+            pass
+    return len(lines), out
+
+
+def wait_clicks(who: str, after: int, timeout: float) -> dict:
+    """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks."""
+    end = time.time() + timeout
+    with CLICK:
+        LISTENERS.setdefault(who, {"active": 0, "ts": 0})["active"] += 1
+    try:
+        while True:
+            LISTENERS[who]["ts"] = time.time()
+            n, out = new_clicks(after)
+            left = end - time.time()
+            if out or left <= 0:
+                return {"lines": n, "clicks": out}
+            with CLICK:
+                CLICK.wait(min(left, 20))
+    finally:
+        with CLICK:
+            LISTENERS[who]["active"] -= 1
+            LISTENERS[who]["ts"] = time.time()
+
+
+def listening(who: str | None = None) -> bool:
+    # Waiting now, or seen in the last minute (watch.sh re-arms between long-polls).
+    if who is None:
+        return any(listening(k) for k in list(LISTENERS))
+    l = LISTENERS.get(who)
+    return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
 
 
 # ---------- draft parsing ----------
@@ -349,6 +402,7 @@ textarea:focus{outline:2px solid var(--acc);outline-offset:-1px}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 #edit{display:none}body.editing #edit{display:block}body.editing #view{display:none}
 .hist{font-size:13px;color:var(--muted)}.hist div{padding:3px 0;border-bottom:1px dashed var(--line)}
+#deaf{margin-left:250px;background:#bc4c00;color:#fff;font-size:13px;padding:7px 28px}
 .banner{display:none;background:var(--warnbg);color:var(--warn);border-radius:8px;padding:8px 12px;margin-bottom:14px;font-weight:600}
 #toast{position:fixed;top:16px;right:16px;background:var(--fg);color:var(--bg);padding:8px 14px;border-radius:8px;font-weight:600;opacity:0;transition:opacity .2s;z-index:9;pointer-events:none}
 #toast.show{opacity:.95}
@@ -369,6 +423,7 @@ td,th{vertical-align:top}
  td,th{padding:6px 8px;font-size:14px}
  .side{position:sticky;inset:auto;top:0;width:auto;height:auto;display:flex;gap:4px;overflow-x:auto;padding:8px 10px;border-right:0;border-bottom:1px solid var(--line);z-index:5}
  .side .sub,.side h6,.side .keys,.brand .txt{display:none}.brand{padding:0 6px 0 0}.side a.it{flex:none}
+ #deaf{margin-left:0;padding:7px 16px}
  main{margin-left:0;padding:16px 16px 140px}.bar{left:0}.bar .in{padding:10px 16px}.grid2{grid-template-columns:1fr}
 }
 """
@@ -542,9 +597,15 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head>"
-        f"<body {attrs}>{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
+        f"<body {attrs}>{deaf()}{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
         f"<script src='/_static/marked.min.js'></script><script>{JS}</script></body></html>"
     ).encode()
+
+
+def deaf() -> str:
+    if listening():
+        return ""
+    return "<div id='deaf'>No agent is listening right now. Your clicks are saved and get picked up when one is back.</div>"
 
 
 def ago(ts: float) -> str:
@@ -622,6 +683,16 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         url = urllib.parse.urlparse(self.path)
+        if url.path == "/api/wait":
+            q = urllib.parse.parse_qs(url.query)
+            try:
+                after, timeout = int(q.get("after", ["0"])[0]), min(float(q.get("timeout", ["1500"])[0]), 3000)
+            except ValueError:
+                return self.send(400, b"bad request", "text/plain")
+            d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
+            return self.send(200, json.dumps(d).encode(), "application/json")
+        if url.path == "/api/listening":
+            return self.send(200, json.dumps({k: listening(k) for k in list(LISTENERS)}).encode(), "application/json")
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
@@ -656,7 +727,7 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         path = urllib.parse.urlparse(self.path).path
-        if path == "/api/decision" and body.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed"):
+        if path == "/api/decision" and body.get("action") in SIGNAL:
             record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
         elif path == "/api/save":
             if isinstance(body.get("content"), str):

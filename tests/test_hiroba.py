@@ -6,6 +6,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -86,6 +88,9 @@ class HirobaTest(unittest.TestCase):
         out = h.wfile.getvalue()
         return int(out.split(b" ", 2)[1]), out.decode(errors="replace")
 
+    def api(self, path):
+        return json.loads(self.call("GET", path)[1].split("\r\n\r\n", 1)[1])
+
     def sha(self, rel):
         return hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()
 
@@ -158,6 +163,36 @@ class HirobaTest(unittest.TestCase):
     def test_markdown_links_open_in_a_new_tab(self):
         self.assertIn("a.target='_blank';a.rel='noopener'", self.s.JS)
         self.assertIn("target='_blank'", self.s.dest_html("see https://github.com/o/r/pull/42"))
+
+    def test_wait_returns_clicks_past_the_cursor_and_skips_edits(self):
+        rel = "slack/[reply] fix.md"
+        self.s.record(rel, "edited", "", (self.tmp / rel).read_bytes())
+        self.assertEqual(self.api("/api/wait?who=t&after=0&timeout=0"), {"lines": 1, "clicks": []})
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        d = self.api("/api/wait?who=t&after=1&timeout=0")
+        self.assertEqual(d["lines"], 2)
+        self.assertEqual([json.loads(c)["action"] for c in d["clicks"]], ["accepted"])
+        self.assertEqual(self.call("GET", "/api/wait?after=x")[0], 400)
+
+    def test_wait_wakes_on_a_click(self):
+        got = {}
+        t = threading.Thread(target=lambda: got.update(self.s.wait_clicks("t", 0, 30)))
+        start = time.time()
+        t.start()
+        time.sleep(0.2)
+        self.assertTrue(self.s.listening("t"))
+        rel = "slack/[reply] fix.md"
+        self.s.record(rel, "rejected", "no", (self.tmp / rel).read_bytes())
+        t.join(5)
+        self.assertLess(time.time() - start, 5)
+        self.assertEqual(len(got["clicks"]), 1)
+
+    def test_banner_shows_while_nobody_listens(self):
+        self.assertIn("id='deaf'", self.call("GET", "/slack")[1])
+        self.assertEqual(self.api("/api/listening"), {})
+        self.s.LISTENERS["agent"] = {"active": 1, "ts": 0}
+        self.assertNotIn("id='deaf'", self.call("GET", "/slack")[1])
+        self.assertEqual(self.api("/api/listening"), {"agent": True})
 
 
 if __name__ == "__main__":
