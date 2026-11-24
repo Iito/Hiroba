@@ -428,6 +428,7 @@ def drafts() -> list:
                 "platform": f.relative_to(ROOT).parts[0] if len(f.relative_to(ROOT).parts) > 1 else "",
                 "mtime": f.stat().st_mtime,
                 "status": status_of(state, rel, data),
+                "revised": bool(state.get(rel)) and state[rel].get("sha") != sha(data),
                 "dest": info["dest_line"] or info["dest_label"] or info["dest_url"],
                 "preview": re.sub(r"\s+", " ", info["draft"] or info["header"])[:220],
             }
@@ -703,7 +704,8 @@ def sidebar(active: str, items: list) -> str:
     pend = sum(1 for d in items if d["status"] == "pending")
     out = [
         "<aside class='side'><a class='brand' href='/'><span class='logo'>D</span><span class='txt'>Draft review</span></a>",
-        f"<a class='it{' on' if active == '' else ''}' href='/'><span class='lbl'>Inbox</span>"
+        f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
+        f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>Inbox</span>"
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
         + "</a><h6>Platforms</h6>",
     ]
@@ -721,6 +723,9 @@ def sidebar(active: str, items: list) -> str:
                 on = " on" if x["rel"] == active else ""
                 out.append(f"<a class='it{on}' href='{href(x['rel'])}' title='{esc(x['name'])}'><span class='dot {x['status']}'></span><span class='lbl'>{esc(x['name'])}</span></a>")
             out.append("</div>")
+    if active == "today":  # the Today page lists its own keys
+        out.append("</aside>")
+        return "".join(out)
     out.append(
         "<div class='keys'><kbd>a</kbd> accept <kbd>r</kbd> reject <kbd>e</kbd> edit<br><kbd>u</kbd> ask for an update<br>decisions: <kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>"
         "<kbd>j</kbd>/<kbd>k</kbd> next/prev <kbd>c</kbd> copy<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div></aside>"
@@ -794,6 +799,222 @@ def row(d: dict) -> str:
     )
 
 
+# ---------- today page (home) ----------
+
+T_CSS = r"""
+.tw{margin-left:250px;padding:20px 24px 80px;display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:24px;max-width:1400px}
+@media (max-width:1100px){.tw{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:900px){.tw{margin-left:0;padding:12px}.kpi{padding:4px 10px}.top h1{font-size:19px}.acts input{flex-basis:100%}}
+.top{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;grid-column:1/-1}
+.top h1{margin:0 12px 0 0;font-size:22px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 14px;font-size:13px;color:var(--muted)}
+.kpi b{font-size:18px;color:var(--fg);margin-right:4px}.kpi.hot{border-color:var(--warn)}.kpi.hot b{color:var(--warn)}
+.lane h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:18px 0 8px}
+.c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px;box-shadow:var(--shadow);border-left:5px solid var(--line);outline:none;transition:opacity .3s}
+.c:focus{box-shadow:0 0 0 2px var(--acc)}.c.decision{border-left-color:var(--warn)}.c.draft{border-left-color:var(--acc)}
+.c.done{opacity:.45}
+.c .hd{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
+.c .kind{font-size:11px;font-weight:700;letter-spacing:.05em;border-radius:5px;padding:1px 7px;color:#fff;background:var(--muted)}
+.c.decision .kind{background:var(--warn)}.c.draft .kind{background:var(--acc)}
+.c .t{font-weight:650;font-size:15px;flex:1;min-width:200px}.c .t a{color:var(--fg)}
+.c .age{font-size:12px;color:var(--muted)}
+.c .dest{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}
+.c .q{margin-top:10px}.c .q .qt{font-size:13px;font-weight:600;margin-bottom:6px}
+.c .opts{display:flex;flex-direction:column;gap:6px}
+.c .opt{display:flex;gap:10px;align-items:flex-start;text-align:left;background:var(--bg);border:1px solid var(--line);border-radius:9px;padding:8px 10px;cursor:pointer;color:var(--fg);font:inherit;font-size:14px}
+.c .opt:hover{border-color:var(--acc)}.c .opt .k{font:600 12px ui-monospace,Menlo,monospace;color:var(--muted);min-width:18px}
+.c .opt.recd{border-color:var(--ok)}.c .opt.recd .k{color:var(--ok)}.c .opt.sel{background:var(--okbg);border-color:var(--ok)}
+.bubble{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:10px;font-size:14px;white-space:pre-wrap;word-break:break-word;max-height:260px;overflow:auto}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px;align-items:center}
+.acts input{flex:1;min-width:160px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:13px}
+.b{border:1px solid var(--line);background:var(--card);color:var(--fg);border-radius:8px;padding:7px 12px;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.b:hover{border-color:var(--acc)}.b.pri{background:var(--ok);border-color:var(--ok);color:#fff}.b.dng{color:var(--no)}.b:disabled{opacity:.4;cursor:default}
+.empty2{background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:20px;text-align:center;color:var(--muted)}
+.box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 14px;box-shadow:var(--shadow)}
+.feed{font-size:12px}.feed div{display:flex;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}.feed div:last-child{border:0}
+.feed .ok{color:var(--ok)}.feed .q{color:var(--warn)}.feed .w{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#toast2{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast2.show{opacity:1}
+.hint{font-size:12px;color:var(--muted);margin-top:16px}
+"""
+
+T_JS = r"""
+const $$=s=>[...document.querySelectorAll(s)];
+function toast(t){const e=document.getElementById('toast2');e.textContent=t;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2000)}
+let busy=false;
+async function post(card,action,note){
+  busy=true;
+  const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action,note})});
+  busy=false;
+  if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900)}
+  return r.ok}
+async function send(card,action,note){
+  if(!await post(card,action,note))return;
+  card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
+  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Set aside'}[action]||'Done');
+  setTimeout(()=>{card.remove();next()},700)
+}
+// Same format as fmt_choice() in serve.py; "MISSING:n" while question n has no pick.
+function fmt(card){const multi=card.dataset.multi==='1';const per={};
+  card.querySelectorAll('.opt.sel').forEach(b=>{(per[b.dataset.q]=per[b.dataset.q]||[]).push(b.dataset.l)});
+  const qs=Object.keys(per).sort((a,b)=>a-b);
+  if(!qs.length)return '';
+  if(!multi)return per[qs[0]].sort().join('+');
+  const need=JSON.parse(card.dataset.qs);const miss=need.find(q=>!per[q]);if(miss)return 'MISSING:'+miss;
+  return qs.map(q=>q+':'+per[q].sort().join('+')).join(' ')}
+function paint(card){const v=fmt(card);const b=card.querySelector('.sendsel');if(!b)return;
+  b.disabled=!v||v.startsWith('MISSING');b.textContent=!v?'Pick an option':v.startsWith('MISSING')?'Answer question '+v.slice(8):'Send '+v}
+function note(card){const i=card.querySelector('input.nt');return i?i.value.trim():''}
+function withNote(card,v){const n=note(card);return v+(n?' | '+n:'')}
+document.addEventListener('click',e=>{
+  const o=e.target.closest('.opt');const card=e.target.closest('.c');if(!card)return;
+  if(o){const q=o.dataset.q,comb=o.dataset.combine==='1';
+    if(!o.classList.contains('sel')&&!comb&&q){card.querySelectorAll('.opt[data-q="'+q+'"]').forEach(b=>b.classList.remove('sel'))}
+    o.classList.toggle('sel');paint(card);return}
+  const a=e.target.closest('[data-act]');if(!a)return;const act=a.dataset.act;
+  if(act==='sendsel'){const v=fmt(card);if(!v||v.startsWith('MISSING'))return;send(card,'chose',withNote(card,v));return}
+  if(act==='rec'){send(card,'chose',withNote(card,card.dataset.rec));return}
+  if(act==='go'){send(card,'chose',withNote(card,'go'));return}
+  if(act==='asked'){const i=card.querySelector('input.nt');const q=i?i.value.trim():'';if(!q){if(i){i.placeholder='Type your question, then Ask again';i.focus()}return}ask(card,q);return}
+  send(card,act,note(card))
+});
+async function ask(card,q){
+  const sel=fmt(card);const pre=(sel&&!sel.startsWith('MISSING'))?'About '+sel+': ':'';
+  if(!await post(card,'asked',pre+q))return;
+  const i=card.querySelector('input.nt');if(i){i.value='';i.placeholder='Question sent ✓'}
+  toast('Question sent, card stays open')}
+function cards(){return $$('.c:not(.done)')}
+function next(){const c=cards();const i=c.indexOf(document.activeElement);(c[i+1]||c[0])?.focus()}
+document.addEventListener('keydown',e=>{
+  if(e.target.matches('input,textarea'))return;
+  const c=cards();const card=document.activeElement.closest?.('.c');
+  if(e.key==='j'||e.key==='k'){const i=c.indexOf(card);const n=e.key==='j'?c[i+1]||c[0]:c[i-1]||c[c.length-1];n?.focus();e.preventDefault();return}
+  if(!card)return;
+  if(/^[1-9]$/.test(e.key)){const b=card.querySelectorAll('.opt')[+e.key-1];b?.click();return}
+  const map={g:'[data-act=rec],[data-act=go]',a:'[data-act=accepted]',s:'[data-act=sendsel]',x:'[data-act=dismissed]',u:'[data-act=refresh]'};
+  if(map[e.key]){card.querySelector(map[e.key])?.click();return}
+  if(e.key==='r'){const i=card.querySelector('input.nt');if(i&&!i.value){i.placeholder='Why reject? Then press r again';i.focus();return}card.querySelector('[data-act=rejected]')?.click();return}
+  if(e.key==='n'){card.querySelector('input.nt')?.focus();e.preventDefault();return}
+  if(e.key==='o'){const l=card.querySelector('.t a');if(l)location.href=l.href}
+});
+// Background refresh. It must never move the reader: skip while they scroll or touch, swap only
+// what changed, and pin the first visible card to the same screen position afterwards.
+let lastTouch=0;['scroll','touchstart','touchmove','wheel'].forEach(t=>addEventListener(t,()=>{lastTouch=Date.now()},{passive:true}));
+setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.now()-lastTouch<4000||$$('.opt.sel').length||(f&&f.matches('input')&&f.value))return;
+  fetch(location.href).then(r=>r.text()).then(h=>{if(Date.now()-lastTouch<4000)return;
+  const d=new DOMParser().parseFromString(h,'text/html');
+  const keep=f&&f.closest?.('.c')?.dataset.path;
+  const vis=[...document.querySelectorAll('.c[data-path]')].find(c=>c.getBoundingClientRect().bottom>0);
+  const anchor=vis&&{path:vis.dataset.path,top:vis.getBoundingClientRect().top}, y=scrollY;
+  let changed=false;
+  ['#lane','#rail'].forEach(s=>{const n=d.querySelector(s),o=document.querySelector(s);if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);changed=true}});
+  if(!changed)return;
+  if(keep){document.querySelector(`.c[data-path="${CSS.escape(keep)}"]`)?.focus({preventScroll:true})}
+  const a=anchor&&document.querySelector(`.c[data-path="${CSS.escape(anchor.path)}"]`);
+  if(a)scrollBy(0,a.getBoundingClientRect().top-anchor.top);else scrollTo(0,y)})},15000);
+window.addEventListener('load',()=>{if(location.hash!=='#nofocus')cards()[0]?.focus({preventScroll:true})});
+"""
+
+
+def _kind(d: dict) -> str:
+    return "decision" if d["platform"] == "decisions" else "draft"
+
+
+def _card(d: dict) -> str:
+    raw = (ROOT / d["rel"]).read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    k = _kind(d)
+    label = "DECISION" if k == "decision" else PLATFORMS.get(d["platform"], (d["platform"].title() or "Draft",))[0].upper()
+    attrs = f"data-path='{esc(d['rel'])}' data-sha='{sha(raw)}'"
+    head = (
+        f"<div class='hd'><span class='kind'>{esc(label)}</span><span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+        f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div>"
+    )
+    if d.get("dest"):
+        head += f"<div class='dest'>→ {dest_html(d['dest'], links=False)}</div>"
+    body = ""
+    nt = "<input class='nt' placeholder='Note, or a question then Ask (n)'>"
+    if k == "decision":
+        dec = parse_decision(text)
+        qs = []
+        for g in dec["groups"]:
+            qs.append(g["q"] or "1")
+            opts = "".join(
+                f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'>"
+                f"<span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
+                for i, l, t in g["ids"]
+            )
+            hint = "<span class='qhint'>choose any that apply</span>" if g["combinable"] else ""
+            qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
+            body += f"<div class='q'>{qt}<div class='opts'>{opts}</div></div>"
+        rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
+        attrs += f" data-multi='{'1' if dec['multi'] else '0'}' data-qs='{esc(json.dumps(qs))}' data-rec='{esc(rec)}'"
+        if dec["options"]:
+            acts = (
+                (f"<button class='b pri' data-act='rec'>★ Recommended ({esc(rec)})</button>" if rec else "")
+                + "<button class='b sendsel' data-act='sendsel' disabled>Pick an option</button>"
+            )
+        else:
+            acts = "<button class='b pri' data-act='go'>Go ahead</button>"
+        acts += "<button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
+    else:
+        info = parse(text)
+        msg = info["platform"] if info["platform"] and not info["mirror"] else info["draft"] or text
+        body = f"<div class='bubble'>{esc(msg)}</div>"
+        acts = "<button class='b pri' data-act='accepted'>Accept</button><button class='b dng' data-act='rejected'>Reject</button><button class='b' data-act='refresh'>Ask update</button><button class='b' data-act='asked'>Ask</button>"
+    return f"<article class='c {k}' tabindex='0' {attrs}>{head}{body}<div class='acts'>{nt}{acts}</div></article>"
+
+
+def _feed() -> str:
+    """The last clicks; ✓ once watch.sh has handed them to the agent (its cursor is past them)."""
+    try:
+        lines = DECISIONS.read_text().splitlines()
+    except OSError:
+        return ""
+    try:
+        cursor = int((REVIEW / ".watch_cursor").read_text().strip() or 0)
+    except (OSError, ValueError):
+        cursor = 0
+    out = []
+    for n in range(len(lines), max(0, len(lines) - 12), -1):
+        try:
+            e = json.loads(lines[n - 1])
+        except ValueError:
+            continue
+        ok = n <= cursor
+        what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
+        out.append(
+            f"<div title='{esc(e.get('note', ''))}'><span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
+            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(Path(e['path']).stem)}</span></div>"
+        )
+    return "".join(out)
+
+
+def today_page() -> bytes:
+    items = drafts()
+    pend = sorted((d for d in items if d["status"] == "pending"), key=lambda d: (_kind(d) != "decision", -d["mtime"]))
+    lane = ""
+    for k, label in (("decision", "Decisions"), ("draft", "Messages to send")):
+        mine = [d for d in pend if _kind(d) == k]
+        if mine:
+            lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d) for d in mine)
+    if not pend:
+        lane += "<div class='empty2'>Nothing needs you. Cards show up here when an agent writes them.</div>"
+    lane += "<div class='hint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
+    body = (
+        f"<div class='tw'><div class='top'><h1>Today</h1><span class='kpi{' hot' if pend else ''}'><b>{len(pend)}</b>need you</span></div>"
+        f"<div id='lane' class='lane'>{lane}</div>"
+        f"<div id='rail' class='lane'><h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div>"
+        "<div class='hint'>✓ picked up by the agent · … not yet</div></div></div>"
+    )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Today ({len(pend)})</title><style>{CSS}{T_CSS}</style></head>"
+        f"<body>{deaf()}{sidebar('today', items)}{body}<div id='toast2'></div><script>{T_JS}</script></body></html>"
+    ).encode()
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hiroba"
 
@@ -819,6 +1040,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         url = urllib.parse.urlparse(self.path)
+        if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
+            return self.send(200, today_page())
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
             try:
@@ -984,7 +1207,7 @@ class Handler(BaseHTTPRequestHandler):
             hist_html = f"<div class='card hist'><h3>History · v{vnum.get(cur_sha, len(vers))} of {len(vers)}</h3>{lines}</div>"
         hist_html = diff_html + hist_html
 
-        crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
+        crumbs = f"<div class='crumbs'><a href='/?show=pending'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
         decide_card = ""
         if dec is not None and status == "dismissed":
