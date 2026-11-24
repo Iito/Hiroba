@@ -448,9 +448,11 @@ function renderMd(){
   document.querySelectorAll('.md').forEach(e=>{
     const src=e.querySelector('.md-src'); if(!src) return;
     e.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
-    // a GitHub PR or issue link reads as its number
+    // a GitHub PR or issue link reads as its number; external links open in a new tab
     e.querySelectorAll('a[href]').forEach(a=>{
-      const m=a.getAttribute('href').match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/);
+      const h=a.getAttribute('href');
+      if(/^https?:\/\//.test(h)){a.target='_blank';a.rel='noopener'}
+      const m=h.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/);
       if(m) a.textContent='#'+m[1];
     });
   });

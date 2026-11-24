@@ -155,6 +155,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(">#42<", self.s.dest_html("see https://github.com/o/r/pull/42"))
         self.assertNotIn("github.com", self.s.dest_html("see https://github.com/o/r/pull/42", links=False))
 
+    def test_markdown_links_open_in_a_new_tab(self):
+        self.assertIn("a.target='_blank';a.rel='noopener'", self.s.JS)
+        self.assertIn("target='_blank'", self.s.dest_html("see https://github.com/o/r/pull/42"))
+
 
 if __name__ == "__main__":
     unittest.main()
