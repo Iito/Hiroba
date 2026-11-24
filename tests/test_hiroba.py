@@ -766,6 +766,18 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("href='javascript", html)
         self.assertIn("&lt;b&gt;<a href='https://y.io/z'", html)
 
+    def test_links_in_plain_html_are_real_links_not_raw_markdown(self):
+        # Status points on the board and on Today's Sessions column.
+        self.s.board.set_status(self.tmp, "alpha", "task", points=["see https://github.com/o/r/pull/42"], from_cwd=False)
+        for page in (self.call("GET", "/board")[1], self.call("GET", "/")[1]):
+            self.assertIn("see <a href='https://github.com/o/r/pull/42' target='_blank' rel='noopener'>#42</a>", page)
+            self.assertNotIn("[#42](", page)
+        # The Today bubble is the exact text Accept sends: full URLs, Slack's <url|label> intact.
+        page = self.call("GET", "/")[1]
+        self.assertIn("&lt;<a href='https://github.com/o/r/pull/42' target='_blank' rel='noopener'>"
+                      "https://github.com/o/r/pull/42</a>|#42&gt;", page)
+        self.assertNotIn("[#42](https://github.com/o/r/pull/42)", page)
+
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])
         self.s.post_message("alpha", "beta", "hello")
