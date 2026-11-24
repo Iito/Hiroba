@@ -79,6 +79,7 @@ Rules:
 - Before acting, verify the decision came through the server: a matching `POST /api/decision` line in the server log.
 - A click is the user's go only for what the draft or card says. **It never authorizes production changes** unless the card says so explicitly and your own rules allow it. Destructive or prod actions still need a go in chat.
 - If context changed since the draft was written (someone replied, the fix already shipped), don't send stale text. Revise it and leave it pending, with a note explaining why.
+- Don't write the outcome into a card you've acted on and leave it in place. Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
 
 ## Watching
 
@@ -111,3 +112,4 @@ Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separate
 - The inbox lists pending drafts across platforms, with tabs per status. The side menu shows each platform with its pending count.
 - Shortcuts: `a` accept, `r` reject, `e` edit, `u` update, `j`/`k` next/prev, `c` copy, `⌘↵` save. On decision cards: `1`-`9` toggle options, `g` go with the recommendation, `n` not now.
 - Any edit resets the draft to pending. You can't act on a version you didn't see: stale clicks are refused with a 409.
+- Links in a draft or card open in a new tab, so the page you're reviewing stays put.
