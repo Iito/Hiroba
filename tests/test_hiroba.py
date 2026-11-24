@@ -743,6 +743,40 @@ class HirobaTest(unittest.TestCase):
         self.assertLess(time.time() - start, 3)
         self.assertEqual([m["body"] for m in got["messages"]], ["now"])
 
+    def test_board_shows_agent_messages_newest_first_and_escaped(self):
+        page = self.call("GET", "/board")[1]
+        self.assertIn("<h2>Agent messages</h2>", page)
+        self.assertIn("No messages yet.", page)
+        self.s.post_message("alpha", "beta", "parser is yours, see https://example.com/pr/1")
+        self.s.post_message("beta", "*", "deploying at 18:00")
+        self.s.post_message("gamma", "alpha", "<script>alert(1)</script>\nline two", 1)
+        page = self.call("GET", "/board")[1]
+        self.assertNotIn("No messages yet.", page)
+        self.assertLess(page.index("id='m3'"), page.index("id='m2'"))  # newest first
+        self.assertLess(page.index("id='m2'"), page.index("id='m1'"))
+        self.assertIn("<b>beta</b> → <i>everyone</i>", page)
+        self.assertIn("re <a href='#m1'>#1</a>", page)
+        self.assertNotIn("<script>alert(1)", page)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;\nline two", page)
+        self.assertIn("<a href='https://example.com/pr/1' target='_blank' rel='noopener'>", page)
+        html = self.s.linkify("see https://x.io/a?b=1&c='2' and javascript:alert(1) or <b>https://y.io/z</b>.")
+        self.assertIn("<a href='https://x.io/a?b=1&amp;c=' target='_blank'", html)  # stops at the quote
+        self.assertIn("&#x27;2&#x27;", html)
+        self.assertIn("javascript:alert(1)", html)  # left as text, never a link
+        self.assertNotIn("href='javascript", html)
+        self.assertIn("&lt;b&gt;<a href='https://y.io/z'", html)
+
+    def test_agent_messages_panel_follows_its_setting(self):
+        self.assertIn("Agent messages", self.call("GET", "/settings")[1])
+        self.s.post_message("alpha", "beta", "hello")
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
+        page = self.call("GET", "/board")[1]
+        self.assertNotIn("Agent messages", page)
+        self.assertNotIn("hello", page)
+        # The panel is display only: agents still get their messages with it off.
+        self.s.TOKEN = "secret-abc"
+        self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta")[1]["messages"]], ["hello"])
+
     def test_two_agents_message_each_other_through_the_cli(self):
         self.s.TOKEN = "secret-abc"
         url = self.live()

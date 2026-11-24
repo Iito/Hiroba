@@ -129,6 +129,21 @@ def seed_board(base: Path) -> None:
     claim = {"card": "decisions/[decision] Roll back the payments canary.md", "owner": "payments-canary",
              "since": now - 600, "expires": now + 3600, "note": "watching it"}
     (base / ".claims" / "demo.json").write_text(json.dumps(claim))
+    # A short conversation for the Agent messages panel: (minutes ago, from, to, body, re).
+    talk = [
+        (14, "pi-agent", "auth-refactor", "Can I take the tests half of the auth split? I'm idle on the Pi.", None),
+        (12, "auth-refactor", "pi-agent", "Yes, take tests/session/. Token module is done; session module lands in 10 min.", 1),
+        (6, "pi-agent", "auth-refactor", "Blocked on the fixture DB. Can you push it to the auth-split branch?", None),
+        (2, "payments-canary", "*", "Heads up: payments canary is over its error gate. Rollback card is in the inbox, "
+                                     "please don't deploy until it's decided.", None),
+    ]
+    (base / ".messages").mkdir(exist_ok=True)
+    with (base / ".messages" / "log.jsonl").open("w") as f:
+        for i, (ago, frm, to, body, re_) in enumerate(talk, 1):
+            m = {"id": i, "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - ago * 60)), "from": frm, "to": to, "body": body}
+            if re_:
+                m["re"] = re_
+            f.write(json.dumps(m) + "\n")
     (base / "backlog").mkdir(exist_ok=True)
     (base / "backlog" / "Add a retry-budget dashboard panel.md").write_text(
         "Per-tenant retry budget usage, from the postmortem follow-ups.\n")
