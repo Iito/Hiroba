@@ -32,7 +32,7 @@ while true; do
   fi
   m=$(wc -l < "$log" 2>/dev/null || echo "$n"); m=$((m))
   if [ "$m" -gt "$n" ]; then
-    out=$(sed -n "$((n + 1)),${m}p" "$log" | grep -E '"action": "(accepted|rejected|refresh|chose|dismissed)"')
+    out=$(sed -n "$((n + 1)),${m}p" "$log" | grep -E '"action": "(accepted|rejected|refresh|chose|dismissed|asked|reopened)"')
     [ -n "$out" ] && { echo "$m" > "$cur"; echo "$out"; exit 0; }
   fi
   [ "$m" -ne "$n" ] && { n=$m; echo "$n" > "$cur"; }
