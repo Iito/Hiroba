@@ -1336,17 +1336,20 @@ def session_state(b: dict, s: dict, now: float) -> str:
     return st
 
 
-MSG_LINK = re.compile(r"https?://[^\s<>\"'`]+")
+# Stops at "|" so Slack's <url|label> keeps its label out of the link target.
+MSG_LINK = re.compile(r"https?://[^\s<>\"'`|]+")
 
 
-def linkify(text: str) -> str:
-    """Escaped text with its http(s) URLs as real links. Split first, then escape each piece:
-    linking already-escaped text would let a URL swallow entities like &#x27;."""
+def linkify(text: str, short: bool = True) -> str:
+    """Escaped text with its http(s) URLs as real links, for plain HTML that never goes through
+    Markdown. Split first, then escape each piece: linking already-escaped text would let a URL
+    swallow entities like &#x27;. short=False shows each URL in full, for text the reviewer
+    accepts byte for byte."""
     out, last = [], 0
     for m in MSG_LINK.finditer(text):
         url = m.group(0).rstrip(".,;:!?)")
         out.append(esc(text[last:m.start()]))
-        out.append(f"<a href='{esc(url)}' target='_blank' rel='noopener'>{esc(short_url(url))}</a>")
+        out.append(f"<a href='{esc(url)}' target='_blank' rel='noopener'>{esc(short_url(url) if short else url)}</a>")
         last = m.start() + len(url)
     out.append(esc(text[last:]))
     return "".join(out)
@@ -1397,7 +1400,8 @@ def board_page() -> bytes:
         task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
         card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
         held = "" if not f["claims"] else "".join(f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>" for c in by_owner.get(n, []))
-        pts = "".join(f"<li>{autolink(esc(p['text']))}</li>" for p in reversed(s.get("points", [])[-3:]))
+        # linkify, not autolink: these are plain <li>s, which the page doesn't run Markdown on.
+        pts = "".join(f"<li>{linkify(p['text'])}</li>" for p in reversed(s.get("points", [])[-3:]))
         pts = f"<ul>{pts}</ul>" if pts else ""
         blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
         wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
@@ -1668,7 +1672,8 @@ def _card(d: dict) -> str:
     else:
         info = parse(text)
         msg = info["platform"] if info["platform"] and not info["mirror"] else info["draft"] or text
-        body = f"<div class='bubble'>{autolink(esc(msg))}</div>"
+        # The exact text Accept sends: links clickable, but every character shown as is.
+        body = f"<div class='bubble'>{linkify(msg, short=False)}</div>"
         acts = "<button class='b pri' data-act='accepted'>Accept &amp; send</button><button class='b dng' data-act='rejected'>Reject</button><button class='b' data-act='refresh'>Ask update</button><button class='b' data-act='asked'>Ask</button>"
     return f"<article class='c {k}' tabindex='0' {attrs}>{head}{body}<div class='acts'>{nt}{acts}</div></article>"
 
@@ -1741,7 +1746,7 @@ def today_page() -> bytes:
         f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
         + (f" · <code>{esc(b['branch'])}</code>" if b.get("branch") and b["branch"] != "main" else "") + "</div>"
         + (f"<div class='p'>{esc(s['task'])}</div>" if s.get("task") else "")
-        + (f"<div class='x'>{autolink(esc(s['points'][-1]['text']))}</div>" if s.get("points") else "")
+        + (f"<div class='x'>{linkify(s['points'][-1]['text'])}</div>" if s.get("points") else "")
         + (f"<div class='x' style='color:var(--no)'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else "")
         + "</div></div>"
         for _, _, n, b, s, st in sess
