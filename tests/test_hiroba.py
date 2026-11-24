@@ -816,6 +816,80 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([json.loads(l)["note"] for l in out], ["a"])  # the next click: not skipped, not repeated
         self.assertEqual(int(cursor.read_text()), 2)
 
+    # ---------- Linux (a Raspberry Pi) ----------
+
+    def test_own_addresses_fall_back_to_ip_when_ifconfig_is_missing(self):
+        real = self.s.subprocess.run
+        seen = []
+
+        def fake(cmd, **kw):
+            seen.append(cmd[0])
+            if cmd[0] == "/sbin/ifconfig":
+                raise FileNotFoundError(cmd[0])
+            return subprocess.CompletedProcess(cmd, 0, "2: eth0    inet 192.0.2.20/24 brd 192.0.2.255 scope global eth0\n"
+                                                        "2: eth0    inet6 fe80::1/64 scope link\n", "")
+        self.s.subprocess.run = fake
+        self.addCleanup(setattr, self.s.subprocess, "run", real)
+        self.s._own = (0.0, set())
+        addrs = self.s.own_addresses()
+        self.assertEqual(seen, ["/sbin/ifconfig", "ip"])
+        self.assertTrue({"192.0.2.20", "fe80::1", "127.0.0.1"} <= addrs)
+
+    def test_requests_still_work_when_no_network_tool_exists(self):
+        real = self.s.subprocess.run
+
+        def gone(cmd, **kw):
+            raise FileNotFoundError(cmd[0])
+        self.s.subprocess.run = gone
+        self.addCleanup(setattr, self.s.subprocess, "run", real)
+        self.s._own = (0.0, set())
+        self.s.PROC_ARP = self.tmp / "no-proc-arp"
+        self.assertEqual(self.call("GET", "/")[0], 200)  # loopback is always this machine
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowed by IP
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
+        self.assertEqual(self.s.mac_of("10.0.0.7"), "")
+
+    def test_mac_comes_from_proc_net_arp_on_linux(self):
+        arp = self.tmp / "arp"
+        arp.write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
+                       "192.0.2.73    0x1         0x2         AA:BB:CC:DD:EE:01     *        eth0\n"
+                       "192.0.2.99    0x1         0x0         00:00:00:00:00:00     *        eth0\n")
+        self.s.PROC_ARP = arp
+        self.s._macs.clear()
+        self.assertEqual(self.s.mac_of("192.0.2.73"), "aa:bb:cc:dd:ee:01")
+        self.assertEqual(self.s.mac_of("192.0.2.99"), "")  # incomplete entry
+        self.assertEqual(self.s.mac_of("192.0.2.5"), "")
+
+    def test_install_sh_sets_up_a_systemd_user_service_on_linux(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        fakes = home / "bin"
+        fakes.mkdir()
+        log = home / "calls.log"
+        for name, out in (("uname", "Linux"), ("systemctl", ""), ("loginctl", ""), ("hostname", "192.0.2.20 fd00::2")):
+            f = fakes / name
+            f.write_text(f"#!/bin/sh\necho \"{name} $*\" >> {log}\n" + (f"echo '{out}'\n" if out else ""))
+            f.chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}", "USER": "pi"}
+        env.pop("XDG_CONFIG_HOME", None)
+        r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
+                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hiroba: http://192.0.2.20:8790", r.stdout)
+        unit = (home / ".config" / "systemd" / "user" / "hiroba.service").read_text()
+        app = home / ".local" / "share" / "hiroba"
+        self.assertIn(f"ExecStart=/usr/bin/python3 {app}/serve.py", unit)
+        self.assertIn(f'Environment="HIROBA_ROOT={home}/drafts"', unit)
+        self.assertIn("Restart=always", unit)
+        for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
+            self.assertTrue((app / f).exists(), f)
+        calls = log.read_text()
+        for c in ("systemctl --user daemon-reload", "systemctl --user enable hiroba.service",
+                  "systemctl --user restart hiroba.service", "loginctl enable-linger pi"):
+            self.assertIn(c, calls)
+        self.assertNotIn("launchctl", calls)
+        self.assertFalse((home / "Library").exists())
+
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])
         self.s.post_message("alpha", "beta", "hello")

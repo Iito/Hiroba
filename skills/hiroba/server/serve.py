@@ -112,7 +112,17 @@ def own_addresses() -> set:
     # Re-read every 30s so a DHCP change on the LAN keeps working.
     global _own
     if time.time() - _own[0] > 30:
-        out = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True).stdout
+        # ifconfig on macOS; Linux often lacks net-tools, so fall back to iproute2's `ip -o addr`.
+        # Both print "inet <addr>" (Linux adds "/prefix", which the pattern stops before). This runs
+        # on every request, so a missing tool must never raise.
+        out = ""
+        for cmd in (["/sbin/ifconfig"], ["ip", "-o", "addr"]):
+            try:
+                out = subprocess.run(cmd, capture_output=True, text=True).stdout
+            except OSError:
+                continue
+            if out:
+                break
         addrs = set(re.findall(r"inet6? ([0-9a-f.:]+)", out)) | {"127.0.0.1", "::1"}
         _own = (time.time(), addrs)
     return _own[1]
@@ -124,6 +134,7 @@ _macs: dict = {}
 # Optional ARP table dumps (`arp -an` output, refreshed at least every minute) written by a process that
 # has Local Network access. Newer macOS hides the ARP table from a launchd-run Python.
 ARP_DUMPS = [Path(p).expanduser() for p in _set(_setting("arp_dumps", []))]
+PROC_ARP = Path("/proc/net/arp")  # Linux only
 
 
 def mac_of(ip: str) -> str:
@@ -147,10 +158,25 @@ def mac_of(ip: str) -> str:
             continue
         if out:
             break
-    if not out:
-        out = subprocess.run(["/usr/sbin/arp", "-n", ip], capture_output=True, text=True).stdout
+    mac = ""
+    if not out and PROC_ARP.exists():
+        # Linux: the kernel's table, no tools needed. Columns: IP, HW type, flags, MAC, mask, device.
+        try:
+            for line in PROC_ARP.read_text().splitlines()[1:]:
+                f = line.split()
+                if len(f) >= 4 and f[0] == ip and f[3].replace("0", "").replace(":", ""):  # all zeros: incomplete
+                    mac = f[3].lower()
+                    break
+        except OSError:
+            pass
+    elif not out:
+        try:
+            out = subprocess.run(["/usr/sbin/arp", "-n", ip], capture_output=True, text=True).stdout
+        except OSError:
+            out = ""
     m = re.search(r" at ([0-9a-f:]+) ", out)
-    mac = ":".join(f"{int(o, 16):02x}" for o in m.group(1).split(":")) if m else ""
+    if m:
+        mac = ":".join(f"{int(o, 16):02x}" for o in m.group(1).split(":"))
     _macs[ip] = (time.time(), mac)
     return mac
 

@@ -141,13 +141,15 @@ Run `server/watch.sh [root]` in the background. It exits with the new decision l
 - While no one is waiting, every page shows a "No agent is listening" banner. The clicks are still saved. `GET /api/listening` shows who is waiting.
 - It reads `root` and `port` like the server does (env, then the config file). Set `HIROBA_WATCHER` to name yourself in `/api/listening`.
 
-## Installing the server (macOS)
+## Installing the server
 
 ```bash
 bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-It copies `serve.py`, `board.py`, `static/` and `vendor/` to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+, standard library only: pages render Markdown in the browser with the bundled `vendor/marked.min.js` (marked 15.0.12, MIT), so nothing loads from the internet.
+**Linux (a Raspberry Pi, say):** the same command installs a systemd user service, `hiroba`, and enables "linger" so it runs without a login and starts at boot (if that step needs root it prints the `sudo loginctl enable-linger` line to run). Restart with `systemctl --user restart hiroba`; the log is `~/.local/share/hiroba/serve.log`. No extra packages: it finds its own addresses with `ip` and reads MACs from `/proc/net/arp`. The macOS gotchas below don't apply.
+
+**macOS:** it copies `serve.py`, `board.py`, `static/` and `vendor/` to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+, standard library only: pages render Markdown in the browser with the bundled `vendor/marked.min.js` (marked 15.0.12, MIT), so nothing loads from the internet.
 
 **Access control.** Nothing on the LAN is allowed by default; only this machine is. Allow devices in `~/.config/hiroba/config.json`, kept out of any repo:
 

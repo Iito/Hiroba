@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Install the hiroba server as a macOS LaunchAgent (starts at login, restarts on crash).
+# Install the hiroba server as a service that starts on its own and restarts on crash:
+# a LaunchAgent on macOS, a systemd user service on Linux (a Raspberry Pi, say).
 #   install.sh [--root DIR] [--port N] [--python /path/to/python3]
 # Settings beyond root/port (allowed MACs/IPs) go in ~/.config/hiroba/config.json.
 set -euo pipefail
@@ -35,9 +36,42 @@ cp "$here/board.py" "$app/board.py"
 # the standard library is all it needs; earlier versions built a venv for the markdown package
 rm -rf "$app/.venv"
 
-label=dev.hiroba
-plist="$HOME/Library/LaunchAgents/$label.plist"
-cat > "$plist" <<PLIST
+install_linux() {
+  # A systemd user service; "linger" keeps it running after logout and starts it at boot.
+  unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  mkdir -p "$unit_dir"
+  cat > "$unit_dir/hiroba.service" <<UNIT
+[Unit]
+Description=Hiroba server
+After=network-online.target
+
+[Service]
+ExecStart=$python $app/serve.py
+WorkingDirectory=$app
+Environment="HIROBA_ROOT=$root"
+Environment="HIROBA_PORT=$port"
+Restart=always
+RestartSec=3
+StandardOutput=append:$app/serve.log
+StandardError=append:$app/serve.log
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload
+  systemctl --user enable hiroba.service >/dev/null
+  systemctl --user restart hiroba.service
+  loginctl enable-linger "$USER" 2>/dev/null \
+    || echo "To keep it running after logout and start it at boot, run once: sudo loginctl enable-linger $USER"
+  ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+  echo "hiroba: http://${ip:-127.0.0.1}:$port  (root $root, log $app/serve.log)"
+  echo "Restart after a config change: systemctl --user restart hiroba"
+}
+
+install_macos() {
+  label=dev.hiroba
+  plist="$HOME/Library/LaunchAgents/$label.plist"
+  cat > "$plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -59,8 +93,15 @@ cat > "$plist" <<PLIST
 </plist>
 PLIST
 
-launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-launchctl bootstrap "gui/$(id -u)" "$plist"
-ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 127.0.0.1)
-echo "hiroba: http://$ip:$port  (root $root, log $app/serve.log)"
-echo "First request from another device: allow the macOS prompts (Documents folder, Local Network) for python."
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+  launchctl bootstrap "gui/$(id -u)" "$plist"
+  ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 127.0.0.1)
+  echo "hiroba: http://$ip:$port  (root $root, log $app/serve.log)"
+  echo "First request from another device: allow the macOS prompts (Documents folder, Local Network) for python."
+}
+
+case "$(uname -s)" in
+  Darwin) install_macos ;;
+  Linux) install_linux ;;
+  *) echo "unsupported system $(uname -s): run serve.py under your own service manager" >&2; exit 1 ;;
+esac
