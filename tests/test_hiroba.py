@@ -291,6 +291,40 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("status pending", self.call("GET", url)[1])
         self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]], ["dismissed", "reopened"])
 
+    def test_today_lists_pending_cards_with_inline_actions(self):
+        page = self.call("GET", "/")[1]
+        self.assertIn("<title>Today (3)</title>", page)
+        self.assertLess(page.index("Decisions (2)"), page.index("Messages to send (1)"))
+        self.assertIn("data-path='decisions/[decision] pr 8.md'", page)
+        self.assertIn("data-multi='1' data-qs='[&quot;1&quot;, &quot;2&quot;]' data-rec='1:b 2:a+b'", page)
+        self.assertIn("★ Recommended (1:b 2:a+b)", page)
+        self.assertIn("data-act='accepted'", page)
+        self.assertIn("&lt;@U9&gt; the fix is in", page)  # the platform text, escaped
+        self.assertIn("<div id='lane' class='lane'>", page)
+        self.assertIn("<div id='rail' class='lane'>", page)
+        self.assertEqual(self.call("GET", "/today")[1], page)
+        self.assertIn("<h1>Inbox</h1>", self.call("GET", "/?show=pending")[1])
+
+    def test_today_drops_handled_cards_and_marks_picked_up_clicks(self):
+        rel = "slack/[reply] fix.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        page = self.call("GET", "/")[1]
+        self.assertNotIn("Messages to send", page)
+        self.assertIn("<span class='q'>…</span>", page)
+        (self.tmp / ".review" / ".watch_cursor").write_text("1\n")
+        self.assertIn("<span class='ok'>✓</span>", self.call("GET", "/")[1])
+        for f in list((self.tmp / "decisions").iterdir()):
+            f.unlink()
+        self.assertIn("Nothing needs you.", self.call("GET", "/")[1])
+
+    def test_today_refresh_keeps_the_reader_in_place(self):
+        js = self.s.T_JS
+        self.assertIn("document.hidden||Date.now()-lastTouch<4000", js)
+        self.assertIn("n.innerHTML!==o.innerHTML", js)
+        self.assertIn("scrollBy(0,a.getBoundingClientRect().top-anchor.top)", js)
+        self.assertIn("focus({preventScroll:true})", js)
+        self.assertIn("},15000);", js)
+
 
 if __name__ == "__main__":
     unittest.main()
