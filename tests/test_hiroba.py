@@ -577,6 +577,16 @@ class PreviewJsTest(unittest.TestCase):
         self.assertNotIn('href="javascript', h)
         self.assertNotIn("<script", self.slack("<script>alert(1)</script>"))
 
+    def test_markdown_preview_shows_raw_html_as_text(self):
+        js = (f"globalThis.marked=require({json.dumps(str(SERVER / 'vendor' / 'marked.min.js'))});"
+              f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
+              "process.stdout.write(m.platformRender('markdown','**hi** <img src=x onerror=alert(1)><script>x</script>',{}))")
+        h = subprocess.run([NODE, "-e", js], capture_output=True, text=True, check=True).stdout
+        self.assertIn("<strong>hi</strong>", h)
+        self.assertNotIn("<img", h)
+        self.assertNotIn("<script", h)
+        self.assertIn("&lt;script&gt;", h)
+
     def test_whatsapp_and_text(self):
         h = self.render("whatsappRender", "*hi* _there_\n```mono```")
         self.assertIn("<b>hi</b> <i>there</i>", h)
