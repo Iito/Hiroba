@@ -191,12 +191,21 @@ def status_of(state: dict, rel: str, data: bytes) -> str:
 
 VERSIONS = REVIEW / "versions"
 VERSION_LOG = REVIEW / "versions.jsonl"
+
+
+def jsonl_lines(p: Path) -> list:
+    """A JSONL log's complete lines, split on "\\n" only, so line numbers match wc -l and sed in
+    watch.sh. Not str.splitlines(): it also splits on U+2028, U+2029, U+0085 and others, which
+    json.dumps(ensure_ascii=False) leaves raw inside a note, cutting a record in two (both halves
+    invalid JSON, so the click was dropped) and shifting every line number after it. A last line
+    without its "\\n" is still being written; wc -l doesn't count it, and neither does this."""
+    return p.read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
 _last_version: dict = {}
 
 
 def _load_versions() -> None:
     try:
-        for line in VERSION_LOG.read_text().splitlines():
+        for line in jsonl_lines(VERSION_LOG):
             try:
                 e = json.loads(line)
             except ValueError:
@@ -225,7 +234,7 @@ def snapshot(rel: str, data: bytes) -> None:
 
 def versions(rel: str) -> list:
     try:
-        lines = VERSION_LOG.read_text().splitlines()
+        lines = jsonl_lines(VERSION_LOG)
     except OSError:
         return []
     out = []
@@ -248,7 +257,7 @@ def version_text(h: str) -> str:
 
 def history(rel: str) -> list:
     try:
-        lines = DECISIONS.read_text().splitlines()
+        lines = jsonl_lines(DECISIONS)
     except OSError:
         return []
     out = []
@@ -283,7 +292,7 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
 
 def new_clicks(after: int) -> tuple:
     try:
-        lines = DECISIONS.read_text().splitlines()
+        lines = jsonl_lines(DECISIONS)
     except OSError:
         return after, []
     out = []
@@ -317,8 +326,7 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:
 
 
 # ---------- agent messages ----------
-# One append-only log; a message's id is its line number. Bytes, not str, for line counting:
-# str.splitlines() also splits on U+2028, which json.dumps(ensure_ascii=False) leaves raw.
+# One append-only log; a message's id is its line number (counted by jsonl_lines, like the click log).
 
 MSGLOG = ROOT / ".messages" / "log.jsonl"
 MSG = threading.Condition()  # held while appending; wakes agents blocked in /api/inbox
@@ -328,7 +336,7 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None) -> int:
     with MSG:
         MSGLOG.parent.mkdir(parents=True, exist_ok=True)
         try:
-            n = len(MSGLOG.read_bytes().splitlines())
+            n = len(jsonl_lines(MSGLOG))
         except OSError:
             n = 0
         m = {"id": n + 1, "ts": datetime.now().isoformat(timespec="seconds"), "from": frm, "to": to, "body": body}
@@ -343,7 +351,7 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None) -> int:
 def messages_for(name: str, after: int) -> tuple:
     """(log line count, messages for `name` past line `after`): direct ones, and broadcasts from others."""
     try:
-        lines = MSGLOG.read_bytes().splitlines()
+        lines = jsonl_lines(MSGLOG)
     except OSError:
         return 0, []
     if after > len(lines):  # the log was cleared or rotated: everything in it is new
@@ -362,7 +370,7 @@ def messages_for(name: str, after: int) -> tuple:
 def recent_messages(n: int = 30) -> list:
     """The last n messages, newest first, for the Sessions page."""
     try:
-        lines = MSGLOG.read_bytes().splitlines()[-n:]
+        lines = jsonl_lines(MSGLOG)[-n:]
     except OSError:
         return []
     out = []
@@ -1680,7 +1688,7 @@ def _card(d: dict) -> str:
 
 def _feed() -> str:
     try:
-        lines = DECISIONS.read_text().splitlines()
+        lines = jsonl_lines(DECISIONS)
     except FileNotFoundError:
         return ""
     try:
