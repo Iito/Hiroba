@@ -7,6 +7,7 @@
   board.py list
   board.py send --as NAME --to NAME|* "text" [--re ID]     # message another session, or everyone
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
+  board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
@@ -196,11 +197,13 @@ def remote() -> tuple:
     return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
 
 
-def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True) -> tuple:
+def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True,
+         url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
     import urllib.request
-    url, token = remote()
-    url = url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
+    cfg_url, cfg_token = remote()
+    url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
+    token = cfg_token if token is None else token
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
@@ -343,6 +346,52 @@ def cmd_inbox(a, root: Path) -> None:
     cf.write_text(str(after))
 
 
+def _config_path() -> Path:
+    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+
+
+def cmd_pair(a, root: Path) -> None:
+    """Get this machine its own key: the inbox shows the request on /settings, the user types the PIN."""
+    import socket
+    url = (a.url or remote()[0]).rstrip("/")
+    if not url:
+        sys.exit("pass --url http://<inbox host>:8790, the inbox to pair with")
+    name = a.name or re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
+    code, d = http("POST", "/api/pair/start", {"name": name}, url=url, token="")
+    if code != 201:
+        _fail(code, d)
+    mins = max(1, round((d["expires"] - time.time()) / 60))
+    print(f"Pairing {name} with {url}.\nOn a device allowed to open the inbox, go to {url}/settings and enter this PIN:\n\n"
+          f"    {d['pin']}\n\nIt expires in {mins} minutes. Waiting for approval...", flush=True)
+    while True:
+        code, r = http("GET", f"/api/pair/poll?id={d['id']}&timeout=50", url=url, token="", timeout=80, fatal=False)
+        if code is None:  # a network blip: keep waiting, the inbox expires the request on its own
+            time.sleep(5)
+            continue
+        if code == 404:
+            sys.exit("the pairing request is gone (it expired, or the inbox restarted): run board.py pair again")
+        if code != 200:
+            _fail(code, r)
+        if r["status"] == "pending":
+            continue
+        if r["status"] != "approved":
+            sys.exit(f"pairing {r['status']}")
+        break
+    cfgp = _config_path()
+    cfg = _config()
+    cfg.update(url=url, token=r["token"])
+    cfgp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfgp.with_name(cfgp.name + ".tmp")
+    # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as h:
+        json.dump(cfg, h, indent=1)
+    os.replace(tmp, cfgp)
+    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}")
+    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
+        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="board.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -372,9 +421,12 @@ def main() -> None:
     i.add_argument("--wait", nargs="?", type=float, const=-1, default=None, metavar="SECONDS",
                    help="block until one arrives (no value: wait for good)")
     i.add_argument("--json", action="store_true", help="one JSON object per line")
+    p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
+    p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
+    p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
-     "send": cmd_send, "inbox": cmd_inbox}[a.cmd](a, _root())
+     "send": cmd_send, "inbox": cmd_inbox, "pair": cmd_pair}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":
