@@ -913,6 +913,34 @@ class HirobaTest(unittest.TestCase):
         self.s.HOST_NAMES = {"homeserver"}
         self.assertTrue(self.s.local_host("homeserver:8790"))
 
+    def test_a_bad_content_length_is_refused_without_reading(self):
+        import socket
+        port = int(self.live().rsplit(":", 1)[1])
+        for cl in ("-1", "lots"):
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as c:
+                # The connection stays open: reading "until EOF" would hang here instead of answering.
+                c.sendall(f"POST /api/pair/start HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {cl}\r\n\r\n{{\"name\":\"x\"}}".encode())
+                self.assertIn(b" 400 ", c.recv(200), cl)
+        self.assertEqual(self.s.pending_pairs(), [])
+
+    def test_a_revoked_key_stops_working_even_if_the_file_time_does_not_move(self):
+        d = self.pair()
+        self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        key = self.jcall("GET", f"/api/pair/poll?id={d['id']}", ip="10.0.0.9")[1]["token"]
+        auth = {"Authorization": f"Bearer {key}"}
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 200)
+        devices = self.tmp / ".review" / "devices.json"
+        before = devices.stat().st_mtime_ns
+        dev = json.loads(devices.read_text())["devices"][0]
+        self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 200)
+        os.utime(devices, ns=(before, before))  # a coarse-clock filesystem: same timestamp as before
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 401)
+        # A hand edit (restoring the old file, same timestamp) is still picked up.
+        devices.write_text(json.dumps({"devices": [dev]}))
+        os.utime(devices, ns=(before, before))
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 200)
+
     def test_the_shared_token_keeps_working_next_to_paired_keys(self):
         self.s.TOKEN = "secret-abc"
         d = self.pair()
