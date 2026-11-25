@@ -37,13 +37,29 @@ cp "$here/board.py" "$app/board.py"
 rm -rf "$app/.venv"
 
 install_linux() {
-  # A systemd user service; "linger" keeps it running after logout and starts it at boot.
+  # Two systemd user units. hiroba.socket holds the port; hiroba.service is the process
+  # behind it. Restarting the service (an update, a config change) then never closes the port:
+  # connections that arrive in between wait in the socket's queue instead of being refused.
+  # "Linger" keeps both running after logout and starts them at boot.
   unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
   mkdir -p "$unit_dir"
+  sock_unit="[Unit]
+Description=Hiroba server socket
+
+[Socket]
+ListenStream=0.0.0.0:$port
+NoDelay=true
+
+[Install]
+WantedBy=sockets.target"
+  sock_changed=1
+  [ -f "$unit_dir/hiroba.socket" ] && [ "$(cat "$unit_dir/hiroba.socket")" = "$sock_unit" ] && sock_changed=0
+  printf '%s\n' "$sock_unit" > "$unit_dir/hiroba.socket"
   cat > "$unit_dir/hiroba.service" <<UNIT
 [Unit]
 Description=Hiroba server
-After=network-online.target
+Requires=hiroba.socket
+After=hiroba.socket network-online.target
 
 [Service]
 ExecStart=$python $app/serve.py
@@ -51,7 +67,8 @@ WorkingDirectory=$app
 Environment="HIROBA_ROOT=$root"
 Environment="HIROBA_PORT=$port"
 Restart=always
-RestartSec=3
+RestartSec=1
+TimeoutStopSec=10
 StandardOutput=append:$app/serve.log
 StandardError=append:$app/serve.log
 
@@ -59,13 +76,19 @@ StandardError=append:$app/serve.log
 WantedBy=default.target
 UNIT
   systemctl --user daemon-reload
-  systemctl --user enable hiroba.service >/dev/null
+  systemctl --user enable hiroba.socket hiroba.service >/dev/null
+  if [ "$sock_changed" = 1 ]; then
+    # First move onto the socket unit, or a new port: a process that bound the port itself
+    # still holds it, so this once it stops before the socket takes over (a second or two).
+    systemctl --user stop hiroba.service
+    systemctl --user restart hiroba.socket
+  fi
   systemctl --user restart hiroba.service
   loginctl enable-linger "$USER" 2>/dev/null \
     || echo "To keep it running after logout and start it at boot, run once: sudo loginctl enable-linger $USER"
   ip=$(hostname -I 2>/dev/null | awk '{print $1}')
   echo "hiroba: http://${ip:-127.0.0.1}:$port  (root $root, log $app/serve.log)"
-  echo "Restart after a config change: systemctl --user restart hiroba"
+  echo "Update or apply a config change with no downtime: systemctl --user restart hiroba"
 }
 
 install_macos() {
