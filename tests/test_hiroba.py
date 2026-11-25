@@ -1278,7 +1278,8 @@ class HirobaTest(unittest.TestCase):
         out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("ref search", ctx)
-        self.assertIn("fact/m4-pro-claims (Claim the M4 Pro first)", ctx)
+        self.assertIn("Recently updated: fact/m4-pro-claims.", ctx)
+        self.assertNotIn("Claim the M4 Pro first", ctx)  # titles are free text: never in the session's context
         self.s.DATABASE_URL = ""  # no store: the hint stays as it was
         self.s._ref.update(store=None)
         out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout

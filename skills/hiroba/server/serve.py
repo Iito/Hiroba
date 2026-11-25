@@ -758,7 +758,9 @@ def ref_index_text(limit: int = 15) -> str:
     if not ix["counts"]:
         return "The reference store is empty so far."
     counts = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(ix["counts"].items()))
-    recent = "; ".join(f"{e['ref']} ({e['title']})" for e in ix["entries"][:limit])
+    # Ids only: this text lands in every session's context, and titles are free text any key holder
+    # can write. An id is lowercase-with-dashes, too narrow to carry instructions; ref get shows the rest.
+    recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
     return f"Reference store: {counts}. Recently updated: {recent}."
 
 
