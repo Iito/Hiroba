@@ -641,8 +641,10 @@ REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke"}
 _rev_lock = threading.Lock()
-_login_fails: dict = {}  # ip -> (wrong tries in a row, ts of the last one)
-LOGIN_FREE, LOGIN_MAX_WAIT = 3, 60
+_login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
+_login_seen = {"n": 0, "ts": 0, "ip": ""}  # every wrong try since start, for Settings: noticed, not just slowed
+LOGIN_FREE, LOGIN_MAX_WAIT = 3, 900
+PASSCODE_MIN = 12
 _req = threading.local()  # per request: whether the reviewer is signed in, for page()
 
 
@@ -715,11 +717,17 @@ def reviewer_session(cookie_header: str, ip: str = "") -> dict | None:
     return None
 
 
+def _login_key(ip: str) -> str:
+    # The server's own addresses are one sender: whatever runs on this machine.
+    return "this machine" if ip in own_addresses() else ip
+
+
 def login_wait(ip: str) -> int:
     """Seconds this address must wait before its next try: none for the first few wrong ones, then
-    doubling up to a minute. Per address, never global, so nobody can lock the reviewer out from
-    elsewhere; a try made while waiting isn't checked and doesn't extend the wait."""
-    n, last = _login_fails.get(ip, (0, 0.0))
+    doubling up to 15 minutes, so guessing gets about 100 tries a day per address. Per address, never
+    global, so nobody can lock the reviewer out from elsewhere; a try made while waiting isn't
+    checked and doesn't extend the wait."""
+    n, last = _login_fails.get(_login_key(ip), (0, 0.0))
     if n < LOGIN_FREE:
         return 0
     return max(0, int(last + min(2 ** (n - LOGIN_FREE), LOGIN_MAX_WAIT) - time.time() + 0.999))
@@ -736,9 +744,12 @@ def reviewer_login(pw: str, ip: str, label: str) -> tuple:
         if not d.get("passcode"):
             return "unset", ""
         if not _check_pass(pw, d["passcode"]):
-            _login_fails[ip] = (_login_fails.get(ip, (0, 0.0))[0] + 1, now)
+            k = _login_key(ip)
+            _login_fails[k] = (_login_fails.get(k, (0, 0.0))[0] + 1, now)
+            _login_seen.update(n=_login_seen["n"] + 1, ts=int(now), ip=ip)
+            print(f"reviewer sign-in: wrong passcode from {ip}", flush=True)
             return "wrong", ""
-        _login_fails.pop(ip, None)
+        _login_fails.pop(_login_key(ip), None)
         tok = secrets.token_urlsafe(32)
         d.setdefault("sessions", []).append({"id": secrets.token_hex(4), "sha": sha(tok.encode()), "label": label[:80],
                                              "ip": ip, "ts": int(now), "seen": int(now)})
@@ -801,8 +812,8 @@ def cli_set_passcode() -> None:
         a, b = (sys.stdin.readline().rstrip("\n"), sys.stdin.readline().rstrip("\n"))
     if a != b:
         sys.exit("The two entries differ; nothing changed.")
-    if len(a) < 8:
-        sys.exit("Use at least 8 characters; nothing changed.")
+    if len(a) < PASSCODE_MIN:
+        sys.exit(f"Use at least {PASSCODE_MIN} characters (a few words works well); nothing changed.")
     set_passcode(a)
     print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login.")
 
@@ -1753,8 +1764,15 @@ def reviewer_html() -> str:
         f"<button class='sm' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
         for x in reviewer_sessions()
     ) or "<div class='row2'><div class='t'><span>No browser is signed in.</span></div></div>"
+    tries = ""
+    if _login_seen["n"]:
+        tries = (f"<div class='row2'><div class='t'><b style='color:var(--no)'>{_login_seen['n']} wrong passcode "
+                 f"tr{'y' if _login_seen['n'] == 1 else 'ies'} since the server started</b><span>last from "
+                 f"{esc(_login_seen['ip'])} · {esc(ago(_login_seen['ts']))}. If that wasn't you, something on that "
+                 "device is guessing.</span></div></div>")
     return (
         "<h2>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
+        + (f"<div class='card'>{tries}</div>" if tries else "") +
         f"<div class='card'>{rows}<div class='row2'><div class='t'><span>This browser</span></div>"
         "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
         "<script>async function revAct(a,id){const r=await fetch('/api/reviewer/'+a,{method:'POST',"

@@ -176,12 +176,12 @@ Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separate
 Agents run on the same machines as the reviewer's browser, so an allowed address alone can't tell the reviewer's click from an agent's request. Set a passcode on the server and approvals need it:
 
 ```bash
-python3 serve.py set-passcode                                        # on the server; asks twice, at least 8 characters
+python3 serve.py set-passcode                                        # on the server; asks twice, at least 12 characters
 docker exec -it hiroba python3 /app/serve.py set-passcode       # when the hub runs in the container
 ```
 
 - Each browser signs in once at `/login` and gets a long-lived HttpOnly, SameSite=Strict cookie. Clicks, edits, Settings, pairing approvals and Reference page saves then need it; without it they answer 401. Pages stay readable from allowed devices, with a banner linking to `/login`.
-- Settings → Reviewer lists the signed-in browsers, with Sign out for each. Setting a new passcode signs every browser out. After three wrong tries, an address waits before the next one, doubling up to a minute; other devices are never locked out.
+- Settings → Reviewer lists the signed-in browsers, with Sign out for each. Setting a new passcode signs every browser out. After three wrong tries, an address waits before the next one, doubling up to 15 minutes (about 100 guesses a day); other devices are never locked out, and Settings shows every wrong try with its address.
 - Only a hash is stored, in `<root>/.review/reviewer.json` (mode 600). The agent token and paired keys never count as the reviewer.
 - **Agents: never set the passcode, never sign in, and never ask the user for the passcode.** The user types it themselves.
 - Without a passcode, everything works as before, and Settings warns that approvals aren't protected.
