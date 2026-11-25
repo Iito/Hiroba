@@ -130,6 +130,8 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 - Report your task with `python3 <skill dir>/server/board.py status --as <session name> --task "<task>" [--card <path>] [--point "<key point>"] [--blocker "<what you wait on>"]`.
 - Before taking a card or task another session might own, `board.py claim <card path> --as <name> [--ttl 2h]`. It exits 1 if someone else holds it: team up instead. `board.py release` when done, `board.py list` to see everyone.
 - Ready tasks can wait in `<root>/backlog/` as Markdown files; the board lists them with their owner.
+- One card per session: `board.py status` sends the Claude Code session id (`CLAUDE_CODE_SESSION_ID`), so a status reported under another name than the tab's title lands on that tab's card, which shows the title as "tab: <title>". Message the session by the name it reports as.
+- Sessions idle or silent for over 6 hours fold into a collapsed **Quiet** group on the Sessions page and drop off the Today rail. A status leaves the board an hour after its session ends, or after 3 days of silence.
 - **On another machine** the same commands work over HTTP: set `url` and `token` in that machine's `~/.config/hiroba/config.json` (see "Cross-machine agents" below). The heartbeat hook then reports to the inbox too, and the board shows the machine's name next to the session.
 
 ## Watching

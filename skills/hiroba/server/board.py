@@ -84,7 +84,8 @@ def write(p: Path, d: dict) -> None:
 
 
 def set_status(root: Path, name: str, task: str | None = None, card: str | None = None, points=(),
-               blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True) -> dict:
+               blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True,
+               sid: str | None = None) -> dict:
     d_ = root / ".sessions" / "by-name"
     d_.mkdir(parents=True, exist_ok=True)
     f = d_ / (re.sub(r"[^\w.-]", "_", name) + ".json")
@@ -102,6 +103,8 @@ def set_status(root: Path, name: str, task: str | None = None, card: str | None 
         d["blocker"] = blocker[:300]
     if clear_blocker:
         d.pop("blocker", None)
+    if sid:  # ties the status to the session's heartbeat when the two use different names
+        d["sid"] = sid
     d.update(name=name, ts=now)
     write(f, d)
     return d
@@ -257,14 +260,22 @@ def _fail(code: int, data) -> None:
 
 # ---------- CLI ----------
 
+def session_id() -> str | None:
+    """The Claude Code session running this command: the same id its heartbeat hook reports,
+    which lets the board put a status and a heartbeat under other names on one card."""
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    return sid if re.fullmatch(r"[\w-]{1,64}", sid) else None
+
+
 def cmd_status(a, root: Path) -> None:
     if remote()[0]:
         code, d = http("POST", "/api/status", {"as": a.name, "task": a.task, "card": a.card, "points": a.point or [],
-                                               "blocker": a.blocker, "clear_blocker": a.clear_blocker})
+                                               "blocker": a.blocker, "clear_blocker": a.clear_blocker,
+                                               "sid": session_id()})
         if code != 200:
             _fail(code, d)
     else:
-        set_status(root, a.name, a.task, a.card, a.point, a.blocker, a.clear_blocker)
+        set_status(root, a.name, a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id())
     print(f"status saved for {a.name}")
 
 

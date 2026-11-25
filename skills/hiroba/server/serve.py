@@ -1542,6 +1542,7 @@ SESSIONS = ROOT / ".sessions"
 CLAIMS = ROOT / ".claims"
 BOARD_CSS = """
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin:10px 0 24px}
+.quiet summary{cursor:pointer;display:flex;gap:10px;align-items:baseline}.quiet summary h2{display:inline;margin:0}.quiet .sc{opacity:.65}
 .sc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);border-left:4px solid var(--muted)}
 .sc.working{border-left-color:var(--ok)}.sc.waiting{border-left-color:var(--warn)}.sc.blocked{border-left-color:var(--no)}.sc.stale{opacity:.65}
 .sc h3{margin:0;font-size:15px;display:flex;gap:8px;align-items:center}.sc h3 span.st{margin-left:auto;font-size:12px;font-weight:600}
@@ -1578,6 +1579,7 @@ def board_data() -> dict:
             latest[key] = d
     ended = lambda b: b.get("state") == "ended" and now - b["ts"] > 3600
     beats = {k: b for k, b in latest.items() if now - b["ts"] <= 3 * 86400 and not ended(b)}
+    by_sid = {b.get("sid"): k for k, b in latest.items() if b.get("sid")}
     stats = {}
     for f in (SESSIONS / "by-name").glob("*.json"):
         d = _read_json(f)
@@ -1587,14 +1589,27 @@ def board_data() -> dict:
         # A task status lives as long as its session: it goes once the session ended (an hour on)
         # or nothing came from it for 3 days. Otherwise every session that ever reported a task
         # would stay on the board as a stale card for good.
-        b = latest.get(n)
+        b = latest.get(n) or latest.get(by_sid.get(d.get("sid")))
         if now - max(d.get("ts", 0), b["ts"] if b else 0) > 3 * 86400:
             continue
         if b and ended(b) and b["ts"] >= d.get("ts", 0):
             continue
         stats[n] = d
+    # One card per session: a status reported under another name than the session's title
+    # (board.py --as vs the heartbeat's title) takes over that session's heartbeat.
+    for n, d in stats.items():
+        k = by_sid.get(d.get("sid"))
+        if n not in beats and k in beats and k not in stats and k != n:
+            beats[n] = {**beats.pop(k), "alias": k}
     claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
     return {"beats": beats, "stats": stats, "claims": claims, "now": now}
+
+
+QUIET_AFTER = 6 * 3600  # idle or stale this long, a session folds into the Quiet group
+
+
+def is_quiet(st: str, b: dict, s: dict, now: float) -> bool:
+    return st in ("idle", "stale") and now - max(b.get("ts") or 0, s.get("ts") or 0) > QUIET_AFTER
 
 
 def session_state(b: dict, s: dict, now: float) -> str:
@@ -1651,7 +1666,7 @@ def board_page() -> bytes:
     by_owner = {}
     for c in claims:
         by_owner.setdefault(c["owner"], []).append(c)
-    order = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "ended": 4}
+    order = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "quiet": 4, "ended": 5}
     rows = []
     for n in names:
         b, s = beats.get(n, {}), stats.get(n, {})
@@ -1659,9 +1674,10 @@ def board_page() -> bytes:
         rows.append((order.get(st, 5), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
     rows.sort()
     counts = {}
-    cards = []
+    cards, quiet = [], []
     for _, _, n, b, s, st in rows:
-        counts[st] = counts.get(st, 0) + 1
+        q = is_quiet(st, b, s, now)
+        counts["quiet" if q else st] = counts.get("quiet" if q else st, 0) + 1
         cls = st + (" blocked" if s.get("blocker") else "")
         label = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}.get(st, st)
         since = ago(b["ts"]) if b else (ago(s["ts"]) if s.get("ts") else "")
@@ -1670,6 +1686,8 @@ def board_page() -> bytes:
             where = esc(b["cwd"].replace(str(Path.home()), "~")) + (f" @ <code>{esc(b['branch'])}</code>" if b.get("branch") else "")
         if b.get("host"):  # a session on another machine, reported over /api/beat
             where = f"<b>{esc(b['host'])}</b>" + (f": {where}" if where else "")
+        if b.get("alias"):  # its heartbeat came in under the session's title
+            where += f" · tab: {esc(b['alias'])}"
         task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
         card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
         held = "" if not f["claims"] else "".join(f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>" for c in by_owner.get(n, []))
@@ -1679,7 +1697,7 @@ def board_page() -> bytes:
         blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
         wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
         ask = f"<div class='ask' title='{esc(b['last_prompt'])}'>last ask: {esc(b['last_prompt'])}</div>" if f["prompts"] and b.get("last_prompt") else ""
-        cards.append(
+        (quiet if q else cards).append(
             f"<div class='sc {cls}'><h3>{esc(n)}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
             f"<div class='meta'>{where}</div>{task}{card}{held}{pts}{blk}{wait}{ask}</div>"
         )
@@ -1702,7 +1720,9 @@ def board_page() -> bytes:
     msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
     body = (
         f"<style>{BOARD_CSS}</style><h1>Sessions</h1><div class='summary'>{summary}</div>"
-        f"<div class='grid'>{''.join(cards) or '<div class=empty>No session has reported yet.</div>'}</div>"
+        f"<div class='grid'>{''.join(cards) or ('' if quiet else '<div class=empty>No session has reported yet.</div>')}</div>"
+        + (f"<details class='quiet'><summary><h2>Quiet ({len(quiet)})</h2><span class='meta'>idle or silent for over {QUIET_AFTER // 3600}h</span></summary>"
+           f"<div class='grid'>{''.join(quiet)}</div></details>" if quiet else "")
         + (f"<h2>Agent messages</h2><div class='msgs'>{msgs}</div>" if f["messages"] else "")
         + f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Claimed by</th><th>Updated</th></tr>{inbox}</table>"
         + (f"<h2>Ready backlog</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table>" if f["backlog"] else "")
@@ -1988,7 +2008,7 @@ def today_page() -> bytes:
     for n in names:
         b, s = beats.get(n, {}), stats.get(n, {})
         st = session_state(b, s, now)
-        if st == "ended":
+        if st == "ended" or is_quiet(st, b, s, now):
             continue
         sess.append(({"waiting": 0, "working": 1, "idle": 2, "stale": 3}.get(st, 4), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
     sess.sort()
@@ -2326,8 +2346,10 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(pts, list) or not all(isinstance(p, str) for p in pts):
                 return self.send(400, b"bad request: points must be a list of strings", "text/plain")
             opt = lambda k: str(body[k]) if body.get(k) is not None else None
+            sid = str(body.get("sid") or "")
             d = board.set_status(ROOT, name, opt("task"), opt("card"), pts[:5], opt("blocker"),
-                                 bool(body.get("clear_blocker")), from_cwd=False)
+                                 bool(body.get("clear_blocker")), from_cwd=False,
+                                 sid=sid if SID_RE.match(sid) else None)
             return self.send_json(200, d)
         card = str(body.get("card") or "").strip()
         if not card or len(card) > 300:
