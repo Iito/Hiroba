@@ -1086,6 +1086,55 @@ class HirobaTest(unittest.TestCase):
         b.send_signal(sig.SIGTERM)
         self.assertEqual(b.wait(10), 0)
 
+    def test_a_socket_wider_than_host_is_refused(self):
+        import socket
+        wider = self.s.wider_than_host
+        self.assertFalse(wider("0.0.0.0", "0.0.0.0"))
+        self.assertFalse(wider("127.0.0.1", "0.0.0.0"))  # narrower than configured: fine
+        self.assertFalse(wider("127.0.0.1", "127.0.0.1"))
+        self.assertFalse(wider("127.0.0.1", "localhost"))
+        self.assertTrue(wider("0.0.0.0", "127.0.0.1"))  # the LAN, when only this machine was meant
+        self.assertTrue(wider("192.0.2.33", "127.0.0.1"))
+        # The real server, handed a socket on every address while host says 127.0.0.1: it won't start.
+        lsock = socket.socket()
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsock.bind(("0.0.0.0", 0))
+        lsock.listen(8)
+        self.addCleanup(lsock.close)
+        fd = lsock.fileno()
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"),
+               "HIROBA_HOST": "127.0.0.1"}
+        r = subprocess.run(["sh", "-c", f'exec 3<&{fd}; LISTEN_PID=$$ LISTEN_FDS=1 exec "$0" "$1"', sys.executable,
+                            str(SERVER / "serve.py")], env=env, pass_fds=(fd,), capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to start", r.stderr)
+        self.assertIn("Re-run install.sh", r.stderr)
+
+    def test_install_sh_listens_on_the_configured_host(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        fakes = home / "bin"
+        fakes.mkdir()
+        for name, out in (("uname", "Linux"), ("systemctl", ""), ("loginctl", ""), ("hostname", "192.0.2.20")):
+            (fakes / name).write_text("#!/bin/sh\n" + (f"echo '{out}'\n" if out else ""))
+            (fakes / name).chmod(0o755)
+        cfg = home / "config.json"
+        base = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}", "USER": "pi", "HIROBA_CONFIG": str(cfg)}
+        for k in ("XDG_CONFIG_HOME", "HIROBA_HOST"):
+            base.pop(k, None)
+        sock = home / ".config" / "systemd" / "user" / "hiroba.socket"
+
+        def install(*extra, **env):
+            r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "d"), "--port", "8790",
+                                "--python", sys.executable, *extra], env={**base, **env}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [l for l in sock.read_text().splitlines() if l.startswith("ListenStream=")][0]
+        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # nothing configured: every address, as before
+        cfg.write_text(json.dumps({"host": "127.0.0.1"}))
+        self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # from the config file
+        self.assertEqual(install(HIROBA_HOST="192.0.2.20"), "ListenStream=192.0.2.20:8790")
+        self.assertEqual(install("--host", "198.51.100.1"), "ListenStream=198.51.100.1:8790")
+
     def test_board_py_rides_out_a_server_restart(self):
         import socket
         self.s.TOKEN = "secret-abc"
@@ -1190,7 +1239,7 @@ class HirobaTest(unittest.TestCase):
                   "systemctl --user restart hiroba.service", "loginctl enable-linger pi"):
             self.assertIn(c, calls)
         self.assertNotIn("launchctl", calls)
-        self.assertFalse((home / "Library").exists())
+        self.assertFalse((home / "Library" / "LaunchAgents").exists())  # no macOS LaunchAgent on Linux
         # The socket unit holds the port; the service sits behind it.
         units = home / ".config" / "systemd" / "user"
         self.assertIn("ListenStream=0.0.0.0:8790", (units / "hiroba.socket").read_text())
