@@ -641,8 +641,8 @@ REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke"}
 _rev_lock = threading.Lock()
-_login_fails: list = []  # (ts, ip) of recent wrong passcodes
-LOGIN_WINDOW, LOGIN_PER_IP, LOGIN_TOTAL = 900, 5, 20
+_login_fails: dict = {}  # ip -> (wrong tries in a row, ts of the last one)
+LOGIN_FREE, LOGIN_MAX_WAIT = 3, 60
 _req = threading.local()  # per request: whether the reviewer is signed in, for page()
 
 
@@ -715,19 +715,30 @@ def reviewer_session(cookie_header: str, ip: str = "") -> dict | None:
     return None
 
 
+def login_wait(ip: str) -> int:
+    """Seconds this address must wait before its next try: none for the first few wrong ones, then
+    doubling up to a minute. Per address, never global, so nobody can lock the reviewer out from
+    elsewhere; a try made while waiting isn't checked and doesn't extend the wait."""
+    n, last = _login_fails.get(ip, (0, 0.0))
+    if n < LOGIN_FREE:
+        return 0
+    return max(0, int(last + min(2 ** (n - LOGIN_FREE), LOGIN_MAX_WAIT) - time.time() + 0.999))
+
+
 def reviewer_login(pw: str, ip: str, label: str) -> tuple:
-    """(status, token): "ok", "wrong", "locked" (too many wrong tries lately) or "unset"."""
+    """(status, token or seconds to wait): "ok", "wrong", "wait" or "unset"."""
     now = time.time()
     with _rev_lock:
-        _login_fails[:] = [f for f in _login_fails if now - f[0] < LOGIN_WINDOW]
-        if sum(1 for f in _login_fails if f[1] == ip) >= LOGIN_PER_IP or len(_login_fails) >= LOGIN_TOTAL:
-            return "locked", ""
+        wait = login_wait(ip)
+        if wait:
+            return "wait", wait
         d = _rev_load()
         if not d.get("passcode"):
             return "unset", ""
         if not _check_pass(pw, d["passcode"]):
-            _login_fails.append((now, ip))
+            _login_fails[ip] = (_login_fails.get(ip, (0, 0.0))[0] + 1, now)
             return "wrong", ""
+        _login_fails.pop(ip, None)
         tok = secrets.token_urlsafe(32)
         d.setdefault("sessions", []).append({"id": secrets.token_hex(4), "sha": sha(tok.encode()), "label": label[:80],
                                              "ip": ip, "ts": int(now), "seen": int(now)})
@@ -2694,7 +2705,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send(200, self.draft(target, rel))
         else:
             ctype = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml"}.get(target.suffix.lower(), "application/octet-stream")
-            self.send(200, target.read_bytes(), ctype)
+            # Anything in the drafts folder can be agent-written. Sandboxed with no scripts, an .html or
+            # .svg can't act as this origin (which would carry the reviewer's sign-in cookie).
+            self.send(200, target.read_bytes(), ctype, headers={
+                "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+                "X-Content-Type-Options": "nosniff"})
 
     def same_site(self) -> bool:
         """Refuse cross-site request forgery. A page on another site, open in the browser of an
@@ -2727,8 +2742,9 @@ class Handler(BaseHTTPRequestHandler):
             if st == "ok":
                 cookie = f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
                 return self.send(200, b"signed in", "text/plain", headers={"Set-Cookie": cookie})
-            if st == "locked":
-                return self.send(429, b"Too many wrong passcodes lately. Wait 15 minutes.", "text/plain")
+            if st == "wait":
+                return self.send(429, f"Too many wrong passcodes. Try again in {tok} s.".encode(), "text/plain",
+                                 headers={"Retry-After": str(tok)})
             if st == "unset":
                 return self.send(409, b"No reviewer passcode is set on the server.", "text/plain")
             return self.send(401, b"Wrong passcode.", "text/plain")
