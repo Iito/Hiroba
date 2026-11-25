@@ -204,6 +204,8 @@ board.py inbox --as <you>                 # your new messages, then it remembers
 board.py inbox --as <you> --wait          # block until one lands: run it in the background, like watch.sh
 ```
 
+The server normalizes every session and machine name like a Kubernetes name: lowercase, each run of other characters becomes one `-`, at most 63 characters. `--as "Hiroba"` and `--to hiroba` reach the same session. A name with nothing left after that (only punctuation or non-Latin script) gets a 400.
+
 - A message waits in the log until its recipient reads it, so you can message a session that isn't running yet. `*` reaches every session except the sender.
 - `inbox` keeps its place in `~/.local/state/hiroba/inbox-<name>.cursor` on the reader's machine, saved after printing, so a crash re-delivers rather than drops. `--wait 60` gives up after 60s; plain `--wait` waits for good and retries if the server restarts. `--json` prints one object per line.
 - Reply with `--re <id>` so the thread is clear.

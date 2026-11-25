@@ -632,11 +632,11 @@ class HirobaTest(unittest.TestCase):
 
     def test_presence_rejects_bad_input(self):
         self.s.TOKEN = "secret-abc"
-        for body in ({"as": "../etc"}, {"as": ""}, {"as": "a b"}, {"as": "x" * 80}):
+        for body in ({"as": "../"}, {"as": ""}, {"as": " - "}, {"as": "日本"}):  # nothing left once normalized
             self.assertEqual(self.agent("POST", "/api/status", body)[0], 400, body)
         self.assertEqual(self.agent("POST", "/api/status", {"as": "ok", "points": "not a list"})[0], 400)
         self.assertEqual(self.agent("POST", "/api/claim", {"as": "ok", "card": ""})[0], 400)
-        for beat in ({"sid": "../x", "state": "working"}, {"sid": "s1", "state": "sleeping"}, {"sid": "s1", "state": "idle", "name": "../x"}):
+        for beat in ({"sid": "../x", "state": "working"}, {"sid": "s1", "state": "sleeping"}):
             self.assertEqual(self.agent("POST", "/api/beat", beat)[0], 400, beat)
         self.assertEqual(list((self.tmp / ".sessions").glob("*.json")) if (self.tmp / ".sessions").exists() else [], [])
 
@@ -700,12 +700,28 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("POST", "/api/message", {"from": "a", "to": "b", "body": "hi"})[0], 401)
         self.assertEqual(self.agent("GET", "/api/inbox?as=b")[0], 401)
         self.s.TOKEN = "secret-abc"
-        for body in ({"from": "a", "to": "b"}, {"from": "a", "to": "b", "body": "  "}, {"from": "../a", "to": "b", "body": "x"},
-                     {"from": "a", "to": "b c", "body": "x"}, {"from": "a", "to": "b", "body": "x" * 8001},
+        for body in ({"from": "a", "to": "b"}, {"from": "a", "to": "b", "body": "  "}, {"from": "../", "to": "b", "body": "x"},
+                     {"from": "a", "to": " _ ", "body": "x"}, {"from": "a", "to": "b", "body": "x" * 8001},
                      {"from": "a", "to": "b", "body": "x", "re": "7"}, {"from": "a", "to": "b", "body": "x", "re": True}):
             self.assertEqual(self.agent("POST", "/api/message", body)[0], 400, body)
-        self.assertEqual(self.agent("GET", "/api/inbox?as=../b")[0], 400)
+        self.assertEqual(self.agent("GET", "/api/inbox?as=../")[0], 400)
         self.assertEqual(self.agent("GET", "/api/inbox?as=b&after=x")[0], 400)
+
+    def test_session_names_are_normalized_like_kubernetes_names(self):
+        n = self.s.agent_name
+        self.assertEqual(n("Hiroba"), "hiroba")
+        self.assertEqual(n("  PR #12: review!  "), "pr-12-review")
+        self.assertEqual(n("a__b..c"), "a-b-c")
+        self.assertEqual(n("x" * 62 + " y"), "x" * 62)  # cut at 63, never ending on "-"
+        self.assertEqual(n("日本語"), "")
+        self.s.TOKEN = "secret-abc"
+        # Before, a title with a space got a 400 on every call; now every spelling reaches one name.
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "Pi Agent", "to": "Hiroba", "body": "hi"})[0], 201)
+        d = self.agent("GET", "/api/inbox?as=" + urllib.parse.quote("HIROBA"))[1]
+        self.assertEqual([(m["from"], m["to"]) for m in d["messages"]], [("pi-agent", "hiroba")])
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "Hiroba", "task": "names"})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/beat", {"sid": "s1", "state": "working", "name": "Hiroba"})[0], 200)
+        self.assertEqual(json.loads((self.s.SESSIONS / "s1.json").read_text())["name"], "hiroba")
 
     def test_inbox_gets_direct_messages_and_broadcasts_from_others(self):
         self.s.TOKEN = "secret-abc"
@@ -949,7 +965,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("config file is set", self.call("GET", "/settings")[1])
 
     def test_pairing_requests_are_capped_expire_and_can_be_denied(self):
-        for body in ({"name": "../x"}, {"name": ""}, ["laptop"], {"name": "x" * 80}):
+        for body in ({"name": "../"}, {"name": ""}, ["laptop"], {"name": "?!"}):
             self.assertEqual(self.jcall("POST", "/api/pair/start", body, ip="10.0.0.9")[0], 400, body)
         self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "a", "pad": "x" * 5000}, ip="10.0.0.9")[0], 400)
         first = self.pair(ip="10.0.0.20")
