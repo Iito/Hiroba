@@ -582,12 +582,12 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- agent hub: presence and claims over HTTP ----------
 
-    def live(self):
+    def live(self, port=0):
         """A real server on a free port, for tests that drive it the way another machine would."""
         class Quiet(self.s.Handler):
             def log_message(h, *a):
                 pass
-        srv = self.s.ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        srv = self.s.ThreadingHTTPServer(("127.0.0.1", port), Quiet)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -1022,6 +1022,102 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("task quiet-4-days", page)
         self.assertIn("task no-hook-fresh", page)
 
+    # ---------- restarts without the agents noticing ----------
+
+    def test_a_restart_behind_the_held_socket_refuses_nothing(self):
+        import signal as sig
+        import socket
+        import urllib.request
+        # The test holds the listening socket, as systemd's hiroba.socket does.
+        lsock = socket.socket()
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(128)
+        self.addCleanup(lsock.close)
+        port, fd = lsock.getsockname()[1], lsock.fileno()
+        url = f"http://127.0.0.1:{port}"
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json")}
+        out = open(self.tmp / "srv.log", "w")
+        self.addCleanup(out.close)
+
+        def start():  # what systemd does: hand the socket over as fd 3, with LISTEN_PID/LISTEN_FDS
+            p = subprocess.Popen(["sh", "-c", f'exec 3<&{fd}; LISTEN_PID=$$ LISTEN_FDS=1 exec "$0" "$1"', sys.executable,
+                                  str(SERVER / "serve.py")], env=env, pass_fds=(fd,), stdout=out, stderr=out)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            return p
+        a = start()
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(url + "/api/listening", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.05)
+        done, ok, errors, polled = threading.Event(), [0], [], {}
+
+        def hammer():
+            while not done.is_set():
+                try:
+                    urllib.request.urlopen(url + "/api/listening", timeout=10).read()
+                    ok[0] += 1
+                except Exception as e:
+                    errors.append(repr(e))
+                time.sleep(0.02)
+
+        def long_poll():  # an agent waiting for a click, like watch.sh
+            t0 = time.time()
+            polled["body"] = json.loads(urllib.request.urlopen(url + "/api/wait?who=t&after=0&timeout=30", timeout=40).read())
+            polled["secs"] = time.time() - t0
+        threads = [threading.Thread(target=hammer), threading.Thread(target=long_poll)]
+        for t in threads:
+            t.start()
+        time.sleep(0.6)
+        a.send_signal(sig.SIGTERM)
+        self.assertEqual(a.wait(10), 0)
+        b = start()
+        threads[1].join(10)
+        time.sleep(1.0)
+        done.set()
+        threads[0].join(20)
+        self.assertEqual(errors, [])
+        self.assertGreater(ok[0], 20)
+        self.assertLess(polled["secs"], 4)  # answered when the stop began, not after its 30 s
+        self.assertEqual(polled["body"]["clicks"], [])
+        self.assertIn("the socket systemd handed over", (self.tmp / "srv.log").read_text())
+        b.send_signal(sig.SIGTERM)
+        self.assertEqual(b.wait(10), 0)
+
+    def test_board_py_rides_out_a_server_restart(self):
+        import socket
+        self.s.TOKEN = "secret-abc"
+        s0 = socket.socket()
+        s0.bind(("127.0.0.1", 0))
+        port = s0.getsockname()[1]
+        s0.close()
+        env = {**os.environ, "HIROBA_URL": f"http://127.0.0.1:{port}", "HIROBA_TOKEN": "secret-abc"}
+        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "status", "--as", "late", "--task", "t"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(1.5)  # the server is "restarting": nothing listens yet
+        self.live(port=port)
+        _, err = p.communicate(timeout=15)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(json.loads((self.tmp / ".sessions" / "by-name" / "late.json").read_text())["task"], "t")
+
+    def test_only_safe_requests_are_sent_twice(self):
+        retry = self.s.board.may_retry
+        self.assertTrue(retry("/api/message", ConnectionRefusedError()))  # never reached the server
+        self.assertFalse(retry("/api/message", ConnectionResetError()))  # may have landed: no duplicate
+        self.assertFalse(retry("/api/draft", BrokenPipeError()))
+        self.assertTrue(retry("/api/status", ConnectionResetError()))
+        self.assertTrue(retry("/api/inbox?as=x&after=3", ConnectionResetError()))
+        self.assertFalse(retry("/api/status", TimeoutError()))
+
+    def test_long_polls_let_go_when_the_server_stops(self):
+        self.s.STOPPING.set()
+        t0 = time.time()
+        self.assertEqual(self.s.wait_messages("beta", 0, 30), {"lines": 0, "messages": []})
+        self.assertEqual(self.s.wait_clicks("w", 0, 30)["clicks"], [])
+        self.assertLess(time.time() - t0, 1)
+
     # ---------- Linux (a Raspberry Pi) ----------
 
     def test_own_addresses_fall_back_to_ip_when_ifconfig_is_missing(self):
@@ -1090,11 +1186,32 @@ class HirobaTest(unittest.TestCase):
         for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
             self.assertTrue((app / f).exists(), f)
         calls = log.read_text()
-        for c in ("systemctl --user daemon-reload", "systemctl --user enable hiroba.service",
+        for c in ("systemctl --user daemon-reload", "systemctl --user enable hiroba.socket hiroba.service",
                   "systemctl --user restart hiroba.service", "loginctl enable-linger pi"):
             self.assertIn(c, calls)
         self.assertNotIn("launchctl", calls)
         self.assertFalse((home / "Library").exists())
+        # The socket unit holds the port; the service sits behind it.
+        units = home / ".config" / "systemd" / "user"
+        self.assertIn("ListenStream=0.0.0.0:8790", (units / "hiroba.socket").read_text())
+        self.assertIn("Requires=hiroba.socket", unit)
+        # First install: the old process may hold the port itself, so it stops once before the socket takes over.
+        self.assertLess(calls.index("systemctl --user stop hiroba.service"), calls.index("systemctl --user restart hiroba.socket"))
+        self.assertLess(calls.index("systemctl --user restart hiroba.socket"), calls.index("systemctl --user restart hiroba.service"))
+        # Re-running it (an update): the socket is left alone, only the process behind it restarts.
+        log.write_text("")
+        r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
+                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        calls = log.read_text()
+        self.assertIn("systemctl --user restart hiroba.service", calls)
+        self.assertNotIn("stop", calls)
+        self.assertNotIn("hiroba.socket\n", calls.replace("enable hiroba.socket hiroba.service", ""))
+        # A new port does move the socket.
+        log.write_text("")
+        subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8791",
+                        "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("systemctl --user restart hiroba.socket", log.read_text())
 
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])

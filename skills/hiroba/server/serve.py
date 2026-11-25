@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -71,6 +72,10 @@ AGENT_RE = re.compile(r"^[A-Za-z0-9][\w.-]{0,63}$")
 SID_RE = re.compile(r"^[\w-]{1,64}$")
 BEAT_STATES = ("working", "idle", "waiting", "ended")
 BOARD_LOCK = threading.Lock()
+# Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.
+STOPPING = threading.Event()
+ACTIVE = [0]  # requests being handled, so a stop can let them finish
+ACTIVE_LOCK = threading.Lock()
 # Extra host names this inbox is reached by, beyond IP addresses, localhost and *.local (see local_host).
 HOST_NAMES = _set(_setting("hostnames", []))
 
@@ -357,7 +362,7 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:
             LISTENERS[who]["ts"] = time.time()
             n, out = new_clicks(after)
             left = end - time.time()
-            if out or left <= 0:
+            if out or left <= 0 or STOPPING.is_set():
                 return {"lines": n, "clicks": out}
             with CLICK:
                 CLICK.wait(min(left, 20))
@@ -431,7 +436,7 @@ def wait_messages(name: str, after: int, timeout: float) -> dict:
         while True:
             n, out = messages_for(name, after)
             left = end - time.time()
-            if out or left <= 0:
+            if out or left <= 0 or STOPPING.is_set():
                 return {"lines": n, "messages": out}
             MSG.wait(min(left, 20))
 
@@ -574,7 +579,7 @@ def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
             p = PAIRS.get(rid)
             if not p or p["ip"] != ip:
                 return None
-            if p["status"] != "pending" or time.time() >= end:
+            if p["status"] != "pending" or time.time() >= end or STOPPING.is_set():
                 out = {"status": p["status"]}
                 if p["status"] == "approved":
                     out.update(token=p["token"], name=p["name"])
@@ -2039,6 +2044,15 @@ def today_page() -> bytes:
 class Handler(BaseHTTPRequestHandler):
     server_version = "hiroba"
 
+    def handle(self):
+        with ACTIVE_LOCK:
+            ACTIVE[0] += 1
+        try:
+            super().handle()
+        finally:
+            with ACTIVE_LOCK:
+                ACTIVE[0] -= 1
+
     def bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
         return auth[7:] if auth.startswith("Bearer ") else ""
@@ -2581,7 +2595,46 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"{self.client_address[0]} mac={getattr(self, 'mac', '-') or '?'} {fmt % args}\n")
 
 
-if __name__ == "__main__":
+def handed_socket():
+    """The listening socket systemd hands over (hiroba.socket), or None. systemd keeps it open
+    across restarts of the service, so connections that arrive while one process gives way to the
+    next wait in its queue instead of being refused."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        return None
+    for k in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
+        os.environ.pop(k, None)
+    return socket.socket(fileno=3)
+
+
+def main() -> None:
     _load_versions()
-    print(f"Serving {ROOT} on http://{HOST}:{PORT}", flush=True)
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    sock = handed_socket()
+    if sock:
+        srv = ThreadingHTTPServer(sock.getsockname()[:2], Handler, bind_and_activate=False)
+        srv.socket.close()
+        srv.socket = sock
+        srv.server_name, srv.server_port = socket.getfqdn(), sock.getsockname()[1]
+        print(f"Serving {ROOT} on the socket systemd handed over, port {srv.server_port}", flush=True)
+    else:
+        srv = ThreadingHTTPServer((HOST, PORT), Handler)
+        print(f"Serving {ROOT} on http://{HOST}:{PORT}", flush=True)
+
+    def stop(signum, frame):
+        # Graceful: stop accepting, answer the long-polls now (their clients reconnect to the next
+        # process), and give requests in flight a moment to finish.
+        STOPPING.set()
+        for cond in (CLICK, MSG, PAIR):
+            with cond:
+                cond.notify_all()
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    srv.serve_forever()
+    end = time.time() + 3
+    while ACTIVE[0] and time.time() < end:
+        time.sleep(0.05)
+    print("Stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -147,7 +147,9 @@ Run `server/watch.sh [root]` in the background. It exits with the new decision l
 bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-**Linux (a Raspberry Pi, say):** the same command installs a systemd user service, `hiroba`, and enables "linger" so it runs without a login and starts at boot (if that step needs root it prints the `sudo loginctl enable-linger` line to run). Restart with `systemctl --user restart hiroba`; the log is `~/.local/share/hiroba/serve.log`. No extra packages: it finds its own addresses with `ip` and reads MACs from `/proc/net/arp`. The macOS gotchas below don't apply.
+**Linux (a Raspberry Pi, say):** the same command installs two systemd user units: `hiroba.socket`, which holds the port, and `hiroba.service`, the process behind it. It enables "linger" so both run without a login and start at boot (if that step needs root it prints the `sudo loginctl enable-linger` line to run). The log is `~/.local/share/hiroba/serve.log`.
+
+**Updating with agents connected:** copy the new server files and re-run `install.sh`, or just `systemctl --user restart hiroba` after a config change (the allowlist, say). The socket stays open, so requests arriving during the restart wait a moment instead of failing; long-polls (`watch.sh`, `board.py inbox --wait`) are answered as the old process stops and reconnect to the new one; and `board.py` retries a dropped connection for about 5 s (never resending a message or a draft that may have landed). The first `install.sh` run that adds the socket unit stops the old process once, a second or two, because it holds the port itself. No extra packages: it finds its own addresses with `ip` and reads MACs from `/proc/net/arp`. The macOS gotchas below don't apply.
 
 **macOS:** it copies `serve.py`, `board.py`, `static/` and `vendor/` to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+, standard library only: pages render Markdown in the browser with the bundled `vendor/marked.min.js` (marked 15.0.12, MIT), so nothing loads from the internet.
 

@@ -197,6 +197,21 @@ def remote() -> tuple:
     return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
 
 
+RETRY_FOR = 5.0
+# Safe to send twice: the same answer, no second side effect. A message or a new draft isn't.
+SAFE_TO_REPEAT = {"/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
+
+
+def may_retry(path: str, reason) -> bool:
+    """Whether a failed request can be sent again. Refused means it never reached the server, so
+    always. Dropped mid-way (reset) means it may have been handled already, so only if repeating it
+    is harmless. Timeouts aren't retried: they already waited."""
+    if isinstance(reason, ConnectionRefusedError):
+        return True
+    return isinstance(reason, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)) \
+        and path.split("?")[0] in SAFE_TO_REPEAT
+
+
 def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True,
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
@@ -206,15 +221,25 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     token = cfg_token if token is None else token
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            code, raw = r.status, r.read()
-    except urllib.error.HTTPError as e:
-        code, raw = e.code, e.read()
-    except (urllib.error.URLError, OSError) as e:
-        if not fatal:
-            return None, str(getattr(e, "reason", e))
-        sys.exit(f"can't reach the inbox at {url}: {getattr(e, 'reason', e)}")
+    # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
+    deadline, delay = time.time() + (RETRY_FOR if fatal else 0), 0.25
+    while True:
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                code, raw = r.status, r.read()
+            break
+        except urllib.error.HTTPError as e:
+            code, raw = e.code, e.read()
+            break
+        except (urllib.error.URLError, OSError) as e:
+            reason = getattr(e, "reason", e)
+            if time.time() < deadline and may_retry(path, reason):
+                time.sleep(delay)
+                delay = min(delay * 2, 1.0)
+                continue
+            if not fatal:
+                return None, str(reason)
+            sys.exit(f"can't reach the inbox at {url}: {reason}")
     try:
         data = json.loads(raw)
     except ValueError:
