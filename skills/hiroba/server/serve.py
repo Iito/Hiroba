@@ -152,6 +152,11 @@ def own_addresses() -> set:
             if out:
                 break
         addrs = set(re.findall(r"inet6? ([0-9a-f.:]+)", out)) | {"127.0.0.1", "::1"}
+        if not out:  # a slim container has neither tool: the kernel's routing table lists local addresses
+            try:
+                addrs |= set(re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", Path("/proc/net/fib_trie").read_text()))
+            except OSError:
+                pass
         _own = (time.time(), addrs)
     return _own[1]
 
@@ -342,6 +347,11 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
     if action in SIGNAL:
         with CLICK:
             CLICK.notify_all()
+    if DATABASE_URL and action in ("accepted", "chose") and rel.startswith("decisions/"):
+        if REF_ASYNC:
+            threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
+        else:
+            ref_on_click(rel, action, note, data)
 
 
 def new_clicks(after: int) -> tuple:
@@ -464,6 +474,10 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
                "/api/message", "/api/inbox", "/api/board"}
 _dev_cache: tuple = (None, [])
+
+
+def is_agent_path(path: str) -> bool:
+    return path in AGENT_PATHS or path == "/api/ref" or path.startswith("/api/ref/")
 
 
 def _dev_stamp() -> tuple:
@@ -612,6 +626,140 @@ def listening(who: str | None = None) -> bool:
         return any(listening(k) for k in list(LISTENERS))
     l = LISTENERS.get(who)
     return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
+
+
+# ---------- reference store: facts agents look up before asking ----------
+# Optional. With "database_url" in the config (or HIROBA_DATABASE_URL), the hub keeps a typed,
+# searchable reference in Postgres (ref.py). Agents write facts; rules and decisions come only from
+# the user: a decision when they accept a card, a rule when they accept a proposal card or save one
+# on the Reference page. Without a url, every /api/ref route answers 503 and the rest of the hub
+# runs as before, stdlib-only.
+
+DATABASE_URL = _setting("database_url", "")
+_ref = {"store": None, "err": "", "tried": 0.0}
+_ref_lock = threading.Lock()
+REF_PROPOSALS = REVIEW / "ref_proposals.json"
+REL_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
+REF_ASYNC = True  # tests switch it off to see the write before the click returns
+
+
+def ref_store():
+    """The store, opened on first use and retried every 30 s while it fails, so the hub serves
+    everything else even when Postgres is down or still starting."""
+    if not DATABASE_URL:
+        return None
+    with _ref_lock:
+        if _ref["store"] is None and time.time() - _ref["tried"] > 30:
+            _ref["tried"] = time.time()
+            try:
+                import ref as refmod
+                _ref["store"], _ref["err"] = refmod.open_store(DATABASE_URL), ""
+            except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
+                _ref["err"] = f"{type(e).__name__}: {e}"[:300]
+                print(f"reference store unavailable: {_ref['err']}", flush=True)
+        return _ref["store"]
+
+
+def ref_parse(raw: str) -> tuple:
+    """"kind/id" -> (kind, normalized id), or ("", "") when it can't be one."""
+    import ref as refmod
+    kind, _, id_ = str(raw or "").strip().partition("/")
+    id_ = agent_name(id_)
+    return (kind, id_) if kind in refmod.KINDS and id_ else ("", "")
+
+
+def _load_props() -> dict:
+    try:
+        return json.loads(REF_PROPOSALS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_props(p: dict) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = REF_PROPOSALS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(p, indent=1, ensure_ascii=False))
+    os.replace(tmp, REF_PROPOSALS)
+
+
+def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, frm: str = "") -> str:
+    """An agent's proposed rule or decision, as a go card. The exact entry is kept server-side with
+    the card's sha: accepting that card, unchanged, is what writes it."""
+    rel = f"decisions/GO - {kind} {id_}.md"
+    what = "a rule every session follows" if kind == "rule" else "a decision"
+    src = f" It comes from `{frm}`." if frm else ""
+    text = (f"Destination: reference store, {kind}/{id_}\n\n"
+            f"**Go = the hub saves `{kind}/{id_}` below as {what}.** Nothing else happens.\n\n"
+            f"## Decision\n\n{who} proposes this {kind}.{src} Accept to save it, Not now to drop it. "
+            "If you want other wording, edit it on the Reference page instead: editing this card cancels the proposal.\n\n"
+            f"### {title}\n\n{body}\n\n## Context\n\nProposed by {who} from {ip} at {datetime.now().strftime('%Y-%m-%d %H:%M')}.\n")
+    data = text.encode()
+    target = ROOT / rel
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    with LOCK:
+        props = _load_props()
+        props[rel] = {"kind": kind, "id": id_, "title": title, "body": body, "from": frm, "as": who,
+                      "sha": sha(data), "ts": int(time.time()), "status": "pending"}
+        _save_props(props)
+    return rel
+
+
+def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
+    """After the user accepts a card in decisions/: write the proposal it carries, or record the
+    card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
+    if action not in ("accepted", "chose") or not rel.startswith("decisions/"):
+        return
+    st = ref_store()
+    if st is None:
+        return
+    import ref as refmod
+    card_sha = sha(data)
+    try:
+        with LOCK:
+            props = _load_props()
+            p = props.get(rel)
+        if p:
+            if p["sha"] != card_sha:
+                p["status"] = "stale: the card changed after it was proposed"
+            else:
+                st.put(p["kind"], p["id"], p["title"], p["body"], {},
+                       source={"by": "user", "via": "card", "card": rel, "sha": card_sha, "proposed_by": p["as"]}, force=True)
+                if p.get("from"):
+                    try:
+                        st.link(f"{p['kind']}/{p['id']}", "derived-from", p["from"], {"by": "user", "card": rel})
+                    except refmod.RefError:
+                        pass
+                p["status"] = "applied"
+            with LOCK:
+                props = _load_props()
+                props[rel] = p
+                _save_props(props)
+            return
+        text = data.decode("utf-8", errors="replace")
+        stem = Path(rel).stem
+        title = re.sub(r"^(?:\[(?:go|decision)\]\s*|GO\s*-\s*)", "", stem, flags=re.I).strip() or stem
+        dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
+        picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
+        body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"[:refmod.MAX_BODY]
+        st.put("decision", agent_name(title), title[:refmod.MAX_TITLE], body,
+               {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300]},
+               source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True)
+    except Exception as e:
+        print(f"reference store: couldn't record {rel}: {e}", flush=True)
+
+
+def ref_index_text(limit: int = 15) -> str:
+    """The compact index the session-start hook shows: what exists, so agents look before asking."""
+    st = ref_store()
+    if st is None:
+        return ""
+    ix = st.index()
+    if not ix["counts"]:
+        return "The reference store is empty so far."
+    counts = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(ix["counts"].items()))
+    recent = "; ".join(f"{e['ref']} ({e['title']})" for e in ix["entries"][:limit])
+    return f"Reference store: {counts}. Recently updated: {recent}."
 
 
 # ---------- draft parsing ----------
@@ -1124,6 +1272,7 @@ def sidebar(active: str, items: list) -> str:
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
         + "</a>",
         (f"<a class='it{' on' if active == 'board' else ''}' href='/board'><span class='lbl'>Sessions</span></a>" if feature("board") else "")
+        + (f"<a class='it{' on' if active == 'ref' else ''}' href='/ref'><span class='lbl'>Reference</span></a>" if DATABASE_URL and feature("reference") else "")
         + f"<a class='it{' on' if active == 'settings' else ''}' href='/settings'><span class='lbl'>Settings</span></a><h6>Platforms</h6>",
     ]
     table = platform_table()
@@ -1236,6 +1385,7 @@ FEATURES = {
     "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
     "messages": ("Agent messages", "What sessions say to each other (board.py send), on the Sessions page. Every allowed device can read them.", True),
     "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
+    "reference": ("Reference", "The Reference page: the facts, rules and decisions agents look up (needs database_url).", True),
     "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
 }
 TONES = {
@@ -1732,6 +1882,170 @@ def board_page() -> bytes:
     return page("Sessions", body, "board", "", items)
 
 
+# ---------- reference page ----------
+
+REF_CSS = """
+.rf-search{display:flex;gap:8px;margin:10px 0 6px}.rf-search input{flex:1;min-width:0}
+.rf input,.rf textarea,.rf select{font:inherit;padding:7px 9px;border:1px solid var(--line);border-radius:8px;background:var(--card);color:inherit}
+.rf textarea{width:100%;box-sizing:border-box;min-height:140px;font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.rf .tabs{display:flex;gap:6px;flex-wrap:wrap;margin:6px 0 14px}.rf .tabs a{padding:3px 10px;border:1px solid var(--line);border-radius:99px;text-decoration:none;color:inherit;font-size:13px}
+.rf .tabs a.on{background:var(--acc);border-color:var(--acc);color:#fff}
+.rf .hit{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;margin:0 0 8px;box-shadow:var(--shadow)}
+.rf .hit .r{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--muted)}.rf .hit .s{font-size:13px;color:var(--muted);margin-top:3px}
+.rf .tag{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;border:1px solid var(--line);color:var(--muted);margin-left:6px}
+.rf .tag.user{border-color:var(--acc);color:var(--acc)}.rf .tag.warn{border-color:var(--warn);color:var(--warn)}
+.rf .body{white-space:pre-wrap;word-break:break-word;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;font-size:14px}
+.rf .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.rf .row label{font-size:13px;color:var(--muted)}
+.rf details{margin:14px 0}.rf summary{cursor:pointer;font-weight:600}
+.rf table{border-collapse:collapse;width:100%;font-size:13px}.rf td{padding:5px 6px;border-top:1px solid var(--line);vertical-align:top}
+"""
+
+REF_JS = """
+async function refPost(path, body){
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const t = await r.text();
+  if(!r.ok){ alertBox(t || r.status); return null }
+  try{ return JSON.parse(t) }catch(e){ return {} }
+}
+function alertBox(msg){ const el=document.getElementById('rf-err'); if(el){ el.textContent=msg; el.style.display='block' } }
+function refForm(id){ const f=document.getElementById(id); const o={}; for(const el of f.querySelectorAll('[name]')) o[el.name]=el.value; return o }
+async function refSave(formId, extra){
+  const o = Object.assign(refForm(formId), extra||{});
+  if(o.version!==undefined) o.version = o.version===''? null : Number(o.version);
+  const res = await refPost('/api/refui/save', o);
+  if(res) location.href = '/ref/' + res.kind + '/' + res.id;
+}
+async function refRestore(ref, v){ if(await refPost('/api/refui/restore', {ref:ref, version:v})) location.reload() }
+async function refUnlink(f, rel, t){ if(await refPost('/api/refui/unlink', {ref:f, from:f, rel:rel, to:t})) location.reload() }
+"""
+
+
+def _ref_source(src: dict) -> str:
+    if not src:
+        return ""
+    if src.get("by") == "user":
+        how = "card" if src.get("via") == "card" else "you"
+        extra = f", proposed by {esc(src['proposed_by'])}" if src.get("proposed_by") else ""
+        card = f" · <a href='{href(src['card'])}'>card</a>" if src.get("card") else ""
+        return f"<span class='tag user'>from {how}{extra}</span>{card}"
+    return f"<span class='tag'>by {esc(str(src.get('by', '?')))}</span>"
+
+
+def _ref_unavailable() -> bytes:
+    msg = ("The reference store isn't set up: add <code>database_url</code> to the server's config." if not DATABASE_URL
+           else "The reference store can't be reached right now" + (f": <code>{esc(_ref['err'])}</code>" if _ref["err"] else "") + ".")
+    return page("Reference", f"<h1>Reference</h1><div class='empty'>{msg}</div>", active="ref")
+
+
+def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
+    import ref as refmod
+    st = ref_store()
+    if st is None:
+        return _ref_unavailable()
+    try:
+        ix = st.index()
+        hits = st.search(q, kind if kind in refmod.KINDS else None, 60, include_retired=retired)
+    except Exception as e:
+        print(f"reference store error: {e}", flush=True)
+        return _ref_unavailable()
+    counts = ix["counts"]
+    qs = lambda k: "/ref?" + urllib.parse.urlencode({k2: v for k2, v in (("q", q), ("kind", k)) if v})
+    tabs = f"<a class='{'on' if not kind else ''}' href='{qs('')}'>all {sum(counts.values())}</a>" + "".join(
+        f"<a class='{'on' if kind == k else ''}' href='{qs(k)}'>{k} {counts.get(k, 0)}</a>" for k in refmod.KINDS)
+    rows = "".join(
+        f"<div class='hit'><div><a href='/ref/{esc(h['ref'])}'><b>{esc(h['title'])}</b></a>"
+        + ("<span class='tag'>retired</span>" if h["state"] != "active" else "")
+        + ("<span class='tag warn'>unverified</span>" if h.get("unverified") else "")
+        + _ref_source(h.get("source") or {})
+        + f"</div><div class='r'>{esc(h['ref'])} · v{h['version']}</div>"
+        + (f"<div class='s'>{esc(h['snippet'])}</div>" if h["snippet"] else "") + "</div>"
+        for h in hits
+    ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
+    opts = "".join(f"<option>{k}</option>" for k in refmod.KINDS)
+    new = (
+        "<details><summary>New entry</summary><form id='rf-new' class='rf' onsubmit='refSave(\"rf-new\");return false'>"
+        f"<div class='row'><select name='kind' onchange='this.form.ref.value=this.value+\"/\"+this.form.slug.value'>{opts}</select>"
+        "<input name='slug' placeholder='id, e.g. m4-pro' oninput='this.form.ref.value=this.form.kind.value+\"/\"+this.value'>"
+        "<input type='hidden' name='ref'></div>"
+        "<div class='row'><input name='title' placeholder='One-line title' style='flex:1'></div>"
+        "<textarea name='body' placeholder='The details, in Markdown'></textarea>"
+        "<div class='row'><button>Save</button><span class='meta'>A rule you save here binds every session.</span></div></form></details>"
+    )
+    body = (
+        f"<style>{REF_CSS}</style><div class='rf'><h1>Reference</h1>"
+        "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
+        "rules and decisions only from you.</div>"
+        f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: m4 pro, go card, chatapp release…' autofocus>"
+        + (f"<input type='hidden' name='kind' value='{esc(kind)}'>" if kind else "")
+        + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
+        f"{rows}{new}</div><script>{REF_JS}</script>"
+    )
+    return page("Reference", body, active="ref")
+
+
+def ref_entry_page(raw: str) -> bytes:
+    import ref as refmod
+    st = ref_store()
+    if st is None:
+        return _ref_unavailable()
+    kind, id_ = ref_parse(raw)
+    try:
+        e = st.get(kind, id_) if kind else None
+        hist = st.versions(kind, id_) if e else []
+    except Exception as ex:
+        print(f"reference store error: {ex}", flush=True)
+        return _ref_unavailable()
+    if not e:
+        return page("Not found", f"<div class='empty'>No <code>{esc(raw)}</code> in the reference. <a href='/ref'>Search</a></div>", active="ref")
+    ref_ = f"{kind}/{id_}"
+    fields = "".join(f"<tr><td>{esc(k)}</td><td>{linkify(json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v)}</td></tr>"
+                     for k, v in (e.get("fields") or {}).items())
+    links = "".join(
+        f"<tr><td><a href='/ref/{esc(l['from'])}'>{esc(l['from'])}</a></td><td>{esc(l['rel'])}</td>"
+        f"<td><a href='/ref/{esc(l['to'])}'>{esc(l['to'])}</a></td>"
+        f"<td><button class='sm' onclick=\"refUnlink('{esc(l['from'])}','{esc(l['rel'])}','{esc(l['to'])}')\">Remove</button></td></tr>"
+        for l in e.get("links", []))
+    hist_rows = "".join(
+        f"<tr><td>v{h.get('version')}</td><td>{esc(str(h.get('updated_at', ''))[:16].replace('T', ' '))}</td><td>{esc(h.get('title', ''))}</td>"
+        f"<td>{_ref_source(h.get('source') or {})}</td><td><button class='sm' onclick='refRestore(\"{esc(ref_)}\",{int(h.get('version', 0))})'>Restore</button></td></tr>"
+        for h in hist)
+    states = "".join(f"<option{' selected' if s_ == e['state'] else ''}>{s_}</option>" for s_ in refmod.STATES)
+    edit = (
+        f"<details><summary>Edit</summary><form id='rf-edit' onsubmit='refSave(\"rf-edit\");return false'>"
+        f"<input type='hidden' name='ref' value='{esc(ref_)}'><input type='hidden' name='version' value='{e['version']}'>"
+        f"<div class='row'><input name='title' value='{esc(e['title'])}' style='flex:1'>"
+        f"<select name='state'>{states}</select></div>"
+        f"<textarea name='body'>{esc(e['body'])}</textarea><div class='row'><button>Save</button></div></form></details>"
+    )
+    promote = ""
+    if kind == "decision":
+        promote = (
+            "<details><summary>Make it a rule</summary><div class='meta'>A decision covers this one case; a rule binds every session. "
+            "Write the rule as narrowly as you mean it.</div>"
+            f"<form id='rf-rule' onsubmit='refSave(\"rf-rule\",{{from:\"{esc(ref_)}\"}});return false'>"
+            f"<div class='row'><label>rule/</label><input name='slug' value='{esc(id_)}' oninput='this.form.ref.value=\"rule/\"+this.value'>"
+            f"<input type='hidden' name='ref' value='rule/{esc(id_)}'></div>"
+            f"<div class='row'><input name='title' value='{esc(e['title'])}' style='flex:1'></div>"
+            "<textarea name='body' placeholder='The rule, as every session should read it'></textarea>"
+            "<div class='row'><button>Save rule</button></div></form></details>"
+        )
+    seen = str(e.get("verified_at") or "")[:16].replace("T", " ")
+    body = (
+        f"<style>{REF_CSS}</style><div class='rf'><div class='meta'><a href='/ref'>Reference</a> · <a href='/ref?kind={kind}'>{kind}</a></div>"
+        f"<h1>{esc(e['title'])}</h1><div class='meta'><code>{esc(ref_)}</code> · v{e['version']} · checked {esc(seen)}"
+        + (" <span class='tag warn'>unverified</span>" if e.get("unverified") else "")
+        + (" <span class='tag'>retired</span>" if e["state"] != "active" else "")
+        + f" {_ref_source(e.get('source') or {})}</div><div id='rf-err' class='blk' style='display:none'></div>"
+        + (f"<div class='body'>{linkify(e['body'])}</div>" if e["body"] else "")
+        + (f"<h2>Fields</h2><table>{fields}</table>" if fields else "")
+        + (f"<h2>Links</h2><table>{links}</table>" if links else "")
+        + edit + promote
+        + (f"<details><summary>History ({len(hist)})</summary><table>{hist_rows}</table></details>" if hist else "")
+        + f"</div><script>{REF_JS}</script>"
+    )
+    return page(e["title"], body, active="ref")
+
+
 # ---------- today view (v2 home) ----------
 
 T_CSS = r"""
@@ -2094,7 +2408,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         # A paired machine's key opens the agent API from any address (its lease changed, say);
         # never the pages or the approvals.
-        if urllib.parse.urlparse(self.path).path in AGENT_PATHS and device_for_token(self.bearer()):
+        if is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
             return True
         self.send(403, b"forbidden", "text/plain")
         return False
@@ -2139,6 +2453,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps(d, default=str).encode(), "application/json")
         if url.path == "/api/inbox":
             return self.inbox(url.query)
+        if url.path == "/api/ref" or url.path.startswith("/api/ref/"):
+            return self.ref_get(url.path, url.query)
+        if url.path in ("/ref", "/ref/") or url.path.startswith("/ref/"):
+            if not feature("reference"):
+                return self.send(404, page("Not found", "<div class='empty'>The Reference page is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
+            q = urllib.parse.parse_qs(url.query)
+            if url.path.strip("/") == "ref":
+                return self.send(200, ref_page(q.get("q", [""])[0][:300], q.get("kind", [""])[0], q.get("retired", [""])[0] == "1"))
+            return self.send(200, ref_entry_page(urllib.parse.unquote(url.path[len("/ref/"):])))
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
             try:
@@ -2210,6 +2533,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, b"ok", "text/plain")
         if path == "/api/draft":
             return self.create_draft(body)
+        if path.startswith("/api/ref/"):
+            return self.ref_post(path, body)
+        if path.startswith("/api/refui/"):
+            return self.ref_ui(path, body)
         if path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
             return self.presence(path, body)
         if path == "/api/message":
@@ -2291,6 +2618,139 @@ class Handler(BaseHTTPRequestHandler):
         if r is None:
             return self.send(404, b"no such pairing request from this address", "text/plain")
         self.send_json(200, r)
+
+    # ----- reference store -----
+
+    def ref_ready(self):
+        """The store, or None after answering 503 (not configured, or the database is down)."""
+        st = ref_store()
+        if st is None:
+            msg = "reference store not configured: set database_url in the server's config" if not DATABASE_URL \
+                else "reference store unavailable right now; try again shortly"
+            self.send(503, msg.encode(), "text/plain")
+        return st
+
+    def ref_call(self, fn, *a, code: int = 200, **kw):
+        import ref as refmod
+        try:
+            out = fn(*a, **kw)
+        except refmod.RefError as e:
+            return self.send(e.code, str(e).encode(), "text/plain")
+        except Exception as e:  # the database went away mid-request
+            print(f"reference store error: {e}", flush=True)
+            with _ref_lock:
+                _ref["store"], _ref["tried"] = None, 0.0  # reconnect on the next call
+            return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
+        if out is None:
+            return self.send(404, b"no such entry", "text/plain")
+        self.send_json(code, out)
+
+    def ref_get(self, path: str, query: str) -> None:
+        if not self.token_ok():
+            return
+        st = self.ref_ready()
+        if st is None:
+            return
+        q = urllib.parse.parse_qs(query)
+        if path == "/api/ref":
+            kind = q.get("kind", [""])[0]
+            try:
+                limit = min(max(1, int(q.get("limit", ["20"])[0])), 100)
+            except ValueError:
+                return self.send(400, b"bad request", "text/plain")
+            return self.ref_call(st.search, q.get("q", [""])[0][:300], kind or None, limit,
+                                 include_retired=q.get("retired", [""])[0] == "1")
+        if path == "/api/ref/index":
+            return self.ref_call(lambda: {**st.index(), "text": ref_index_text()})
+        versions = path.endswith("/versions")
+        kind, id_ = ref_parse(path[len("/api/ref/"):].removesuffix("/versions"))
+        if not kind:
+            return self.send(400, b"bad request: expected /api/ref/<kind>/<id>", "text/plain")
+        self.ref_call(st.versions if versions else st.get, kind, id_)
+
+    def ref_post(self, path: str, body: dict) -> None:
+        """Agent writes. Facts only: a rule or decision needs the user (see ref_propose)."""
+        import ref as refmod
+        if not self.token_ok():
+            return
+        st = self.ref_ready()
+        if st is None:
+            return
+        who = agent_name(body.get("as"))
+        if not who:
+            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        ip = self.client_address[0].removeprefix("::ffff:")
+        src = {"by": who, "via": "agent", "ip": ip}
+        if path in ("/api/ref/link", "/api/ref/unlink"):
+            (fk, fi), (tk, ti) = ref_parse(body.get("from")), ref_parse(body.get("to"))
+            rel = str(body.get("rel") or "")
+            if not fk or not tk or not REL_RE.match(rel):
+                return self.send(400, b"bad request: from and to are kind/id, rel is lowercase-with-dashes", "text/plain")
+            if fk in refmod.USER_KINDS:
+                return self.send(403, b"links from a rule or decision are the user's to make", "text/plain")
+            if path == "/api/ref/unlink":
+                return self.ref_call(lambda: {"removed": st.unlink(f"{fk}/{fi}", rel, f"{tk}/{ti}")})
+            return self.ref_call(st.link, f"{fk}/{fi}", rel, f"{tk}/{ti}", src, code=201)
+        if path == "/api/ref/propose":
+            kind, id_ = ref_parse(body.get("ref"))
+            frm = "/".join(ref_parse(body.get("from"))) if body.get("from") else ""
+            title, text = str(body.get("title") or "").strip(), body.get("body") or ""
+            if kind not in refmod.USER_KINDS or frm == "/":
+                return self.send(400, b"bad request: propose a rule/<id> or decision/<id>; from, if set, is kind/id", "text/plain")
+            try:
+                refmod.check_entry(kind, title, text, {})
+            except refmod.RefError as e:
+                return self.send(e.code, str(e).encode(), "text/plain")
+            return self.send_json(201, {"card": ref_propose(who, ip, kind, id_, title, text, frm)})
+        verify = path.endswith("/verify")
+        kind, id_ = ref_parse(path[len("/api/ref/"):].removesuffix("/verify"))
+        if not kind:
+            return self.send(400, b"bad request: expected /api/ref/<kind>/<id>", "text/plain")
+        if kind in refmod.USER_KINDS:
+            return self.send(403, f"a {kind} comes only from the user: propose it with board.py ref propose".encode(), "text/plain")
+        if verify:
+            return self.ref_call(st.verify, kind, id_)
+        v = body.get("version")
+        if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            return self.send(400, b"bad request: version is a number", "text/plain")
+        self.ref_call(st.put, kind, id_, str(body.get("title") or ""), body.get("body") or "",
+                      body.get("fields") or {}, src, v, str(body.get("state") or "active"))
+
+    def ref_ui(self, path: str, body: dict) -> None:
+        """The Reference page's writes: the user's own, so any kind, rules included."""
+        import ref as refmod
+        st = self.ref_ready()
+        if st is None:
+            return
+        kind, id_ = ref_parse(body.get("ref"))
+        if not kind:
+            return self.send(400, b"bad request: ref is kind/id", "text/plain")
+        src = {"by": "user", "via": "reference page"}
+        if path == "/api/refui/save":
+            v = body.get("version")
+            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+                return self.send(400, b"bad request", "text/plain")
+            fields = body.get("fields") or {}
+            frm = "/".join(ref_parse(body.get("from"))) if body.get("from") else ""
+
+            def save():
+                e = st.put(kind, id_, str(body.get("title") or ""), body.get("body") or "", fields, src, v,
+                           str(body.get("state") or "active"))
+                if frm and frm != "/":
+                    st.link(f"{kind}/{id_}", "derived-from", frm, src)
+                return e
+            return self.ref_call(save)
+        if path == "/api/refui/restore":
+            cur = st.get(kind, id_)
+            old = next((h for h in st.versions(kind, id_) if h.get("version") == body.get("version")), None)
+            if not cur or not old:
+                return self.send(404, b"no such version", "text/plain")
+            return self.ref_call(st.put, kind, id_, old["title"], old["body"], old.get("fields") or {},
+                                 {**src, "restored": old["version"]}, cur["version"], old.get("state", "active"))
+        if path == "/api/refui/unlink":
+            (fk, fi), (tk, ti) = ref_parse(body.get("from")), ref_parse(body.get("to"))
+            return self.ref_call(lambda: {"removed": st.unlink(f"{fk}/{fi}", str(body.get("rel") or ""), f"{tk}/{ti}")})
+        self.send(404, b"not found", "text/plain")
 
     def send_json(self, code: int, d) -> None:
         self.send(code, json.dumps(d, ensure_ascii=False).encode(), "application/json")

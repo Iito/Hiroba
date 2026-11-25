@@ -202,7 +202,7 @@ def remote() -> tuple:
 
 RETRY_FOR = 5.0
 # Safe to send twice: the same answer, no second side effect. A message or a new draft isn't.
-SAFE_TO_REPEAT = {"/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
+SAFE_TO_REPEAT = {"/api/ref", "/api/ref/index", "/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
 
 
 def may_retry(path: str, reason) -> bool:
@@ -249,7 +249,7 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         data = raw.decode(errors="replace")
     if code == 401:
         sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
-    if code == 403:
+    if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
         sys.exit("this machine isn't allowed by the inbox: add its IP or MAC to allowed_ips / allowed_macs on the server")
     return code, data
 
@@ -428,6 +428,96 @@ def cmd_pair(a, root: Path) -> None:
         print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
 
 
+def _text(v: str | None) -> str | None:
+    return sys.stdin.read() if v == "-" else v
+
+
+def _ref_url(r: str) -> str:
+    import urllib.parse
+    return "/api/ref/" + urllib.parse.quote(r.strip("/"), safe="/")
+
+
+def cmd_ref(a, root: Path) -> None:
+    """The reference store on the inbox server: look things up before asking another session,
+    record what got settled. Always over HTTP, like messages."""
+    import urllib.parse
+    op = a.ref_cmd
+    if op == "search":
+        q = urllib.parse.urlencode({k: v for k, v in (("q", " ".join(a.query)), ("kind", a.kind or ""), ("limit", a.limit)) if v})
+        code, d = http("GET", "/api/ref?" + q)
+        if code != 200:
+            _fail(code, d)
+        if a.json:
+            return print(json.dumps(d, ensure_ascii=False))
+        for h in d:
+            flags = "".join(f" [{f}]" for f, on in (("unverified", h.get("unverified")), ("retired", h.get("state") != "active")) if on)
+            print(f"{h['ref']}  {h['title']}{flags}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
+        if not d:
+            print("nothing found")
+        return
+    if op == "index":
+        code, d = http("GET", "/api/ref/index")
+        if code != 200:
+            _fail(code, d)
+        return print(json.dumps(d, ensure_ascii=False) if a.json else d.get("text", ""))
+    if op == "get":
+        code, d = http("GET", _ref_url(a.ref))
+        if code != 200:
+            _fail(code, d)
+        if a.json:
+            return print(json.dumps(d, ensure_ascii=False))
+        src = d.get("source") or {}
+        print(f"{d['kind']}/{d['id']}  v{d['version']}  {d['title']}" + ("  [unverified]" if d.get("unverified") else "")
+              + ("  [retired]" if d.get("state") != "active" else ""))
+        print(f"source: {src.get('by', '?')} via {src.get('via', '?')}" + (f" ({src['card']})" if src.get("card") else ""))
+        if d.get("body"):
+            print("\n" + d["body"])
+        for k, v in (d.get("fields") or {}).items():
+            print(f"{k}: {v}")
+        for l in d.get("links", []):
+            print(f"link: {l['from']} {l['rel']} {l['to']}")
+        return
+    if op == "set":
+        cur = None
+        if a.version is not None:
+            code, cur = http("GET", _ref_url(a.ref))
+            if code != 200:
+                _fail(code, cur)
+        fields = dict((cur or {}).get("fields") or {})
+        for f in a.field or []:
+            k, sep, v = f.partition("=")
+            if not sep:
+                sys.exit(f"--field needs key=value: {f}")
+            if v:
+                fields[k] = v
+            else:
+                fields.pop(k, None)
+        body = _text(a.body)
+        d_body = {"as": a.name, "title": a.title or (cur or {}).get("title") or "",
+                  "body": body if body is not None else (cur or {}).get("body", ""), "fields": fields,
+                  "state": "retired" if a.retire else "active", "version": a.version}
+        code, d = http("POST", _ref_url(a.ref), d_body)
+        if code != 200:
+            _fail(code, d)
+        return print(f"saved {d['kind']}/{d['id']} (v{d['version']})")
+    if op == "verify":
+        code, d = http("POST", _ref_url(a.ref) + "/verify", {"as": a.name})
+        if code != 200:
+            _fail(code, d)
+        return print(f"verified {d['kind']}/{d['id']}")
+    if op in ("link", "unlink"):
+        code, d = http("POST", f"/api/ref/{op}", {"as": a.name, "from": a.src, "rel": a.rel, "to": a.dst})
+        if code not in (200, 201):
+            _fail(code, d)
+        return print(f"{op}ed {a.src} {a.rel} {a.dst}" if op == "link" else ("removed" if d.get("removed") else "no such link"))
+    if op == "propose":
+        code, d = http("POST", "/api/ref/propose", {"as": a.name, "ref": a.ref, "title": a.title,
+                                                   "body": _text(a.body) or "", "from": a.src or ""})
+        if code != 201:
+            _fail(code, d)
+        return print(f"proposed: the user decides on the inbox card {d['card']}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="board.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -460,9 +550,44 @@ def main() -> None:
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
+    rf = sub.add_parser("ref", help="the shared reference: look up before asking, record what got settled")
+    rs = rf.add_subparsers(dest="ref_cmd", required=True)
+    x = rs.add_parser("search", help="ranked matches: kind/id, title, snippet")
+    x.add_argument("query", nargs="*")
+    x.add_argument("--kind")
+    x.add_argument("--limit", type=int)
+    x.add_argument("--json", action="store_true")
+    x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/m4-pro")
+    x.add_argument("ref")
+    x.add_argument("--json", action="store_true")
+    x = rs.add_parser("index", help="counts and recently updated entries")
+    x.add_argument("--json", action="store_true")
+    x = rs.add_parser("set", help="create or update a machine, project, term or fact")
+    x.add_argument("ref")
+    x.add_argument("--as", dest="name", required=True)
+    x.add_argument("--title")
+    x.add_argument("--body", help='the details in Markdown, or "-" for stdin')
+    x.add_argument("--field", action="append", help="key=value (key= removes it)")
+    x.add_argument("--version", type=int, help="required to update: the version you read with ref get")
+    x.add_argument("--retire", action="store_true", help="keep it for history but drop it from search")
+    x = rs.add_parser("verify", help="confirm an entry still holds")
+    x.add_argument("ref")
+    x.add_argument("--as", dest="name", required=True)
+    for op in ("link", "unlink"):
+        x = rs.add_parser(op, help="e.g. project/webapp runs-on machine/m4-pro")
+        x.add_argument("src")
+        x.add_argument("rel")
+        x.add_argument("dst")
+        x.add_argument("--as", dest="name", required=True)
+    x = rs.add_parser("propose", help="propose a rule or decision: it becomes an inbox card for the user")
+    x.add_argument("ref", help="rule/<id> or decision/<id>")
+    x.add_argument("--as", dest="name", required=True)
+    x.add_argument("--title", required=True)
+    x.add_argument("--body", required=True, help='the exact text, or "-" for stdin')
+    x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/m4-pro-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
-     "send": cmd_send, "inbox": cmd_inbox, "pair": cmd_pair}[a.cmd](a, _root())
+     "send": cmd_send, "inbox": cmd_inbox, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":
