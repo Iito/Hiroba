@@ -1140,14 +1140,36 @@ class HirobaTest(unittest.TestCase):
         self.s.set_passcode("battery staple")
         self.assertEqual(decide(phone), 401)
 
-    def test_wrong_passcodes_are_rate_limited(self):
+    def test_wrong_passcodes_slow_down_one_address_only(self):
         self.s.set_passcode("correct horse")
-        for _ in range(5):
-            self.assertEqual(self.call("POST", "/api/login", {"passcode": "nope"})[0], 401)
-        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"})[0], 429)  # locked, even when right
-        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5")[0], 200)  # per address
-        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.9.9.9")[0], 403)  # not allowed at all
-        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5", headers={"Content-Type": "text/plain"})[0], 403)
+        login = lambda pw, ip="127.0.0.1", **kw: self.call("POST", "/api/login", {"passcode": pw}, ip=ip, **kw)[0]
+        for _ in range(3):
+            self.assertEqual(login("nope"), 401)  # the first few are free
+        code, out = self.call("POST", "/api/login", {"passcode": "correct horse"})
+        self.assertEqual(code, 429)  # waiting now, even with the right passcode
+        self.assertIn("Retry-After: ", out)
+        # Another device isn't affected: no global lockout an agent could trigger.
+        self.assertEqual(login("correct horse", ip="10.0.0.5"), 200)
+        # The wait is short and bounded, and a try made while waiting doesn't extend it.
+        n, last = self.s._login_fails["127.0.0.1"]
+        self.s._login_fails["127.0.0.1"] = (n, last - 2)  # after the 1 s wait, one more wrong try: now 2 s
+        self.assertEqual(login("nope"), 401)
+        n, last = self.s._login_fails["127.0.0.1"]
+        self.assertEqual(self.s.login_wait("127.0.0.1"), 2)
+        self.s._login_fails["127.0.0.1"] = (n, last - 3)
+        self.assertEqual(login("correct horse"), 200)
+        self.assertNotIn("127.0.0.1", self.s._login_fails)  # success clears it
+        self.s._login_fails["127.0.0.1"] = (50, time.time())
+        self.assertLessEqual(self.s.login_wait("127.0.0.1"), 60)
+        self.assertEqual(login("correct horse", ip="10.9.9.9"), 403)  # not an allowed device at all
+        self.assertEqual(login("correct horse", ip="10.0.0.5", headers={"Content-Type": "text/plain"}), 403)
+
+    def test_files_in_the_drafts_folder_cant_run_scripts_as_the_inbox(self):
+        (self.tmp / "slack" / "report.html").write_text("<script>fetch('/api/decision',{method:'POST'})</script>")
+        code, out = self.call("GET", "/slack/report.html")
+        self.assertEqual(code, 200)
+        self.assertIn("Content-Security-Policy: sandbox;", out)
+        self.assertIn("X-Content-Type-Options: nosniff", out)
 
     def test_set_passcode_from_the_command_line(self):
         env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json")}
