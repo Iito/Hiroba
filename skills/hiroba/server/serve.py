@@ -628,6 +628,174 @@ def listening(who: str | None = None) -> bool:
     return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
 
 
+# ---------- reviewer login: approvals need the reviewer, not just an allowed address ----------
+# Agents run on the same machines as the reviewer's browser, so an allowed address alone would let
+# an agent POST its own Accept, or save a rule on the Reference page. Once a passcode is set
+# (`serve.py set-passcode`, typed on the server), every reviewer action needs a session cookie
+# that only a browser that typed the passcode holds: HttpOnly, so no page script reads it, and
+# SameSite=Strict. Reading stays open to allowed devices. With no passcode, nothing changes.
+
+REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{id, sha, label, ip, ts, seen}]}
+REVIEWER_COOKIE = "di_review"
+REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
+REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
+                  "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke"}
+_rev_lock = threading.Lock()
+_login_fails: list = []  # (ts, ip) of recent wrong passcodes
+LOGIN_WINDOW, LOGIN_PER_IP, LOGIN_TOTAL = 900, 5, 20
+_req = threading.local()  # per request: whether the reviewer is signed in, for page()
+
+
+def is_reviewer_path(path: str) -> bool:
+    return path in REVIEWER_PATHS or path.startswith("/api/refui/")
+
+
+def _hash_pass(pw: str, salt: bytes | None = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return f"scrypt$16384$8$1${salt.hex()}${h.hex()}"
+
+
+def _check_pass(pw: str, stored: str) -> bool:
+    try:
+        _, n, r, p, salt, want = stored.split("$")
+        got = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p), dklen=len(want) // 2)
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(got.hex(), want)
+
+
+def _rev_load() -> dict:
+    try:
+        d = json.loads(REVIEWER.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _rev_save(d: dict) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = REVIEWER.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(d, indent=1))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, REVIEWER)
+
+
+def reviewer_required() -> bool:
+    return bool(_rev_load().get("passcode"))
+
+
+def set_passcode(pw: str) -> None:
+    """New passcode; every signed-in browser has to sign in again."""
+    with _rev_lock:
+        _rev_save({"passcode": _hash_pass(pw), "sessions": []})
+
+
+def _cookie_token(header: str) -> str:
+    for part in (header or "").split(";"):
+        k, _, v = part.strip().partition("=")
+        if k == REVIEWER_COOKIE:
+            return v
+    return ""
+
+
+def reviewer_session(cookie_header: str, ip: str = "") -> dict | None:
+    tok = _cookie_token(cookie_header)
+    if not tok:
+        return None
+    want = sha(tok.encode())
+    with _rev_lock:
+        d = _rev_load()
+        for s in d.get("sessions", []):
+            if hmac.compare_digest(s.get("sha", ""), want) and time.time() - s.get("ts", 0) < REVIEWER_TTL:
+                if time.time() - s.get("seen", 0) > 3600:  # last seen, without a write on every click
+                    s["seen"], s["ip"] = int(time.time()), ip or s.get("ip", "")
+                    _rev_save(d)
+                return dict(s)
+    return None
+
+
+def reviewer_login(pw: str, ip: str, label: str) -> tuple:
+    """(status, token): "ok", "wrong", "locked" (too many wrong tries lately) or "unset"."""
+    now = time.time()
+    with _rev_lock:
+        _login_fails[:] = [f for f in _login_fails if now - f[0] < LOGIN_WINDOW]
+        if sum(1 for f in _login_fails if f[1] == ip) >= LOGIN_PER_IP or len(_login_fails) >= LOGIN_TOTAL:
+            return "locked", ""
+        d = _rev_load()
+        if not d.get("passcode"):
+            return "unset", ""
+        if not _check_pass(pw, d["passcode"]):
+            _login_fails.append((now, ip))
+            return "wrong", ""
+        tok = secrets.token_urlsafe(32)
+        d.setdefault("sessions", []).append({"id": secrets.token_hex(4), "sha": sha(tok.encode()), "label": label[:80],
+                                             "ip": ip, "ts": int(now), "seen": int(now)})
+        _rev_save(d)
+        return "ok", tok
+
+
+def reviewer_drop(session_id: str) -> bool:
+    with _rev_lock:
+        d = _rev_load()
+        keep = [s for s in d.get("sessions", []) if s.get("id") != session_id]
+        if len(keep) == len(d.get("sessions", [])):
+            return False
+        d["sessions"] = keep
+        _rev_save(d)
+        return True
+
+
+def reviewer_sessions() -> list:
+    return [{k: s.get(k) for k in ("id", "label", "ip", "ts", "seen")} for s in _rev_load().get("sessions", [])]
+
+
+def device_label(ua: str) -> str:
+    ua = ua or ""
+    os_ = next((n for k, n in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Mac OS X", "Mac"),
+                               ("Windows", "Windows"), ("Linux", "Linux")) if k in ua), "a device")
+    br = next((n for k, n in (("Edg/", "Edge"), ("Firefox/", "Firefox"), ("CriOS", "Chrome"), ("Chrome/", "Chrome"),
+                              ("Safari/", "Safari")) if k in ua), "a browser")
+    return f"{br} on {os_}"
+
+
+def login_page(signed_in: bool, required: bool) -> bytes:
+    if not required:
+        body = ("<h1>Sign in</h1><div class='empty'>No reviewer passcode is set, so approvals only check the device's "
+                "address. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
+                "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>).</div>")
+    elif signed_in:
+        body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to Today</a></div>"
+    else:
+        body = (
+            "<h1>Sign in</h1><div class='meta'>Approvals need the reviewer's passcode, once per browser.</div>"
+            "<form id='lf' style='display:flex;gap:8px;margin:14px 0;max-width:420px'>"
+            "<input id='pc' type='password' autocomplete='current-password' placeholder='Passcode' autofocus "
+            "style='flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px'>"
+            "<button>Sign in</button></form><div id='lm' class='meta'></div>"
+            "<script>document.getElementById('lf').onsubmit=async e=>{e.preventDefault();"
+            "const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},"
+            "body:JSON.stringify({passcode:document.getElementById('pc').value})});"
+            "if(r.ok){location.href='/'}else{document.getElementById('lm').textContent=await r.text();"
+            "document.getElementById('pc').value=''}}</script>"
+        )
+    return page("Sign in", body, active="", banner=False)
+
+
+def cli_set_passcode() -> None:
+    import getpass
+    if sys.stdin.isatty():
+        a, b = getpass.getpass("New reviewer passcode: "), getpass.getpass("Again: ")
+    else:  # piped: two lines
+        a, b = (sys.stdin.readline().rstrip("\n"), sys.stdin.readline().rstrip("\n"))
+    if a != b:
+        sys.exit("The two entries differ; nothing changed.")
+    if len(a) < 8:
+        sys.exit("Use at least 8 characters; nothing changed.")
+    set_passcode(a)
+    print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login.")
+
+
 # ---------- reference store: facts agents look up before asking ----------
 # Optional. With "database_url" in the config (or HIROBA_DATABASE_URL), the hub keeps a typed,
 # searchable reference in Postgres (ref.py). Agents write facts; rules and decisions come only from
@@ -1074,6 +1242,7 @@ td,th{vertical-align:top}
 #hb{position:fixed;top:12px;left:12px;z-index:40;width:38px;height:38px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;box-shadow:var(--shadow)}
 #hb svg{display:block}
 #hb:hover{border-color:var(--acc)}
+#signin{background:#6639ba;color:#fff;font-size:13px;padding:8px 14px;border-radius:8px;margin:0 0 12px}#signin a{color:#fff;font-weight:600}
 #deaf{position:sticky;top:0;z-index:35;background:#bc4c00;color:#fff;font-size:13px;padding:7px 16px 7px 64px;text-align:left}
 .goconfirm{display:none;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:10px 14px;border-radius:9px;margin:10px 0;font-size:14px}
 .goconfirm code,.confirmgo code{background:rgba(255,255,255,.18);padding:2px 7px;border-radius:5px;color:#fff}
@@ -1307,14 +1476,20 @@ def sidebar(active: str, items: list) -> str:
     return "".join(out)
 
 
-def page(title: str, body: str, active: str = "", attrs: str = "", items: list | None = None) -> bytes:
+def page(title: str, body: str, active: str = "", attrs: str = "", items: list | None = None, banner: bool = True) -> bytes:
     items = drafts() if items is None else items
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head>"
-        f"<body {attrs}>{sidebar(active, items)}<main>{body}</main><div id='toast'></div>"
+        f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
         f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script><script>{JS}</script></body></html>"
     ).encode()
+
+
+def signed_out_banner() -> str:
+    if not getattr(_req, "required", False) or getattr(_req, "signed_in", True):
+        return ""
+    return "<div id='signin'>You can read, but approving needs the reviewer passcode in this browser: <a href='/login'>sign in</a>.</div>"
 
 
 def deaf() -> str:
@@ -1554,6 +1729,29 @@ def _switch(name: str, on: bool, disabled: bool = False) -> str:
             "<span></span></label>")
 
 
+def reviewer_html() -> str:
+    """The Reviewer block on /settings: whether approvals need the passcode, and the signed-in browsers."""
+    if not reviewer_required():
+        return ("<h2>Reviewer</h2><div class='card'><div class='row2'><div class='t'><b>Approvals aren't protected</b>"
+                "<span>Any program on an allowed device, agents included, can click Accept or save a rule. Set a passcode on the "
+                "server and sign in once per browser: <code>python3 serve.py set-passcode</code>, or in the container "
+                "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>.</span></div></div></div>")
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a browser')}</b><span>{esc(x.get('ip') or '')} · "
+        f"signed in {esc(ago(x.get('ts') or 0))} · seen {esc(ago(x.get('seen') or 0))}</span></div>"
+        f"<button class='sm' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
+        for x in reviewer_sessions()
+    ) or "<div class='row2'><div class='t'><span>No browser is signed in.</span></div></div>"
+    return (
+        "<h2>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
+        f"<div class='card'>{rows}<div class='row2'><div class='t'><span>This browser</span></div>"
+        "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
+        "<script>async function revAct(a,id){const r=await fetch('/api/reviewer/'+a,{method:'POST',"
+        "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
+        "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
+    )
+
+
 def machines_html() -> str:
     """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
     reqs = "".join(
@@ -1634,6 +1832,7 @@ def settings_page() -> bytes:
         f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
         "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
         "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
+        + reviewer_html()
         + machines_html()
         + f"<h2>Features</h2><div class='card'>{feats}</div>"
         f"<h2>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
@@ -2373,7 +2572,7 @@ def today_page() -> bytes:
         side += f"<h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div><div class='hint'>✓ picked up by the agent · … not yet</div>"
     side = f"<div id='rail' class='lane rail'>{side}"
     body = (
-        f"<div class='tw'><div class='top'><h1>Today</h1>{kpis}</div>"
+        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>"
         f"<div id='lane' class='lane'>{lane}</div>"
         + side + "</div></div>"
     )
@@ -2428,6 +2627,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.pair_poll_req(url.query)
         if not self.allowed():
             return
+        _req.required = reviewer_required()
+        _req.signed_in = not _req.required or reviewer_session(self.headers.get("Cookie", "")) is not None
+        if url.path in ("/login", "/login/"):
+            return self.send(200, login_page(_req.signed_in, _req.required))
         if url.path.startswith("/_static/") and url.path[9:] in STATIC:
             try:
                 return self.send(200, (HERE / STATIC[url.path[9:]]).read_bytes(), "text/javascript; charset=utf-8")
@@ -2518,6 +2721,28 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_json()
         if not isinstance(body, dict):
             return self.send(400, b"bad request", "text/plain")
+        ip = self.client_address[0].removeprefix("::ffff:")
+        if path == "/api/login":
+            st, tok = reviewer_login(str(body.get("passcode") or ""), ip, device_label(self.headers.get("User-Agent", "")))
+            if st == "ok":
+                cookie = f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
+                return self.send(200, b"signed in", "text/plain", headers={"Set-Cookie": cookie})
+            if st == "locked":
+                return self.send(429, b"Too many wrong passcodes lately. Wait 15 minutes.", "text/plain")
+            if st == "unset":
+                return self.send(409, b"No reviewer passcode is set on the server.", "text/plain")
+            return self.send(401, b"Wrong passcode.", "text/plain")
+        # Reviewer actions: an allowed address isn't enough once a passcode is set (agents share it).
+        if is_reviewer_path(path) and reviewer_required():
+            sess = reviewer_session(self.headers.get("Cookie", ""), ip)
+            if sess is None:
+                return self.send(401, b"Sign in first: open /login in this browser. Approvals need the reviewer's passcode.", "text/plain")
+            if path == "/api/reviewer/logout":
+                reviewer_drop(sess["id"])
+                return self.send(200, b"signed out", "text/plain",
+                                 headers={"Set-Cookie": f"{REVIEWER_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+            if path == "/api/reviewer/revoke":
+                return self.send_json(200 if reviewer_drop(str(body.get("id") or "")) else 404, {})
         # Pairing approvals: the review pages only, never an agent key (allowed() keeps those to AGENT_PATHS).
         if path == "/api/pair/approve":
             dev = pair_approve(str(body.get("pin") or ""))
@@ -3075,8 +3300,10 @@ class Handler(BaseHTTPRequestHandler):
         body = f"<h1>{esc(title)}</h1><div class='tabs'>{tabs}</div><div class='inbox'>{rows}</div>"
         return page(title, body, plat, "", items)
 
-    def send(self, code: int, data: bytes, ctype: str = "text/html; charset=utf-8"):
+    def send(self, code: int, data: bytes, ctype: str = "text/html; charset=utf-8", headers: dict | None = None):
         self.send_response(code)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -3152,4 +3379,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["set-passcode"]:
+        cli_set_passcode()
+    else:
+        main()

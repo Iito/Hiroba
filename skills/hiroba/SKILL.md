@@ -171,6 +171,21 @@ Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separate
 - **Local Network:** reading MACs from the ARP table needs Local Network permission for that Python. Newer macOS hides the table from a launchd-run Python entirely; then run `arp -an > <file>` every minute from a process that has the permission and list that file in `arp_dumps`. Until it's granted, the log shows `mac=?` and MAC rules can't match. Allow it in System Settings → Privacy & Security → Local Network, or use `allowed_ips` meanwhile.
 - The log at `~/.local/share/hiroba/serve.log` shows each request's client IP and MAC.
 
+### Reviewer passcode
+
+Agents run on the same machines as the reviewer's browser, so an allowed address alone can't tell the reviewer's click from an agent's request. Set a passcode on the server and approvals need it:
+
+```bash
+python3 serve.py set-passcode                                        # on the server; asks twice, at least 8 characters
+docker exec -it hiroba python3 /app/serve.py set-passcode       # when the hub runs in the container
+```
+
+- Each browser signs in once at `/login` and gets a long-lived HttpOnly, SameSite=Strict cookie. Clicks, edits, Settings, pairing approvals and Reference page saves then need it; without it they answer 401. Pages stay readable from allowed devices, with a banner linking to `/login`.
+- Settings → Reviewer lists the signed-in browsers, with Sign out for each. Setting a new passcode signs every browser out. Five wrong tries from one address, or twenty overall, lock sign-in for 15 minutes.
+- Only a hash is stored, in `<root>/.review/reviewer.json` (mode 600). The agent token and paired keys never count as the reviewer.
+- **Agents: never set the passcode, never sign in, and never ask the user for the passcode.** The user types it themselves.
+- Without a passcode, everything works as before, and Settings warns that approvals aren't protected.
+
 ### Reference store setup
 
 Optional; without it the hub runs as before and `/api/ref` answers 503.
