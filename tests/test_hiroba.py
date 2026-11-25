@@ -1081,6 +1081,85 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("short-idle", today)
         self.assertNotIn("left-open", today)
 
+    # ---------- reviewer login ----------
+
+    def signed_in(self):
+        """Set a passcode and sign in; returns the Cookie header a signed-in browser sends."""
+        self.s.set_passcode("correct horse")
+        code, out = self.call("POST", "/api/login", {"passcode": "correct horse"}, headers={"User-Agent": "Mozilla/5.0 (iPhone) Safari/604.1"})
+        self.assertEqual(code, 200)
+        line = next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))
+        self.assertIn("HttpOnly", line)
+        self.assertIn("SameSite=Strict", line)
+        return {"Cookie": line[len("Set-Cookie: "):].split(";")[0]}
+
+    def test_without_a_passcode_approvals_work_as_before(self):
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertIn("Approvals aren't protected", self.call("GET", "/settings")[1])
+        self.assertNotIn("id='signin'", self.call("GET", "/")[1])
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
+
+    def test_once_a_passcode_is_set_only_a_signed_in_browser_can_approve(self):
+        rel = "decisions/[decision] pr 7.md"
+        decide = lambda **kw: self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)}, **kw)[0]
+        cookie = self.signed_in()
+        self.assertEqual(decide(), 401)
+        # An agent on the same machine: allowed address, the agent token, a made-up cookie. None of it counts.
+        self.s.TOKEN = "secret-abc"
+        self.assertEqual(decide(headers={"Authorization": "Bearer secret-abc"}), 401)
+        self.assertEqual(decide(headers={"Cookie": "di_review=guess"}), 401)
+        for path, body in (("/api/settings", {}), ("/api/save", {"path": rel, "sha": "x", "content": "x"}),
+                           ("/api/pair/approve", {"pin": "123456"}), ("/api/refui/save", {"ref": "rule/x", "title": "t"})):
+            self.assertEqual(self.call("POST", path, body)[0], 401, path)
+        self.assertEqual(decide(headers=cookie), 200)
+        # The agent API itself is untouched.
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha", "task": "t"})[0], 200)
+        # Pages stay readable; signed out, they say how to sign in.
+        self.assertIn("id='signin'", self.call("GET", "/")[1])
+        self.assertNotIn("id='signin'", self.call("GET", "/", headers=cookie)[1])
+        settings = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertIn("Safari on iPhone", settings)
+        self.assertNotIn("correct horse", (self.tmp / ".review" / "reviewer.json").read_text())
+        self.assertEqual((self.tmp / ".review" / "reviewer.json").stat().st_mode & 0o777, 0o600)
+
+    def test_sign_out_revoke_and_a_new_passcode_end_sessions(self):
+        rel = "decisions/[decision] pr 7.md"
+        decide = lambda c: self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)}, headers=c)[0]
+        phone = self.signed_in()
+        code, out = self.call("POST", "/api/login", {"passcode": "correct horse"})
+        laptop = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        self.assertEqual(len(self.s.reviewer_sessions()), 2)
+        self.assertEqual(self.call("POST", "/api/reviewer/logout", {}, headers=laptop)[0], 200)
+        self.assertEqual(decide(laptop), 401)
+        self.assertEqual(decide(phone), 200)
+        sid = self.s.reviewer_sessions()[0]["id"]
+        self.assertEqual(self.call("POST", "/api/reviewer/revoke", {"id": sid}, headers=phone)[0], 200)
+        self.assertEqual(decide(phone), 401)
+        phone = self.signed_in()  # signs in again, then the passcode changes: every browser is out
+        self.s.set_passcode("battery staple")
+        self.assertEqual(decide(phone), 401)
+
+    def test_wrong_passcodes_are_rate_limited(self):
+        self.s.set_passcode("correct horse")
+        for _ in range(5):
+            self.assertEqual(self.call("POST", "/api/login", {"passcode": "nope"})[0], 401)
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"})[0], 429)  # locked, even when right
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5")[0], 200)  # per address
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.9.9.9")[0], 403)  # not allowed at all
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5", headers={"Content-Type": "text/plain"})[0], 403)
+
+    def test_set_passcode_from_the_command_line(self):
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json")}
+        run = lambda inp: subprocess.run([sys.executable, str(SERVER / "serve.py"), "set-passcode"], input=inp, env=env,
+                                         capture_output=True, text=True, timeout=20)
+        self.assertIn("differ", run("one-passcode\ntwo-passcode\n").stderr)
+        self.assertIn("at least 8", run("short\nshort\n").stderr)
+        self.assertFalse((self.tmp / ".review" / "reviewer.json").exists())
+        self.assertIn("Every browser must sign in again", run("a long passcode\na long passcode\n").stdout)
+        self.assertTrue(self.s.reviewer_required())
+        self.assertEqual(self.s.reviewer_login("a long passcode", "127.0.0.1", "t")[0], "ok")
+
     # ---------- reference store ----------
 
     def ref_on(self):
