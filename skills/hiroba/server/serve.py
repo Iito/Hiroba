@@ -454,22 +454,31 @@ AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/
 _dev_cache: tuple = (None, [])
 
 
+def _dev_stamp() -> tuple:
+    # Not mtime alone: on a coarse-clock filesystem two saves in one tick share it, and a revoked
+    # key would stay cached as valid. Saves here update the cache directly; this catches hand edits.
+    st = DEVICES.stat()
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def load_devices() -> list:
     global _dev_cache
     try:
-        m = DEVICES.stat().st_mtime_ns
+        stamp = _dev_stamp()
     except OSError:
         return []
-    if _dev_cache[0] != m:
-        _dev_cache = (m, _read_json(DEVICES).get("devices", []))
+    if _dev_cache[0] != stamp:
+        _dev_cache = (stamp, _read_json(DEVICES).get("devices", []))
     return _dev_cache[1]
 
 
 def save_devices(devs: list) -> None:
+    global _dev_cache
     REVIEW.mkdir(exist_ok=True)
     tmp = DEVICES.with_suffix(f".{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps({"devices": devs}, indent=1, ensure_ascii=False))
     tmp.replace(DEVICES)
+    _dev_cache = (_dev_stamp(), [dict(d) for d in devs])
 
 
 def device_ips() -> set:
@@ -2206,9 +2215,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send(401, b"unauthorized", "text/plain")
         return False
 
-    def read_json(self, limit: int | None = None):
-        n = int(self.headers.get("Content-Length", 0) or 0)
-        if limit is not None and n > limit:
+    def read_json(self, limit: int = 2 * 1024 * 1024):
+        # A negative Content-Length would make read() run until the sender hangs up, unbounded:
+        # refuse it, and anything past the limit, without reading the body.
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if n < 0 or n > limit:
             return None
         try:
             return json.loads(self.rfile.read(n))
