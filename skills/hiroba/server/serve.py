@@ -33,6 +33,7 @@ import urllib.parse
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for the reviewer sign-in
 import board  # board.py next to this file: the session-board core, shared with the CLI
 from pathlib import Path
 
@@ -85,6 +86,10 @@ ACTIVE = [0]  # requests being handled, so a stop can let them finish
 ACTIVE_LOCK = threading.Lock()
 # Extra host names this inbox is reached by, beyond IP addresses, localhost and *.local (see local_host).
 HOST_NAMES = _set(_setting("hostnames", []))
+# Reverse proxies (by exact address) whose X-Real-IP and X-Forwarded-Proto headers are believed, e.g.
+# Nginx Proxy Manager's container address. Anyone else sending those headers is ignored, so a device
+# can't claim another's address. If the proxy's address changes, its requests fail closed (403).
+TRUSTED_PROXIES = _set(_setting("trusted_proxies", []))
 
 
 def local_host(host: str) -> bool:
@@ -639,7 +644,8 @@ REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{
 REVIEWER_COOKIE = "di_review"
 REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
-                  "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke"}
+                  "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke",
+                  "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove"}
 _rev_lock = threading.Lock()
 _login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
 _login_seen = {"n": 0, "ts": 0, "ip": ""}  # every wrong try since start, for Settings: noticed, not just slowed
@@ -688,9 +694,11 @@ def reviewer_required() -> bool:
 
 
 def set_passcode(pw: str) -> None:
-    """New passcode; every signed-in browser has to sign in again."""
+    """New passcode; every signed-in browser has to sign in again. Passkeys stay."""
     with _rev_lock:
-        _rev_save({"passcode": _hash_pass(pw), "sessions": []})
+        d = _rev_load()
+        _rev_save({"passcode": _hash_pass(pw), "sessions": [], "passkeys": d.get("passkeys", []),
+                   **({"user_id": d["user_id"]} if d.get("user_id") else {})})
 
 
 def _cookie_token(header: str) -> str:
@@ -733,28 +741,168 @@ def login_wait(ip: str) -> int:
     return max(0, int(last + min(2 ** (n - LOGIN_FREE), LOGIN_MAX_WAIT) - time.time() + 0.999))
 
 
+def _wrong_try(ip: str, what: str = "passcode") -> None:
+    k = _login_key(ip)
+    _login_fails[k] = (_login_fails.get(k, (0, 0.0))[0] + 1, time.time())
+    _login_seen.update(n=_login_seen["n"] + 1, ts=int(time.time()), ip=ip)
+    print(f"reviewer sign-in: wrong {what} from {ip}", flush=True)
+
+
+def _check_passcode(d: dict, pw: str, ip: str) -> tuple:
+    """Under _rev_lock: ("ok", ""), ("wrong", ""), ("wait", seconds) or ("unset", "")."""
+    wait = login_wait(ip)
+    if wait:
+        return "wait", wait
+    if not d.get("passcode"):
+        return "unset", ""
+    if not _check_pass(pw, d["passcode"]):
+        _wrong_try(ip)
+        return "wrong", ""
+    _login_fails.pop(_login_key(ip), None)
+    return "ok", ""
+
+
+def _new_session(d: dict, ip: str, label: str, how: str) -> str:
+    tok = secrets.token_urlsafe(32)
+    now = int(time.time())
+    d.setdefault("sessions", []).append({"id": secrets.token_hex(4), "sha": sha(tok.encode()), "label": label[:80],
+                                         "ip": ip, "ts": now, "seen": now, "how": how})
+    _rev_save(d)
+    return tok
+
+
 def reviewer_login(pw: str, ip: str, label: str) -> tuple:
     """(status, token or seconds to wait): "ok", "wrong", "wait" or "unset"."""
+    with _rev_lock:
+        d = _rev_load()
+        st, extra = _check_passcode(d, pw, ip)
+        return (st, extra) if st != "ok" else ("ok", _new_session(d, ip, label, "passcode"))
+
+
+# ---------- passkeys: sign in with Face ID or a fingerprint instead of typing the passcode ----------
+# A passkey belongs to a host name served over HTTPS (browsers refuse them on plain http or a bare IP),
+# so they work only on names listed in `hostnames`, reached through a trusted proxy that says https.
+# Adding one needs a signed-in browser and the passcode again, so a stolen session can't plant its own
+# passkey. The passcode stays as the way back in if every device with a passkey is lost.
+
+_challenges: dict = {}  # challenge -> (ts, purpose, host)
+CHALLENGE_TTL, CHALLENGE_MAX = 300, 200
+
+
+def _new_challenge(purpose: str, host: str) -> str:
     now = time.time()
     with _rev_lock:
-        wait = login_wait(ip)
-        if wait:
-            return "wait", wait
+        for k in [k for k, v in _challenges.items() if now - v[0] > CHALLENGE_TTL]:
+            del _challenges[k]
+        if len(_challenges) >= CHALLENGE_MAX:  # a flood of requests can't grow memory
+            del _challenges[min(_challenges, key=lambda k: _challenges[k][0])]
+        ch = passkey.b64u(secrets.token_bytes(32))
+        _challenges[ch] = (now, purpose, host)
+        return ch
+
+
+def _take_challenge(client_data: bytes, purpose: str, host: str) -> str:
+    """The challenge the browser signed, if this server issued it for this purpose and host; used once."""
+    try:
+        ch = str(json.loads(client_data).get("challenge", ""))
+    except (ValueError, AttributeError):
+        return ""
+    with _rev_lock:
+        hit = _challenges.pop(ch, None)
+    if not hit or time.time() - hit[0] > CHALLENGE_TTL or hit[1] != purpose or hit[2] != host:
+        return ""
+    return ch
+
+
+def passkey_host(host: str) -> str:
+    """The host name a passkey can belong to here, or "" (an IP, an unlisted name)."""
+    name = host.strip().lower().rsplit(":", 1)[0] if not host.strip().startswith("[") else ""
+    return name if name in HOST_NAMES else ""
+
+
+def passkeys(rp_id: str = "") -> list:
+    return [k for k in _rev_load().get("passkeys", []) if not rp_id or k.get("rp") == rp_id]
+
+
+def passkey_register_options(host: str) -> dict:
+    rp = passkey_host(host)
+    with _rev_lock:
         d = _rev_load()
-        if not d.get("passcode"):
-            return "unset", ""
-        if not _check_pass(pw, d["passcode"]):
-            k = _login_key(ip)
-            _login_fails[k] = (_login_fails.get(k, (0, 0.0))[0] + 1, now)
-            _login_seen.update(n=_login_seen["n"] + 1, ts=int(now), ip=ip)
-            print(f"reviewer sign-in: wrong passcode from {ip}", flush=True)
-            return "wrong", ""
-        _login_fails.pop(_login_key(ip), None)
-        tok = secrets.token_urlsafe(32)
-        d.setdefault("sessions", []).append({"id": secrets.token_hex(4), "sha": sha(tok.encode()), "label": label[:80],
-                                             "ip": ip, "ts": int(now), "seen": int(now)})
+        if not d.get("user_id"):
+            d["user_id"] = passkey.b64u(secrets.token_bytes(16))
+            _rev_save(d)
+    return {"challenge": _new_challenge("create", rp), "rp": {"id": rp, "name": "Hiroba"},
+            "user": {"id": d["user_id"], "name": "reviewer", "displayName": f"Reviewer ({rp})"},
+            "pubKeyCredParams": [{"type": "public-key", "alg": passkey.ES256}, {"type": "public-key", "alg": passkey.RS256}],
+            "authenticatorSelection": {"residentKey": "required", "userVerification": "required"},
+            "excludeCredentials": [{"type": "public-key", "id": k["id"]} for k in passkeys(rp)],
+            "attestation": "none", "timeout": CHALLENGE_TTL * 1000}
+
+
+def passkey_add(host: str, body: dict, label: str) -> dict:
+    rp = passkey_host(host)
+    cd = passkey.unb64u(body.get("clientDataJSON", ""))
+    ch = _take_challenge(cd, "create", rp)
+    if not ch:
+        raise passkey.PasskeyError("this request expired; try again")
+    k = passkey.register(cd, passkey.unb64u(body.get("attestationObject", "")), ch, f"https://{host.strip().lower()}", rp)
+    with _rev_lock:
+        d = _rev_load()
+        if any(x.get("id") == k["id"] for x in d.get("passkeys", [])):
+            raise passkey.PasskeyError("this passkey is already added")
+        k.update(rp=rp, label=label[:80], ts=int(time.time()), used=0)
+        d.setdefault("passkeys", []).append(k)
         _rev_save(d)
-        return "ok", tok
+    return k
+
+
+def passkey_login_options(host: str) -> dict:
+    rp = passkey_host(host)
+    return {"challenge": _new_challenge("get", rp), "rpId": rp, "userVerification": "required",
+            "allowCredentials": [], "timeout": CHALLENGE_TTL * 1000}
+
+
+def passkey_login(host: str, body: dict, ip: str, label: str) -> tuple:
+    """Like reviewer_login: (status, token or seconds or reason)."""
+    wait = login_wait(ip)
+    if wait:
+        return "wait", wait
+    if not reviewer_required():
+        return "unset", ""
+    rp = passkey_host(host)
+    try:
+        cd = passkey.unb64u(body.get("clientDataJSON", ""))
+        ch = _take_challenge(cd, "get", rp)
+        if not ch:
+            return "expired", "this request expired; try again"
+        cred = str(body.get("id") or "")
+        stored = next((k for k in passkeys(rp) if hmac.compare_digest(k.get("id", ""), cred)), None)
+        if stored is None:
+            _wrong_try(ip, "passkey")
+            return "wrong", "This passkey isn't registered here (it may have been removed)."
+        count = passkey.verify(stored, cd, passkey.unb64u(body.get("authenticatorData", "")),
+                               passkey.unb64u(body.get("signature", "")), ch, f"https://{host.strip().lower()}", rp)
+    except passkey.PasskeyError as e:
+        _wrong_try(ip, "passkey")
+        return "wrong", f"Passkey refused: {e}."
+    with _rev_lock:
+        d = _rev_load()
+        for k in d.get("passkeys", []):
+            if k.get("id") == stored["id"]:
+                k["count"], k["used"] = count, int(time.time())
+        _login_fails.pop(_login_key(ip), None)
+        return "ok", _new_session(d, ip, f"{label} (passkey)", "passkey")
+
+
+def passkey_remove(key_id: str) -> bool:
+    with _rev_lock:
+        d = _rev_load()
+        keep = [k for k in d.get("passkeys", []) if k.get("id") != key_id]
+        if len(keep) == len(d.get("passkeys", [])):
+            return False
+        d["passkeys"] = keep
+        _rev_save(d)
+        return True
 
 
 def reviewer_drop(session_id: str) -> bool:
@@ -781,7 +929,29 @@ def device_label(ua: str) -> str:
     return f"{br} on {os_}"
 
 
-def login_page(signed_in: bool, required: bool) -> bytes:
+# Browser side of the passkey ceremonies: base64url <-> bytes, then navigator.credentials.
+PK_JS = (
+    "const pkB=s=>Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')),c=>c.charCodeAt(0));"
+    "const pkS=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\\+/g,'-').replace(/\\//g,'_').replace(/=+$/,'');"
+    "async function pkPost(u,b){return fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})})}"
+    "async function pkLogin(msg){try{const r=await pkPost('/api/passkey/login/options');if(!r.ok)throw new Error(await r.text());"
+    "const o=await r.json();o.challenge=pkB(o.challenge);"
+    "const c=await navigator.credentials.get({publicKey:o});const q=c.response;"
+    "const v=await pkPost('/api/passkey/login',{id:c.id,clientDataJSON:pkS(q.clientDataJSON),"
+    "authenticatorData:pkS(q.authenticatorData),signature:pkS(q.signature)});"
+    "if(v.ok){location.href='/'}else{msg.textContent=await v.text()}}catch(e){msg.textContent=e.message||String(e)}}"
+    "async function pkAdd(pc,msg){try{const r=await pkPost('/api/passkey/register/options',{passcode:pc});"
+    "if(!r.ok)throw new Error(await r.text());const o=await r.json();o.challenge=pkB(o.challenge);o.user.id=pkB(o.user.id);"
+    "o.excludeCredentials=o.excludeCredentials.map(x=>({...x,id:pkB(x.id)}));"
+    "const c=await navigator.credentials.create({publicKey:o});"
+    "const v=await pkPost('/api/passkey/register',{clientDataJSON:pkS(c.response.clientDataJSON),"
+    "attestationObject:pkS(c.response.attestationObject)});"
+    "if(v.ok){location.reload()}else{msg.textContent=await v.text()}}catch(e){msg.textContent=e.message||String(e)}}"
+)
+
+
+def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool = False) -> bytes:
+    """pk_host: the passkey host name this request came in on (if any); https: whether it came over HTTPS."""
     if not required:
         body = ("<h1>Sign in</h1><div class='empty'>No reviewer passcode is set, so approvals only check the device's "
                 "address. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
@@ -789,16 +959,25 @@ def login_page(signed_in: bool, required: bool) -> bytes:
     elif signed_in:
         body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to Today</a></div>"
     else:
+        pk = ""
+        if pk_host and https and passkeys(pk_host):
+            pk = ("<button id='pkb' style='margin:14px 0 4px'>Sign in with a passkey</button>"
+                  "<div class='meta'>Or use the passcode:</div>")
+        elif HOST_NAMES and any(passkeys(h) for h in HOST_NAMES):
+            pk = "".join(f"<div class='meta'>Passkeys work at <a href='https://{esc(h)}/login'>https://{esc(h)}</a>.</div>"
+                         for h in sorted(HOST_NAMES) if passkeys(h))
         body = (
-            "<h1>Sign in</h1><div class='meta'>Approvals need the reviewer's passcode, once per browser.</div>"
+            "<h1>Sign in</h1><div class='meta'>Approvals need the reviewer's passcode, once per browser.</div>" + pk +
             "<form id='lf' style='display:flex;gap:8px;margin:14px 0;max-width:420px'>"
-            "<input id='pc' type='password' autocomplete='current-password' placeholder='Passcode' autofocus "
+            "<input id='pc' type='password' autocomplete='current-password' placeholder='Passcode' "
             "style='flex:1;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px'>"
             "<button>Sign in</button></form><div id='lm' class='meta'></div>"
-            "<script>document.getElementById('lf').onsubmit=async e=>{e.preventDefault();"
+            f"<script>{PK_JS}const lm=document.getElementById('lm'),pkb=document.getElementById('pkb');"
+            "if(pkb)pkb.onclick=()=>pkLogin(lm);else document.getElementById('pc').focus();"
+            "document.getElementById('lf').onsubmit=async e=>{e.preventDefault();"
             "const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},"
             "body:JSON.stringify({passcode:document.getElementById('pc').value})});"
-            "if(r.ok){location.href='/'}else{document.getElementById('lm').textContent=await r.text();"
+            "if(r.ok){location.href='/'}else{lm.textContent=await r.text();"
             "document.getElementById('pc').value=''}}</script>"
         )
     return page("Sign in", body, active="", banner=False)
@@ -1775,10 +1954,37 @@ def reviewer_html() -> str:
         + (f"<div class='card'>{tries}</div>" if tries else "") +
         f"<div class='card'>{rows}<div class='row2'><div class='t'><span>This browser</span></div>"
         "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
-        "<script>async function revAct(a,id){const r=await fetch('/api/reviewer/'+a,{method:'POST',"
+        + passkeys_html() +
+        "<script>async function revAct(a,id){const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
         "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
         "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
     )
+
+
+def passkeys_html() -> str:
+    """Passkeys on /settings: the registered ones, and adding one from this browser when it can."""
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(k.get('label') or 'a passkey')}</b><span>{esc(k.get('rp') or '')} · "
+        f"added {esc(ago(k.get('ts') or 0))} · {'used ' + esc(ago(k['used'])) if k.get('used') else 'not used yet'}</span></div>"
+        f"<button class='sm' onclick=\"revAct('pkdel','{esc(k.get('id') or '')}')\">Remove</button></div>"
+        for k in passkeys()
+    )
+    host = getattr(_req, "pk_host", "")
+    if host:
+        add = ("<div class='row2'><div class='t'><span>Add a passkey from this device: enter the passcode, then confirm with "
+               "Face ID, a fingerprint or the device PIN.</span><form id='pkf' style='display:flex;gap:8px;margin-top:8px'>"
+               "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode' "
+               "style='flex:1;font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px'>"
+               "<button class='sm'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
+               f"<script>{PK_JS}document.getElementById('pkf').onsubmit=e=>{{e.preventDefault();"
+               "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}}</script>")
+    elif HOST_NAMES:
+        links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
+        add = f"<div class='row2'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
+    else:
+        add = ("<div class='row2'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
+               "then list the name in <code>hostnames</code> and the proxy in <code>trusted_proxies</code>.</span></div></div>")
+    return f"<h2>Passkeys</h2><div class='card'>{rows}{add}</div>"
 
 
 def machines_html() -> str:
@@ -2624,12 +2830,42 @@ class Handler(BaseHTTPRequestHandler):
             with ACTIVE_LOCK:
                 ACTIVE[0] -= 1
 
+    def client_ip(self) -> str:
+        """The client's address: the socket's peer, or what a trusted proxy says the client was."""
+        peer = self.client_address[0].removeprefix("::ffff:")
+        if peer in TRUSTED_PROXIES and getattr(self, "headers", None) is not None:  # no headers yet on a garbled request
+            real = str(self.headers.get("X-Real-IP", "")).strip().removeprefix("::ffff:")
+            try:
+                return str(ipaddress.ip_address(real))
+            except ValueError:
+                pass
+        return peer
+
+    def session_cookie(self, tok: str) -> str:
+        # Secure when the browser reached us over HTTPS (through the proxy): then it's never sent in clear.
+        return (f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
+                + ("; Secure" if self.via_https() else ""))
+
+    def passkey_unusable(self) -> str:
+        """Why passkeys can't be used on this request, or ""."""
+        if not passkey.available():
+            return "Passkeys need the cryptography package on the server (the container has it)."
+        if not passkey_host(self.headers.get("Host", "")) or not self.via_https():
+            names = ", ".join(f"https://{h}" for h in sorted(HOST_NAMES)) or "an https name listed in hostnames"
+            return f"Passkeys work only over HTTPS on this inbox's name: open {names}."
+        return ""
+
+    def via_https(self) -> bool:
+        peer = self.client_address[0].removeprefix("::ffff:")
+        return (peer in TRUSTED_PROXIES and getattr(self, "headers", None) is not None
+                and str(self.headers.get("X-Forwarded-Proto", "")).lower() == "https")
+
     def bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
         return auth[7:] if auth.startswith("Bearer ") else ""
 
     def allowed(self) -> bool:
-        ip = self.client_address[0].removeprefix("::ffff:")
+        ip = self.client_ip()
         if ip in own_addresses():
             return True
         mac = mac_of(ip)
@@ -2658,8 +2894,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         _req.required = reviewer_required()
         _req.signed_in = not _req.required or reviewer_session(self.headers.get("Cookie", "")) is not None
+        _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
         if url.path in ("/login", "/login/"):
-            return self.send(200, login_page(_req.signed_in, _req.required))
+            return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
+                                             self.via_https()))
         if url.path.startswith("/_static/") and url.path[9:] in STATIC:
             try:
                 return self.send(200, (HERE / STATIC[url.path[9:]]).read_bytes(), "text/javascript; charset=utf-8")
@@ -2754,18 +2992,33 @@ class Handler(BaseHTTPRequestHandler):
         body = self.read_json()
         if not isinstance(body, dict):
             return self.send(400, b"bad request", "text/plain")
-        ip = self.client_address[0].removeprefix("::ffff:")
+        ip = self.client_ip()
         if path == "/api/login":
             st, tok = reviewer_login(str(body.get("passcode") or ""), ip, device_label(self.headers.get("User-Agent", "")))
             if st == "ok":
-                cookie = f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
-                return self.send(200, b"signed in", "text/plain", headers={"Set-Cookie": cookie})
+                return self.send(200, b"signed in", "text/plain", headers={"Set-Cookie": self.session_cookie(tok)})
             if st == "wait":
                 return self.send(429, f"Too many wrong passcodes. Try again in {tok} s.".encode(), "text/plain",
                                  headers={"Retry-After": str(tok)})
             if st == "unset":
                 return self.send(409, b"No reviewer passcode is set on the server.", "text/plain")
             return self.send(401, b"Wrong passcode.", "text/plain")
+        if path.startswith("/api/passkey/"):
+            why = self.passkey_unusable()
+            if why:
+                return self.send(400, why.encode(), "text/plain")
+        if path == "/api/passkey/login/options":
+            return self.send_json(200, passkey_login_options(self.headers.get("Host", "")))
+        if path == "/api/passkey/login":
+            st, extra = passkey_login(self.headers.get("Host", ""), body, ip, device_label(self.headers.get("User-Agent", "")))
+            if st == "ok":
+                return self.send(200, b"signed in", "text/plain", headers={"Set-Cookie": self.session_cookie(extra)})
+            if st == "wait":
+                return self.send(429, f"Too many failed sign-ins. Try again in {extra} s.".encode(), "text/plain",
+                                 headers={"Retry-After": str(extra)})
+            if st == "unset":
+                return self.send(409, b"No reviewer passcode is set on the server.", "text/plain")
+            return self.send(401, str(extra).encode(), "text/plain")
         # Reviewer actions: an allowed address isn't enough once a passcode is set (agents share it).
         if is_reviewer_path(path) and reviewer_required():
             sess = reviewer_session(self.headers.get("Cookie", ""), ip)
@@ -2777,6 +3030,26 @@ class Handler(BaseHTTPRequestHandler):
                                  headers={"Set-Cookie": f"{REVIEWER_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
             if path == "/api/reviewer/revoke":
                 return self.send_json(200 if reviewer_drop(str(body.get("id") or "")) else 404, {})
+            if path == "/api/passkey/register/options":
+                # The passcode again, so a browser session alone (left open, or its cookie copied) can't add a key.
+                with _rev_lock:
+                    st, wait = _check_passcode(_rev_load(), str(body.get("passcode") or ""), ip)
+                if st == "wait":
+                    return self.send(429, f"Too many wrong passcodes. Try again in {wait} s.".encode(), "text/plain",
+                                     headers={"Retry-After": str(wait)})
+                if st != "ok":
+                    return self.send(401, b"Wrong passcode.", "text/plain")
+                return self.send_json(200, passkey_register_options(self.headers.get("Host", "")))
+            if path == "/api/passkey/register":
+                try:
+                    k = passkey_add(self.headers.get("Host", ""), body, device_label(self.headers.get("User-Agent", "")))
+                except passkey.PasskeyError as e:
+                    return self.send(400, f"Passkey not added: {e}.".encode(), "text/plain")
+                return self.send_json(200, {"id": k["id"], "label": k["label"]})
+            if path == "/api/passkey/remove":
+                return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
+        elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
+            return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")
         # Pairing approvals: the review pages only, never an agent key (allowed() keeps those to AGENT_PATHS).
         if path == "/api/pair/approve":
             dev = pair_approve(str(body.get("pin") or ""))
@@ -2839,7 +3112,7 @@ class Handler(BaseHTTPRequestHandler):
             return True
         dev = device_for_token(sent)
         if dev:
-            touch_device(dev, self.client_address[0].removeprefix("::ffff:"))
+            touch_device(dev, self.client_ip())
             return True
         self.send(401, b"unauthorized", "text/plain")
         return False
@@ -2864,7 +3137,7 @@ class Handler(BaseHTTPRequestHandler):
         name = agent_name((body or {}).get("name")) if isinstance(body, dict) else ""
         if not name:
             return self.send(400, b"bad request: name must be a machine or session name", "text/plain")
-        r = pair_start(name, self.client_address[0].removeprefix("::ffff:"))
+        r = pair_start(name, self.client_ip())
         if r is None:
             return self.send(429, b"too many pairing requests waiting; try again in a few minutes", "text/plain")
         self.send_json(201, r)
@@ -2875,7 +3148,7 @@ class Handler(BaseHTTPRequestHandler):
             timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 60)
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        r = pair_poll(q.get("id", [""])[0][:64], self.client_address[0].removeprefix("::ffff:"), timeout)
+        r = pair_poll(q.get("id", [""])[0][:64], self.client_ip(), timeout)
         if r is None:
             return self.send(404, b"no such pairing request from this address", "text/plain")
         self.send_json(200, r)
@@ -2940,7 +3213,7 @@ class Handler(BaseHTTPRequestHandler):
         who = agent_name(body.get("as"))
         if not who:
             return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
-        ip = self.client_address[0].removeprefix("::ffff:")
+        ip = self.client_ip()
         src = {"by": who, "via": "agent", "ip": ip}
         if path in ("/api/ref/link", "/api/ref/unlink"):
             (fk, fi), (tk, ti) = ref_parse(body.get("from")), ref_parse(body.get("to"))
@@ -3345,7 +3618,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"{self.client_address[0]} mac={getattr(self, 'mac', '-') or '?'} {fmt % args}\n")
+        sys.stderr.write(f"{self.client_ip()} mac={getattr(self, 'mac', '-') or '?'} {fmt % args}\n")
 
 
 def wider_than_host(addr: str, host: str) -> bool:

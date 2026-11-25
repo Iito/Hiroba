@@ -65,6 +65,62 @@ MULTI = """Destination: https://github.com/o/r/pull/8
 """
 
 
+def _cbor(v) -> bytes:
+    """Just enough CBOR encoding to play a passkey authenticator in tests."""
+    def head(major, n):
+        if n < 24:
+            return bytes([major << 5 | n])
+        for info, size in ((24, 1), (25, 2), (26, 4), (27, 8)):
+            if n < 1 << (8 * size):
+                return bytes([major << 5 | info]) + n.to_bytes(size, "big")
+    if isinstance(v, bool):
+        return bytes([0xF5 if v else 0xF4])
+    if isinstance(v, int):
+        return head(0, v) if v >= 0 else head(1, -1 - v)
+    if isinstance(v, bytes):
+        return head(2, len(v)) + v
+    if isinstance(v, str):
+        return head(3, len(v.encode())) + v.encode()
+    if isinstance(v, dict):
+        return head(5, len(v)) + b"".join(_cbor(k) + _cbor(x) for k, x in v.items())
+    return head(4, len(v)) + b"".join(_cbor(x) for x in v)
+
+
+class SoftPasskey:
+    """A software authenticator: makes and uses one ES256 passkey, like a phone would."""
+
+    def __init__(self, rp_id, origin):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec, self.rp_id, self.origin = ec, rp_id, origin
+        self.key, self.cred, self.count = ec.generate_private_key(ec.SECP256R1()), os.urandom(32), 0
+
+    @staticmethod
+    def b64(b):
+        import base64
+        return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+    def client_data(self, kind, challenge, origin=None):
+        return json.dumps({"type": kind, "challenge": challenge, "origin": origin or self.origin}).encode()
+
+    def auth_data(self, flags, extra=b"", rp_id=None):
+        return hashlib.sha256((rp_id or self.rp_id).encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big") + extra
+
+    def create(self, options, flags=0x45, **kw):
+        n = self.key.public_key().public_numbers()
+        cose = _cbor({1: 2, 3: -7, -1: 1, -2: n.x.to_bytes(32, "big"), -3: n.y.to_bytes(32, "big")})
+        ad = self.auth_data(flags, bytes(16) + len(self.cred).to_bytes(2, "big") + self.cred + cose, kw.get("rp_id"))
+        return {"clientDataJSON": self.b64(self.client_data("webauthn.create", options["challenge"], kw.get("origin"))),
+                "attestationObject": self.b64(_cbor({"fmt": "none", "attStmt": {}, "authData": ad}))}
+
+    def get(self, options, flags=0x05, tamper=False, **kw):
+        from cryptography.hazmat.primitives import hashes
+        cd, ad = self.client_data("webauthn.get", options["challenge"], kw.get("origin")), self.auth_data(flags, rp_id=kw.get("rp_id"))
+        sig = self.key.sign(ad + hashlib.sha256(cd).digest(), self.ec.ECDSA(hashes.SHA256()))
+        if tamper:
+            cd = cd.replace(b"webauthn.get", b"webauthn.get ")
+        return {"id": self.b64(self.cred), "clientDataJSON": self.b64(cd), "authenticatorData": self.b64(ad), "signature": self.b64(sig)}
+
+
 class HirobaTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -1080,6 +1136,116 @@ class HirobaTest(unittest.TestCase):
         today = self.call("GET", "/")[1]
         self.assertIn("short-idle", today)
         self.assertNotIn("left-open", today)
+
+    # ---------- behind a proxy, and passkeys ----------
+
+    PROXY = {"Host": "inbox.example.jp", "X-Forwarded-Proto": "https", "Origin": "https://inbox.example.jp"}
+
+    def via_proxy(self, method, path, body=None, real="10.0.0.5", **headers):
+        h = {**self.PROXY, "X-Real-IP": real, **headers}
+        return self.call(method, path, body, ip="172.17.0.2", headers=h)
+
+    def proxied(self):
+        self.s.HOST_NAMES, self.s.TRUSTED_PROXIES = {"inbox.example.jp"}, {"172.17.0.2"}
+
+    def test_a_trusted_proxy_passes_the_real_client_address_and_nobody_else_can(self):
+        self.proxied()
+        self.assertEqual(self.via_proxy("GET", "/")[0], 200)  # 10.0.0.5 is allowed
+        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.6")[0], 403)
+        self.assertEqual(self.call("GET", "/", ip="172.17.0.2", headers=self.PROXY)[0], 403)  # the proxy itself isn't allowed
+        # Anyone else claiming an address is ignored: 10.0.0.6 stays 10.0.0.6.
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "10.0.0.5"})[0], 403)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "127.0.0.1"})[0], 403)
+
+    def test_the_sign_in_cookie_is_secure_over_https(self):
+        self.proxied()
+        self.s.set_passcode("correct horse")
+        out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
+        self.assertIn("; Secure", next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: ")))
+        out = self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5")[1]
+        self.assertNotIn("Secure", next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: ")))
+
+    def test_passkeys_only_on_the_https_name(self):
+        self.proxied()
+        self.s.set_passcode("correct horse")
+        code, out = self.call("POST", "/api/passkey/login/options", {}, ip="10.0.0.5")
+        self.assertEqual(code, 400)
+        self.assertIn("https://inbox.example.jp", out)
+        # The right name but plain http (no proxy saying https): still no.
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {}, **{"X-Forwarded-Proto": "http"})[0], 400)
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {})[0], 200)
+
+    def add_passkey(self):
+        self.proxied()
+        self.s.set_passcode("correct horse")
+        out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
+        cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        dev = SoftPasskey("inbox.example.jp", "https://inbox.example.jp")
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "wrong one"}, **cookie)[0], 401)
+        code, out = self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"}, **cookie)
+        self.assertEqual(code, 200)
+        opts = json.loads(out.split("\r\n\r\n", 1)[1])
+        self.assertEqual((opts["rp"]["id"], opts["authenticatorSelection"]["userVerification"]), ("inbox.example.jp", "required"))
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register", dev.create(opts), **cookie)[0], 200)
+        return dev, cookie
+
+    def login_with(self, dev, **kw):
+        opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
+        return self.via_proxy("POST", "/api/passkey/login", dev.get(opts, **kw)), opts
+
+    def test_add_a_passkey_then_sign_in_with_it(self):
+        dev, cookie = self.add_passkey()
+        keys = self.s.passkeys()
+        self.assertEqual(len(keys), 1)
+        self.assertNotIn("correct horse", (self.tmp / ".review" / "reviewer.json").read_text())
+        (code, out), _ = self.login_with(dev)
+        self.assertEqual(code, 200, out)
+        self.assertIn("; Secure", out)
+        self.assertEqual(len(self.s.reviewer_sessions()), 2)
+        self.assertIn("Passkeys", self.via_proxy("GET", "/settings", **cookie)[1])
+        self.assertIn("Sign in with a passkey", self.via_proxy("GET", "/login")[1])
+        # A new passcode signs every browser out but keeps the passkeys.
+        self.s.set_passcode("battery staple")
+        self.assertEqual(len(self.s.passkeys()), 1)
+        self.assertEqual(self.login_with(dev)[0][0], 200)
+
+    def test_bad_passkey_sign_ins_are_refused_and_counted(self):
+        dev, cookie = self.add_passkey()
+        self.assertEqual(self.login_with(dev, tamper=True)[0][0], 401)  # signature no longer matches
+        self.assertEqual(self.login_with(dev, flags=0x01)[0][0], 401)  # present but not verified (no Face ID)
+        self.assertEqual(self.login_with(dev, origin="https://evil.example")[0][0], 401)
+        self.assertEqual(self.s._login_seen["n"], 4)  # with the wrong passcode in add_passkey
+        stranger = SoftPasskey("inbox.example.jp", "https://inbox.example.jp")
+        self.assertEqual(self.login_with(stranger)[0][0], 429)  # the address now waits, whatever it sends
+        self.s._login_fails.clear()
+        self.assertEqual(self.login_with(stranger)[0][0], 401)
+        # A challenge works once.
+        (code, _), opts = self.login_with(dev)
+        self.assertEqual(code, 200)
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/login", dev.get(opts))[0], 401)
+
+    def test_adding_a_passkey_needs_a_signed_in_browser_and_removing_one_works(self):
+        dev, cookie = self.add_passkey()
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"})[0], 401)
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]})[0], 401)
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)[0], 200)
+        self.assertEqual(self.login_with(dev)[0][0], 401)
+
+    def test_a_passkey_made_for_another_site_is_refused(self):
+        self.proxied()
+        self.s.set_passcode("correct horse")
+        out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
+        cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        opts = json.loads(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"}, **cookie)[1].split("\r\n\r\n", 1)[1])
+        dev = SoftPasskey("evil.example", "https://inbox.example.jp")
+        code, out = self.via_proxy("POST", "/api/passkey/register", dev.create(opts), **cookie)
+        self.assertEqual(code, 400)
+        self.assertIn("another site", out)
+        self.assertEqual(self.s.passkeys(), [])
+
+    def test_without_a_passcode_passkeys_cant_be_added(self):
+        self.proxied()
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "x"})[0], 409)
 
     # ---------- reviewer login ----------
 

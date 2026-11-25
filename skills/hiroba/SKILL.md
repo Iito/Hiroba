@@ -186,6 +186,19 @@ docker exec -it hiroba python3 /app/serve.py set-passcode       # when the hub r
 - **Agents: never set the passcode, never sign in, and never ask the user for the passcode.** The user types it themselves.
 - Without a passcode, everything works as before, and Settings warns that approvals aren't protected.
 
+### Behind an HTTPS proxy, and passkeys
+
+The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS name (say `https://inbox.example.com`). Two settings in the server's config:
+
+```json
+"hostnames": ["inbox.example.com"],
+"trusted_proxies": ["172.17.0.2"]
+```
+
+- `trusted_proxies` lists the proxy's exact address. Only from there does the hub believe `X-Real-IP` (the client's address, so the allowlist, pairing and wrong-try waits see the real device) and `X-Forwarded-Proto`. Anyone else sending those headers is ignored. Don't add the proxy to `allowed_ips`: that would let every device the proxy forwards through. If the proxy's address changes, its requests get 403 until the setting is updated.
+- Over HTTPS through the proxy, the sign-in cookie is also `Secure`.
+- **Passkeys** work only there (browsers refuse them on plain http or a bare IP). In Settings → Passkeys on the HTTPS name, a signed-in browser adds one with the passcode plus Face ID, a fingerprint or the device PIN; `/login` then offers "Sign in with a passkey". Passkeys must verify the user every time. A failed passkey sign-in counts as a wrong try. A new passcode signs browsers out but keeps the passkeys; the passcode stays as the way back in. Needs the `cryptography` package (the container has it).
+
 ### Reference store setup
 
 Optional; without it the hub runs as before and `/api/ref` answers 503.
