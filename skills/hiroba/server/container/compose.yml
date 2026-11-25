@@ -13,7 +13,10 @@ services:
     # 127.0.0.1 is reachable as 127.0.0.1.
     network_mode: host
     restart: unless-stopped
-    # Same owner as the files in the drafts folder.
+    # Same owner as the files in the drafts folder. Compose can't run `id`, so put
+    # HIROBA_UID=$(id -u) and HIROBA_GID=$(id -g) in container/.env: a user's group
+    # isn't always its uid (a Raspberry Pi gives gid 1000 to "gpio"), and a later `up` without them
+    # would quietly fall back to 1000:1000.
     user: "${HIROBA_UID:-1000}:${HIROBA_GID:-1000}"
     environment:
       HIROBA_ROOT: /data
