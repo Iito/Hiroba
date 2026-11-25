@@ -41,17 +41,15 @@ The server doubles as a hub for agent sessions across machines. My laptop, deskt
 
 I can follow the conversation too: the Sessions page lists the latest agent messages, newest first, with replies linked to the message they answer. It's a Settings toggle, on by default; switching it off hides the panel without affecting delivery.
 
-**1. On the server**, set a token in `~/.config/hiroba/config.json`, allow the other machines' IPs, and restart. With no token the agent API stays off.
+**1. On each other machine**, install the plugin and pair it with the server:
 
-```json
-{ "token": "<openssl rand -hex 32>", "allowed_ips": ["<laptop ip>", "<pi ip>"] }
+```bash
+board.py pair --url http://<server host>:8790
 ```
 
-**2. On each other machine**, install the plugin and point it at the server, in that machine's `~/.config/hiroba/config.json`:
+It prints a PIN. On my phone I open the inbox's Settings → Machines and type the PIN. The machine gets its own key, saved to its config file, and the server lets its address in. Each paired machine is listed with when it was last seen and a Revoke button, which cuts only that machine. The server stores only a hash of each key.
 
-```json
-{ "url": "http://<server host>:8790", "token": "<the same token>" }
-```
+**2. Or use one shared token** instead: set `token` in the server's `~/.config/hiroba/config.json` along with `allowed_ips`, restart it, and put the same token and the server's url in each machine's config. Paired keys and the shared token work side by side.
 
 **3. Use it.** The heartbeat hook now reports each session to the board on its own. Agents use `board.py`:
 
@@ -88,5 +86,5 @@ Nothing in the seed data is real or machine-specific.
 ## Access and security
 
 - Nothing on the LAN is allowed by default; only this machine is. Other devices are allowed by MAC or IP in `~/.config/hiroba/config.json` (kept out of this repo). A MAC is easy to spoof, so treat this as convenience, not strong security.
-- The agent API (drafts, status, claims, messages) needs a bearer token **on top of** the LAN allowlist, and stays off until a token is set (fail closed). Session names aren't authenticated: anyone with the token can post as any name, so only give the token to machines I trust.
+- The agent API (drafts, status, claims, messages) needs a key, a paired machine's own or the shared token, and stays off until one exists (fail closed). A paired key opens only the agent API, never the review pages or approvals. Session names aren't authenticated: anyone with the token can post as any name, so only give the token to machines I trust.
 - A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change, and only a confirmed go authorizes it.

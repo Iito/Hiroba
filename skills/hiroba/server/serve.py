@@ -18,9 +18,11 @@ import difflib
 import hashlib
 import hmac
 import html
+import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -69,6 +71,20 @@ AGENT_RE = re.compile(r"^[A-Za-z0-9][\w.-]{0,63}$")
 SID_RE = re.compile(r"^[\w-]{1,64}$")
 BEAT_STATES = ("working", "idle", "waiting", "ended")
 BOARD_LOCK = threading.Lock()
+# Extra host names this inbox is reached by, beyond IP addresses, localhost and *.local (see local_host).
+HOST_NAMES = _set(_setting("hostnames", []))
+
+
+def local_host(host: str) -> bool:
+    """Whether a Host header names this inbox the way a LAN device does: an IP address, localhost,
+    a *.local name, or one listed in `hostnames`. A DNS-rebinding page uses its own domain instead."""
+    host = host.strip().lower()
+    name = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
+    try:
+        ipaddress.ip_address(name)
+        return True
+    except ValueError:
+        return bool(name) and (name == "localhost" or name.endswith((".local", ".localhost")) or name in HOST_NAMES)
 
 REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
@@ -418,6 +434,155 @@ def wait_messages(name: str, after: int, timeout: float) -> dict:
             if out or left <= 0:
                 return {"lines": n, "messages": out}
             MSG.wait(min(left, 20))
+
+
+# ---------- pairing: a key per machine, approved with a PIN on /settings ----------
+# A new machine asks with POST /api/pair/start and shows the PIN it gets back; the reviewer types
+# that PIN on /settings. Typing it, rather than clicking a request, proves the request approved is
+# the one on the screen in front of them, not one some other device on the LAN sent. Approval
+# stores only a hash of the machine's new key and adds the machine's IP to the allowlist.
+
+DEVICES = REVIEW / "devices.json"
+PAIR = threading.Condition()  # guards PAIRS and devices.json; wakes /api/pair/poll
+PAIRS: dict = {}  # request id -> {name, ip, pin, ts, status, token}
+PAIR_TTL = 600
+PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
+# Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
+# changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
+AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
+               "/api/message", "/api/inbox", "/api/board"}
+_dev_cache: tuple = (None, [])
+
+
+def load_devices() -> list:
+    global _dev_cache
+    try:
+        m = DEVICES.stat().st_mtime_ns
+    except OSError:
+        return []
+    if _dev_cache[0] != m:
+        _dev_cache = (m, _read_json(DEVICES).get("devices", []))
+    return _dev_cache[1]
+
+
+def save_devices(devs: list) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = DEVICES.with_suffix(f".{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps({"devices": devs}, indent=1, ensure_ascii=False))
+    tmp.replace(DEVICES)
+
+
+def device_ips() -> set:
+    return {d["ip"] for d in load_devices() if d.get("ip")}
+
+
+def device_for_token(token: str) -> dict | None:
+    if not token:
+        return None
+    h = sha(token.encode())
+    return next((d for d in load_devices() if hmac.compare_digest(d.get("token_sha", ""), h)), None)
+
+
+def touch_device(dev: dict, ip: str) -> None:
+    """Last seen (written at most every 5 minutes) and the address the key last came from."""
+    now = int(time.time())
+    if now - dev.get("last_seen", 0) < 300 and dev.get("seen_ip") == ip:
+        return
+    with PAIR:
+        devs = [dict(d) for d in load_devices()]
+        for d in devs:
+            if d["id"] == dev["id"]:
+                d["last_seen"], d["seen_ip"] = now, ip
+        save_devices(devs)
+
+
+def _prune_pairs(now: float) -> None:
+    for k, p in list(PAIRS.items()):
+        if p["status"] == "pending" and now - p["ts"] > PAIR_TTL:
+            p["status"] = "expired"
+        if now - p["ts"] > PAIR_TTL + 300:  # never collected: forget it, and any key it carried
+            PAIRS.pop(k)
+
+
+def pair_start(name: str, ip: str) -> dict | None:
+    with PAIR:
+        now = time.time()
+        _prune_pairs(now)
+        for k, p in list(PAIRS.items()):
+            if p["ip"] == ip and p["status"] == "pending":  # one pending request per machine
+                PAIRS.pop(k)
+        if sum(p["status"] == "pending" for p in PAIRS.values()) >= PAIR_MAX:
+            return None
+        taken = {p["pin"] for p in PAIRS.values() if p["status"] == "pending"}
+        pin = f"{secrets.randbelow(10 ** 6):06d}"
+        while pin in taken:
+            pin = f"{secrets.randbelow(10 ** 6):06d}"
+        rid = secrets.token_hex(16)
+        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": ""}
+        return {"id": rid, "pin": f"{pin[:3]}-{pin[3:]}", "expires": int(now + PAIR_TTL)}
+
+
+def pending_pairs() -> list:
+    with PAIR:
+        _prune_pairs(time.time())
+        return [{"id": k, "name": p["name"], "ip": p["ip"], "ts": p["ts"]} for k, p in PAIRS.items() if p["status"] == "pending"]
+
+
+def pair_approve(pin: str) -> dict | None:
+    pin = re.sub(r"\D", "", pin)
+    with PAIR:
+        _prune_pairs(time.time())
+        hit = next((p for p in PAIRS.values() if p["status"] == "pending" and hmac.compare_digest(p["pin"], pin)), None)
+        if not hit:
+            return None
+        token = secrets.token_hex(32)
+        # Re-pairing the same machine (same name and address) replaces its old key.
+        devs = [dict(d) for d in load_devices() if not (d.get("name") == hit["name"] and d.get("ip") == hit["ip"])]
+        dev = {"id": secrets.token_hex(4), "name": hit["name"], "ip": hit["ip"], "token_sha": sha(token.encode()),
+               "created": int(time.time()), "last_seen": 0}
+        save_devices(devs + [dev])
+        hit["status"], hit["token"] = "approved", token
+        PAIR.notify_all()
+        return dev
+
+
+def pair_deny(rid: str) -> bool:
+    with PAIR:
+        p = PAIRS.get(rid)
+        if not p or p["status"] != "pending":
+            return False
+        p["status"] = "denied"
+        PAIR.notify_all()
+        return True
+
+
+def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
+    """The request's status; the new key comes back exactly once, to the machine that asked."""
+    end = time.time() + timeout
+    with PAIR:
+        while True:
+            _prune_pairs(time.time())
+            p = PAIRS.get(rid)
+            if not p or p["ip"] != ip:
+                return None
+            if p["status"] != "pending" or time.time() >= end:
+                out = {"status": p["status"]}
+                if p["status"] == "approved":
+                    out.update(token=p["token"], name=p["name"])
+                if p["status"] != "pending":
+                    PAIRS.pop(rid)
+                return out
+            PAIR.wait(min(end - time.time(), 20))
+
+
+def revoke_device(dev_id: str) -> bool:
+    with PAIR:
+        devs = [dict(d) for d in load_devices()]
+        keep = [d for d in devs if d.get("id") != dev_id]
+        if len(keep) == len(devs):
+            return False
+        save_devices(keep)
+        return True
 
 
 def listening(who: str | None = None) -> bool:
@@ -1216,6 +1381,38 @@ def _switch(name: str, on: bool, disabled: bool = False) -> str:
             "<span></span></label>")
 
 
+def machines_html() -> str:
+    """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
+    reqs = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(p['name'])}</b><span>wants to pair · {esc(p['ip'])} · {esc(ago(p['ts']))}</span></div>"
+        f"<button class='sm' onclick=\"pairAct('deny','{esc(p['id'])}','')\">Deny</button></div>"
+        for p in pending_pairs()
+    )
+    approve = (
+        "<div class='row2'><div class='t'><b>Approve with the PIN</b><span>The machine shows it after <code>board.py pair</code>. "
+        "Only approve a request you started yourself.</span><span id='pair-msg' class='meta'></span></div>"
+        "<input type='text' id='pair-pin' inputmode='numeric' autocomplete='off' placeholder='123-456' style='max-width:110px'>"
+        "<button class='sm' onclick='pairApprove()'>Approve</button></div>"
+    )
+    rows = []
+    for d in load_devices():
+        seen = ("last seen " + ago(d["last_seen"])) if d.get("last_seen") else "not seen yet"
+        paired = datetime.fromtimestamp(d.get("created", 0)).strftime("%Y-%m-%d")
+        rows.append(
+            f"<div class='row2'><div class='t'><b>{esc(d.get('name', ''))}</b><span>{esc(d.get('ip', ''))} · paired {paired} · {esc(seen)}</span></div>"
+            f"<button class='sm' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
+        )
+    devs = "".join(rows) or "<div class='row2'><div class='t'><span>No paired machines yet.</span></div></div>"
+    shared = "is set" if TOKEN else "isn't set"
+    return (
+        "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, run "
+        f"<code>board.py pair --url http://&lt;this inbox&gt;:{PORT}</code> on it. It shows a PIN; type it here. The machine "
+        "then gets a key of its own (stored here only as a hash) and access from its address. Revoking a machine cuts only its key.</p>"
+        f"<div class='card'>{reqs}{approve}</div><div class='card'>{devs}</div>"
+        f"<p class='meta'>The shared token in the config file {shared}; it keeps working alongside paired keys.</p></div>"
+    )
+
+
 def settings_page() -> bytes:
     st = load_settings()
     feats = "".join(
@@ -1264,7 +1461,8 @@ def settings_page() -> bytes:
         f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
         "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
         "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
-        f"<h2>Features</h2><div class='card'>{feats}</div>"
+        + machines_html()
+        + f"<h2>Features</h2><div class='card'>{feats}</div>"
         f"<h2>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
         "<h2>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
         "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
@@ -1286,6 +1484,16 @@ def settings_page() -> bytes:
         "document.getElementById('np-label').addEventListener('input',e=>{const k=document.getElementById('np-key');"
         "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
         "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1');"
+        "const J={method:'POST',headers:{'Content-Type':'application/json'}};"
+        "async function pairApprove(){const pin=document.getElementById('pair-pin').value.trim();if(!pin)return;"
+        "const r=await fetch('/api/pair/approve',{...J,body:JSON.stringify({pin})});const m=document.getElementById('pair-msg');"
+        "if(r.ok){m.textContent='Paired '+(await r.json()).name;setTimeout(()=>location.reload(),800)}else m.textContent=await r.text()}"
+        "async function pairAct(a,id,name){if(a==='revoke'&&!confirm('Revoke '+name+'? Its key stops working right away.'))return;"
+        "const r=await fetch('/api/pair/'+a,{...J,body:JSON.stringify({id})});if(r.ok)location.reload()}"
+        # New requests show up without a reload, so unsaved settings edits survive: swap only the Machines block.
+        "setInterval(async()=>{const p=document.getElementById('pair-pin');if(document.activeElement===p||p.value)return;"
+        "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
+        "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML)o.replaceWith(n)},5000);"
         "</script>"
     )
     return page("Settings", body, "settings", "", drafts())
@@ -1339,21 +1547,31 @@ def _read_json(p: Path) -> dict:
 
 def board_data() -> dict:
     now = time.time()
-    beats = {}
+    latest = {}  # newest heartbeat per session, before any filtering
     for f in SESSIONS.glob("*.json"):
         d = _read_json(f)
-        if not d.get("ts") or now - d["ts"] > 3 * 86400:
-            continue
-        if d.get("state") == "ended" and now - d["ts"] > 3600:
+        if not d.get("ts"):
             continue
         key = d.get("name") or d.get("sid", "")[:8]
-        if d["ts"] > beats.get(key, {}).get("ts", 0):
-            beats[key] = d
+        if d["ts"] > latest.get(key, {}).get("ts", 0):
+            latest[key] = d
+    ended = lambda b: b.get("state") == "ended" and now - b["ts"] > 3600
+    beats = {k: b for k, b in latest.items() if now - b["ts"] <= 3 * 86400 and not ended(b)}
     stats = {}
     for f in (SESSIONS / "by-name").glob("*.json"):
         d = _read_json(f)
-        if d.get("name"):
-            stats[d["name"]] = d
+        n = d.get("name")
+        if not n:
+            continue
+        # A task status lives as long as its session: it goes once the session ended (an hour on)
+        # or nothing came from it for 3 days. Otherwise every session that ever reported a task
+        # would stay on the board as a stale card for good.
+        b = latest.get(n)
+        if now - max(d.get("ts", 0), b["ts"] if b else 0) > 3 * 86400:
+            continue
+        if b and ended(b) and b["ts"] >= d.get("ts", 0):
+            continue
+        stats[n] = d
     claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
     return {"beats": beats, "stats": stats, "claims": claims, "now": now}
 
@@ -1812,13 +2030,21 @@ def today_page() -> bytes:
 class Handler(BaseHTTPRequestHandler):
     server_version = "hiroba"
 
+    def bearer(self) -> str:
+        auth = self.headers.get("Authorization", "")
+        return auth[7:] if auth.startswith("Bearer ") else ""
+
     def allowed(self) -> bool:
         ip = self.client_address[0].removeprefix("::ffff:")
         if ip in own_addresses():
             return True
         mac = mac_of(ip)
         self.mac = mac
-        if mac in ALLOWED_MACS or ip in ALLOWED_IPS:
+        if mac in ALLOWED_MACS or ip in ALLOWED_IPS or ip in device_ips():
+            return True
+        # A paired machine's key opens the agent API from any address (its lease changed, say);
+        # never the pages or the approvals.
+        if urllib.parse.urlparse(self.path).path in AGENT_PATHS and device_for_token(self.bearer()):
             return True
         self.send(403, b"forbidden", "text/plain")
         return False
@@ -1831,9 +2057,11 @@ class Handler(BaseHTTPRequestHandler):
         return rel, target
 
     def do_GET(self):
+        url = urllib.parse.urlparse(self.path)
+        if url.path == "/api/pair/poll":  # the asking machine isn't allowlisted yet; see pairing above
+            return self.pair_poll_req(url.query)
         if not self.allowed():
             return
-        url = urllib.parse.urlparse(self.path)
         if url.path.startswith("/_static/") and url.path[9:] in STATIC:
             try:
                 return self.send(200, (HERE / STATIC[url.path[9:]]).read_bytes(), "text/javascript; charset=utf-8")
@@ -1890,14 +2118,40 @@ class Handler(BaseHTTPRequestHandler):
             ctype = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml"}.get(target.suffix.lower(), "application/octet-stream")
             self.send(200, target.read_bytes(), ctype)
 
+    def same_site(self) -> bool:
+        """Refuse cross-site request forgery. A page on another site, open in the browser of an
+        allowed device (the reviewer's phone), could otherwise POST here and pass the address check,
+        approving a pairing or a decision. Three checks: a JSON body, which a browser sends to
+        another site only after a CORS preflight this server never answers; an Origin, when sent,
+        that is this server; and a Host that is an address or a local name, so a DNS-rebinding page
+        posing as this server is refused too. board.py, the hook and the pages all send JSON."""
+        ctype = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        host, origin = self.headers.get("Host", ""), self.headers.get("Origin")
+        if ctype == "application/json" and local_host(host) and (not origin or urllib.parse.urlparse(origin).netloc.lower() == host.lower()):
+            return True
+        self.send(403, b"forbidden: cross-site request", "text/plain")
+        return False
+
     def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if not self.same_site():
+            return
+        if path == "/api/pair/start":  # the asking machine isn't allowlisted yet; see pairing above
+            return self.pair_start_req()
         if not self.allowed():
             return
-        path = urllib.parse.urlparse(self.path).path
-        try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
-        except ValueError:
+        body = self.read_json()
+        if not isinstance(body, dict):
             return self.send(400, b"bad request", "text/plain")
+        # Pairing approvals: the review pages only, never an agent key (allowed() keeps those to AGENT_PATHS).
+        if path == "/api/pair/approve":
+            dev = pair_approve(str(body.get("pin") or ""))
+            return self.send_json(200, {"name": dev["name"], "ip": dev["ip"]}) if dev else \
+                self.send(404, b"no pending request with that PIN (it may have expired)", "text/plain")
+        if path == "/api/pair/deny":
+            return self.send_json(200 if pair_deny(str(body.get("id") or "")) else 404, {})
+        if path == "/api/pair/revoke":
+            return self.send_json(200 if revoke_device(str(body.get("id") or "")) else 404, {})
         if path == "/api/settings":
             try:
                 save_settings(clean_settings(body))
@@ -1940,14 +2194,48 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, b"ok", "text/plain")
 
     def token_ok(self) -> bool:
-        # The agent API (drafts, presence, claims, messages) needs the bearer token on top of the
-        # LAN allowlist. Fail closed: with no TOKEN set every agent endpoint answers 401.
-        auth = self.headers.get("Authorization", "")
-        sent = auth[7:] if auth.startswith("Bearer ") else ""
+        # The agent API (drafts, presence, claims, messages) needs a key: the shared TOKEN from the
+        # config file, or a machine's own key from pairing. Fail closed: with neither, it answers 401.
+        sent = self.bearer()
         if TOKEN and hmac.compare_digest(sent, TOKEN):
+            return True
+        dev = device_for_token(sent)
+        if dev:
+            touch_device(dev, self.client_address[0].removeprefix("::ffff:"))
             return True
         self.send(401, b"unauthorized", "text/plain")
         return False
+
+    def read_json(self, limit: int | None = None):
+        n = int(self.headers.get("Content-Length", 0) or 0)
+        if limit is not None and n > limit:
+            return None
+        try:
+            return json.loads(self.rfile.read(n))
+        except ValueError:
+            return None
+
+    def pair_start_req(self) -> None:
+        # Open to any device that reaches the port: small body, capped and expiring requests.
+        body = self.read_json(limit=2048)
+        name = str((body or {}).get("name") or "") if isinstance(body, dict) else ""
+        if not AGENT_RE.match(name):
+            return self.send(400, b"bad request: name must be a machine or session name", "text/plain")
+        r = pair_start(name, self.client_address[0].removeprefix("::ffff:"))
+        if r is None:
+            return self.send(429, b"too many pairing requests waiting; try again in a few minutes", "text/plain")
+        self.send_json(201, r)
+
+    def pair_poll_req(self, query: str) -> None:
+        q = urllib.parse.parse_qs(query)
+        try:
+            timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 60)
+        except ValueError:
+            return self.send(400, b"bad request", "text/plain")
+        r = pair_poll(q.get("id", [""])[0][:64], self.client_address[0].removeprefix("::ffff:"), timeout)
+        if r is None:
+            return self.send(404, b"no such pairing request from this address", "text/plain")
+        self.send_json(200, r)
 
     def send_json(self, code: int, d) -> None:
         self.send(code, json.dumps(d, ensure_ascii=False).encode(), "application/json")

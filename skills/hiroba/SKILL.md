@@ -159,6 +159,8 @@ bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/dr
 
 Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separated). Use a phone's **fixed** private Wi-Fi address, not a rotating one. A MAC is easy to spoof, so this is convenience, not strong security. Restart after a change with `launchctl kickstart -k gui/$(id -u)/dev.hiroba`.
 
+**Cross-site requests.** Every POST must be JSON, come from this inbox's own pages or a client like `board.py` (a browser `Origin`, when sent, must be this server), and name the server by an IP address, `localhost` or a `*.local` name. That stops a web page on another site, open on an allowed phone, from approving or changing anything. If you open the inbox by another name (say `http://homeserver:8790`), list it in the config file: `"hostnames": ["homeserver"]`, or its buttons answer 403.
+
 **macOS gotchas** (each one shows up as a page that loads forever, or a 403):
 - **Firewall:** an interpreter the firewall doesn't know gets connections silently dropped. Use a Python already in the firewall list; the installer prefers Homebrew's.
 - **Documents folder (TCC):** the first request blocks until you allow "python … Documents folder". Requests hang until then.
@@ -171,21 +173,22 @@ One inbox server is the hub for agent sessions on every machine: they share the 
 
 ### Setup
 
-**On the server**, set a token, or the agent API stays off: with no token every agent endpoint answers `401` (fail closed). In `~/.config/hiroba/config.json` (kept out of any repo) or the env var `HIROBA_TOKEN`:
+**Pair each agent machine** (the easy way). On the machine, with this plugin installed:
 
-```json
-{ "token": "<openssl rand -hex 32>" }
+```bash
+python3 <skill dir>/server/board.py pair --url http://<server host>:8790 [--name <machine>]
 ```
 
-Allow each agent machine by IP or MAC (`allowed_ips` / `allowed_macs`, see "Access control" above), then restart: `launchctl kickstart -k gui/$(id -u)/dev.hiroba`.
+It prints a PIN and waits. The user opens the inbox's **Settings → Machines** on any device that's already allowed and types the PIN. The machine then gets a key of its own, saved with the url in its `~/.config/hiroba/config.json` (mode 600), and its address joins the allowlist. Nothing to copy by hand.
 
-**On each agent machine**, install this plugin (for `board.py` and the heartbeat hook) and point it at the server in that machine's `~/.config/hiroba/config.json`:
+- Typing the PIN, not clicking the request, is the approval: it proves the request is the one on the user's screen. The page never shows the PIN. A pairing request needs no allowlist (a new machine isn't on it yet), so any LAN device can start one; requests are capped at 5, one per machine, and expire after 10 minutes. Don't approve one you didn't start.
+- The server keeps only a hash of each key, in `<root>/.review/devices.json`. Settings → Machines lists each machine with its last-seen time and a **Revoke** button, which cuts only that machine.
+- A paired key also opens the agent API from a new address (a changed DHCP lease), but never the review pages or approvals.
+- **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks.
 
-```json
-{ "url": "http://<server host>:8790", "token": "<the same token>" }
-```
+**Or a shared token** (the original way, still supported alongside paired keys): set `token` in the server's `~/.config/hiroba/config.json` (or `HIROBA_TOKEN`), allow each machine by IP or MAC (`allowed_ips` / `allowed_macs`, see "Access control" above), restart the server, and put `{ "url": "http://<server host>:8790", "token": "<the same token>" }` in each agent machine's config. With neither a token nor any paired machine, every agent endpoint answers `401` (fail closed).
 
-Or the env vars `HIROBA_URL` / `HIROBA_TOKEN`. With a `url` set, every `board.py` command goes to that server and nothing is written locally, and the heartbeat hook posts each state change to it in the background (it never slows a turn, and never sends prompt text).
+With a `url` set (or `HIROBA_URL`), every `board.py` command goes to that server and nothing is written locally, and the heartbeat hook posts each state change to it in the background (it never slows a turn, and never sends prompt text).
 
 ### Presence and claims
 
@@ -220,7 +223,7 @@ POST /api/draft
 
 ### API reference
 
-Every call sends `Authorization: Bearer <token>` (in the header, never a query string: request paths are logged). Two gates apply: the caller must be in the LAN allowlist (`403`) **and** present the token (`401`). Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`.
+Every call sends `Authorization: Bearer <key>`, the machine's paired key or the shared token (in the header, never a query string: request paths are logged). Two gates apply: the caller must be allowed (`403`: on the allowlist, or holding a paired key) **and** present a valid key (`401`). Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`.
 
 | Call | Body or query | Replies |
 |---|---|---|
@@ -232,6 +235,8 @@ Every call sends `Authorization: Bearer <token>` (in the header, never a query s
 | `GET /api/inbox` | `?as=<name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages}`: pass `lines` back as `after` next time |
 | `POST /api/draft` | `platform`, `title`, `content`, optional `overwrite` | `201 {path}`, `409` exists |
 | `GET /api/board` | none; allowlist only, no token, like the page | `200 {beats, stats, claims}` |
+| `POST /api/pair/start` | `name`; no key and no allowlist needed | `201 {id, pin, expires}`, `429` too many waiting |
+| `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name`, handed over once |
 
 ## Using the page
 

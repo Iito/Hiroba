@@ -3,6 +3,7 @@ import importlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -98,7 +99,8 @@ class HirobaTest(unittest.TestCase):
             def __init__(h):
                 raw = json.dumps(body).encode() if body is not None else b""
                 h.path, h.client_address, h.wfile = path, (ip, 1), io.BytesIO()
-                hdrs = {"Content-Length": str(len(raw))}
+                # What the real clients send (pages, board.py, the hook): JSON, to this server's address.
+                hdrs = {"Content-Length": str(len(raw)), "Content-Type": "application/json", "Host": "127.0.0.1:8790"}
                 hdrs.update(extra)
                 h.rfile, h.headers = io.BytesIO(raw), hdrs
                 h.request_version, h.requestline, h.command, h.close_connection = "HTTP/1.1", method, method, True
@@ -815,6 +817,182 @@ class HirobaTest(unittest.TestCase):
         out = watch().stdout.strip().split("\n")  # not splitlines(): the note holds a U+2028
         self.assertEqual([json.loads(l)["note"] for l in out], ["a"])  # the next click: not skipped, not repeated
         self.assertEqual(int(cursor.read_text()), 2)
+
+    # ---------- pairing: a key per machine, approved with a PIN ----------
+
+    def jcall(self, method, path, body=None, ip="127.0.0.1", headers=None):
+        code, out = self.call(method, path, body, ip=ip, headers=headers)
+        raw = out.split("\r\n\r\n", 1)[1]
+        try:
+            return code, json.loads(raw)
+        except ValueError:
+            return code, raw
+
+    def pair(self, name="laptop", ip="10.0.0.9"):
+        code, d = self.jcall("POST", "/api/pair/start", {"name": name}, ip=ip)
+        self.assertEqual(code, 201, d)
+        return d
+
+    def test_pairing_gives_a_machine_its_own_key_after_the_pin(self):
+        stranger = "10.0.0.9"
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
+        d = self.pair(ip=stranger)
+        self.assertRegex(d["pin"], r"^\d{3}-\d{3}$")
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("laptop", page)
+        self.assertIn("wants to pair", page)
+        self.assertNotIn(d["pin"], page)  # typing the PIN must be the proof: the page never shows it
+        self.assertNotIn(d["pin"].replace("-", ""), page)
+        poll = lambda ip=stranger: self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip=ip)
+        self.assertEqual(poll(ip="10.0.0.8")[0], 404)  # only the machine that asked can collect
+        self.assertEqual(poll()[1], {"status": "pending"})
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "000-000" if d["pin"] != "000-000" else "111-111"})[0], 404)
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]}, ip=stranger)[0], 403)  # not by itself
+        code, r = self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        self.assertEqual((code, r), (200, {"name": "laptop", "ip": stranger}))
+        code, r = poll()
+        self.assertEqual((code, r["status"], r["name"]), (200, "approved", "laptop"))
+        key = r["token"]
+        self.assertEqual(len(key), 64)
+        self.assertEqual(poll()[0], 404)  # handed over once
+        stored = (self.tmp / ".review" / "devices.json").read_text()
+        self.assertNotIn(key, stored)
+        self.assertIn(hashlib.sha256(key.encode()).hexdigest(), stored)
+        # Its address is allowed now, and its key works for the agent API.
+        auth = {"Authorization": f"Bearer {key}"}
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 200)
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop", "task": "t"}, ip=stranger, headers=auth)[0], 200)
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop", "task": "t"}, ip=stranger)[0], 401)  # address alone: no
+        # From a new address (DHCP), the key still opens the agent API, but never the pages or approvals.
+        moved = "10.0.0.50"
+        self.assertEqual(self.jcall("POST", "/api/message", {"from": "laptop", "to": "x", "body": "hi"}, ip=moved, headers=auth)[0], 201)
+        self.assertEqual(self.call("GET", "/", ip=moved, headers=auth)[0], 403)
+        self.assertEqual(self.call("GET", "/settings", ip=moved, headers=auth)[0], 403)
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "123-456"}, ip=moved, headers=auth)[0], 403)
+        self.assertEqual(self.jcall("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")}, ip=moved, headers=auth)[0], 403)
+        # Listed with Revoke; revoking cuts the key and the address.
+        dev = json.loads(stored)["devices"][0]
+        self.assertIn(f"pairAct('revoke','{dev['id']}','laptop')", self.call("GET", "/settings")[1])
+        self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 200)
+        self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 401)
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
+        self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 404)
+
+    def test_cross_site_posts_are_refused(self):
+        import urllib.error
+        import urllib.request
+        url = self.live()
+        port = url.rsplit(":", 1)[1]
+        d = self.pair()
+
+        def post(path, body, **headers):
+            req = urllib.request.Request(url + path, data=body.encode(), method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        pin = json.dumps({"pin": d["pin"]})
+        # What a page on another site can send without a preflight: a "simple" text/plain body.
+        self.assertEqual(post("/api/pair/approve", pin, **{"Content-Type": "text/plain"}), 403)
+        self.assertEqual(post("/api/settings", '{"features":{"board":false}}', **{"Content-Type": "text/plain"}), 403)
+        # A foreign Origin, even with a JSON body.
+        self.assertEqual(post("/api/pair/approve", pin, **{"Content-Type": "application/json", "Origin": "http://evil.example"}), 403)
+        # DNS rebinding: the attacker's own name pointed at this server; Origin and Host agree, but Host isn't local.
+        self.assertEqual(post("/api/pair/approve", pin, **{"Content-Type": "application/json", "Origin": f"http://evil.example:{port}",
+                                                           "Host": f"evil.example:{port}"}), 403)
+        self.assertEqual(len(self.s.pending_pairs()), 1)  # nothing got approved
+        self.assertFalse(self.s.load_devices())
+        # The inbox's own page: JSON, Origin = this server.
+        self.assertEqual(post("/api/pair/approve", pin, **{"Content-Type": "application/json; charset=utf-8",
+                                                           "Origin": f"http://127.0.0.1:{port}"}), 200)
+        self.assertEqual(len(self.s.load_devices()), 1)
+        for host, ok in (("192.0.2.33:8790", True), ("[::1]:8790", True), ("homeserver.local:8790", True), ("localhost", True),
+                         ("evil.example:8790", False), ("", False), ("homeserver:8790", False)):
+            self.assertEqual(self.s.local_host(host), ok, host)
+        self.s.HOST_NAMES = {"homeserver"}
+        self.assertTrue(self.s.local_host("homeserver:8790"))
+
+    def test_the_shared_token_keeps_working_next_to_paired_keys(self):
+        self.s.TOKEN = "secret-abc"
+        d = self.pair()
+        self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "mac"})[0], 200)
+        self.assertIn("config file is set", self.call("GET", "/settings")[1])
+
+    def test_pairing_requests_are_capped_expire_and_can_be_denied(self):
+        for body in ({"name": "../x"}, {"name": ""}, ["laptop"], {"name": "x" * 80}):
+            self.assertEqual(self.jcall("POST", "/api/pair/start", body, ip="10.0.0.9")[0], 400, body)
+        self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "a", "pad": "x" * 5000}, ip="10.0.0.9")[0], 400)
+        first = self.pair(ip="10.0.0.20")
+        again = self.pair(ip="10.0.0.20")  # one pending request per machine: the new one replaces it
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={first['id']}", ip="10.0.0.20")[0], 404)
+        for i in range(21, 25):
+            self.pair(name=f"m{i}", ip=f"10.0.0.{i}")
+        code, msg = self.jcall("POST", "/api/pair/start", {"name": "m25"}, ip="10.0.0.25")
+        self.assertEqual(code, 429)
+        self.assertEqual(len(self.s.pending_pairs()), 5)
+        # Deny
+        self.assertEqual(self.jcall("POST", "/api/pair/deny", {"id": again["id"]})[0], 200)
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={again['id']}", ip="10.0.0.20")[1], {"status": "denied"})
+        # Expire: the PIN stops working and the slot frees up
+        rid = next(k for k, p in self.s.PAIRS.items() if p["name"] == "m21")
+        pin = self.s.PAIRS[rid]["pin"]
+        self.s.PAIRS[rid]["ts"] -= 700
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin})[0], 404)
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={rid}", ip="10.0.0.21")[1], {"status": "expired"})
+        self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "m25"}, ip="10.0.0.25")[0], 201)
+
+    def test_board_py_pair_saves_the_key_in_the_config_file(self):
+        url = self.live()
+        cfg = self.tmp / "client" / "config.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"root": "/somewhere"}))
+        env = {**os.environ, "HIROBA_CONFIG": str(cfg)}
+        env.pop("HIROBA_TOKEN", None)
+        env.pop("HIROBA_URL", None)
+        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        pin = None
+        for _ in range(20):
+            line = p.stdout.readline()
+            m = re.search(r"\b(\d{3}-\d{3})\b", line)
+            if m:
+                pin = m.group(1)
+                break
+        self.assertTrue(pin)
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin})[0], 200)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("Paired as cli-mac", out)
+        saved = json.loads(cfg.read_text())
+        self.assertEqual((saved["url"], saved["root"], len(saved["token"])), (url, "/somewhere", 64))
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(cfg.read_bytes().startswith(b"\xef\xbb\xbf"))
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "status", "--as", "cli-mac", "--task", "paired"],
+                           env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((self.tmp / ".sessions" / "by-name" / "cli-mac.json").read_text())["task"], "paired")
+
+    def test_task_statuses_go_away_with_their_session(self):
+        now = int(time.time())
+        sess = self.tmp / ".sessions"
+        (sess / "by-name").mkdir(parents=True)
+        status = lambda n, ts: (sess / "by-name" / f"{n}.json").write_text(json.dumps({"name": n, "ts": ts, "task": f"task {n}"}))
+        beat = lambda n, state, ts: (sess / f"{n}.json").write_text(json.dumps({"sid": n, "name": n, "state": state, "ts": ts}))
+        status("ended-long-ago", now - 7200); beat("ended-long-ago", "ended", now - 7000)
+        status("ended-just-now", now - 600); beat("ended-just-now", "ended", now - 60)
+        status("quiet-4-days", now - 4 * 86400)
+        status("working", now - 60); beat("working", "working", now)
+        status("no-hook-fresh", now - 60)  # a remote agent that only uses board.py
+        status("new-after-end", now - 10); beat("new-after-end", "ended", now - 7200)
+        shown = set(self.s.board_data()["stats"])
+        self.assertEqual(shown, {"ended-just-now", "working", "no-hook-fresh", "new-after-end"})
+        page = self.call("GET", "/board")[1]
+        self.assertNotIn("task ended-long-ago", page)
+        self.assertNotIn("task quiet-4-days", page)
+        self.assertIn("task no-hook-fresh", page)
 
     # ---------- Linux (a Raspberry Pi) ----------
 
