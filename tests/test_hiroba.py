@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.parse
 from pathlib import Path
 
@@ -1037,6 +1038,48 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("task ended-long-ago", page)
         self.assertNotIn("task quiet-4-days", page)
         self.assertIn("task no-hook-fresh", page)
+
+    def test_a_status_under_another_name_shares_its_sessions_card(self):
+        self.s.TOKEN = "secret-abc"
+        # The tab is titled "Hiroba"; the agent reports as coordinator. Same session id.
+        self.assertEqual(self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "Hiroba"})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "coordinator", "task": "coordinate", "sid": "abc-123"})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "loner", "task": "no hook", "sid": "../x"})[0], 200)
+        d = self.s.board_data()
+        self.assertEqual(set(d["beats"]), {"coordinator"})
+        self.assertEqual(d["beats"]["coordinator"]["alias"], "hiroba")
+        self.assertNotIn("sid", d["stats"]["loner"])  # a malformed id is dropped, not stored
+        page = self.call("GET", "/board")[1]
+        self.assertEqual(page.count("<div class='sc "), 2)  # coordinator and loner, no third card
+        self.assertIn("tab: hiroba", page)
+        self.assertIn("idle", re.search(r"<h3>coordinator<span class='st (\w+)'", page).group(1))
+        # board.py sends the id Claude Code gives every command it runs.
+        board = self.s.board
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "11569f3b-d82c"}):
+            self.assertEqual(board.session_id(), "11569f3b-d82c")
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "a b"}):
+            self.assertIsNone(board.session_id())
+
+    def test_long_idle_sessions_fold_into_a_quiet_group(self):
+        now = int(time.time())
+        sess = self.tmp / ".sessions"
+        (sess / "by-name").mkdir(parents=True)
+        beat = lambda n, state, ts: (sess / f"{n}.json").write_text(json.dumps({"sid": n, "name": n, "state": state, "ts": ts}))
+        beat("busy", "working", now); beat("short-idle", "idle", now - 3600); beat("left-open", "idle", now - 7 * 3600)
+        (sess / "by-name" / "old-check.json").write_text(json.dumps({"name": "old-check", "ts": now - 20 * 3600, "task": "hub online"}))
+        page = self.call("GET", "/board")[1]
+        self.assertIn("Quiet (2)", page)
+        grid, quiet = page.split("<details class='quiet'>")
+        for n in ("busy", "short-idle"):
+            self.assertIn(f"<h3>{n}<", grid)
+        for n in ("left-open", "old-check"):
+            self.assertIn(f"<h3>{n}<", quiet)
+            self.assertNotIn(f"<h3>{n}<", grid)
+        self.assertIn("quiet: <b>2</b>", page)
+        self.assertIn("idle: <b>1</b>", page)
+        today = self.call("GET", "/")[1]
+        self.assertIn("short-idle", today)
+        self.assertNotIn("left-open", today)
 
     # ---------- restarts without the agents noticing ----------
 
