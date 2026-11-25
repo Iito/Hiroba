@@ -1083,6 +1083,10 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- reviewer login ----------
 
+    def cookie_for(self, pw):
+        out = self.call("POST", "/api/login", {"passcode": pw}, ip="10.0.0.5")[1]
+        return {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+
     def signed_in(self):
         """Set a passcode and sign in; returns the Cookie header a signed-in browser sends."""
         self.s.set_passcode("correct horse")
@@ -1151,16 +1155,19 @@ class HirobaTest(unittest.TestCase):
         # Another device isn't affected: no global lockout an agent could trigger.
         self.assertEqual(login("correct horse", ip="10.0.0.5"), 200)
         # The wait is short and bounded, and a try made while waiting doesn't extend it.
-        n, last = self.s._login_fails["127.0.0.1"]
-        self.s._login_fails["127.0.0.1"] = (n, last - 2)  # after the 1 s wait, one more wrong try: now 2 s
+        n, last = self.s._login_fails["this machine"]
+        self.s._login_fails["this machine"] = (n, last - 2)  # after the 1 s wait, one more wrong try: now 2 s
         self.assertEqual(login("nope"), 401)
-        n, last = self.s._login_fails["127.0.0.1"]
+        n, last = self.s._login_fails["this machine"]
         self.assertEqual(self.s.login_wait("127.0.0.1"), 2)
-        self.s._login_fails["127.0.0.1"] = (n, last - 3)
+        self.s._login_fails["this machine"] = (n, last - 3)
         self.assertEqual(login("correct horse"), 200)
-        self.assertNotIn("127.0.0.1", self.s._login_fails)  # success clears it
-        self.s._login_fails["127.0.0.1"] = (50, time.time())
-        self.assertLessEqual(self.s.login_wait("127.0.0.1"), 60)
+        self.assertNotIn("this machine", self.s._login_fails)  # success clears it
+        self.s._login_fails["this machine"] = (50, time.time())
+        self.assertEqual(self.s.login_wait("127.0.0.1"), 900)  # capped at 15 minutes
+        self.assertEqual(self.s.login_wait("::1"), 900)  # every address of the server is one sender
+        self.s._login_fails.clear()
+        self.assertIn("4 wrong passcode tries", self.call("GET", "/settings", headers=self.cookie_for("correct horse"))[1])
         self.assertEqual(login("correct horse", ip="10.9.9.9"), 403)  # not an allowed device at all
         self.assertEqual(login("correct horse", ip="10.0.0.5", headers={"Content-Type": "text/plain"}), 403)
 
@@ -1176,11 +1183,11 @@ class HirobaTest(unittest.TestCase):
         run = lambda inp: subprocess.run([sys.executable, str(SERVER / "serve.py"), "set-passcode"], input=inp, env=env,
                                          capture_output=True, text=True, timeout=20)
         self.assertIn("differ", run("one-passcode\ntwo-passcode\n").stderr)
-        self.assertIn("at least 8", run("short\nshort\n").stderr)
+        self.assertIn("at least 12", run("eleven-char\neleven-char\n").stderr)
         self.assertFalse((self.tmp / ".review" / "reviewer.json").exists())
-        self.assertIn("Every browser must sign in again", run("a long passcode\na long passcode\n").stdout)
+        self.assertIn("Every browser must sign in again", run("a long enough passcode\na long enough passcode\n").stdout)
         self.assertTrue(self.s.reviewer_required())
-        self.assertEqual(self.s.reviewer_login("a long passcode", "127.0.0.1", "t")[0], "ok")
+        self.assertEqual(self.s.reviewer_login("a long enough passcode", "127.0.0.1", "t")[0], "ok")
 
     # ---------- reference store ----------
 
