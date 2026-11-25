@@ -68,7 +68,14 @@ ALLOWED_IPS = _set(_setting("allowed_ips", []))
 # so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
 TOKEN = _setting("token", "")
 # Agent API inputs. A session name is what board.py and the heartbeat use as --as / name.
-AGENT_RE = re.compile(r"^[A-Za-z0-9][\w.-]{0,63}$")
+
+
+def agent_name(raw) -> str:
+    """Session or machine name, normalized like a Kubernetes name (DNS-1123 label): lowercase,
+    every run of other characters becomes one "-", no "-" at either end, at most 63 chars.
+    Session titles carry spaces ("Hiroba" -> "hiroba"); "" means nothing usable was left."""
+    return re.sub(r"[^a-z0-9]+", "-", str(raw or "").lower()).strip("-")[:63].rstrip("-")
+
 SID_RE = re.compile(r"^[\w-]{1,64}$")
 BEAT_STATES = ("working", "idle", "waiting", "ended")
 BOARD_LOCK = threading.Lock()
@@ -2246,8 +2253,8 @@ class Handler(BaseHTTPRequestHandler):
     def pair_start_req(self) -> None:
         # Open to any device that reaches the port: small body, capped and expiring requests.
         body = self.read_json(limit=2048)
-        name = str((body or {}).get("name") or "") if isinstance(body, dict) else ""
-        if not AGENT_RE.match(name):
+        name = agent_name((body or {}).get("name")) if isinstance(body, dict) else ""
+        if not name:
             return self.send(400, b"bad request: name must be a machine or session name", "text/plain")
         r = pair_start(name, self.client_address[0].removeprefix("::ffff:"))
         if r is None:
@@ -2272,8 +2279,9 @@ class Handler(BaseHTTPRequestHandler):
         # Names aren't authenticated: any token holder can send as anyone, as with board.py --as.
         if not self.token_ok():
             return
-        frm, to, text, re_ = str(body.get("from") or ""), str(body.get("to") or ""), body.get("body"), body.get("re")
-        if not AGENT_RE.match(frm) or not (to == "*" or AGENT_RE.match(to)) \
+        to = str(body.get("to") or "").strip()
+        frm, to, text, re_ = agent_name(body.get("from")), to if to == "*" else agent_name(to), body.get("body"), body.get("re")
+        if not frm or not to \
                 or not isinstance(text, str) or not text.strip() or len(text) > 8000 \
                 or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)):
             return self.send(400, b"bad request: needs from, to (a session name or *), body (1-8000 chars)", "text/plain")
@@ -2283,13 +2291,13 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return
         q = urllib.parse.parse_qs(query)
-        name = q.get("as", [""])[0]
+        name = agent_name(q.get("as", [""])[0])
         try:
             after = max(0, int(q.get("after", ["0"])[0]))
             timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 3000)
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        if not AGENT_RE.match(name):
+        if not name:
             return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
         self.send_json(200, wait_messages(name, after, timeout))
 
@@ -2299,8 +2307,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return
         if path == "/api/beat":
-            sid, state, name = str(body.get("sid") or ""), body.get("state"), str(body.get("name") or "")
-            if not SID_RE.match(sid) or state not in BEAT_STATES or (name and not AGENT_RE.match(name)):
+            sid, state, name = str(body.get("sid") or ""), body.get("state"), agent_name(body.get("name"))
+            if not SID_RE.match(sid) or state not in BEAT_STATES:
                 return self.send(400, b"bad request", "text/plain")
             beat = {k: str(body.get(k) or "")[:200] for k in ("event", "cwd", "branch", "detail", "host")}
             beat.update(sid=sid, name=name, state=state, ts=int(time.time()))
@@ -2310,8 +2318,8 @@ class Handler(BaseHTTPRequestHandler):
             SESSIONS.mkdir(parents=True, exist_ok=True)
             board.write(SESSIONS / f"{sid}.json", beat)
             return self.send_json(200, {"ok": True})
-        name = str(body.get("as") or "")
-        if not AGENT_RE.match(name):
+        name = agent_name(body.get("as"))
+        if not name:
             return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
         if path == "/api/status":
             pts = body.get("points") or []
