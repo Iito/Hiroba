@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
 # Install the hiroba server as a service that starts on its own and restarts on crash:
 # a LaunchAgent on macOS, a systemd user service on Linux (a Raspberry Pi, say).
-#   install.sh [--root DIR] [--port N] [--python /path/to/python3]
+#   install.sh [--root DIR] [--port N] [--host ADDR] [--python /path/to/python3]
 # Settings beyond root/port (allowed MACs/IPs) go in ~/.config/hiroba/config.json.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root="${HIROBA_ROOT:-$HOME/Documents/drafts}"
 port="${HIROBA_PORT:-8790}"
+host="${HIROBA_HOST:-}"
 python=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) root=$2; shift 2 ;;
     --port) port=$2; shift 2 ;;
+    --host) host=$2; shift 2 ;;
     --python) python=$2; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -26,6 +28,13 @@ if [ -z "$python" ]; then
   done
 fi
 [ -n "$python" ] || { echo "no python3 found; pass --python" >&2; exit 1; }
+# The address to listen on: --host, else HIROBA_HOST, else "host" in the config file (as serve.py
+# reads it), else every address. The Linux socket unit must use it, or a server limited to
+# 127.0.0.1 would end up exposed on the LAN.
+[ -n "$host" ] || host=$("$python" -c 'import json,os
+try: c=json.load(open(os.path.expanduser(os.environ.get("HIROBA_CONFIG","~/.config/hiroba/config.json"))))
+except Exception: c={}
+print(c.get("host") or "0.0.0.0")')
 
 app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
@@ -47,7 +56,7 @@ install_linux() {
 Description=Hiroba server socket
 
 [Socket]
-ListenStream=0.0.0.0:$port
+ListenStream=$host:$port
 NoDelay=true
 
 [Install]

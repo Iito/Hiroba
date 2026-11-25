@@ -2595,6 +2595,24 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"{self.client_address[0]} mac={getattr(self, 'mac', '-') or '?'} {fmt % args}\n")
 
 
+def wider_than_host(addr: str, host: str) -> bool:
+    """Whether a socket on `addr` listens more widely than the configured host allows. Any address
+    is fine when host is 0.0.0.0 or ::; otherwise it must be host itself (a name: one it resolves to)."""
+    try:
+        if ipaddress.ip_address(host).is_unspecified:
+            return False
+        allowed = {ipaddress.ip_address(host)}
+    except ValueError:
+        try:
+            allowed = {ipaddress.ip_address(ai[4][0]) for ai in socket.getaddrinfo(host, None)}
+        except (OSError, ValueError):
+            return True
+    try:
+        return ipaddress.ip_address(addr) not in allowed
+    except ValueError:
+        return True
+
+
 def handed_socket():
     """The listening socket systemd hands over (hiroba.socket), or None. systemd keeps it open
     across restarts of the service, so connections that arrive while one process gives way to the
@@ -2609,6 +2627,11 @@ def handed_socket():
 def main() -> None:
     _load_versions()
     sock = handed_socket()
+    if sock and wider_than_host(sock.getsockname()[0], HOST):
+        # Never serve on a wider address than configured: a host of 127.0.0.1 behind a socket unit
+        # left on 0.0.0.0 would put the inbox on the LAN. Re-running install.sh rewrites the unit.
+        sys.exit(f"refusing to start: systemd's socket listens on {sock.getsockname()[0]}, but host is {HOST}. "
+                 "Re-run install.sh so hiroba.socket matches.")
     if sock:
         srv = ThreadingHTTPServer(sock.getsockname()[:2], Handler, bind_and_activate=False)
         srv.socket.close()
