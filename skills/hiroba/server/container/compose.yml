@@ -1,0 +1,25 @@
+# The inbox hub in a container, for machines where nothing may be installed on the host.
+#   cd <server folder> && docker compose -f container/compose.yml up -d --build
+# Replaces the systemd/launchd service: stop and disable that one first, or the port is taken.
+services:
+  hiroba:
+    build:
+      context: ..
+      dockerfile: container/Dockerfile
+    image: hiroba:latest
+    container_name: hiroba
+    # Host networking, on purpose: the IP/MAC allowlist and pairing must see real client addresses
+    # (a bridge network would show Docker's gateway instead), and a Postgres published on
+    # 127.0.0.1 is reachable as 127.0.0.1.
+    network_mode: host
+    restart: unless-stopped
+    # Same owner as the files in the drafts folder.
+    user: "${HIROBA_UID:-1000}:${HIROBA_GID:-1000}"
+    environment:
+      HIROBA_ROOT: /data
+      HIROBA_CONFIG: /config/config.json
+    volumes:
+      - ${HIROBA_DATA:-${HOME}/drafts}:/data
+      # Read-only: token, allowlist, host/port and database_url. Pairing keeps its state in /data/.review.
+      - ${HOME}/.config/hiroba:/config:ro
+    stop_grace_period: 10s

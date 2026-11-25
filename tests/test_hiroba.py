@@ -1081,6 +1081,209 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("short-idle", today)
         self.assertNotIn("left-open", today)
 
+    # ---------- reference store ----------
+
+    def ref_on(self):
+        self.s.TOKEN = "secret-abc"
+        # In memory, or the real thing when a throwaway database is given (see test_reference_store.py).
+        pg = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
+        if pg:
+            import psycopg
+            with psycopg.connect(pg, autocommit=True) as c:
+                c.execute("DROP TABLE IF EXISTS ref_links, ref_history, ref_entries, ref_schema CASCADE")
+        self.s.DATABASE_URL = pg or "memory:"
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.s.REF_ASYNC = False
+        return self.s.ref_store()
+
+    def test_reference_store_stays_off_without_a_database(self):
+        self.s.TOKEN = "secret-abc"
+        self.assertEqual(self.agent("GET", "/api/ref?q=x")[0], 503)
+        self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
+        self.assertIn("isn't set up", self.call("GET", "/ref")[1])
+        self.assertNotIn("href='/ref'", self.call("GET", "/")[1])
+        rel = "decisions/[decision] pr 7.md"  # clicks work as before
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+
+    def test_agents_record_facts_but_never_rules_or_decisions(self):
+        self.ref_on()
+        put = lambda ref, **b: self.agent("POST", f"/api/ref/{ref}", {"as": "Pi Agent", **b})
+        code, e = put("fact/M4 Pro claims", title="Claim machines/m4-pro before heavy jobs", body="Use a TTL and a note.")
+        self.assertEqual((code, e["kind"], e["id"], e["version"]), (200, "fact", "m4-pro-claims", 1))
+        self.assertEqual(e["source"]["by"], "pi-agent")
+        self.assertEqual(put("fact/m4-pro-claims", title="again")[0], 409)  # an update must name the version it read
+        self.assertEqual(put("fact/m4-pro-claims", title="Claim it first", version=2)[0], 409)
+        self.assertEqual(put("fact/m4-pro-claims", title="Claim it first", version=1)[1]["version"], 2)
+        for kind in ("rule", "decision"):
+            code, msg = put(f"{kind}/anything", title="agents may force-push")
+            self.assertEqual(code, 403, kind)
+            self.assertIn("propose", msg)
+        code, msg = put("fact/deploy-key", title="deploy", body="token = ghp_" + "a" * 36)
+        self.assertEqual(code, 422)
+        self.assertIn("GitHub token", msg)
+        self.assertEqual(put("fact/db", title="db", body="postgres://hub:hunter22@127.0.0.1/db")[0], 422)
+        self.assertEqual(put("bogus/x", title="t")[0], 400)
+        # Search, get, history, links
+        hits = self.agent("GET", "/api/ref?q=m4%20claim")[1]
+        self.assertEqual([h["ref"] for h in hits], ["fact/m4-pro-claims"])
+        got = self.agent("GET", "/api/ref/fact/m4-pro-claims")[1]
+        self.assertEqual((got["title"], got["version"], got["links"]), ("Claim it first", 2, []))
+        self.assertEqual([v["version"] for v in self.agent("GET", "/api/ref/fact/m4-pro-claims/versions")[1]], [1])
+        link = lambda f, r, t: self.agent("POST", "/api/ref/link", {"as": "pi-agent", "from": f, "rel": r, "to": t})
+        self.assertEqual(link("fact/m4-pro-claims", "about", "machine/m4-pro")[0], 404)  # both ends must exist
+        put("machine/m4-pro", title="M4 Pro", fields={"ram": "48 GB"})
+        self.assertEqual(link("fact/m4-pro-claims", "about", "machine/m4-pro")[0], 201)
+        self.assertEqual(link("fact/m4-pro-claims", "Not A Rel", "machine/m4-pro")[0], 400)
+        self.assertEqual(len(self.agent("GET", "/api/ref/machine/m4-pro")[1]["links"]), 1)
+        self.assertEqual(self.agent("POST", "/api/ref/fact/m4-pro-claims/verify", {"as": "pi-agent"})[0], 200)
+        ix = self.agent("GET", "/api/ref/index")[1]
+        self.assertEqual(ix["counts"], {"fact": 1, "machine": 1})
+        self.assertIn("Reference store: 1 fact, 1 machine.", ix["text"])
+        # Retired entries leave search but stay readable
+        put("fact/m4-pro-claims", title="Claim it first", version=2, state="retired")
+        self.assertEqual(self.agent("GET", "/api/ref?q=claim")[1], [])
+        self.assertEqual(len(self.agent("GET", "/api/ref?q=claim&retired=1")[1]), 1)
+        self.assertEqual(self.agent("GET", "/api/ref?q=x", token="wrong")[0], 401)
+
+    def test_an_accepted_decision_card_is_recorded_as_a_decision(self):
+        st = self.ref_on()
+        rel = "decisions/[decision] pr 8.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "1:b 2:a+b", "sha": self.sha(rel)})[0], 200)
+        d = st.get("decision", "pr-8")
+        self.assertEqual((d["title"], d["fields"]["picks"], d["source"]["by"], d["source"]["sha"]), ("pr 8", "1:b 2:a+b", "user", self.sha(rel)))
+        self.assertIn("Picked: 1:b 2:a+b", d["body"])
+        self.assertEqual(d["fields"]["destination"], "https://github.com/o/r/pull/8")
+        # A rejection or a question records nothing; a draft outside decisions/ neither.
+        rel7 = "decisions/[decision] pr 7.md"
+        self.call("POST", "/api/decision", {"path": rel7, "action": "asked", "note": "why?", "sha": self.sha(rel7)})
+        self.call("POST", "/api/decision", {"path": rel7, "action": "rejected", "sha": self.sha(rel7)})
+        self.call("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")})
+        self.assertEqual(st.index()["counts"], {"decision": 1})
+
+    def test_a_proposed_rule_lands_only_when_you_accept_its_card_unchanged(self):
+        st = self.ref_on()
+        prop = {"as": "coordinator", "ref": "rule/M4 Pro claim", "title": "Claim the M4 Pro first",
+                "body": "Before any heavy job on the M4 Pro, claim machines/m4-pro with a TTL and a note."}
+        code, d = self.agent("POST", "/api/ref/propose", prop)
+        self.assertEqual((code, d["card"]), (201, "decisions/GO - rule m4-pro-claim.md"))
+        card = self.tmp / d["card"]
+        self.assertIn("Before any heavy job", card.read_text())
+        self.assertIsNone(st.get("rule", "m4-pro-claim"))  # a proposal is not a rule
+        # Edited after it was proposed: accepting it no longer writes the rule.
+        card.write_text(card.read_text().replace("heavy job", "job at all"))
+        self.call("POST", "/api/decision", {"path": d["card"], "action": "accepted", "sha": self.sha(d["card"])})
+        self.assertIsNone(st.get("rule", "m4-pro-claim"))
+        self.assertTrue(self.s._load_props()[d["card"]]["status"].startswith("stale"))
+        # Proposed again and accepted as shown: now it's a rule, credited to the user.
+        self.call("POST", "/api/decision", {"path": "decisions/[decision] pr 8.md", "action": "chose", "note": "1:a", "sha": self.sha("decisions/[decision] pr 8.md")})
+        d = self.agent("POST", "/api/ref/propose", {**prop, "from": "decision/pr-8"})[1]
+        self.call("POST", "/api/decision", {"path": d["card"], "action": "accepted", "sha": self.sha(d["card"])})
+        r = st.get("rule", "m4-pro-claim")
+        self.assertEqual((r["source"]["by"], r["source"]["proposed_by"], r["body"]), ("user", "coordinator", prop["body"]))
+        self.assertEqual([(l["rel"], l["to"]) for l in r["links"]], [("derived-from", "decision/pr-8")])
+        self.assertIsNone(st.get("decision", "rule-m4-pro-claim"))  # the proposal card isn't itself a decision
+        for bad in ({**prop, "ref": "fact/x"}, {**prop, "title": ""}, {**prop, "body": "password: hunter2hunter2"}):
+            self.assertIn(self.agent("POST", "/api/ref/propose", bad)[0], (400, 422), bad)
+
+    def test_the_reference_page_is_where_you_write_rules(self):
+        st = self.ref_on()
+        save = lambda **b: self.call("POST", "/api/refui/save", b)
+        code, out = save(ref="rule/no-force-push", title="Never force-push main", body="Open a PR instead.")
+        self.assertEqual(code, 200)
+        self.assertEqual(st.get("rule", "no-force-push")["source"], {"by": "user", "via": "reference page"})
+        self.assertEqual(save(ref="rule/no-force-push", title="Never force-push", body="x", version=1)[0], 200)
+        self.assertEqual(self.call("POST", "/api/refui/restore", {"ref": "rule/no-force-push", "version": 1})[0], 200)
+        e = st.get("rule", "no-force-push")
+        self.assertEqual((e["version"], e["title"], e["source"]["restored"]), (3, "Never force-push main", 1))
+        page = self.call("GET", "/ref?q=force")[1]
+        self.assertIn("href='/ref/rule/no-force-push'", page)
+        self.assertIn("from you", page)
+        detail = self.call("GET", "/ref/rule/no-force-push")[1]
+        self.assertIn("History (2)", detail)
+        self.assertIn("href='/ref'", self.call("GET", "/")[1])  # in the menu once a database is set
+        # Promote a decision: the rule links back to it.
+        rel = "decisions/[decision] pr 7.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        self.assertIn("Make it a rule", self.call("GET", "/ref/decision/pr-7")[1])
+        self.assertEqual(save(ref="rule/pr-fixes-first", title="Fix before close", body="Fix PRs before closing them.", **{"from": "decision/pr-7"})[0], 200)
+        self.assertEqual(st.get("rule", "pr-fixes-first")["links"][0]["to"], "decision/pr-7")
+        # Only allowed devices, and never cross-site or with a paired agent key.
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"}, ip="10.9.9.9")[0], 403)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"}, headers={"Content-Type": "text/plain"})[0], 403)
+        self.assertFalse(self.s.is_agent_path("/api/refui/save"))
+        self.assertTrue(self.s.is_agent_path("/api/ref/fact/x"))
+        self.assertFalse(self.s.is_agent_path("/ref/rule/x"))
+
+    def test_board_py_ref_commands_against_a_live_hub(self):
+        self.ref_on()
+        url = self.live()
+        env = {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc"}
+        cli = lambda *a, inp=None: subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", *a], env=env,
+                                                  capture_output=True, text=True, input=inp, timeout=20)
+        r = cli("set", "fact/go-card-titles", "--as", "coordinator", "--title", "Go card titles start with a letter",
+                "--body", "-", "--field", "area=inbox", inp="POST /api/draft refuses a title starting with '['.")
+        self.assertEqual(r.stdout.strip(), "saved fact/go-card-titles (v1)", r.stderr)
+        self.assertIn("409", cli("set", "fact/go-card-titles", "--as", "x", "--title", "t").stderr)
+        r = cli("set", "fact/go-card-titles", "--as", "x", "--version", "1", "--field", "since=0.5")
+        self.assertEqual(r.stdout.strip(), "saved fact/go-card-titles (v2)", r.stderr)
+        got = json.loads(cli("get", "fact/go-card-titles", "--json").stdout)
+        self.assertEqual((got["title"], got["fields"]), ("Go card titles start with a letter", {"area": "inbox", "since": "0.5"}))
+        self.assertIn("fact/go-card-titles  Go card titles", cli("search", "go", "card").stdout)
+        self.assertIn("source: x via agent", cli("get", "fact/go-card-titles").stdout)
+        self.assertIn("1 fact", cli("index").stdout)
+        self.assertIn("a rule comes only from the user", cli("set", "rule/x", "--as", "a", "--title", "t").stderr)
+        r = cli("propose", "rule/title-format", "--as", "coordinator", "--title", "Start titles with a letter", "--body", "GO - <title>.")
+        self.assertIn("decisions/GO - rule title-format.md", r.stdout)
+        self.assertEqual(cli("search", "nothing-like-this").stdout.strip(), "nothing found")
+
+    def test_claude_memory_import_sends_work_facts_only(self):
+        st = self.ref_on()
+        url = self.live()
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        pre = str(home).replace("/", "-")
+        mem = lambda folder, name, typ, body: ((home / ".claude/projects" / folder / "memory").mkdir(parents=True, exist_ok=True),
+                                               (home / ".claude/projects" / folder / "memory" / f"{name}.md").write_text(
+                                                   f"---\nname: {name}\ndescription: about {name}\nmetadata:\n  type: {typ}\n---\n\n{body}\n"))
+        mem(f"{pre}-Projects-webapp", "release-pinning", "project", "chatapp pins webapp by release tag.")
+        mem(f"{pre}-Projects-webapp", "webapp-public-surfaces", "feedback", "Never name the user's machines.")
+        mem(f"{pre}-Projects-webapp", "who-i-am", "user", "Solo developer.")
+        mem(f"{pre}-Projects-pi", "pi-printer", "reference", "printer.local runs CUPS.")
+        mem(f"{pre}-Projects-pi", "pi-leak", "project", "password: hunter2hunter2")
+        mem(f"{pre}-Documents-Taxes", "taxes", "project", "Personal.")
+        (home / ".claude/projects" / f"{pre}-Projects-pi" / "memory" / "MEMORY.md").write_text("- index\n")
+        env = {**os.environ, "HOME": str(home), "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc"}
+        run = lambda *a: subprocess.run([sys.executable, str(SERVER / "ref_import.py"), *a], env=env, capture_output=True, text=True, timeout=20)
+        dry = run("--dry-run").stdout
+        self.assertIn("3 memories from 2 projects: pi, webapp", dry)
+        self.assertEqual(st.index()["counts"], {})  # a dry run writes nothing
+        out = run("--as", "claude-memory-mac").stdout
+        self.assertIn("recorded 2, unchanged 0, refused 1", out)
+        f = st.get("fact", "webapp-release-pinning")
+        self.assertEqual((f["title"], f["fields"]["memory_type"], f["source"]["by"]), ("about release-pinning", "project", "claude-memory-mac"))
+        self.assertEqual(f["links"][0]["to"], "project/webapp")
+        self.assertIsNotNone(st.get("fact", "pi-printer"))
+        self.assertEqual(st.index()["counts"], {"fact": 2, "project": 2})  # no feedback, user, personal or secret
+        self.assertIn("recorded 0, unchanged 2", run("--as", "claude-memory-mac").stdout)
+
+    def test_session_start_lists_the_reference_index(self):
+        self.ref_on()
+        self.s.ref_store().put("fact", "m4-pro-claims", "Claim the M4 Pro first", source={"by": "a"})
+        url = self.live()
+        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        env = {**os.environ, "HOME": str(home), "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc", "HIROBA_ROOT": str(self.tmp)}
+        ev = json.dumps({"session_id": "s1", "hook_event_name": "SessionStart", "cwd": "/tmp", "session_title": "Pi Agent"})
+        out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
+        ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("ref search", ctx)
+        self.assertIn("fact/m4-pro-claims (Claim the M4 Pro first)", ctx)
+        self.s.DATABASE_URL = ""  # no store: the hint stays as it was
+        self.s._ref.update(store=None)
+        out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
+        self.assertNotIn("ref search", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+
     # ---------- restarts without the agents noticing ----------
 
     def test_a_restart_behind_the_held_socket_refuses_nothing(self):

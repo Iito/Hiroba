@@ -1,0 +1,376 @@
+"""Reference store: the shared, typed facts agents look up before asking each other.
+
+Two backends behind one interface: PgStore (Postgres, via psycopg) for real use, and MemoryStore
+for tests and for trying the hub without a database. serve.py imports this module only when the
+store is configured, so the hub itself stays stdlib-only.
+
+Kinds agents may write: machine, project, term, fact. Kinds only the user makes: rule, decision
+(see serve.py: decisions come from accepted cards, rules from an accepted proposal card or the
+Reference page).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+import threading
+from datetime import datetime, timezone
+
+KINDS = ("machine", "project", "term", "fact", "rule", "decision")
+AGENT_KINDS = ("machine", "project", "term", "fact")
+USER_KINDS = ("rule", "decision")
+STATES = ("active", "retired")
+MAX_BODY = 8000
+MAX_TITLE = 200
+UNVERIFIED_DAYS = 30
+
+# Things that look like credentials. The store is readable by every key holder, so a match is
+# refused outright instead of stored. Kept loose on purpose: a false positive costs a reworded fact.
+SECRET_PATTERNS = [
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "a private key"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{40,}\b"), "a GitHub token"),
+    (re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b"), "an API key"),
+    (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"), "a Slack token"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "an AWS key"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "a Google API key"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"), "a JWT"),
+    (re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.I), "a URL with a password"),
+    (re.compile(r"(?i)\b(?:password|passwd|secret|api[_-]?key|token)\b\s*[:=]\s*[\"']?[^\s\"'<>]{8,}"), "a password or token"),
+]
+
+
+def secret_in(*texts) -> str | None:
+    """What kind of secret one of the texts seems to hold, or None."""
+    for t in texts:
+        s = t if isinstance(t, str) else json.dumps(t, ensure_ascii=False)
+        for rx, what in SECRET_PATTERNS:
+            if rx.search(s):
+                return what
+    return None
+
+
+class RefError(Exception):
+    """A refused write. code is the HTTP status serve.py answers with."""
+
+    def __init__(self, code: int, msg: str):
+        super().__init__(msg)
+        self.code = code
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def check_entry(kind: str, title: str, body: str, fields) -> None:
+    if kind not in KINDS:
+        raise RefError(400, f"kind must be one of {', '.join(KINDS)}")
+    if not isinstance(title, str) or not title.strip() or len(title) > MAX_TITLE:
+        raise RefError(400, f"title: 1-{MAX_TITLE} chars")
+    if not isinstance(body, str) or len(body) > MAX_BODY:
+        raise RefError(400, f"body: at most {MAX_BODY} chars")
+    if not isinstance(fields, dict) or len(json.dumps(fields)) > 4000:
+        raise RefError(400, "fields: a JSON object under 4000 bytes")
+    what = secret_in(title, body, fields)
+    if what:
+        raise RefError(422, f"refused: this looks like it contains {what}. The reference store is readable by "
+                            "every paired machine; describe where the secret lives instead of the secret itself.")
+
+
+def public(e: dict) -> dict:
+    """An entry as the API returns it: timestamps as ISO strings, and whether it is overdue a check."""
+    out = dict(e)
+    for k in ("verified_at", "created_at", "updated_at"):
+        if isinstance(out.get(k), datetime):
+            out[k] = out[k].isoformat(timespec="seconds")
+    seen = e.get("verified_at") or e.get("updated_at")
+    if isinstance(seen, datetime):
+        out["unverified"] = (_now() - seen).days >= UNVERIFIED_DAYS
+    return out
+
+
+class MemoryStore:
+    """In-process store with the same behaviour as PgStore, minus real ranking."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.entries: dict = {}
+        self.links: dict = {}
+        self.history: dict = {}
+
+    def get(self, kind: str, id_: str) -> dict | None:
+        with self.lock:
+            e = self.entries.get((kind, id_))
+            if not e:
+                return None
+            out = public(copy.deepcopy(e))
+            out["links"] = [dict(l) for l in self.links.values() if (l["from"] == f"{kind}/{id_}" or l["to"] == f"{kind}/{id_}")]
+            return out
+
+    def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
+            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        fields = fields or {}
+        check_entry(kind, title, body, fields)
+        if state not in STATES:
+            raise RefError(400, "state must be active or retired")
+        with self.lock:
+            cur = self.entries.get((kind, id_))
+            if cur and not force and version != cur["version"]:
+                raise RefError(409, f"{kind}/{id_} is at version {cur['version']}: get it, merge, and send that version")
+            if not cur and version not in (None, 0) and not force:
+                raise RefError(409, f"{kind}/{id_} doesn't exist (yet): create it without a version")
+            now = _now()
+            if cur:
+                self.history.setdefault((kind, id_), []).append(copy.deepcopy(cur))
+            e = {"kind": kind, "id": id_, "title": title.strip(), "body": body, "fields": fields, "state": state,
+                 "source": source or {}, "verified_at": now, "created_at": cur["created_at"] if cur else now,
+                 "updated_at": now, "version": cur["version"] + 1 if cur else 1}
+            self.entries[(kind, id_)] = e
+            return public(copy.deepcopy(e))
+
+    def verify(self, kind: str, id_: str) -> dict:
+        with self.lock:
+            e = self.entries.get((kind, id_))
+            if not e:
+                raise RefError(404, f"no {kind}/{id_}")
+            e["verified_at"] = _now()
+            return public(copy.deepcopy(e))
+
+    def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        with self.lock:
+            for ref in (frm, to):
+                if tuple(ref.split("/", 1)) not in self.entries:
+                    raise RefError(404, f"no {ref}")
+            l = {"from": frm, "rel": rel, "to": to, "source": source or {}}
+            self.links[(frm, rel, to)] = l
+            return dict(l)
+
+    def unlink(self, frm: str, rel: str, to: str) -> bool:
+        with self.lock:
+            return self.links.pop((frm, rel, to), None) is not None
+
+    def versions(self, kind: str, id_: str) -> list:
+        with self.lock:
+            return [public(copy.deepcopy(h)) for h in reversed(self.history.get((kind, id_), []))]
+
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+        words = [w for w in re.findall(r"\w+", q.lower()) if w]
+        hits = []
+        with self.lock:
+            for e in self.entries.values():
+                if kind and e["kind"] != kind:
+                    continue
+                if e["state"] != "active" and not include_retired:
+                    continue
+                hay = " ".join([e["kind"], e["id"], e["title"], e["body"], json.dumps(e["fields"])]).lower()
+                score = sum(hay.count(w) + 3 * (w in e["id"] or w in e["title"].lower()) for w in words) if words else 1
+                squashed = re.sub(r"[^a-z0-9]", "", q.lower())
+                if len(squashed) >= 3 and squashed in e["id"].replace("-", ""):
+                    score += 5
+                if score:
+                    hits.append((score, e["updated_at"], e))
+        hits.sort(key=lambda h: (-h[0], -h[1].timestamp()))
+        return [_hit(public(copy.deepcopy(e)), q) for _, _, e in hits[:limit]]
+
+    def index(self) -> dict:
+        with self.lock:
+            counts, recent = {}, []
+            for e in sorted(self.entries.values(), key=lambda e: e["updated_at"], reverse=True):
+                if e["state"] != "active":
+                    continue
+                counts[e["kind"]] = counts.get(e["kind"], 0) + 1
+                recent.append({"ref": f"{e['kind']}/{e['id']}", "title": e["title"]})
+            return {"counts": counts, "entries": recent[:40]}
+
+
+def _hit(e: dict, q: str) -> dict:
+    body = e.get("body") or ""
+    snip = body.replace("\n", " ")
+    words = [w for w in re.findall(r"\w+", q.lower()) if len(w) > 2]
+    at = min([snip.lower().find(w) for w in words if snip.lower().find(w) >= 0] or [0])
+    start = max(0, at - 40)
+    snip = ("…" if start else "") + snip[start:start + 160] + ("…" if len(snip) > start + 160 else "")
+    return {"ref": f"{e['kind']}/{e['id']}", "kind": e["kind"], "id": e["id"], "title": e["title"], "snippet": snip,
+            "state": e["state"], "version": e["version"], "unverified": e.get("unverified", False),
+            "source": e.get("source", {})}
+
+
+SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS ref_schema (version int NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS ref_entries (
+        kind text NOT NULL, id text NOT NULL, title text NOT NULL, body text NOT NULL DEFAULT '',
+        fields jsonb NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', source jsonb NOT NULL DEFAULT '{}',
+        verified_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+        version int NOT NULL DEFAULT 1,
+        search tsvector GENERATED ALWAYS AS (
+            setweight(to_tsvector('simple', kind || ' ' || replace(id, '-', ' ') || ' ' || title), 'A')
+            || setweight(to_tsvector('english', title || ' ' || body), 'B')
+            || setweight(to_tsvector('simple', fields::text), 'C')) STORED,
+        PRIMARY KEY (kind, id))""",
+    "CREATE INDEX IF NOT EXISTS ref_entries_search ON ref_entries USING gin (search)",
+    """CREATE TABLE IF NOT EXISTS ref_links (
+        from_kind text NOT NULL, from_id text NOT NULL, rel text NOT NULL, to_kind text NOT NULL, to_id text NOT NULL,
+        source jsonb NOT NULL DEFAULT '{}', created_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (from_kind, from_id, rel, to_kind, to_id),
+        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE,
+        FOREIGN KEY (to_kind, to_id) REFERENCES ref_entries ON DELETE CASCADE)""",
+    """CREATE TABLE IF NOT EXISTS ref_history (
+        kind text NOT NULL, id text NOT NULL, version int NOT NULL, row jsonb NOT NULL,
+        changed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (kind, id, version))""",
+]
+# Optional: fuzzy matching on ids and titles ("m4pro" finds machine/m4-pro). pg_trgm is a trusted
+# extension, so the database owner may create it; without it search still works, just less forgiving.
+TRGM = [
+    "CREATE EXTENSION IF NOT EXISTS pg_trgm",
+    "CREATE INDEX IF NOT EXISTS ref_entries_trgm ON ref_entries USING gin ((kind || '/' || id || ' ' || title) gin_trgm_ops)",
+]
+COLS = "kind, id, title, body, fields, state, source, verified_at, created_at, updated_at, version"
+
+
+class PgStore:
+    def __init__(self, dsn: str):
+        import psycopg  # only here: the hub runs without it when no database is configured
+        from psycopg.rows import dict_row
+        from psycopg.types.json import Jsonb
+        self.psycopg, self.dict_row, self.Jsonb = psycopg, dict_row, Jsonb
+        self.dsn = dsn
+        self.trgm = False
+        with self._conn() as c:
+            for stmt in SCHEMA:
+                c.execute(stmt)
+            if not c.execute("SELECT 1 FROM ref_schema").fetchone():
+                c.execute("INSERT INTO ref_schema VALUES (1)")
+        try:
+            with self._conn() as c:
+                for stmt in TRGM:
+                    c.execute(stmt)
+            self.trgm = True
+        except psycopg.Error:
+            pass
+
+    def _conn(self):
+        # A connection per call: the hub's traffic is a few requests a minute, and this survives a
+        # Postgres restart with no reconnect logic. `with` commits on success, rolls back on error.
+        return self.psycopg.connect(self.dsn, row_factory=self.dict_row, connect_timeout=5)
+
+    def get(self, kind: str, id_: str) -> dict | None:
+        with self._conn() as c:
+            e = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=%s AND id=%s", (kind, id_)).fetchone()
+            if not e:
+                return None
+            links = c.execute(
+                "SELECT from_kind||'/'||from_id AS from, rel, to_kind||'/'||to_id AS to, source FROM ref_links "
+                "WHERE (from_kind=%s AND from_id=%s) OR (to_kind=%s AND to_id=%s) ORDER BY created_at",
+                (kind, id_, kind, id_)).fetchall()
+        out = public(e)
+        out["links"] = [dict(l) for l in links]
+        return out
+
+    def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
+            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        fields = fields or {}
+        check_entry(kind, title, body, fields)
+        if state not in STATES:
+            raise RefError(400, "state must be active or retired")
+        with self._conn() as c:
+            cur = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=%s AND id=%s FOR UPDATE", (kind, id_)).fetchone()
+            if cur and not force and version != cur["version"]:
+                raise RefError(409, f"{kind}/{id_} is at version {cur['version']}: get it, merge, and send that version")
+            if not cur and version not in (None, 0) and not force:
+                raise RefError(409, f"{kind}/{id_} doesn't exist (yet): create it without a version")
+            args = (title.strip(), body, self.Jsonb(fields), state, self.Jsonb(source or {}))
+            if cur:
+                c.execute("INSERT INTO ref_history (kind, id, version, row) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                          (kind, id_, cur["version"], self.Jsonb(json.loads(json.dumps(public(cur))))))
+                e = c.execute(f"UPDATE ref_entries SET title=%s, body=%s, fields=%s, state=%s, source=%s, verified_at=now(), "
+                              f"updated_at=now(), version=version+1 WHERE kind=%s AND id=%s RETURNING {COLS}",
+                              (*args, kind, id_)).fetchone()
+            else:
+                try:
+                    e = c.execute(f"INSERT INTO ref_entries (kind, id, title, body, fields, state, source, verified_at) "
+                                  f"VALUES (%s, %s, %s, %s, %s, %s, %s, now()) RETURNING {COLS}", (kind, id_, *args)).fetchone()
+                except self.psycopg.errors.UniqueViolation:
+                    raise RefError(409, f"{kind}/{id_} was just created by someone else: get it and retry")
+        return public(e)
+
+    def verify(self, kind: str, id_: str) -> dict:
+        with self._conn() as c:
+            e = c.execute(f"UPDATE ref_entries SET verified_at=now() WHERE kind=%s AND id=%s RETURNING {COLS}", (kind, id_)).fetchone()
+        if not e:
+            raise RefError(404, f"no {kind}/{id_}")
+        return public(e)
+
+    def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        fk, fi = frm.split("/", 1)
+        tk, ti = to.split("/", 1)
+        try:
+            with self._conn() as c:
+                c.execute("INSERT INTO ref_links (from_kind, from_id, rel, to_kind, to_id, source) VALUES (%s,%s,%s,%s,%s,%s) "
+                          "ON CONFLICT (from_kind, from_id, rel, to_kind, to_id) DO UPDATE SET source=EXCLUDED.source",
+                          (fk, fi, rel, tk, ti, self.Jsonb(source or {})))
+        except self.psycopg.errors.ForeignKeyViolation:
+            raise RefError(404, f"both ends must exist: {frm}, {to}")
+        return {"from": frm, "rel": rel, "to": to, "source": source or {}}
+
+    def unlink(self, frm: str, rel: str, to: str) -> bool:
+        fk, fi = frm.split("/", 1)
+        tk, ti = to.split("/", 1)
+        with self._conn() as c:
+            n = c.execute("DELETE FROM ref_links WHERE from_kind=%s AND from_id=%s AND rel=%s AND to_kind=%s AND to_id=%s",
+                          (fk, fi, rel, tk, ti)).rowcount
+        return n > 0
+
+    def versions(self, kind: str, id_: str) -> list:
+        with self._conn() as c:
+            rows = c.execute("SELECT row FROM ref_history WHERE kind=%s AND id=%s ORDER BY version DESC", (kind, id_)).fetchall()
+        return [r["row"] for r in rows]
+
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+        where, args = [], []
+        if kind:
+            where.append("kind = %s")
+            args.append(kind)
+        if not include_retired:
+            where.append("state = 'active'")
+        q = q.strip()
+        if q:
+            # Any word may hit, as a prefix ("m4" finds "m4-pro") in plain or stemmed form ("release"
+            # finds "released"), and a squashed id matches too ("m4pro" finds machine/m4-pro).
+            words = re.findall(r"\w+", q.lower())
+            tsq = " | ".join(w + ":*" for w in words) or "''"
+            squashed = re.sub(r"[^a-z0-9]", "", q.lower())
+            match = ("(search @@ to_tsquery('simple', %s) OR search @@ to_tsquery('english', %s)"
+                     " OR (length(%s) >= 3 AND replace(id, '-', '') LIKE '%%' || %s || '%%'))")
+            margs = [tsq, tsq, squashed, squashed]
+            rank = "(ts_rank(search, to_tsquery('simple', %s)) + ts_rank(search, to_tsquery('english', %s)) + (replace(id, '-', '') = %s)::int"
+            rargs = [tsq, tsq, squashed]
+            if self.trgm:
+                rank += " + similarity(kind || '/' || id || ' ' || title, %s)"
+                rargs.append(q)
+            rank += ")"
+            where.append(match)
+            args += margs
+            order = f"{rank} DESC, updated_at DESC"
+            oargs = rargs
+        else:
+            order, oargs = "updated_at DESC", []
+        sql = f"SELECT {COLS} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "") + f" ORDER BY {order} LIMIT %s"
+        with self._conn() as c:
+            rows = c.execute(sql, (*args, *oargs, limit)).fetchall()
+        return [_hit(public(r), q) for r in rows]
+
+    def index(self) -> dict:
+        with self._conn() as c:
+            counts = {r["kind"]: r["n"] for r in c.execute(
+                "SELECT kind, count(*) AS n FROM ref_entries WHERE state='active' GROUP BY kind").fetchall()}
+            recent = c.execute("SELECT kind||'/'||id AS ref, title FROM ref_entries WHERE state='active' "
+                               "ORDER BY updated_at DESC LIMIT 40").fetchall()
+        return {"counts": counts, "entries": [dict(r) for r in recent]}
+
+
+def open_store(dsn: str | None):
+    """The configured store: Postgres for a postgres:// url, in-memory for "memory:", else None."""
+    if not dsn:
+        return None
+    if dsn == "memory:":
+        return MemoryStore()
+    return PgStore(dsn)

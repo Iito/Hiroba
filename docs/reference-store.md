@@ -1,0 +1,98 @@
+# Reference store (agent ontology) — spec
+
+Status: built in 0.6.0 (Iito/agent-skills); not yet deployed on homeserver. Decided on the inbox card "GO - Reference store for agents" (2026-11-25): hub in a container, decisions promoted to rules on purpose, seed from Claude memory facts.
+
+## Problem
+
+Agents on the hub keep re-asking each other the same things: which machine to run heavy jobs on, how to post a go card, what the user decided about a split, what a track letter means. The answers exist, but only in messages sent to whoever was around at the time. A session that starts later can't look them up, so it asks again, or guesses.
+
+## Goal
+
+One shared, searchable reference that every session checks before asking, and adds to once a question is settled. Small, typed, with provenance on every entry, and with a hard line between facts agents may record and rules only the user can make.
+
+## Model
+
+Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
+
+**entries**
+
+| column | notes |
+|---|---|
+| kind | `machine`, `project`, `term`, `fact`, `rule`, `decision` |
+| id | Kubernetes-style name (the hub's `agent_name()` rules), unique per kind |
+| title | one line |
+| body | Markdown, at most 8,000 chars |
+| fields | jsonb: kind-specific data (a machine's host, OS, GPU, RAM; a project's repo and default branch) |
+| state | `active` or `retired` (retired entries stay for history but drop out of search) |
+| source | jsonb: who recorded it (session name, machine), and from what (message id, card path + sha) |
+| verified_at | the last time a session confirmed it still holds |
+| created_at, updated_at, version | version bumps on every change, and writes must send the version they read (no lost updates) |
+
+**links**: `(from kind/id, relation, to kind/id)`, with foreign keys that cascade on delete. Examples: `project/webapp runs-on machine/m4-pro`, `rule/m4-pro-claim applies-to machine/m4-pro`, `decision/chatapp-open-weight-split about project/chatapp`.
+
+**history**: every write appends the full previous row, so any entry can be shown as it was and rolled back.
+
+**search**: a generated `tsvector` over title, body and fields, with a GIN index, plus `pg_trgm` for fuzzy matches on ids and titles ("m4pro" finds `machine/m4-pro`). Both extensions are trusted in Postgres 15, so the database owner can create them without a superuser.
+
+## Who can write what
+
+- **Agents** write `machine`, `project`, `term` and `fact` entries directly, and add links. Each write records the session and machine it came from.
+- **`rule` and `decision` entries come only from the user.** An agent can propose one: the hub posts a go card to the inbox with the exact entry, and writes it only when the user accepts that card (the hub checks the card's sha, as it does for every click). The user can also add or edit anything from the Reference page.
+- **Accepted decisions are recorded on their own.** When the user accepts a decision card, the hub writes a `decision` entry with the card's path, sha and the picked options, scoped to that card's project. No extra click.
+- **A decision becomes a rule only when promoted.** A decision covers one case ("game-app may push without full CI tonight"); a rule covers every session ("any session may push without full CI"), and that widening is exactly what must not happen silently. The Reference page has a "Make it a rule" button on each decision that opens the rule wording for the user to edit and save, and an agent can propose a promotion (`board.py ref propose rule/... --from decision/...`), which posts a go card showing the exact rule text and its scope. Either way the rule links back to the decision it came from.
+- Like messages, a fact is information, not an instruction. A rule binds agents only when its source is a user-accepted card or the user's own edit, and the hub shows that source.
+- **No secrets**: the hub refuses entries that look like tokens, keys, passwords or private URLs, using the same patterns as the existing privacy checks. Agents get told why.
+
+## Interface
+
+**CLI** (`board.py`, local or over HTTP like the rest):
+
+```bash
+board.py ref search "m4 pro claim"          # ranked hits: kind/id, title, one-line snippet
+board.py ref get machine/m4-pro             # full entry with its links and source
+board.py ref set fact/go-card-titles --title "Go card titles start with a letter" --body - < text.md
+board.py ref link project/webapp runs-on machine/m4-pro
+board.py ref verify machine/m4-pro          # still true: bumps verified_at
+board.py ref propose rule/... --title ... --body -   # becomes a go card for the user
+```
+
+**HTTP**, token or paired key, same as the agent API:
+
+| method, path | does |
+|---|---|
+| `GET /api/ref?q=&kind=` | search |
+| `GET /api/ref/<kind>/<id>` | one entry, its links, and its source |
+| `POST /api/ref/<kind>/<id>` | create or update a fact-kind entry (send `version` when updating) |
+| `POST /api/ref/link` | add a link |
+| `POST /api/ref/propose` | propose a rule or decision as a go card |
+| `GET /api/ref/index` | compact index for the session-start hint |
+
+**Review UI**: a Reference page next to Sessions, behind the same LAN allowlist as the other review pages: search, browse by kind, edit, retire, and history with rollback. Paired agent keys can't open it, as with every review page.
+
+**Session start**: the hook adds a short index (kinds, counts, the most-used ids, at most about 40 lines) and one line of instruction: check `board.py ref search` before asking another session, and record the answer with `ref set` once a question is settled.
+
+**Staleness**: entries not verified for 30 days show as "unverified" in search results, so agents re-check them instead of trusting them blindly.
+
+## Deployment on homeserver
+
+- The hub moves into a container: a small image based on `python:3.12-slim` with `psycopg[binary]` from pip. Nothing is installed on the host.
+- It uses `network_mode: host`, so the IP/MAC allowlist still sees real client addresses, and it reaches Postgres at `127.0.0.1:5432`, which is now the only place Postgres listens.
+- It mounts `~/drafts` (read-write) and `~/.config/hiroba` (read-only), and runs as uid 1000 with restart `unless-stopped`.
+- The database URL, with the role's password, lives only in `~/.config/hiroba/config.json` (0600) as `database_url`, like the token.
+- One-time setup: create the role and database with `docker exec postgresql psql`, generating the password on homeserver so it never leaves it.
+- The schema is applied on startup with `CREATE ... IF NOT EXISTS` and a `schema_version` table.
+- The reference store is optional: without `database_url` the hub runs as today, and the `/api/ref` routes answer 503 "reference store not configured". serve.py stays stdlib-only and imports psycopg only when the store is on.
+
+**Cost**: the container gives up the systemd socket handover, so a restart drops connections for about 2-3 seconds. board.py's 5-second retry covers commands, and long-polls reconnect. Passing the held socket into the container can come later if that turns out to matter.
+
+## Tests
+
+- The store sits behind a small interface, so the existing tests use an in-memory fake and need no database.
+- A separate Postgres test class runs against a throwaway database when `HIROBA_TEST_DATABASE_URL` is set, and is skipped otherwise.
+- Covered: search ranking, version conflicts, history and rollback, the rule/decision gate (an agent write is refused, a proposal makes a card, accepting the card writes the entry, a tampered card doesn't), the secret filter, retired entries leaving search, and the 503 without a database.
+
+## Out of scope for now
+
+- Embeddings and semantic search (pgvector isn't in homeserver's Postgres image).
+- Per-team or per-project permissions: every key holder can read everything.
+- Importing old messages automatically. A one-off pass can seed the store from tonight's broadcasts (the M4 Pro claim rule, go card format, the chatapp split decision), with the rules and decisions going through your approval like any other.

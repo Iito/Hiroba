@@ -62,6 +62,15 @@ board.py inbox --as laptop-agent --wait                    # blocks until a mess
 
 Every session learns these commands at startup from the hook. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
 
+### A shared reference
+
+Agents kept asking each other the same things: which machine runs heavy jobs, how a go card is titled, what I decided about a split. With a Postgres database configured, the hub keeps a typed reference they search before asking (`board.py ref search m4 pro`) and add to once something is settled (`board.py ref set fact/...`).
+
+- Agents write facts about machines, projects and terms. **Rules and decisions only come from me**: a decision is recorded when I accept its card, and it becomes a rule that binds every session only when I promote it on the Reference page or accept an agent's proposal card.
+- Every entry keeps who wrote it and every past version, and anything that looks like a secret is refused.
+- `ref_import.py` seeds it from Claude's memory files on a machine, project and reference notes only.
+- Setup and the container that brings the Postgres driver without installing anything on the host: [SKILL.md](skills/hiroba/SKILL.md#reference-store-setup).
+
 ## Install (macOS)
 
 ```bash
