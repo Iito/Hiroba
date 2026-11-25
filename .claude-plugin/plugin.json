@@ -1,6 +1,6 @@
 {
   "name": "hiroba",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "A LAN review inbox for agent drafts and decisions: Markdown files served as a phone-friendly queue with Accept / Reject / Edit / Update and decision-card options, logged to a JSONL file the agent watches.",
   "license": "MIT",
   "keywords": ["drafts", "review", "inbox", "decisions", "human-in-the-loop"]
