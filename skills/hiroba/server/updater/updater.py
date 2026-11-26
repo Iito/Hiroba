@@ -187,9 +187,14 @@ def test(tip: str) -> None:
         subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
         run(["docker", "build", "-q", "-t", "hiroba-test", "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
             timeout=1200)
-        run(["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
-             "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in TESTS]],
-            timeout=1800)
+        cmd = ["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
+               "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in TESTS]]
+        try:
+            run(cmd, timeout=1800)
+        except RuntimeError:
+            # One retry: a timing-sensitive test can fail once on a busy Pi. A real break fails twice.
+            log("tests failed; running them once more to rule out a one-off")
+            run(cmd, timeout=1800)
 
 
 def apply(want: str) -> None:

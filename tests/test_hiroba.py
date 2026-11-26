@@ -365,7 +365,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;@U9&gt; the fix is in", page)  # the platform text, escaped
         self.assertIn("<div id='lane' class='lane'>", page)
         self.assertIn("<div id='rail' class='lane rail'>", page)
-        self.assertEqual(self.call("GET", "/today")[1], page)
+        # Same page at /today. Ages ("0m ago") are compared out: on a loaded machine the two renders
+        # can fall on either side of a boundary.
+        strip = lambda html: re.sub(r"<span class='age'>[^<]*</span>", "", html)
+        self.assertEqual(strip(self.call("GET", "/today")[1]), strip(page))
         self.assertIn("<h1>Inbox</h1>", self.call("GET", "/?show=pending")[1])
 
     def test_today_drops_handled_cards_and_marks_picked_up_clicks(self):
