@@ -1575,6 +1575,13 @@ td,th{vertical-align:top}
 .confirmgo .pri{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
 .mermaid-diagram{overflow-x:auto;margin:12px 0}
 .mermaid-diagram svg{max-width:100%;height:auto}
+.mermaid-diagram[data-processed]{cursor:zoom-in}
+.mz{position:fixed;inset:0;z-index:100;background:var(--bg,#fff);display:flex;flex-direction:column;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+.mz-bar{display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:8px 12px;border-bottom:1px solid rgba(127,127,127,.3)}
+.mz-bar button{min-width:40px;height:36px;font-size:18px;border-radius:8px;border:1px solid rgba(127,127,127,.4);background:transparent;color:inherit}
+.mz-pct{min-width:48px;text-align:center;font-variant-numeric:tabular-nums}
+.mz-in{flex:1;overflow:auto;padding:8px;touch-action:pan-x pan-y}
+.mz-in svg{display:block;height:auto;max-width:none}
 .resolved-tag{color:#1a7f37;font-weight:600;font-size:14px}
 .parked-tag{color:#9a6700;font-weight:600;font-size:14px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .resolved-tag{color:#4ac26b}}
@@ -1709,6 +1716,34 @@ function renderMd(){
 }
 // mermaid.min.js is ~2.5 MB, so it loads only on a page that has a diagram. securityLevel strict:
 // labels are sanitized and click handlers are off, since a diagram may come from outside text.
+// Tapping a diagram opens it full screen: pinch or the +/- buttons zoom, drag scrolls, Esc or x closes.
+function zoomDiagram(n){
+  const svg=n.querySelector('svg'); if(!svg) return;
+  const vb=(svg.getAttribute('viewBox')||'').split(/[ ,]+/).map(Number);
+  const base=vb[2]||svg.getBoundingClientRect().width;
+  const ov=document.createElement('div'); ov.className='mz';
+  ov.innerHTML="<div class='mz-bar'><button data-z='-1' aria-label='Zoom out'>&minus;</button>"+
+    "<span class='mz-pct'></span><button data-z='1' aria-label='Zoom in'>+</button>"+
+    "<button data-z='0' aria-label='Fit'>Fit</button><button class='mz-x' aria-label='Close'>&times;</button></div><div class='mz-in'></div>";
+  const box=ov.querySelector('.mz-in'), c=svg.cloneNode(true);
+  c.removeAttribute('style'); c.removeAttribute('width'); c.removeAttribute('height'); box.appendChild(c);
+  document.body.appendChild(ov); document.body.style.overflow='hidden';
+  const fit=()=>Math.min(1,(box.clientWidth-16)/base);
+  let k=fit();
+  const set=v=>{k=Math.max(0.2,Math.min(6,v)); c.style.width=(base*k)+'px'; ov.querySelector('.mz-pct').textContent=Math.round(k*100)+'%'};
+  set(k);
+  const close=()=>{ov.remove(); document.body.style.overflow=''; removeEventListener('keydown',key)};
+  const key=e=>{if(e.key==='Escape') close(); if(e.key==='+'||e.key==='=') set(k*1.25); if(e.key==='-') set(k/1.25)};
+  addEventListener('keydown',key);
+  ov.querySelector('.mz-x').onclick=close;
+  ov.querySelectorAll('[data-z]').forEach(b=>b.onclick=()=>{const z=+b.dataset.z; set(z>0?k*1.25:z<0?k/1.25:fit())});
+  box.addEventListener('wheel',e=>{if(e.ctrlKey||e.metaKey){e.preventDefault(); set(k*(e.deltaY<0?1.1:1/1.1))}},{passive:false});
+  // pinch: two fingers scale from the distance when they touched down
+  let d0=0,k0=k; const dist=t=>Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+  box.addEventListener('touchstart',e=>{if(e.touches.length===2){d0=dist(e.touches); k0=k}},{passive:true});
+  box.addEventListener('touchmove',e=>{if(e.touches.length===2&&d0){e.preventDefault(); set(k0*dist(e.touches)/d0)}},{passive:false});
+  box.addEventListener('touchend',()=>{d0=0},{passive:true});
+}
 function renderMermaid(){
   const nodes=[...document.querySelectorAll('.mermaid-diagram:not([data-processed])')];
   if(!nodes.length) return;
@@ -1716,7 +1751,9 @@ function renderMermaid(){
     const t=document.documentElement.dataset.theme;
     const dark=t?t==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
     mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:dark?'dark':'default'});
-    mermaid.run({nodes}).catch(()=>{});
+    mermaid.run({nodes}).then(()=>nodes.forEach(n=>{
+      n.title='Tap to zoom'; n.addEventListener('click',()=>zoomDiagram(n));
+    })).catch(()=>{});
   };
   if(window.mermaid) return go();
   const sc=document.createElement('script'); sc.src='/_static/mermaid.min.js'; sc.onload=go;
