@@ -1,0 +1,6 @@
+# Runs the inbox's tests during a self-update (updater/updater.py), before the running hub is
+# touched. The updater mounts the new code at /src; this image only holds the tools the tests use.
+# apt here installs into the throwaway image, never on the host.
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends curl jq && rm -rf /var/lib/apt/lists/* \
+ && pip install --no-cache-dir "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"

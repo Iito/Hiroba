@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Self-update for the inbox hub's container. Runs on the host, never inside the container.
+
+The hub's Settings page writes <drafts>/.review/update/request.json; a systemd path unit
+(hiroba-updater.path) starts this script, which handles every waiting request:
+
+  check     fetch main and list what's newer than the running commit
+  apply     fetch main again; only its tip, as a fast-forward of what runs, is ever deployed:
+            run the tests in a throwaway container, keep a copy of the running server folder,
+            switch, wait for the hub to answer, and put the copy back if it doesn't
+  rollback  swap the running server folder with the kept copy
+
+It writes <drafts>/.review/update/status.json for the page. Stdlib only, like the hub.
+
+Paths (environment overrides): HIROBA_SRC (a clone of the repo, fetched with a read-only
+deploy key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
+folder the container mounts).
+"""
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+SRC = Path(os.environ.get("HIROBA_SRC", HOME / "hiroba-src"))
+DEPLOY = Path(os.environ.get("HIROBA_DEPLOY", HOME / "hiroba-server"))
+PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
+DATA = Path(os.environ.get("HIROBA_DATA", HOME / "drafts"))
+DIR = DATA / ".review" / "update"
+SUB = "plugins/hiroba/skills/hiroba/server"
+TESTS = ["tests/test_hiroba.py", "tests/test_reference_store.py"]
+BRANCH = os.environ.get("HIROBA_BRANCH", "main")
+HEALTH = os.environ.get("HIROBA_HEALTH", "http://127.0.0.1:8790/login")
+HEALTH_WAIT = int(os.environ.get("HIROBA_HEALTH_WAIT", "90"))
+KEEP = ["container/.env"]  # host-only files that stay put across versions
+MARK = ".deployed"  # the commit a server folder holds, written by this script
+
+status: dict = {}
+
+
+def save() -> None:
+    status["updated"] = int(time.time())
+    DIR.mkdir(parents=True, exist_ok=True)
+    tmp = DIR / f".status.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(status, indent=1))
+    os.replace(tmp, DIR / "status.json")
+
+
+def log(line: str) -> None:
+    print(line, flush=True)
+    status.setdefault("log", []).append(time.strftime("%H:%M:%S ") + line)
+    status["log"] = status["log"][-200:]
+    save()
+
+
+def step(state: str, message: str) -> None:
+    status.update(state=state, message=message)
+    log(f"[{state}] {message}")
+
+
+def run(cmd: list, cwd: Path | None = None, timeout: int = 600, check: bool = True) -> str:
+    log("$ " + " ".join(str(c) for c in cmd))
+    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    out = (r.stdout + r.stderr).strip()
+    for line in out.splitlines()[-30:]:
+        log("  " + line)
+    if check and r.returncode:
+        raise RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed ({r.returncode})")
+    return r.stdout.strip()
+
+
+def git(*args, **kw) -> str:
+    return run(["git", "-C", SRC, *args], **kw)
+
+
+def deployed(folder: Path) -> str:
+    try:
+        return (folder / MARK).read_text().strip()
+    except OSError:
+        return ""
+
+
+def commit(sha: str) -> dict:
+    if not sha:
+        return {}
+    try:
+        subject = git("log", "-1", "--format=%s", sha, check=False)
+    except Exception:
+        subject = ""
+    return {"sha": sha, "subject": subject}
+
+
+def check() -> str:
+    step("checking", f"fetching {BRANCH}")
+    git("fetch", "--quiet", "origin", BRANCH, timeout=120)
+    tip = git("rev-parse", f"origin/{BRANCH}")
+    run_sha = deployed(DEPLOY)
+    ff = bool(run_sha) and subprocess.run(["git", "-C", str(SRC), "merge-base", "--is-ancestor", run_sha, tip]).returncode == 0
+    rng = f"{run_sha}..{tip}" if ff else tip
+    lines = git("log", "--format=%H%x09%s", "-n", "30", rng, check=False).splitlines()
+    status["running"] = commit(run_sha)
+    status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
+    status["latest"] = {"sha": tip, "subject": commit(tip).get("subject", ""), "checked": int(time.time()),
+                        "fast_forward": ff or not run_sha,
+                        "commits": [{"sha": l.split("\t", 1)[0], "subject": l.split("\t", 1)[-1]} for l in lines if l]}
+    n = len(status["latest"]["commits"]) if ff else 0
+    step("idle", "up to date" if tip == run_sha else (f"{n} newer commit(s) on {BRANCH}" if ff else f"{BRANCH} is at {tip[:7]}"))
+    return tip
+
+
+def healthy() -> bool:
+    end = time.time() + HEALTH_WAIT
+    while time.time() < end:
+        try:
+            with urllib.request.urlopen(HEALTH, timeout=3) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(2)
+    return False
+
+
+def compose_up(folder: Path) -> None:
+    run(["docker", "compose", "-f", "container/compose.yml", "up", "-d", "--build"], cwd=folder, timeout=1200)
+
+
+def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
+    excl = []
+    for k in (KEEP + [MARK] if keep_host_files else []):
+        excl += ["--exclude", k]
+    run(["rsync", "-a", "--checksum", "--delete", "--exclude", "__pycache__", *excl, f"{src}/", f"{dst}/"])
+
+
+def test(tip: str) -> None:
+    step("testing", f"running the tests for {tip[:7]} in a throwaway container")
+    with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
+        tree = Path(tmp) / "src"
+        tree.mkdir()
+        arch = subprocess.run(["git", "-C", str(SRC), "archive", tip], capture_output=True, check=True).stdout
+        subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
+        run(["docker", "build", "-q", "-t", "hiroba-test", "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
+            timeout=1200)
+        run(["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
+             "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in TESTS]],
+            timeout=1800)
+
+
+def apply(want: str) -> None:
+    tip = check()
+    if not want or not tip.startswith(want):
+        raise RuntimeError(f"{BRANCH} is at {tip[:7]}, not {want[:7]}: check again and pick the new version")
+    if not status["latest"]["fast_forward"]:
+        raise RuntimeError("main isn't a fast-forward of what runs (history was rewritten?): deploy by hand")
+    if tip == deployed(DEPLOY):
+        step("idle", "already running that version")
+        return
+    test(tip)
+    step("switching", f"switching the hub to {tip[:7]}")
+    copy_tree(DEPLOY, PREV, keep_host_files=False)  # the running version, .env and marker included
+    git("checkout", "--quiet", "--detach", tip)
+    copy_tree(SRC / SUB, DEPLOY, keep_host_files=True)
+    (DEPLOY / MARK).write_text(tip + "\n")
+    try:
+        compose_up(DEPLOY)
+        step("health", "waiting for the hub to answer")
+        if not healthy():
+            raise RuntimeError(f"the new hub didn't answer within {HEALTH_WAIT} s")
+    except Exception as e:
+        log(f"rolling back: {e}")
+        restore()
+        status["running"], status["previous"] = commit(deployed(DEPLOY)), commit(deployed(PREV))
+        step("rolled-back", f"{tip[:7]} didn't come up ({e}); back on {deployed(DEPLOY)[:7] or 'the previous version'}")
+        return
+    status["running"], status["previous"] = commit(tip), commit(deployed(PREV))
+    status["latest"]["commits"] = []
+    step("done", f"running {tip[:7]}")
+
+
+def restore() -> None:
+    status["state"] = "rolling-back"
+    copy_tree(PREV, DEPLOY, keep_host_files=False)
+    compose_up(DEPLOY)
+    if not healthy():
+        raise RuntimeError("the previous version didn't answer either: look at `docker logs hiroba`")
+
+
+def rollback() -> None:
+    if not PREV.exists():
+        raise RuntimeError("no previous version kept")
+    step("rolling-back", f"going back to {deployed(PREV)[:7] or 'the previous version'}")
+    swap = DEPLOY.with_name(DEPLOY.name + ".swap")
+    copy_tree(DEPLOY, swap, keep_host_files=False)
+    try:
+        restore()
+    finally:
+        copy_tree(swap, PREV, keep_host_files=False)
+        shutil.rmtree(swap, ignore_errors=True)
+    status["running"], status["previous"] = commit(deployed(DEPLOY)), commit(deployed(PREV))
+    step("done", f"rolled back; running {deployed(DEPLOY)[:7] or 'the previous version'}")
+
+
+def main() -> None:
+    global status
+    DIR.mkdir(parents=True, exist_ok=True)
+    lock = open(DIR / ".lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return  # another run is going; it picks up the new request when it's done
+    try:
+        status = json.loads((DIR / "status.json").read_text())
+    except (OSError, ValueError):
+        status = {}
+    if sys.argv[1:] == ["--init"]:  # first setup: record what runs and fetch main once
+        check()
+        return
+    while True:
+        req_file = DIR / "request.json"
+        try:
+            req = json.loads(req_file.read_text())
+        except (OSError, ValueError):
+            break
+        req_file.unlink(missing_ok=True)
+        status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
+        status["log"] = []
+        try:
+            {"check": lambda: check(), "apply": lambda: apply(str(req.get("sha") or "")),
+             "rollback": rollback}.get(req.get("action"), lambda: step("failed", "unknown request"))()
+        except Exception as e:
+            step("failed", str(e))
+
+
+if __name__ == "__main__":
+    main()

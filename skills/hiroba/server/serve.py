@@ -352,6 +352,12 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
     if action in SIGNAL:
         with CLICK:
             CLICK.notify_all()
+    if action == "rejected" and rel.startswith("decisions/"):
+        with LOCK:
+            props = _load_props()
+            if props.get(rel, {}).get("status") == "pending":
+                props[rel]["status"] = "dropped"
+                _save_props(props)
     if DATABASE_URL and action in ("accepted", "chose") and rel.startswith("decisions/"):
         if REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
@@ -645,7 +651,8 @@ REVIEWER_COOKIE = "di_review"
 REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke",
-                  "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove"}
+                  "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
+                  "/api/update/check", "/api/update/apply", "/api/update/rollback"}
 _rev_lock = threading.Lock()
 _login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
 _login_seen = {"n": 0, "ts": 0, "ip": ""}  # every wrong try since start, for Settings: noticed, not just slowed
@@ -864,6 +871,18 @@ def passkey_login_options(host: str) -> dict:
 
 def passkey_login(host: str, body: dict, ip: str, label: str) -> tuple:
     """Like reviewer_login: (status, token or seconds or reason)."""
+    st, extra = passkey_assert(host, body, ip)
+    if st != "ok":
+        return st, extra
+    with _rev_lock:
+        d = _rev_load()
+        _login_fails.pop(_login_key(ip), None)
+        return "ok", _new_session(d, ip, f"{label} (passkey)", "passkey")
+
+
+def passkey_assert(host: str, body: dict, ip: str) -> tuple:
+    """Check a passkey assertion (sign-in, or confirming an action): ("ok", key id) or a failure
+    like reviewer_login's. Counts as a wrong try when it fails, and records the key's use."""
     wait = login_wait(ip)
     if wait:
         return "wait", wait
@@ -890,8 +909,9 @@ def passkey_login(host: str, body: dict, ip: str, label: str) -> tuple:
         for k in d.get("passkeys", []):
             if k.get("id") == stored["id"]:
                 k["count"], k["used"] = count, int(time.time())
+        _rev_save(d)
         _login_fails.pop(_login_key(ip), None)
-        return "ok", _new_session(d, ip, f"{label} (passkey)", "passkey")
+    return "ok", stored["id"]
 
 
 def passkey_remove(key_id: str) -> bool:
@@ -997,6 +1017,97 @@ def cli_set_passcode() -> None:
     print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login.")
 
 
+# ---------- self-update: Settings asks, an updater on the host does the work ----------
+# The hub never touches Docker (that would make any hub bug root on the host). It writes
+# <root>/.review/update/request.json; updater/updater.py, started on the host by a systemd path
+# unit, fetches main, runs the tests in a throwaway container, switches the hub, checks it answers,
+# rolls back if not, and writes status.json for this page. The updater only ever deploys the tip of
+# main it fetched itself, so a request can't name arbitrary code.
+
+UPDATE_DIR = REVIEW / "update"
+UPDATE_ACTIONS = ("check", "apply", "rollback")
+
+
+def update_status() -> dict:
+    try:
+        d = json.loads((UPDATE_DIR / "status.json").read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def update_request(action: str, sha_: str = "", by: str = "") -> dict:
+    if action not in UPDATE_ACTIONS:
+        raise ValueError("unknown update action")
+    req = {"id": secrets.token_hex(4), "action": action, "sha": sha_[:40], "ts": int(time.time()), "by": by[:80]}
+    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = UPDATE_DIR / f".request.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(req))
+    os.replace(tmp, UPDATE_DIR / "request.json")
+    return req
+
+
+def reauth(body: dict, host: str, ip: str) -> tuple:
+    """The passcode again, or a fresh passkey assertion, for actions that run new code."""
+    if not reviewer_required():
+        return "unset", "Set a reviewer passcode first: updates need it."
+    if isinstance(body.get("assertion"), dict):
+        if not passkey_host(host):
+            return "wrong", "Passkeys work only on the inbox's HTTPS name."
+        st, extra = passkey_assert(host, body["assertion"], ip)
+        return st, extra if st != "ok" else ""
+    with _rev_lock:
+        st, wait = _check_passcode(_rev_load(), str(body.get("passcode") or ""), ip)
+    return ("wait", wait) if st == "wait" else (st, "Wrong passcode." if st == "wrong" else "")
+
+
+def update_html() -> str:
+    """Settings → Hub version."""
+    st = update_status()
+    if not st:
+        return ("<h2>Hub version</h2><div class='card'><div class='row2'><div class='t'><b>Self-update isn't set up here</b>"
+                "<span>Install the updater on the server (SKILL.md, \"Self-update\") to update the hub from this page.</span>"
+                "</div></div></div>")
+    run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
+    busy = st.get("state") in ("queued", "checking", "testing", "switching", "health", "rolling-back")
+    rows = (f"<div class='row2'><div class='t'><b>Running {esc((run.get('sha') or 'unknown')[:7])}</b>"
+            f"<span>{esc(run.get('subject') or '')}</span></div></div>")
+    newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
+    if lat:
+        commits = "".join(f"<li><code>{esc(c.get('sha', '')[:7])}</code> {esc(c.get('subject', ''))}</li>" for c in (lat.get("commits") or [])[:15])
+        rows += (f"<div class='row2'><div class='t'><b>{'Newer on main: ' + esc(lat['sha'][:7]) if newer else 'Up to date with main'}</b>"
+                 f"<span>checked {esc(ago(lat.get('checked') or 0))}"
+                 + ("" if lat.get("fast_forward", True) else " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
+                 + "</span>" + (f"<ul class='meta' style='margin:6px 0'>{commits}</ul>" if newer and commits else "") + "</div></div>")
+    if st.get("state"):
+        color = "var(--no)" if st["state"] in ("failed", "rolled-back") else "var(--muted)"
+        rows += (f"<div class='row2'><div class='t'><b style='color:{color}'>{esc(st['state'])}</b><span>{esc(st.get('message') or '')} · "
+                 f"{esc(ago(st.get('updated') or 0))}</span>"
+                 + (f"<details><summary class='meta'>Log</summary><pre>{esc(chr(10).join((st.get('log') or [])[-40:]))}</pre></details>" if st.get("log") else "")
+                 + "</div></div>")
+    auth = ("<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode' "
+            "style='font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px'>")
+    pk = bool(getattr(_req, "pk_host", "")) and bool(passkeys(_req.pk_host))
+    btns = "" if busy else "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    if not busy and newer and lat.get("fast_forward", True):
+        btns += f"<button class='sm' onclick=\"updAct('apply','{esc(lat['sha'])}')\">Update to {esc(lat['sha'][:7])}</button>"
+    if not busy and prev.get("sha"):
+        btns += f"<button class='sm' onclick=\"updAct('rollback')\">Roll back to {esc(prev['sha'][:7])}</button>"
+    rows += (f"<div class='row2'><div class='t'><span>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
+             f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>{auth if not busy else ''}{btns}"
+             + ("<label class='meta'><input type='checkbox' id='uppk'> use my passkey</label>" if pk and not busy else "")
+             + "</div><div id='upm' class='meta'></div></div></div>")
+    js = (f"<script>{PK_JS}async function updAct(a,sha){{const m=document.getElementById('upm');const b={{action:a,sha:sha||''}};"
+          "try{if(a!=='check'){const k=document.getElementById('uppk');if(k&&k.checked){"
+          "const r=await pkPost('/api/passkey/login/options');if(!r.ok)throw new Error(await r.text());const o=await r.json();o.challenge=pkB(o.challenge);"
+          "const c=await navigator.credentials.get({publicKey:o});const q=c.response;"
+          "b.assertion={id:c.id,clientDataJSON:pkS(q.clientDataJSON),authenticatorData:pkS(q.authenticatorData),signature:pkS(q.signature)}}"
+          "else{b.passcode=document.getElementById('upp').value}}"
+          "const r=await pkPost('/api/update/'+a,b);if(r.ok){location.reload()}else{m.textContent=await r.text()}}catch(e){m.textContent=e.message||String(e)}}"
+          + ("setTimeout(()=>location.reload(),5000);" if busy else "") + "</script>")
+    return f"<h2>Hub version</h2><div class='card'>{rows}</div>{js}"
+
+
 # ---------- reference store: facts agents look up before asking ----------
 # Optional. With "database_url" in the config (or HIROBA_DATABASE_URL), the hub keeps a typed,
 # searchable reference in Postgres (ref.py). Agents write facts; rules and decisions come only from
@@ -1059,7 +1170,7 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
     src = f" It comes from `{frm}`." if frm else ""
     text = (f"Destination: reference store, {kind}/{id_}\n\n"
             f"**Go = the hub saves `{kind}/{id_}` below as {what}.** Nothing else happens.\n\n"
-            f"## Decision\n\n{who} proposes this {kind}.{src} Accept to save it, Not now to drop it. "
+            f"## Decision\n\n{who} proposes this {kind}.{src} Save keeps it as written, Drop discards the proposal. "
             "If you want other wording, edit it on the Reference page instead: editing this card cancels the proposal.\n\n"
             f"### {title}\n\n{body}\n\n## Context\n\nProposed by {who} from {ip} at {datetime.now().strftime('%Y-%m-%d %H:%M')}.\n")
     data = text.encode()
@@ -1072,6 +1183,11 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
                       "sha": sha(data), "ts": int(time.time()), "status": "pending"}
         _save_props(props)
     return rel
+
+
+def is_proposal(rel: str) -> bool:
+    """A card the hub wrote for an agent's rule or decision proposal, still waiting."""
+    return _load_props().get(rel, {}).get("status") == "pending"
 
 
 # Cards that only report something ("[done] ...", "FYI - ..."), as opposed to asking for a choice.
@@ -1486,7 +1602,7 @@ function go(url){location.href = url || location.href}
 async function reopen(){if(await post('/api/decision',{path:B.path,action:'reopened',note:'',sha:B.sha})){toast('Reopened');setTimeout(()=>go(),400)}}
 async function ack(){if(await post('/api/decision',{path:B.path,action:'dismissed',note:'',sha:B.sha})){toast('Done');setTimeout(()=>go(B.next||'/'),400)}}
 let asked = '';
-const HINT = {rejected:'Why? (optional) Then press Reject again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again', asked:'Your question or instruction, then press Ask again'};
+const HINT = {rejected:'Why? (optional) Then press it again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again', asked:'Your question or instruction, then press Ask again'};
 const picked = new Set(JSON.parse(B.rec||'[]'));
 function fmtChoice(ids){if(B.multi!=='1')return ids.slice().sort().join('+');const per={};
   ids.forEach(i=>{const q=i.match(/^\d+/)[0];(per[q]=per[q]||[]).push(i.slice(q.length))});
@@ -2074,6 +2190,7 @@ def settings_page() -> bytes:
         "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
         "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
         + reviewer_html()
+        + update_html()
         + machines_html()
         + f"<h2>Features</h2><div class='card'>{feats}</div>"
         f"<h2>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
@@ -2705,6 +2822,8 @@ def _card(d: dict) -> str:
                 + "<button class='b sendsel' data-act='sendsel' disabled>Pick an option</button>"
                 + "<button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
             )
+        elif is_proposal(d["rel"]):
+            acts = "<button class='b pri' data-act='accepted'>Save</button><button class='b' data-act='rejected'>Drop</button><button class='b' data-act='asked'>Ask</button>"
         else:
             acts = "<button class='b pri' data-act='accepted'>Authorize</button><button class='b' data-act='dismissed'>Not now</button><button class='b' data-act='asked'>Ask</button>"
     elif k == "resolved":
@@ -2847,6 +2966,29 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         return peer
 
+    def update_post(self, path: str, body: dict, ip: str) -> None:
+        action = path.rsplit("/", 1)[-1]
+        if action not in UPDATE_ACTIONS:
+            return self.send(404, b"not found", "text/plain")
+        if not update_status():
+            return self.send(409, b"Self-update isn't set up on this server.", "text/plain")
+        if update_status().get("state") in ("queued", "checking", "testing", "switching", "health", "rolling-back"):
+            return self.send(409, b"An update is already running.", "text/plain")
+        if action != "check":
+            st, why = reauth(body, self.headers.get("Host", ""), ip)
+            if st == "wait":
+                return self.send(429, f"Too many failed tries. Try again in {why} s.".encode(), "text/plain",
+                                 headers={"Retry-After": str(why)})
+            if st != "ok":
+                return self.send(409 if st == "unset" else 401, str(why).encode(), "text/plain")
+        sha_ = str(body.get("sha") or "")
+        if action == "apply" and not re.fullmatch(r"[0-9a-f]{7,40}", sha_):
+            return self.send(400, b"bad request: sha", "text/plain")
+        sess = reviewer_session(self.headers.get("Cookie", "")) or {}
+        req = update_request(action, sha_, sess.get("label") or "the reviewer")
+        print(f"update requested: {action} {sha_[:12]} from {ip}", flush=True)
+        return self.send_json(202, req)
+
     def session_cookie(self, tok: str) -> str:
         # Secure when the browser reached us over HTTPS (through the proxy): then it's never sent in clear.
         return (f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
@@ -2917,6 +3059,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, settings_page())
         if url.path == "/api/settings":
             return self.send(200, json.dumps(settings_api(), ensure_ascii=False).encode(), "application/json")
+        if url.path == "/api/update":
+            return self.send(200, json.dumps(update_status()).encode(), "application/json")
         if url.path in ("/board", "/board/"):
             if not feature("board"):
                 return self.send(404, page("Not found", "<div class='empty'>The Sessions board is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
@@ -3054,6 +3198,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"id": k["id"], "label": k["label"]})
             if path == "/api/passkey/remove":
                 return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
+        if path.startswith("/api/update/"):
+            return self.update_post(path, body, ip)
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
             return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")
         # Pairing approvals: the review pages only, never an agent key (allowed() keeps those to AGENT_PATHS).
@@ -3553,10 +3699,12 @@ class Handler(BaseHTTPRequestHandler):
                 )
             else:
                 decide_card = "<div class='card' id='decide'><h3>Your decision</h3><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
+                prop = is_proposal(rel.as_posix())
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>"
-                    f"<button class='ok' onclick='choose([])'>{'✓ Authorize' if rel.name.startswith('[go]') else '✓ Go ahead'}</button>"
-                    "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
+                    f"<button class='ok' onclick='choose([])'>{'✓ Save' if prop else '✓ Authorize' if rel.name.startswith('[go]') else '✓ Go ahead'}</button>"
+                    + ("<button onclick=\"decide('rejected')\">Drop</button>" if prop else "<button onclick=\"decide('dismissed')\">Not now</button>")
+                    + "<button onclick='edit(true)'>Edit</button>"
                     "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
