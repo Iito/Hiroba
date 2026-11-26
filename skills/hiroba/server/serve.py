@@ -1074,6 +1074,10 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
     return rel
 
 
+# Cards that only report something ("[done] ...", "FYI - ..."), as opposed to asking for a choice.
+RECORD_CARD = re.compile(r"^\s*(?:\[(?:done|fyi)\]|(?:done|fyi)\b)", re.I)
+
+
 def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
     """After the user accepts a card in decisions/: write the proposal it carries, or record the
     card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
@@ -1107,6 +1111,8 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
             return
         text = data.decode("utf-8", errors="replace")
         stem = Path(rel).stem
+        if RECORD_CARD.match(stem) or resolved_line(text):
+            return  # a heads-up or a done record: acknowledging it decides nothing
         title = re.sub(r"^(?:\[(?:go|decision)\]\s*|GO\s*-\s*)", "", stem, flags=re.I).strip() or stem
         dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
         picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
