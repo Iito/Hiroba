@@ -217,7 +217,7 @@ SCHEMA = [
         kind text NOT NULL, id text NOT NULL, version int NOT NULL, row jsonb NOT NULL,
         changed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (kind, id, version))""",
 ]
-# Optional: fuzzy matching on ids and titles ("m4pro" finds machine/m4-pro). pg_trgm is a trusted
+# Optional: fuzzy matching on ids and titles ("buildbox" finds machine/build-box). pg_trgm is a trusted
 # extension, so the database owner may create it; without it search still works, just less forgiving.
 TRGM = [
     "CREATE EXTENSION IF NOT EXISTS pg_trgm",
@@ -333,8 +333,8 @@ class PgStore:
             where.append("state = 'active'")
         q = q.strip()
         if q:
-            # Any word may hit, as a prefix ("m4" finds "m4-pro") in plain or stemmed form ("release"
-            # finds "released"), and a squashed id matches too ("m4pro" finds machine/m4-pro).
+            # Any word may hit, as a prefix ("build" finds "build-box") in plain or stemmed form ("release"
+            # finds "released"), and a squashed id matches too ("buildbox" finds machine/build-box).
             words = re.findall(r"\w+", q.lower())
             tsq = " | ".join(w + ":*" for w in words) or "''"
             squashed = re.sub(r"[^a-z0-9]", "", q.lower())

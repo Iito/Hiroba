@@ -557,7 +557,7 @@ def main() -> None:
     x.add_argument("--kind")
     x.add_argument("--limit", type=int)
     x.add_argument("--json", action="store_true")
-    x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/m4-pro")
+    x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/build-box")
     x.add_argument("ref")
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("index", help="counts and recently updated entries")
@@ -574,7 +574,7 @@ def main() -> None:
     x.add_argument("ref")
     x.add_argument("--as", dest="name", required=True)
     for op in ("link", "unlink"):
-        x = rs.add_parser(op, help="e.g. project/webapp runs-on machine/m4-pro")
+        x = rs.add_parser(op, help="e.g. project/web-app runs-on machine/build-box")
         x.add_argument("src")
         x.add_argument("rel")
         x.add_argument("dst")
@@ -584,7 +584,7 @@ def main() -> None:
     x.add_argument("--as", dest="name", required=True)
     x.add_argument("--title", required=True)
     x.add_argument("--body", required=True, help='the exact text, or "-" for stdin')
-    x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/m4-pro-split")
+    x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
      "send": cmd_send, "inbox": cmd_inbox, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())

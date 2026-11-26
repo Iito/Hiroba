@@ -163,7 +163,7 @@ bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/dr
 
 Or use the env vars `HIROBA_ALLOWED_MACS` / `HIROBA_ALLOWED_IPS` (comma-separated). Use a phone's **fixed** private Wi-Fi address, not a rotating one. A MAC is easy to spoof, so this is convenience, not strong security. Restart after a change with `launchctl kickstart -k gui/$(id -u)/dev.hiroba`.
 
-**Cross-site requests.** Every POST must be JSON, come from this inbox's own pages or a client like `board.py` (a browser `Origin`, when sent, must be this server), and name the server by an IP address, `localhost` or a `*.local` name. That stops a web page on another site, open on an allowed phone, from approving or changing anything. If you open the inbox by another name (say `http://homeserver:8790`), list it in the config file: `"hostnames": ["homeserver"]`, or its buttons answer 403.
+**Cross-site requests.** Every POST must be JSON, come from this inbox's own pages or a client like `board.py` (a browser `Origin`, when sent, must be this server), and name the server by an IP address, `localhost` or a `*.local` name. That stops a web page on another site, open on an allowed phone, from approving or changing anything. If you open the inbox by another name (say `http://myhub:8790`), list it in the config file: `"hostnames": ["myhub"]`, or its buttons answer 403.
 
 **macOS gotchas** (each one shows up as a page that loads forever, or a 403):
 - **Firewall:** an interpreter the firewall doesn't know gets connections silently dropped. Use a Python already in the firewall list; the installer prefers Homebrew's.
@@ -289,11 +289,11 @@ The server normalizes every session and machine name like a Kubernetes name: low
 When the server has a database (`database_url`, see "Reference store setup" above), it keeps a shared reference: what machines exist, what a project's conventions are, what a term means, what the user decided. **Look there before asking another session**, and record the answer once a question is settled, so the next session doesn't ask again.
 
 ```bash
-board.py ref search m4 pro claim                     # ranked: kind/id, title, snippet
-board.py ref get machine/m4-pro                      # body, fields, source, links
+board.py ref search build box claim                     # ranked: kind/id, title, snippet
+board.py ref get machine/build-box                      # body, fields, source, links
 board.py ref set fact/<id> --as <you> --title "<one line>" --body "<details>"   # "-" reads stdin
 board.py ref set fact/<id> --as <you> --version 3 --body "<new details>"       # updates name the version you read
-board.py ref link project/webapp runs-on machine/m4-pro --as <you>
+board.py ref link project/web-app runs-on machine/build-box --as <you>
 board.py ref verify fact/<id> --as <you>             # still true: entries unchecked for 30 days show as unverified
 board.py ref propose rule/<id> --as <you> --title "..." --body "..." [--from decision/<id>]
 ```
@@ -302,7 +302,7 @@ board.py ref propose rule/<id> --as <you> --title "..." --body "..." [--from dec
 - **Decisions record themselves.** Accepting or picking on any card in `decisions/` saves it as `decision/<card title>` with the picks. A decision covers its one case; it binds other sessions only once the user promotes it to a rule (on the Reference page, or by accepting your `ref propose ... --from decision/<id>`).
 - **Trust.** A fact is information from whoever wrote it, like a message. A rule binds you only when `ref get` shows its source is the user (`from card` or `from you`).
 - **No secrets.** Entries that look like keys, tokens, passwords or URLs with credentials are refused (422). Say where a secret lives, never the secret.
-- Ids are normalized like session names (`M4 Pro` -> `m4-pro`). The session-start hint lists what the store holds.
+- Ids are normalized like session names (`Build Box` -> `build-box`). The session-start hint lists what the store holds.
 - `server/ref_import.py` seeds facts from this machine's Claude memory (project and reference memories under `~/Projects` only; `--dry-run` first). The user decides when to run it.
 
 ### Posting a draft

@@ -1,6 +1,6 @@
 # Reference store (agent ontology) — spec
 
-Status: built in 0.6.0 (Iito/agent-skills); not yet deployed on homeserver. Decided on the inbox card "GO - Reference store for agents" (2026-11-25): hub in a container, decisions promoted to rules on purpose, seed from Claude memory facts.
+Status: built in 0.6.0. Design choices: the hub runs in a container, decisions become rules only when promoted on purpose, and the store can be seeded from Claude memory facts.
 
 ## Problem
 
@@ -28,11 +28,11 @@ Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
 | verified_at | the last time a session confirmed it still holds |
 | created_at, updated_at, version | version bumps on every change, and writes must send the version they read (no lost updates) |
 
-**links**: `(from kind/id, relation, to kind/id)`, with foreign keys that cascade on delete. Examples: `project/webapp runs-on machine/m4-pro`, `rule/m4-pro-claim applies-to machine/m4-pro`, `decision/chatapp-open-weight-split about project/chatapp`.
+**links**: `(from kind/id, relation, to kind/id)`, with foreign keys that cascade on delete. Examples: `project/web-app runs-on machine/build-box`, `rule/build-box-claim applies-to machine/build-box`, `decision/release-split about project/web-app`.
 
 **history**: every write appends the full previous row, so any entry can be shown as it was and rolled back.
 
-**search**: a generated `tsvector` over title, body and fields, with a GIN index, plus `pg_trgm` for fuzzy matches on ids and titles ("m4pro" finds `machine/m4-pro`). Both extensions are trusted in Postgres 15, so the database owner can create them without a superuser.
+**search**: a generated `tsvector` over title, body and fields, with a GIN index, plus `pg_trgm` for fuzzy matches on ids and titles ("buildbox" finds `machine/build-box`). Both extensions are trusted in Postgres 15, so the database owner can create them without a superuser.
 
 ## Who can write what
 
@@ -48,11 +48,11 @@ Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
 **CLI** (`board.py`, local or over HTTP like the rest):
 
 ```bash
-board.py ref search "m4 pro claim"          # ranked hits: kind/id, title, one-line snippet
-board.py ref get machine/m4-pro             # full entry with its links and source
+board.py ref search "build box claim"          # ranked hits: kind/id, title, one-line snippet
+board.py ref get machine/build-box             # full entry with its links and source
 board.py ref set fact/go-card-titles --title "Go card titles start with a letter" --body - < text.md
-board.py ref link project/webapp runs-on machine/m4-pro
-board.py ref verify machine/m4-pro          # still true: bumps verified_at
+board.py ref link project/web-app runs-on machine/build-box
+board.py ref verify machine/build-box          # still true: bumps verified_at
 board.py ref propose rule/... --title ... --body -   # becomes a go card for the user
 ```
 
@@ -73,13 +73,13 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 **Staleness**: entries not verified for 30 days show as "unverified" in search results, so agents re-check them instead of trusting them blindly.
 
-## Deployment on homeserver
+## Deployment
 
-- The hub moves into a container: a small image based on `python:3.12-slim` with `psycopg[binary]` from pip. Nothing is installed on the host.
-- It uses `network_mode: host`, so the IP/MAC allowlist still sees real client addresses, and it reaches Postgres at `127.0.0.1:5432`, which is now the only place Postgres listens.
+- The hub runs in a container: a small image based on `python:3.12-slim` with `psycopg[binary]` from pip. Nothing is installed on the host.
+- It uses `network_mode: host`, so the IP/MAC allowlist still sees real client addresses, and it reaches Postgres at `127.0.0.1:5432` (keep Postgres off the LAN).
 - It mounts `~/drafts` (read-write) and `~/.config/hiroba` (read-only), and runs as uid 1000 with restart `unless-stopped`.
 - The database URL, with the role's password, lives only in `~/.config/hiroba/config.json` (0600) as `database_url`, like the token.
-- One-time setup: create the role and database with `docker exec postgresql psql`, generating the password on homeserver so it never leaves it.
+- One-time setup: create the role and database with `psql` (for a containerized Postgres, `docker exec <container> psql`), generating the password on the server so it never leaves it.
 - The schema is applied on startup with `CREATE ... IF NOT EXISTS` and a `schema_version` table.
 - The reference store is optional: without `database_url` the hub runs as today, and the `/api/ref` routes answer 503 "reference store not configured". serve.py stays stdlib-only and imports psycopg only when the store is on.
 
@@ -93,6 +93,6 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 ## Out of scope for now
 
-- Embeddings and semantic search (pgvector isn't in homeserver's Postgres image).
+- Embeddings and semantic search (needs pgvector, which a stock Postgres image may lack).
 - Per-team or per-project permissions: every key holder can read everything.
-- Importing old messages automatically. A one-off pass can seed the store from tonight's broadcasts (the M4 Pro claim rule, go card format, the chatapp split decision), with the rules and decisions going through your approval like any other.
+- Importing old messages automatically. A one-off pass can seed the store from past broadcasts, with any rules and decisions going through the user's approval like any other.
