@@ -19,7 +19,8 @@ SUB = "plugins/hiroba/skills/hiroba/server"
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
 case "$*" in
-  run*) [ -f "$FAKE_DIR/fail-tests" ] && { echo "FAILED (failures=1)"; exit 1; } ;;
+  run*) [ -f "$FAKE_DIR/fail-tests" ] && { echo "FAILED (failures=1)"; exit 1; }
+        [ -f "$FAKE_DIR/flaky" ] && { rm "$FAKE_DIR/flaky"; echo "FAILED (failures=1)"; exit 1; } ;;
   compose*) cat .deployed 2>/dev/null > "$FAKE_DIR/live" || echo none > "$FAKE_DIR/live" ;;
 esac
 exit 0
@@ -133,6 +134,13 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(st["state"], "failed")
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertNotIn("compose", (self.t / "docker.log").read_text())
+
+    def test_a_one_off_test_failure_is_retried_once(self):
+        two = self.push("v2")
+        (self.fake / "flaky").write_text("")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.t / "docker.log").read_text().count("run --rm"), 2)
 
     def test_a_hub_that_does_not_come_up_is_rolled_back(self):
         two = self.push("v2")
