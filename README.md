@@ -64,7 +64,7 @@ Every session learns these commands at startup from the hook. A message from ano
 
 ### A shared reference
 
-Agents kept asking each other the same things: which machine runs heavy jobs, how a go card is titled, what I decided about a split. With a Postgres database configured, the hub keeps a typed reference they search before asking (`board.py ref search m4 pro`) and add to once something is settled (`board.py ref set fact/...`).
+Agents kept asking each other the same things: which machine runs heavy jobs, how a go card is titled, what I decided about a split. With a Postgres database configured, the hub keeps a typed reference they search before asking (`board.py ref search build box`) and add to once something is settled (`board.py ref set fact/...`).
 
 - Agents write facts about machines, projects and terms. **Rules and decisions only come from me**: a decision is recorded when I accept its card, and it becomes a rule that binds every session only when I promote it on the Reference page or accept an agent's proposal card.
 - Every entry keeps who wrote it and every past version, and anything that looks like a secret is refused.

@@ -2524,7 +2524,7 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
     new = (
         "<details><summary>New entry</summary><form id='rf-new' class='rf' onsubmit='refSave(\"rf-new\");return false'>"
         f"<div class='row'><select name='kind' onchange='this.form.ref.value=this.value+\"/\"+this.form.slug.value'>{opts}</select>"
-        "<input name='slug' placeholder='id, e.g. m4-pro' oninput='this.form.ref.value=this.form.kind.value+\"/\"+this.value'>"
+        "<input name='slug' placeholder='id, e.g. build-box' oninput='this.form.ref.value=this.form.kind.value+\"/\"+this.value'>"
         "<input type='hidden' name='ref'></div>"
         "<div class='row'><input name='title' placeholder='One-line title' style='flex:1'></div>"
         "<textarea name='body' placeholder='The details, in Markdown'></textarea>"
@@ -2534,7 +2534,7 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         f"<style>{REF_CSS}</style><div class='rf'><h1>Reference</h1>"
         "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
         "rules and decisions only from you.</div>"
-        f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: m4 pro, go card, chatapp release…' autofocus>"
+        f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
         + (f"<input type='hidden' name='kind' value='{esc(kind)}'>" if kind else "")
         + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
         f"{rows}{new}</div><script>{REF_JS}</script>"
