@@ -222,6 +222,14 @@ systemctl --user daemon-reload && systemctl --user enable --now hiroba-updater.p
 python3 ~/hiroba-server/updater/updater.py --init                               # first status for the page
 ```
 
+If the clone isn't `~/hiroba-src`, or git needs the key named explicitly, add a drop-in (`systemctl --user edit hiroba-updater.service`):
+
+```ini
+[Service]
+Environment=HIROBA_SRC=%h/agent-skills
+Environment="GIT_SSH_COMMAND=ssh -i %h/.ssh/hiroba_deploy -o IdentitiesOnly=yes -o BatchMode=yes"
+```
+
 ### Reference store setup
 
 Optional; without it the hub runs as before and `/api/ref` answers 503.
