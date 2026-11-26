@@ -1434,6 +1434,22 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")})
         self.assertEqual(st.index()["counts"], {"decision": 1})
 
+    def test_acknowledging_a_heads_up_or_done_card_records_no_decision(self):
+        st = self.ref_on()
+        for name, text in (("FYI - ChatApp stopped for the day.md", "Nothing is running.\n"),
+                           ("[done] Shipped the fix.md", "Merged.\n"),
+                           ("[fyi] Nightly ran.md", "All green.\n"),
+                           ("Deploy hub.md", "**Outcome:** deployed at 22:40.\n\n## Notes\nx\n")):
+            (self.tmp / "decisions" / name).write_text(text)
+            rel = "decisions/" + name
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(st.index()["counts"], {})
+        # A title that merely contains the word is still a decision.
+        (self.tmp / "decisions" / "Fyodor migration.md").write_text("Pick a date.\n")
+        rel = "decisions/Fyodor migration.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        self.assertEqual(st.index()["counts"], {"decision": 1})
+
     def test_a_proposed_rule_lands_only_when_you_accept_its_card_unchanged(self):
         st = self.ref_on()
         prop = {"as": "coordinator", "ref": "rule/M4 Pro claim", "title": "Claim the M4 Pro first",
