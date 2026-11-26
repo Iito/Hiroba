@@ -199,6 +199,29 @@ The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS n
 - Over HTTPS through the proxy, the sign-in cookie is also `Secure`.
 - **Passkeys** work only there (browsers refuse them on plain http or a bare IP). In Settings → Passkeys on the HTTPS name, a signed-in browser adds one with the passcode plus Face ID, a fingerprint or the device PIN; `/login` then offers "Sign in with a passkey". Passkeys must verify the user every time. A failed passkey sign-in counts as a wrong try. A new passcode signs browsers out but keeps the passkeys; the passcode stays as the way back in. Needs the `cryptography` package (the container has it).
 
+### Self-update
+
+When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows what's newer on `main`, **Update to …** installs it, **Roll back to …** goes back one version. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set.
+
+The hub itself never touches Docker. It writes `<root>/.review/update/request.json`; `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page:
+
+1. Fetch `main` into its own clone. Only the tip it fetched is deployed, and only as a fast-forward of what runs (a rewritten `main` needs a hand deploy).
+2. Run `tests/test_hiroba.py` and `tests/test_reference_store.py` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
+3. Copy the running server folder to `<server>.prev`, copy the new version in (keeping `container/.env`), `docker compose up -d --build`.
+4. Wait up to 90 s for `/login` to answer; if it doesn't, put `<server>.prev` back.
+
+One-time setup on the server (as the user that runs the container, with linger on):
+
+```bash
+ssh-keygen -t ed25519 -N "" -f ~/.ssh/hiroba_deploy -C "hiroba updater"   # add the .pub as a read-only deploy key on the repo
+printf 'Host github-hiroba\n  HostName github.com\n  IdentityFile ~/.ssh/hiroba_deploy\n  IdentitiesOnly yes\n' >> ~/.ssh/config
+git clone git@github-hiroba:<owner>/agent-skills.git ~/hiroba-src
+git -C ~/hiroba-src rev-parse origin/main > ~/hiroba-server/.deployed     # only if the running copy is exactly origin/main
+mkdir -p ~/.config/systemd/user && cp ~/hiroba-server/updater/hiroba-updater.{path,service} ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now hiroba-updater.path
+python3 ~/hiroba-server/updater/updater.py --init                               # first status for the page
+```
+
 ### Reference store setup
 
 Optional; without it the hub runs as before and `/api/ref` answers 503.

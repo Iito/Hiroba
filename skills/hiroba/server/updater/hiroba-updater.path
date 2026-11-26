@@ -1,0 +1,11 @@
+# Starts the updater when the hub's Settings page asks for a check, an update or a rollback.
+# Install as a user unit (systemctl --user), with linger on so it runs without a login.
+[Unit]
+Description=Hiroba: watch for self-update requests
+
+[Path]
+PathExists=%h/drafts/.review/update/request.json
+Unit=hiroba-updater.service
+
+[Install]
+WantedBy=default.target

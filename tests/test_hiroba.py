@@ -1247,6 +1247,74 @@ class HirobaTest(unittest.TestCase):
         self.proxied()
         self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "x"})[0], 409)
 
+    # ---------- self-update and proposal buttons ----------
+
+    def updater_ready(self, **st):
+        d = self.tmp / ".review" / "update"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "status.json").write_text(json.dumps({"state": "idle", "running": {"sha": "a" * 40, "subject": "old"},
+                                                   "latest": {"sha": "b" * 40, "subject": "new", "checked": time.time(),
+                                                              "fast_forward": True, "commits": [{"sha": "b" * 40, "subject": "new"}]},
+                                                   **st}))
+        return d
+
+    def test_settings_explains_when_the_updater_isnt_installed(self):
+        self.assertIn("Self-update isn't set up here", self.call("GET", "/settings")[1])
+        self.s.set_passcode("correct horse")
+        cookie = self.cookie_for("correct horse")
+        self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 409)
+
+    def test_update_asks_the_host_updater_and_needs_the_passcode_again(self):
+        d = self.updater_ready()
+        # With no passcode, checking works (it only fetches) but nothing can be installed.
+        self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "x"})[0], 409)
+        self.s.set_passcode("correct horse")
+        cookie = self.cookie_for("correct horse")
+        self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5")[0], 401)  # not signed in
+        page = self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1]
+        self.assertIn("Newer on main: bbbbbbb", page)
+        self.assertIn("Update to bbbbbbb", page)
+        self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 202)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "check")
+        # Applying runs new code: the session alone isn't enough.
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40}, ip="10.0.0.5", headers=cookie)[0], 401)
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "nope"}, ip="10.0.0.5", headers=cookie)[0], 401)
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "; rm -rf", "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 400)
+        code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)
+        self.assertEqual(code, 202, out)
+        req = json.loads((d / "request.json").read_text())
+        self.assertEqual((req["action"], req["sha"]), ("apply", "b" * 40))
+        # While the updater works, nothing else is queued and the page shows progress.
+        self.updater_ready(state="testing", message="running the tests")
+        self.assertEqual(self.call("POST", "/api/update/rollback", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
+        self.assertIn("running the tests", self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1])
+        self.assertEqual(self.api("/api/update")["state"], "testing")
+
+    def test_a_passkey_can_confirm_an_update(self):
+        dev, cookie = self.add_passkey()
+        d = self.updater_ready()
+        opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
+        code, out = self.via_proxy("POST", "/api/update/apply", {"sha": "b" * 40, "assertion": dev.get(opts)}, **cookie)
+        self.assertEqual(code, 202, out)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "apply")
+        self.assertEqual(len(self.s.reviewer_sessions()), 1)  # confirming doesn't sign in another browser
+        opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
+        self.assertEqual(self.via_proxy("POST", "/api/update/rollback", {"assertion": dev.get(opts, tamper=True)}, **cookie)[0], 401)
+
+    def test_proposal_cards_offer_save_and_drop(self):
+        st = self.ref_on()
+        code, d = self.agent("POST", "/api/ref/propose", {"as": "coordinator", "ref": "rule/x", "title": "X", "body": "Do x."})
+        rel = d["card"]
+        today = self.call("GET", "/")[1]
+        self.assertIn(">Save</button>", today)
+        self.assertIn(">Drop</button>", today)
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("✓ Save", page)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "rejected", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(json.loads((self.tmp / ".review" / "ref_proposals.json").read_text())[rel]["status"], "dropped")
+        self.assertIsNone(st.get("rule", "x"))
+
     # ---------- reviewer login ----------
 
     def cookie_for(self, pw):

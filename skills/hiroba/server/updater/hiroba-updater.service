@@ -1,0 +1,10 @@
+[Unit]
+Description=Hiroba: self-update (check, update, roll back)
+
+[Service]
+Type=oneshot
+# Run from a copy, so replacing the server folder mid-update can't change the running script.
+ExecStartPre=/bin/mkdir -p %h/.cache
+ExecStartPre=/bin/cp %h/hiroba-server/updater/updater.py %h/.cache/hiroba-updater.py
+ExecStart=/usr/bin/python3 %h/.cache/hiroba-updater.py
+TimeoutStartSec=45min

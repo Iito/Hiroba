@@ -1,0 +1,163 @@
+"""The host-side self-updater (server/updater/updater.py), with git and rsync for real and a fake
+`docker` on PATH: it records what it was asked to do, and a test can make the test run or the new
+hub's start fail."""
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+UPDATER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server" / "updater" / "updater.py"
+SUB = "plugins/hiroba/skills/hiroba/server"
+
+FAKE_DOCKER = """#!/bin/sh
+echo "$*" >> "$FAKE_LOG"
+case "$*" in
+  run*) [ -f "$FAKE_DIR/fail-tests" ] && { echo "FAILED (failures=1)"; exit 1; } ;;
+  compose*) cat .deployed 2>/dev/null > "$FAKE_DIR/live" || echo none > "$FAKE_DIR/live" ;;
+esac
+exit 0
+"""
+
+
+@unittest.skipUnless(shutil.which("git") and shutil.which("rsync"), "needs git and rsync")
+class UpdaterTest(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, ignore_errors=True)
+        self.git_env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+                        "GIT_COMMITTER_EMAIL": "t@t"}
+        work = self.t / "work"
+        (work / SUB / "container").mkdir(parents=True)
+        self.work = work
+        self.g("init", "-q", "-b", "main")
+        self.first = self.commit("v1")
+        subprocess.run(["git", "clone", "-q", "--bare", str(work), str(self.t / "origin.git")], check=True)
+        self.g("remote", "add", "origin", str(self.t / "origin.git"))
+        subprocess.run(["git", "clone", "-q", str(self.t / "origin.git"), str(self.t / "src")], check=True)
+        # The running server folder: v1, plus a host-only .env the updater must keep.
+        deploy = self.t / "hiroba-server"
+        shutil.copytree(work / SUB, deploy)
+        (deploy / "container" / ".env").write_text("HIROBA_GID=1003\n")
+        (deploy / ".deployed").write_text(self.first + "\n")
+        self.deploy = deploy
+        bin_ = self.t / "bin"
+        bin_.mkdir()
+        (bin_ / "docker").write_text(FAKE_DOCKER)
+        (bin_ / "docker").chmod(0o755)
+        self.fake = self.t / "fake"
+        self.fake.mkdir()
+        self.health = self.serve_health()
+        self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_LOG": str(self.t / "docker.log"),
+                    "FAKE_DIR": str(self.fake), "HIROBA_SRC": str(self.t / "src"), "HIROBA_DEPLOY": str(deploy),
+                    "HIROBA_DATA": str(self.t / "drafts"), "HIROBA_HEALTH": self.health,
+                    "HIROBA_HEALTH_WAIT": "2"}
+        self.dir = self.t / "drafts" / ".review" / "update"
+
+    def g(self, *a):
+        return subprocess.run(["git", "-C", str(self.work), *a], check=True, capture_output=True, text=True, env=self.git_env).stdout.strip()
+
+    def commit(self, label):
+        (self.work / SUB / "serve.py").write_text(f"# {label}\n")
+        (self.work / SUB / "container" / "compose.yml").write_text("services: {}\n")
+        self.g("add", "-A")
+        self.g("commit", "-q", "-m", f"hub {label}")
+        return self.g("rev-parse", "HEAD")
+
+    def push(self, label):
+        sha = self.commit(label)
+        self.g("push", "-q", "origin", "main")
+        return sha
+
+    def serve_health(self):
+        fake = self.fake
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                # Healthy unless the live version is one the test marked broken.
+                live = (fake / "live").read_text().strip() if (fake / "live").exists() else ""
+                bad = (fake / "broken").read_text().strip() if (fake / "broken").exists() else "-"
+                h.send_response(500 if live == bad else 200)
+                h.end_headers()
+
+            def log_message(h, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}/login"
+
+    def ask(self, action, sha=""):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "request.json").write_text(json.dumps({"id": "r1", "action": action, "sha": sha}))
+        subprocess.run([sys.executable, str(UPDATER)], env=self.env, check=True, capture_output=True, timeout=120)
+        return json.loads((self.dir / "status.json").read_text())
+
+    def test_check_lists_what_is_newer(self):
+        st = self.ask("check")
+        self.assertEqual((st["state"], st["latest"]["sha"], st["latest"]["commits"]), ("idle", self.first, []))
+        two = self.push("v2")
+        st = self.ask("check")
+        self.assertEqual(st["running"]["sha"], self.first)
+        self.assertEqual([c["subject"] for c in st["latest"]["commits"]], ["hub v2"])
+        self.assertEqual(st["latest"]["sha"], two)
+        self.assertFalse((self.dir / "request.json").exists())
+
+    def test_apply_tests_switches_and_keeps_host_files(self):
+        two = self.push("v2")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        self.assertEqual((self.deploy / "serve.py").read_text(), "# v2\n")
+        self.assertEqual((self.deploy / "container" / ".env").read_text(), "HIROBA_GID=1003\n")
+        self.assertEqual(st["previous"]["sha"], self.first)
+        log = (self.t / "docker.log").read_text()
+        self.assertLess(log.index("run --rm --network none"), log.index("compose"))  # tests before the switch
+        # Roll back: v1 runs again, and v2 becomes the kept copy.
+        st = self.ask("rollback")
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertEqual(st["previous"]["sha"], two)
+
+    def test_failing_tests_leave_the_running_hub_alone(self):
+        two = self.push("v2")
+        (self.fake / "fail-tests").write_text("")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "failed")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertNotIn("compose", (self.t / "docker.log").read_text())
+
+    def test_a_hub_that_does_not_come_up_is_rolled_back(self):
+        two = self.push("v2")
+        (self.fake / "broken").write_text(two)
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "rolled-back", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertEqual((self.deploy / "container" / ".env").read_text(), "HIROBA_GID=1003\n")
+
+    def test_only_the_tip_of_main_is_deployed(self):
+        two = self.push("v2")
+        self.push("v3")
+        st = self.ask("apply", two)  # main moved on since the page showed v2
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("check again", st["message"])
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+
+    def test_a_rewritten_main_is_refused(self):
+        self.g("checkout", "-q", "--orphan", "other")
+        other = self.commit("unrelated")
+        self.g("push", "-q", "-f", "origin", "other:main")
+        st = self.ask("apply", other)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("fast-forward", st["message"])
+
+
+if __name__ == "__main__":
+    unittest.main()
