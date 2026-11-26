@@ -1258,6 +1258,20 @@ class HirobaTest(unittest.TestCase):
                                                    **st}))
         return d
 
+    def test_today_folds_cards_from_before_today(self):
+        old = self.tmp / "decisions" / "[go] Deploy last week.md"
+        old.write_text("Destination: prod\n\nGo line: \"deploy v1\"\n")
+        two_days = time.time() - 2 * 86400
+        os.utime(old, (two_days, two_days))
+        (self.tmp / "decisions" / "[go] Deploy now.md").write_text("Destination: prod\n\nGo line: \"deploy v2\"\n")
+        page = self.call("GET", "/")[1]
+        fresh, _, folded = page.partition("Older, still pending (1)")
+        self.assertIn("Prod gos (1)", fresh)
+        self.assertIn("Deploy now", fresh)
+        self.assertNotIn("Deploy last week", fresh)
+        self.assertIn("Deploy last week", folded)
+        self.assertIn("<b>1</b>older", page)
+
     def test_settings_explains_when_the_updater_isnt_installed(self):
         self.assertIn("Self-update isn't set up here", self.call("GET", "/settings")[1])
         self.s.set_passcode("correct horse")
@@ -1290,6 +1304,14 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/update/rollback", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
         self.assertIn("running the tests", self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1])
         self.assertEqual(self.api("/api/update")["state"], "testing")
+
+    def test_update_routes_match_exactly(self):
+        d = self.updater_ready()
+        self.s.set_passcode("correct horse")
+        for path in ("/api/update/x/apply", "/api/update/x/check", "/api/update/apply/"):
+            code = self.call("POST", path, {"sha": "b" * 40, "passcode": "correct horse"}, ip="10.0.0.5")[0]
+            self.assertIn(code, (400, 401, 404), path)  # refused, never queued
+        self.assertFalse((d / "request.json").exists())
 
     def test_a_passkey_can_confirm_an_update(self):
         dev, cookie = self.add_passkey()
