@@ -57,7 +57,7 @@ class UpdaterTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_LOG": str(self.t / "docker.log"),
                     "FAKE_DIR": str(self.fake), "HIROBA_SRC": str(self.t / "src"), "HIROBA_DEPLOY": str(deploy),
                     "HIROBA_DATA": str(self.t / "drafts"), "HIROBA_HEALTH": self.health,
-                    "HIROBA_HEALTH_WAIT": "2"}
+                    "HIROBA_HEALTH_WAIT": "2", "HIROBA_UPDATER_STATE": str(self.t / "state")}
         self.dir = self.t / "drafts" / ".review" / "update"
 
     def g(self, *a):
@@ -149,6 +149,17 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(st["state"], "failed")
         self.assertIn("check again", st["message"])
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+
+    def test_a_linked_update_folder_is_refused(self):
+        # The hub's container can write the drafts folder: it must not redirect the updater's writes.
+        elsewhere = self.t / "elsewhere"
+        elsewhere.mkdir()
+        (self.t / "drafts" / ".review").mkdir(parents=True)
+        (self.t / "drafts" / ".review" / "update").symlink_to(elsewhere)
+        (elsewhere / "request.json").write_text(json.dumps({"action": "check"}))
+        r = subprocess.run([sys.executable, str(UPDATER)], env=self.env, capture_output=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(sorted(p.name for p in elsewhere.iterdir()), ["request.json"])
 
     def test_a_rewritten_main_is_refused(self):
         self.g("checkout", "-q", "--orphan", "other")

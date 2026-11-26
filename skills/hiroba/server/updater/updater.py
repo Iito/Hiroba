@@ -43,15 +43,53 @@ HEALTH_WAIT = int(os.environ.get("HIROBA_HEALTH_WAIT", "90"))
 KEEP = ["container/.env"]  # host-only files that stay put across versions
 MARK = ".deployed"  # the commit a server folder holds, written by this script
 
+LOCK = Path(os.environ.get("HIROBA_UPDATER_STATE", HOME / ".cache" / "hiroba-updater")) / "lock"
+
 status: dict = {}
+_dir_fd = -1
+
+# DIR lives in the drafts folder, which the hub's container can write. So everything this script
+# does there goes through a directory descriptor opened without following symlinks, component by
+# component: a hub that swapped .review or update for a link can't make the updater write elsewhere.
+# The lock lives in a host-only folder.
+
+
+def open_dir() -> int:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(DATA, os.O_RDONLY | os.O_DIRECTORY)
+    for part in (".review", "update"):
+        try:
+            os.mkdir(part, 0o755, dir_fd=fd)
+        except FileExistsError:
+            pass
+        nxt = os.open(part, flags, dir_fd=fd)
+        os.close(fd)
+        fd = nxt
+    if os.fstat(fd).st_uid != os.getuid():
+        raise RuntimeError(f"{DIR} isn't owned by this user")
+    return fd
+
+
+def read_file(name: str) -> str | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=_dir_fd)
+    except OSError:
+        return None
+    with os.fdopen(fd) as f:
+        return f.read(1_000_000)
 
 
 def save() -> None:
     status["updated"] = int(time.time())
-    DIR.mkdir(parents=True, exist_ok=True)
-    tmp = DIR / f".status.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(status, indent=1))
-    os.replace(tmp, DIR / "status.json")
+    tmp = f".status.{os.getpid()}.tmp"
+    try:
+        os.unlink(tmp, dir_fd=_dir_fd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=_dir_fd)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(status, indent=1))
+    os.replace(tmp, "status.json", src_dir_fd=_dir_fd, dst_dir_fd=_dir_fd)
 
 
 def log(line: str) -> None:
@@ -209,27 +247,35 @@ def rollback() -> None:
 
 
 def main() -> None:
-    global status
-    DIR.mkdir(parents=True, exist_ok=True)
-    lock = open(DIR / ".lock", "w")
+    global status, _dir_fd
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    lock = open(LOCK, "w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # another run is going; it picks up the new request when it's done
+    _dir_fd = open_dir()
     try:
-        status = json.loads((DIR / "status.json").read_text())
-    except (OSError, ValueError):
+        status = json.loads(read_file("status.json") or "{}")
+        status = status if isinstance(status, dict) else {}
+    except ValueError:
         status = {}
     if sys.argv[1:] == ["--init"]:  # first setup: record what runs and fetch main once
         check()
         return
     while True:
-        req_file = DIR / "request.json"
-        try:
-            req = json.loads(req_file.read_text())
-        except (OSError, ValueError):
+        raw = read_file("request.json")
+        if raw is None:
             break
-        req_file.unlink(missing_ok=True)
+        try:
+            os.unlink("request.json", dir_fd=_dir_fd)
+        except FileNotFoundError:
+            pass
+        try:
+            req = json.loads(raw)
+        except ValueError:
+            req = {}
+        req = req if isinstance(req, dict) else {}
         status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
         status["log"] = []
         try:

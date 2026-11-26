@@ -25,4 +25,6 @@ services:
       - ${HIROBA_DATA:-${HOME}/drafts}:/data
       # Read-only: token, allowlist, host/port and database_url. Pairing keeps its state in /data/.review.
       - ${HOME}/.config/hiroba:/config:ro
+      # The host's time zone, so "today" and timestamps are local time, not UTC.
+      - /etc/localtime:/etc/localtime:ro
     stop_grace_period: 10s

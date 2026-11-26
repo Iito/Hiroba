@@ -2897,17 +2897,26 @@ def today_page() -> bytes:
             f"<div class='dest'>{esc(b.get('detail') or 'needs your input in its terminal')}</div></article>"
             for _, _, n, b, s, st in waiting
         )
+    # Today means today (local time): cards last written before midnight fold away below, so an
+    # old prod go isn't sitting at the top looking current.
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    older = [d for d in pend if d["mtime"] < midnight and _kind(d) != "resolved"]
     groups = [("go", "Prod gos"), ("decision", "Decisions"), ("draft", "Messages to send"), ("rec", "Records to acknowledge")]
     for k, label in groups:
-        mine = [d for d in pend if _kind(d) == k]
+        mine = [d for d in pend if _kind(d) == k and d["mtime"] >= midnight]
         if mine:
             lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d) for d in mine)
+    if older:
+        lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
+                 "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
+                 + "".join(_card(d) for d in older) + "</details>")
     done = [d for d in pend if _kind(d) == "resolved"]
     if done:
         lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d) for d in done) + "</details>"
-    pend = [d for d in pend if _kind(d) != "resolved"]
+    pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
     if not pend and not waiting:
-        lane += "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>"
+        lane += ("<div class='empty2'>Nothing new today.</div>" if older else
+                 "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
     lane += "<div class='hint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     rail = "".join(
         f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm'>{esc(n)}</div>"
@@ -2921,6 +2930,7 @@ def today_page() -> bytes:
     ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
     kpis = (
         f"<span class='kpi{' hot' if pend else ''}'><b>{len(pend)}</b>need you</span>"
+        + (f"<span class='kpi'><b>{len(older)}</b>older</span>" if older else "") +
         f"<span class='kpi'><b>{working}</b>working</span><span class='kpi'><b>{idle}</b>idle</span>"
         f"<span class='kpi'><b>{len(waiting)}</b>waiting in a tab</span>"
     )
@@ -2968,8 +2978,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def update_post(self, path: str, body: dict, ip: str) -> None:
         action = path.rsplit("/", 1)[-1]
-        if action not in UPDATE_ACTIONS:
+        # Belt and braces: the reviewer gate matches these exact paths, so refuse anything else, and
+        # never act without a signed-in reviewer even if routing changes.
+        if path not in REVIEWER_PATHS or action not in UPDATE_ACTIONS:
             return self.send(404, b"not found", "text/plain")
+        if reviewer_required() and reviewer_session(self.headers.get("Cookie", ""), ip) is None:
+            return self.send(401, b"Sign in first: open /login in this browser.", "text/plain")
         if not update_status():
             return self.send(409, b"Self-update isn't set up on this server.", "text/plain")
         if update_status().get("state") in ("queued", "checking", "testing", "switching", "health", "rolling-back"):
@@ -3198,7 +3212,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"id": k["id"], "label": k["label"]})
             if path == "/api/passkey/remove":
                 return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
-        if path.startswith("/api/update/"):
+        if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback"):
             return self.update_post(path, body, ip)
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
             return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")
