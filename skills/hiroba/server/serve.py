@@ -1914,13 +1914,24 @@ def dest_html(line: str, links: bool = True) -> str:
     return "".join(out)
 
 
+_CODE = re.compile(r"(^(```|~~~).*?^\2[ \t]*$|`[^`\n]+`)", re.S | re.M)
+
+
 def autolink(text: str) -> str:
     # Bare URLs -> <url> so markdown links them; leave [x](url), <url> and code alone.
-    return re.sub(
-        r"(?<![(<`\]])(?<!\]\()(https?://[^\s)>\]`]+)",
-        lambda m: f"[{short_url(m.group(1).rstrip('.,'))}]({m.group(1).rstrip('.,')})" + m.group(1)[len(m.group(1).rstrip('.,')):],
-        text,
-    )
+    # Fenced blocks and code spans are skipped whole: a link written into a ```mermaid
+    # or ```slack fence would change the code itself.
+    def link(part: str) -> str:
+        return re.sub(
+            r"(?<![(<`\]])(?<!\]\()(https?://[^\s)>\]`]+)",
+            lambda m: f"[{short_url(m.group(1).rstrip('.,'))}]({m.group(1).rstrip('.,')})" + m.group(1)[len(m.group(1).rstrip('.,')):],
+            part,
+        )
+    out, last = [], 0
+    for m in _CODE.finditer(text):
+        out += [link(text[last:m.start()]), m.group(0)]
+        last = m.end()
+    return "".join(out + [link(text[last:])])
 
 
 def row(d: dict) -> str:
