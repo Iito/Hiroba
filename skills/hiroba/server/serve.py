@@ -41,7 +41,8 @@ from pathlib import Path
 # needs only the standard library.
 HERE = Path(__file__).resolve().parent
 # Served at /_static/<name>. preview.js renders each platform's text as that app shows it (tests run it under node).
-STATIC = {"marked.min.js": "vendor/marked.min.js", "preview.js": "static/preview.js"}
+STATIC = {"marked.min.js": "vendor/marked.min.js", "mermaid.min.js": "vendor/mermaid.min.js",
+          "preview.js": "static/preview.js"}
 
 CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
 try:
@@ -1572,6 +1573,8 @@ td,th{vertical-align:top}
 .goconfirm .ok{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
 .confirmgo{display:flex;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:9px 12px;border-radius:8px;margin-top:8px;font-size:14px}
 .confirmgo .pri{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
+.mermaid-diagram{overflow-x:auto;margin:12px 0}
+.mermaid-diagram svg{max-width:100%;height:auto}
 .resolved-tag{color:#1a7f37;font-weight:600;font-size:14px}
 .parked-tag{color:#9a6700;font-weight:600;font-size:14px}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .resolved-tag{color:#4ac26b}}
@@ -1696,7 +1699,28 @@ function renderMd(){
       const m=h.match(/^https:\/\/github\.com\/[^/]+\/[^/]+\/(?:pull|issues)\/(\d+)/);
       if(m) a.textContent='#'+m[1];
     });
+    // ```mermaid fences become diagrams; the source text is kept as-is, mermaid draws it
+    e.querySelectorAll('pre > code.language-mermaid').forEach(c=>{
+      const d=document.createElement('div'); d.className='mermaid-diagram'; d.textContent=c.textContent;
+      c.parentNode.replaceWith(d);
+    });
   });
+  renderMermaid();
+}
+// mermaid.min.js is ~2.5 MB, so it loads only on a page that has a diagram. securityLevel strict:
+// labels are sanitized and click handlers are off, since a diagram may come from outside text.
+function renderMermaid(){
+  const nodes=[...document.querySelectorAll('.mermaid-diagram:not([data-processed])')];
+  if(!nodes.length) return;
+  const go=()=>{
+    const t=document.documentElement.dataset.theme;
+    const dark=t?t==='dark':matchMedia('(prefers-color-scheme: dark)').matches;
+    mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:dark?'dark':'default'});
+    mermaid.run({nodes}).catch(()=>{});
+  };
+  if(window.mermaid) return go();
+  const sc=document.createElement('script'); sc.src='/_static/mermaid.min.js'; sc.onload=go;
+  document.head.appendChild(sc);
 }
 document.addEventListener('DOMContentLoaded',()=>{
   renderMd();
