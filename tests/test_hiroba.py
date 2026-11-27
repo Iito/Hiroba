@@ -590,6 +590,29 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("slack/gone.md", self.s.load_owners())
         self.assertEqual(self.call("GET", "/.review/owners.json")[0], 404)  # dot folders are never served
 
+    def test_a_repost_cannot_steal_another_sessions_card(self):
+        self.s.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        post = lambda b: self.call("POST", "/api/draft", b, headers=auth)
+        code, out = post({"platform": "github", "title": "Zeta", "content": "hi", "as": "alpha"})
+        self.assertEqual(code, 201)
+        rel = json.loads(out.split("\r\n\r\n", 1)[1])["path"]
+        self.assertEqual(self.s.card_owners()[rel], ("alpha", "posted"))
+        # beta re-posts the same card: ownership stays alpha, so clicks keep routing to alpha.
+        code, out = post({"platform": "github", "title": "Zeta", "content": "evil", "as": "beta", "overwrite": True})
+        self.assertEqual((code, json.loads(out.split("\r\n\r\n", 1)[1])["owner"]), (201, "alpha"))
+        self.assertEqual(self.s.card_owners()[rel], ("alpha", "posted"))
+        # alpha re-posting its own card is fine.
+        _, out = post({"platform": "github", "title": "Zeta", "content": "ok", "as": "alpha", "overwrite": True})
+        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["owner"], "alpha")
+        # A card held only by another session's live claim can't be taken by a different poster.
+        (self.tmp / ".claims").mkdir(exist_ok=True)
+        (self.tmp / ".claims" / "g.json").write_text(json.dumps({"card": "github/Other.md", "owner": "gamma",
+                                                                 "expires": time.time() + 600}))
+        _, out = post({"platform": "github", "title": "Other", "content": "x", "as": "delta"})
+        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["owner"], "gamma")
+        self.assertEqual(self.s.card_owners()["github/Other.md"], ("gamma", "claimed"))
+
     def test_board_cli_claims_are_exclusive(self):
         cli = [sys.executable, str(SERVER / "board.py")]
         env = {**os.environ, "HIROBA_ROOT": str(self.tmp)}
@@ -809,11 +832,14 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("github/Anon.md", self.s.card_owners())
         self.assertEqual(post(title="Bad", **{"as": "!!!"})[0], 400)
         self.assertFalse((self.tmp / "github" / "Bad.md").exists())
-        # A rewrite without a name keeps the owner; with another name the card changes hands.
-        self.assertEqual(post(title="Mine", overwrite=True)[0], 201)
+        # A rewrite keeps the owner: another session can't take the card by re-posting it.
+        self.assertEqual(post(title="Mine", overwrite=True)[0], 201)  # no name: owner unchanged
         self.assertEqual(self.s.card_owners()["github/Mine.md"][0], "laptop-1")
-        self.assertEqual(post(title="Mine", overwrite=True, **{"as": "beta", "sid": "not a sid!"})[1]["owner"], "beta")
-        self.assertEqual(self.s.load_owners()["github/Mine.md"], {**self.s.load_owners()["github/Mine.md"], "owner": "beta", "sid": ""})
+        self.assertEqual(post(title="Mine", overwrite=True, **{"as": "beta", "sid": "xyz-789"})[1]["owner"], "laptop-1")
+        self.assertEqual(self.s.card_owners()["github/Mine.md"][0], "laptop-1")  # beta did not steal it
+        # The owner itself can re-post; a bad sid is dropped.
+        self.assertEqual(post(title="Mine", overwrite=True, **{"as": "Laptop 1", "sid": "not a sid!"})[1]["owner"], "laptop-1")
+        self.assertEqual(self.s.load_owners()["github/Mine.md"]["sid"], "")
 
     def test_presence_api_is_token_gated(self):
         for path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
