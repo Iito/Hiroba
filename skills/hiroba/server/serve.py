@@ -3197,7 +3197,10 @@ T_CSS = r"""
 .top{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;grid-column:1/-1}
 .top h1{margin:0 12px 0 0;font-size:22px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:6px 14px;font-size:13px;color:var(--muted)}
-.kpi b{font-size:18px;color:var(--fg);margin-right:4px}.kpi.hot{border-color:var(--warn)}.kpi.hot b{color:var(--warn)}
+.kpis{display:flex;gap:8px;flex-wrap:wrap}
+@media (hover:none){.khint,.side .keys{display:none!important}}
+.kpi b{font-size:18px;color:var(--fg);margin-right:2px;font-variant-numeric:tabular-nums}.kpi.hot{border-color:var(--warn)}.kpi.hot b{color:var(--warn)}.kpi.zero b{color:var(--muted)}
+@media (max-width:760px){.top h1{flex:1 1 100%;margin:0}.kpis{width:100%;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:6px}.kpi{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;padding:8px 4px;text-align:center;min-width:0}.kpi b{font-size:20px;line-height:1;margin:0}.kpi span{font-size:11px;line-height:1.2}}
 .lane h2{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:18px 0 8px}
 .c{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px;box-shadow:var(--shadow);border-left:5px solid var(--line);outline:none;transition:opacity .3s}
 .c:focus{box-shadow:0 0 0 2px var(--acc)}.c.go{border-left-color:var(--no)}.c.decision{border-left-color:var(--warn)}.c.draft{border-left-color:var(--pc,var(--acc))}.c.rec{border-left-color:var(--muted)}
@@ -3537,7 +3540,7 @@ def today_page() -> bytes:
     if not pend and not waiting and not stk:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
-    lane += "<div class='hint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
+    lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     rail = "".join(
         f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm'>{esc(n)}</div>"
         f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
@@ -3548,12 +3551,11 @@ def today_page() -> bytes:
         + "</div></div>"
         for _, _, n, b, s, st in sess
     ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
-    kpis = (
-        f"<span class='kpi{' hot' if pend else ''}'><b>{len(pend)}</b>need you</span>"
-        + (f"<span class='kpi'><b>{len(older)}</b>older</span>" if older else "") +
-        f"<span class='kpi'><b>{working}</b>working</span><span class='kpi'><b>{idle}</b>idle</span>"
-        f"<span class='kpi'><b>{len(waiting)}</b>waiting in a tab</span>"
-    )
+    def kpi(n: int, label: str, hot: bool = False) -> str:
+        return f"<span class='kpi{' hot' if hot else ''}{' zero' if not n else ''}'><b>{n}</b> <span>{label}</span></span>"
+    kpis = ("<div class='kpis'>" + kpi(len(pend), "need you", bool(pend))
+            + (kpi(len(older), "older") if older else "")
+            + kpi(working, "working") + kpi(idle, "idle") + kpi(len(waiting), "waiting in a tab") + "</div>")
     f = load_settings()["features"]
     side = ""
     if f["today_sessions"] and f["board"]:

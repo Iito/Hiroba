@@ -1901,7 +1901,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Deploy now", fresh)
         self.assertNotIn("Deploy last week", fresh)
         self.assertIn("Deploy last week", folded)
-        self.assertIn("<b>1</b>older", page)
+        self.assertIn("<b>1</b> <span>older</span>", page)
 
     def test_settings_explains_when_the_updater_isnt_installed(self):
         self.assertIn("Self-update isn't set up here", self.call("GET", "/settings")[1])
