@@ -1438,6 +1438,15 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(f"href='#{anchor}'", page)  # every jump link has its target
             self.assertEqual(page.count(f"id='{anchor}'"), 1)
 
+    def test_settings_sections_are_tabs_with_machines_shown_first(self):
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("<nav class='stab' role='tablist'>", page)
+        self.assertIn("<div class='tp' data-t='machines'>", page)  # the only panel shown before the script runs
+        for t in ("sec-update", "sec-reviewer", "sec-features", "sec-voice", "sec-platforms"):
+            self.assertIn(f"<div class='tp' data-t='{t}' hidden>", page)
+        self.assertIn("<div class='savebar' hidden>", page)  # Save shows only on the preference tabs
+        self.assertIn("<div class='plat' data-p='slack'>", page)
+
     def test_settings_marks_revoking_a_machine_as_destructive_and_says_when_nothing_waits(self):
         page = self.call("GET", "/settings")[1]
         self.assertIn("No machine is asking to pair right now.", page)

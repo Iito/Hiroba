@@ -1917,11 +1917,8 @@ td,th{vertical-align:top}
  main{margin-left:0;padding:16px 16px 140px}.bar{left:0}.bar .in{padding:10px 16px}.grid2{grid-template-columns:1fr}
 }
 
-#hb{position:fixed;top:12px;left:12px;z-index:40;width:38px;height:38px;padding:0;display:flex;align-items:center;justify-content:center;border-radius:9px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;box-shadow:var(--shadow)}
-#hb svg{display:block}
-#hb:hover{border-color:var(--acc)}
 #signin{background:#6639ba;color:#fff;font-size:13px;padding:8px 14px;border-radius:8px;margin:0 0 12px}#signin a{color:#fff;font-weight:600}
-#deaf{position:sticky;top:0;z-index:35;background:#bc4c00;color:#fff;font-size:13px;padding:7px 16px 7px 64px;text-align:left}
+#deaf{background:#bc4c00;color:#fff;font-size:13px;padding:7px 16px;text-align:left}
 .goconfirm{display:none;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:10px 14px;border-radius:9px;margin:10px 0;font-size:14px}
 .goconfirm code,.confirmgo code{background:rgba(255,255,255,.18);padding:2px 7px;border-radius:5px;color:#fff}
 .goconfirm .ok{background:#1f8f3a;color:#fff;border-color:#1f8f3a}
@@ -1941,16 +1938,25 @@ td,th{vertical-align:top}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .resolved-tag{color:#4ac26b}}
 .qhint,.qhint2{font-size:11px;font-weight:600;color:#7a5200;background:#fff3d6;border:1px solid #f0d58a;padding:1px 6px;border-radius:999px;margin-left:8px;vertical-align:middle}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .qhint,:root:not([data-theme=light]) .qhint2{color:#f0d58a;background:#3a2e00;border-color:#6b5500}}
-.side{z-index:30;padding-top:60px!important;transition:transform .2s ease}
+/* Menu: hide button in the sidebar header; a slim top bar with the opener when the sidebar is hidden or on a phone */
+#topbar{position:sticky;top:0;z-index:20;margin-left:250px;transition:margin-left .2s ease}
+#mtop{display:none;align-items:center;gap:10px;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--line)}
+#mtop .brand{padding:0}#mtop .brand .txt{display:inline}
+.shead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:0 0 14px}.shead .brand{padding:0 8px}
+.navb{width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center;flex:none;border-radius:8px;border:1px solid transparent;background:none;color:var(--muted);cursor:pointer}
+.navb:hover{background:var(--code);color:var(--fg);border-color:transparent}#mtop .navb{border-color:var(--line);color:var(--fg)}
+.side{z-index:30;transition:transform .2s ease}
 main,.tw{transition:margin-left .2s ease}
 body.nav-closed .side{transform:translateX(-100%)}
-body.nav-closed main,body.nav-closed .tw{margin-left:0!important;padding-left:64px!important}
+body.nav-closed main,body.nav-closed .tw{margin-left:0!important}
+body.nav-closed #topbar{margin-left:0}body.nav-closed #mtop{display:flex}
 #scrim{display:none}
 @media (max-width:900px){
-.side{display:block!important;position:fixed!important;top:0!important;bottom:0!important;left:0!important;right:auto!important;width:270px!important;height:100vh!important;overflow-y:auto!important;transform:translateX(-100%);box-shadow:0 0 24px rgba(0,0,0,.25)}.side .brand .txt{display:inline!important}
+.side{display:block!important;position:fixed!important;top:0!important;bottom:0!important;left:0!important;right:auto!important;width:270px!important;height:100vh!important;overflow-y:auto!important;padding:14px 12px!important;transform:translateX(-100%);box-shadow:0 0 24px rgba(0,0,0,.25)}.side .brand .txt{display:inline!important}
+#topbar{margin-left:0}#mtop{display:flex}
 body.nav-open .side{transform:none}
 body.nav-open #scrim{display:block;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:25}
-main,.tw{margin-left:0!important;padding-top:60px!important}
+main,.tw{margin-left:0!important}
 }
 
 /* Settings → Hub version */
@@ -2188,15 +2194,16 @@ def sidebar(active: str, items: list) -> str:
     cur = active.split("/")[0] if active else ""
     pend = sum(1 for d in items if d["status"] == "pending")
     out = [
-        "<button id='hb' aria-label='Menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button><div id='scrim'></div>"
+        "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
+        "<a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a></div></div><div id='scrim'></div>"
         "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
         "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
         "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
-        "document.getElementById('hb').onclick=t;document.getElementById('scrim').onclick=()=>b.classList.remove('nav-open');"
+        "document.addEventListener('click',e=>{if(e.target.closest('#hb,#ho'))t();else if(e.target.id==='scrim')b.classList.remove('nav-open')});"
         "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
         "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
-        + deaf()
-        + "<aside class='side'><a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a>",
+        + "<aside class='side'><div class='shead'><a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a>"
+        "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
         f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
         f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
@@ -2477,7 +2484,13 @@ def settings_api() -> dict:
 SET_CSS = """
 .set h2{margin:28px 0 8px;font-size:17px;scroll-margin-top:68px}.set #machines{scroll-margin-top:68px}.set .card{padding:6px 16px}
 .set p.meta{display:block;margin:0 0 10px}.set code{overflow-wrap:anywhere}
-.set .snav{margin:0 0 4px}.set .snav a{padding:5px 12px}
+.set .stab{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:4px 0 18px;overflow-x:auto;scrollbar-width:none}
+.set .stab::-webkit-scrollbar{display:none}
+.set .stab a{flex:none;padding:9px 14px;font-size:14px;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;text-decoration:none}
+.set .stab a:hover{color:var(--fg)}.set .stab a.on{color:var(--fg);border-bottom-color:var(--fg);font-weight:600}
+.set .stab a.flag:after{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-left:6px;vertical-align:middle}
+.set .tp[hidden],.set .savebar[hidden]{display:none}
+.set .tp>h2:first-child,.set #machines>h2{display:none}
 .set .row2{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
 .set .row2:last-child{border:0}.set .row2 .t{flex:1;min-width:0}.set .row2 .t b{display:block}
 .set .row2 .t span{color:var(--muted);font-size:13px}
@@ -2502,16 +2515,30 @@ SET_CSS = """
 .set .sw2 span:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}
 .set .sw2 input:checked+span{background:var(--ok)}.set .sw2 input:checked+span:before{transform:translateX(18px)}
 .set .sw2 input:disabled+span{opacity:.6;cursor:default}
-.set .pc{width:34px;height:34px;padding:0;border:1px solid var(--line);border-radius:8px;background:none;cursor:pointer;flex:none}
-.set .pl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.set .pl .pn{flex:1;min-width:140px;font-weight:600}
-.set .pl .pk{width:150px}.set .pl select{width:auto}.set .pl .meta{margin:0;font-size:12px}
+.set .pc{width:36px;height:36px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;flex:none}
+.set .pc::-webkit-color-swatch-wrapper{padding:0}.set .pc::-webkit-color-swatch{border:0;border-radius:5px}.set .pc::-moz-color-swatch{border:0;border-radius:5px}
+.set .plat{padding:14px 0;border-bottom:1px solid var(--line)}.set .plat:last-child{border:0}
+.set .plat.off .pg,.set .plat.off .pf{opacity:.55}
+.set .ph{display:flex;gap:10px;align-items:center}.set .ph .pn{flex:1;min-width:0;font-weight:600}
+.set .ph .pf{flex:none;min-width:78px;text-align:center;box-sizing:border-box;font-size:12px;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:0 8px;line-height:26px}
+.set .ph .pk{width:130px;flex:none}.set .ph select{width:auto;flex:none}.set .ph button{flex:none;height:36px;padding:0 16px}
+.set .pg{display:grid;grid-template-columns:minmax(130px,170px) 1fr;gap:10px 12px;margin:12px 0 0 46px}
+.set .pg label{display:flex;flex-direction:column;gap:4px;min-width:0}.set .pg label.wide{grid-column:1/-1}
+.set .pg label span{font-size:12px;font-weight:600;color:var(--muted)}
+.set .pa{display:flex;justify-content:flex-end;margin-top:10px}
+.set .plat.add .sub{padding:0 0 8px}
+.set .plat input[type=text],.set .plat select{height:36px;padding-top:0;padding-bottom:0;line-height:normal}
+.set select{appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 8px}
 .set .lock{font-size:12px;color:var(--muted)}
 .set .savebar{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);margin-top:6px;padding:12px 0;display:flex;gap:10px;align-items:center}
 .set .savebar .meta{margin:0}
 @media (max-width:600px){
  .set input[type=text],.set input[type=password],.set select,.set textarea,.set .ovl-box input[type=password]{font-size:16px}
  .set button.sm{min-height:38px;padding:6px 14px}
- .set .pl .pk{width:auto;flex:1;min-width:120px}
+ .set .pg{grid-template-columns:1fr;margin-left:0}
+ .set .plat.add .ph{flex-wrap:wrap}.set .plat.add .pn{flex:1 1 100%;order:-1}
+ .set .plat.add .pk{flex:1;width:auto}
+ .set .plat input[type=text],.set .plat select,.set .ph button{height:42px}
  .set .savebar .ok{min-width:120px;min-height:42px}
 }
 """
@@ -2622,6 +2649,10 @@ def machines_html() -> str:
     )
 
 
+SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"),
+            ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
+
+
 def settings_page() -> bytes:
     st = load_settings()
     feats = "".join(
@@ -2646,48 +2677,61 @@ def settings_page() -> bytes:
     fmt_opts = lambda cur: "".join(f"<option value='{f}'{' selected' if f == cur else ''}>{f}</option>" for f in FORMATS)
     plats = ""
     for k, p in st["platforms"].items():
+        ek = esc(k)
         plats += (
-            f"<div class='row2 prow' data-p='{esc(k)}'>"
-            f"<input type='color' class='pc' data-k='platforms.{esc(k)}.color' value='{esc(p['color'])}' title='Tab and chip color'>"
-            "<div class='t'><div class='pl'>"
-            f"<input type='text' class='pn' data-k='platforms.{esc(k)}.label' value='{esc(p['label'])}' title='Name shown on the tab'>"
-            f"<span class='meta'>folder <code>{esc(k)}/</code> · preview</span>"
-            f"<select data-k='platforms.{esc(k)}.format' title='How the preview renders it'>{fmt_opts(p['format'])}</select>"
-            + (f"<button class='sm danger' onclick=\"removePlat('{esc(k)}')\">Remove</button>" if p.get("custom") else "")
+            f"<div class='plat{'' if p['enabled'] else ' off'}' data-p='{ek}'>"
+            "<div class='ph'>"
+            f"<input type='color' class='pc' data-k='platforms.{ek}.color' value='{esc(p['color'])}' title='Tab and chip color' aria-label='Color'>"
+            f"<input type='text' class='pn' data-k='platforms.{ek}.label' value='{esc(p['label'])}' title='Name shown on the tab' aria-label='Name'>"
+            f"<code class='pf' title='Folder agents write drafts in'>{ek}/</code>"
+            f"{_switch('platforms.' + k + '.enabled', p['enabled'])}</div>"
+            "<div class='pg'>"
+            f"<label><span>Preview</span><select data-k='platforms.{ek}.format'>{fmt_opts(p['format'])}</select></label>"
+            f"<label><span>Sends through</span><input type='text' data-k='platforms.{ek}.connection' value='{esc(p['connection'])}' "
+            "placeholder='e.g. Slack MCP, gh CLI, SMTP'></label>"
+            f"<label class='wide'><span>Notes for agents</span><input type='text' data-k='platforms.{ek}.notes' value='{esc(p['notes'])}' "
+            "placeholder='Channels, recipients, formatting rules'></label></div>"
+            + (f"<div class='pa'><button class='sm danger' onclick=\"removePlat('{ek}')\">Remove platform</button></div>" if p.get("custom") else "")
             + "</div>"
-            f"<input type='text' data-k='platforms.{esc(k)}.connection' value='{esc(p['connection'])}' placeholder='How the agent sends it, e.g. Slack MCP, gh CLI, Jira MCP, Graph API, SMTP'>"
-            f"<input type='text' style='margin-top:6px' data-k='platforms.{esc(k)}.notes' value='{esc(p['notes'])}' placeholder='Notes for agents (channels, recipients, formatting rules)'>"
-            f"</div>{_switch('platforms.' + k + '.enabled', p['enabled'])}</div>"
         )
     plats += (
-        "<div class='row2' id='addp'><input type='color' class='pc' id='np-color' value='#0e7490'><div class='t'><b>Add a platform</b><div class='pl'>"
-        "<input type='text' class='pn' id='np-label' placeholder='Name, e.g. Discord'>"
-        "<input type='text' class='pk' id='np-key' placeholder='folder, e.g. discord'>"
-        f"<select id='np-format'>{fmt_opts('markdown')}</select>"
-        "<button class='sm' onclick='addPlat()'>Add</button></div></div></div>"
+        "<div class='plat add' id='addp'><div class='sub'>Add a platform</div><div class='ph'>"
+        "<input type='color' class='pc' id='np-color' value='#0e7490' aria-label='Color'>"
+        "<input type='text' class='pn' id='np-label' placeholder='Name, e.g. Discord' aria-label='Name'>"
+        "<input type='text' class='pk' id='np-key' placeholder='folder' aria-label='Folder'>"
+        f"<select id='np-format' aria-label='Preview'>{fmt_opts('markdown')}</select>"
+        "<button class='sm pri' onclick='addPlat()'>Add</button></div></div>"
     )
     body = (
         f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
-        "<nav class='tabs snav'><a href='#machines'>Machines</a><a href='#sec-update'>Hub version</a>"
-        "<a href='#sec-reviewer'>Reviewer</a><a href='#sec-features'>Features</a><a href='#sec-voice'>Voice</a>"
-        "<a href='#sec-platforms'>Platforms</a></nav>"
-        # Order: what has a clock on it or gets opened for a task (a pairing PIN, an update, sign-ins) first;
-        # the preferences that wait for Save last, under their own divider.
+        + "<nav class='stab' role='tablist'>"
+        + "".join(f"<a href='#{a}' role='tab'>{t}</a>" for a, t in SET_TABS)
+        + "</nav>"
+        # Alerts that need acting on stay above the tabs; each section is a tab panel.
         + login_tries_html()
-        + machines_html()
-        + update_html()
-        + reviewer_html()
-        + "<div class='grp'>Preferences <span>Nothing below changes until you press Save.</span></div>"
-        f"<h2 id='sec-features'>Features</h2><div class='card'>{feats}</div>"
-        f"<h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
-        "<h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
+        + "<div class='tp' data-t='machines'>" + machines_html() + "</div>"
+        + "<div class='tp' data-t='sec-update' hidden>" + update_html() + "</div>"
+        + "<div class='tp' data-t='sec-reviewer' hidden>" + reviewer_html() + "</div>"
+        + f"<div class='tp' data-t='sec-features' hidden><h2 id='sec-features'>Features</h2><div class='card'>{feats}</div></div>"
+        + f"<div class='tp' data-t='sec-voice' hidden><h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div></div>"
+        + "<div class='tp' data-t='sec-platforms' hidden><h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
         "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
         "so a platform with no connection stays draft-only.</p>"
         f"<div class='card'>{plats}</div>"
         "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
-        "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
-        "<div class='savebar'><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'></span></div></div>"
+        "Access rules (allowed devices, port) stay in the config file on this machine.</p></div>"
+        "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice and Platforms save together.</span></div></div>"
         "<script>"
+        # Tabs: the hash picks the panel, so a reload (after Save) and old #sec-… links land on the same tab.
+        "const PREFS=['sec-features','sec-voice','sec-platforms'];"
+        "function showTab(t){t=t==='sec-passkeys'?'sec-reviewer':t;if(!document.querySelector('.tp[data-t=\"'+t+'\"]'))t='machines';"
+        "document.querySelectorAll('.set .tp').forEach(p=>p.hidden=p.dataset.t!==t);"
+        "document.querySelectorAll('.stab a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+t));"
+        "document.querySelector('.set .savebar').hidden=!PREFS.includes(t);history.replaceState(null,'','#'+t)}"
+        "function markTabs(){document.querySelectorAll('.stab a').forEach(a=>{const p=document.querySelector('.tp[data-t=\"'+a.getAttribute('href').slice(1)+'\"]');"
+        "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}"
+        "document.querySelectorAll('.stab a').forEach(a=>a.onclick=e=>{e.preventDefault();showTab(a.getAttribute('href').slice(1))});"
+        "showTab(location.hash.slice(1));markTabs();addEventListener('hashchange',()=>showTab(location.hash.slice(1)));"
         "function collect(){const out={features:{},voice:{},platforms:{}};"
         "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
         "const v=e.type==='checkbox'?e.checked:e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
@@ -2713,7 +2757,7 @@ def settings_page() -> bytes:
         # New requests show up without a reload, so unsaved settings edits survive: swap only the Machines block.
         "setInterval(async()=>{const p=document.getElementById('pair-pin');if(document.activeElement===p||p.value)return;"
         "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
-        "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML)o.replaceWith(n)},5000);"
+        "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
         "</script>"
     )
     return page("Settings", body, "settings", "", drafts())
