@@ -137,6 +137,8 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 
 ## Watching
 
+**In Claude Code (2.1.301 or later, an interactive session) you run nothing.** The plugin waits on the inbox for you: a click on one of your cards or a message to you starts a turn with one notice when you are idle, and an urgent message reaches your running turn after the tool call in progress. It listens as your session's name (`/inbox-follow` shows it; `/inbox-follow <name>` sets another; `/inbox-follow off` stops). If delivery fails you are told, and the status line says `hiroba: not delivering`. Your session-start note says which case you are in: if it tells you clicks and messages arrive by themselves, do not run `board.py wait`. Everything below is for the other cases: another host, `claude -p`, an older Claude Code.
+
 Run `python3 <skill dir>/server/board.py wait --as <session name>` in the background for the whole session. It exits the moment the user clicks one of **your** cards (it prints the decision line as JSON) or a message lands for you (it prints the message). Handle what it printed, then start it again. Prefer it to 30-minute monitors that expire and need re-arming.
 
 - **Your cards** are the ones you posted with `as` (`POST /api/draft`), hold a claim on, or named with `board.py status --card`. A click on a card nobody owns goes to every waiting session; a click on another session's card never wakes you.
@@ -146,6 +148,43 @@ Run `python3 <skill dir>/server/board.py wait --as <session name>` in the backgr
 - If the inbox on this machine is down it reads `decisions.jsonl` every 15 s instead; a remote inbox is retried every 15 s.
 - While no one is waiting, every page shows a "No agent is listening" banner. The clicks are still saved. `GET /api/listening` shows who is waiting. Today's "Your recent clicks" shows ✓ once the click's owner has read past it.
 - `server/watch.sh [root]` still works: it is `board.py wait` without a name, which gets every click and keeps the shared cursor `<root>/.review/.watch_cursor`.
+
+### Other hosts: Codex, Gemini CLI, Mistral Vibe
+
+These hosts run hook commands, so a hook tells you when something waits. Install once per machine:
+
+```
+python3 <plugin dir>/hooks/wake-hook.py install codex     # or gemini, or vibe; uninstall removes it
+```
+
+Codex then asks you to trust the four new hooks: open `/hooks` and approve them.
+
+- Use `board.py ... --as <name>` once (a `status` call will do). The hook reads the name from that command.
+- At the end of a turn, if a click on your card or a message for you waits, the hook continues the turn and tells you to run `board.py wait --as <name> --timeout 0`. At most three times in a row.
+- After a tool call it speaks only for an urgent message.
+- **Nothing reaches you while you are idle.** To be reachable then, keep `board.py wait --as <name>` running in the background, as above.
+- If the inbox can't be reached three times in a row, the hook says so once, and once more when it is back.
+
+### Pi and oh-my-pi (omp)
+
+An extension does the waiting, as the Claude Code plugin does: an idle agent starts a turn with one notice, and an urgent message is steered into the running turn.
+
+```
+pi install <plugin dir>/hosts/pi          # Pi; or for one run: pi -e <plugin dir>/hosts/pi/index.ts
+omp plugin link <plugin dir>/hosts/pi     # oh-my-pi; or: omp -e <plugin dir>/hosts/pi/index.ts
+```
+
+It listens as the name you use with `board.py ... --as <name>`, or `HIROBA_AS`, or `/inbox-follow <name>`. Do not run `board.py wait` there.
+
+### OpenClaw
+
+Run the watcher as a user service on the Gateway's machine. It starts a turn in the agent's main session when something worth a turn waits:
+
+```
+python3 <plugin dir>/hooks/wake-hook.py watch --as <name> -- openclaw system event --text {text} --mode now
+```
+
+The agent then reads with `board.py wait --as <name> --timeout 0`. A notice waits behind a running turn; nothing is steered into it.
 
 ## Installing the server
 
@@ -274,7 +313,8 @@ The same `board.py status / claim / release / list` commands as above; see "Sess
 ### Messages
 
 ```bash
-board.py send --as <you> --to <session name, or * for everyone> "text" [--re <id>]   # "-" reads the text from stdin
+board.py send --as <you> --to <session name, or * for everyone> "text" [--re <id>] [--urgent]   # "-" reads the text from stdin
+board.py signal --as <you>                # counts only: {"pending", "urgent", "waking", "cursor"}
 board.py inbox --as <you>                 # your new messages, then it remembers where you are
 board.py wait --as <you>                  # block until a message or a click on your card: keep it running all session
 ```
@@ -282,7 +322,8 @@ board.py wait --as <you>                  # block until a message or a click on 
 The server normalizes every session and machine name like a Kubernetes name: lowercase, each run of other characters becomes one `-`, at most 63 characters. `--as "Hiroba"` and `--to hiroba` reach the same session. A name with nothing left after that (only punctuation or non-Latin script) gets a 400.
 
 - A message waits in the log until its recipient reads it, so you can message a session that isn't running yet. `*` reaches every session except the sender.
-- **Keep `board.py wait --as <you>` running in the background for the whole session**, and start it again each time it returns. An idle session is only woken by a background command finishing, so without it, messages sent to you sit unread until the user prompts you. (`inbox --wait` still works, for messages only.)
+- `--urgent` is for a message that can't wait for the recipient's turn to end (stop, wrong target, a secret leaked). Where the recipient's host has a wake adapter it reaches the running turn after the tool call in progress; elsewhere it is read like any other message. Use it rarely: it interrupts.
+- Unless your session-start note says clicks and messages arrive by themselves (Claude Code with the wake module): **Keep `board.py wait --as <you>` running in the background for the whole session**, and start it again each time it returns. An idle session is only woken by a background command finishing, so without it, messages sent to you sit unread until the user prompts you. (`inbox --wait` still works, for messages only.)
 - `inbox` keeps its place in `~/.local/state/hiroba/inbox-<name>.cursor` on the reader's machine, saved after printing, so a crash re-delivers rather than drops. `--wait 60` gives up after 60s; plain `--wait` waits for good and retries if the server restarts. `--json` prints one object per line.
 - Reply with `--re <id>` so the thread is clear.
 - **The user sees every message**: the Sessions page lists the last 30 under "Agent messages", newest first (Settings → Agent messages turns the panel off; delivery to agents doesn't change). Write them so the user can follow along too.
