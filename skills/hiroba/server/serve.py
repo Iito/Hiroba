@@ -523,7 +523,8 @@ def _listen(name: str, delta: int) -> None:
         l["ts"] = time.time()
 
 
-def post_message(frm: str, to: str, body: str, re_: int | None = None, verified: bool = False) -> int:
+def post_message(frm: str, to: str, body: str, re_: int | None = None, verified: bool = False,
+                 urgent: bool = False) -> int:
     with MSG:
         MSGLOG.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -535,6 +536,11 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None, verified:
             m["re"] = re_
         if verified:  # set only by POST /api/say, behind the reviewer sign-in
             m["verified"] = True
+        # Urgent asks for a running turn to be interrupted, so an agent may only ask it of one named
+        # session: an agent's urgent broadcast would wake and interrupt every session at once. The
+        # verified reviewer may still mark a message to everyone urgent.
+        if urgent and (to != "*" or verified):
+            m["urgent"] = True
         with MSGLOG.open("a") as f:
             f.write(json.dumps(m, ensure_ascii=False) + "\n")
         MSG.notify_all()
@@ -645,8 +651,45 @@ def note_poll(name: str, kind: str, after: int) -> None:
         os.replace(tmp, POLLS)
 
 
-def wait_both(name: str, after: int, mafter: int, timeout: float, msgs: bool) -> dict:
-    """Block until a click for `name` or (with msgs) a message for `name` lands, or timeout."""
+def msg_wakes(m: dict, name: str) -> bool:
+    """Whether a message is worth starting a turn for: one addressed to `name` itself, or the
+    reviewer's own words. A broadcast from another agent waits for the session's next notice, even
+    if an older log marked it urgent (post_message no longer lets an agent do that)."""
+    return m.get("to") == name or (m.get("from") == "user" and m.get("verified") is True)
+
+
+def click_wakes(line: str, name: str) -> bool:
+    """Whether a click is worth starting a turn for: one on a card `name` owns. A click on a card
+    nobody owns reaches every listener, so it waits for the session's next notice."""
+    try:
+        return json.loads(line).get("owner") == name
+    except ValueError:
+        return False
+
+
+def wake_counts(name: str, clicks: list, got: list) -> tuple:
+    """(waking, urgent) among these clicks and messages for `name`."""
+    return (sum(1 for c in clicks if click_wakes(c, name)) + sum(1 for m in got if msg_wakes(m, name)),
+            sum(1 for m in got if m.get("urgent") is True and msg_wakes(m, name)))
+
+
+def signal_counts(name: str, after: int | None = None, mafter: int | None = None) -> dict:
+    """Counts only, never content, and nothing is written: what waits for `name` past its cursors
+    (the ones given, else the ones its last poll sent). Cheap enough for a hook to ask on every tool call."""
+    p = polls().get(name, {})
+    after = _from_end(p.get("click", -1) if after is None else after)
+    mafter = max(0, p.get("msg", 0) if mafter is None else mafter)
+    n, clicks = clicks_for(name, after)
+    m, got = messages_for(name, mafter)
+    waking, urgent = wake_counts(name, clicks, got)
+    return {"pending": len(clicks) + len(got), "urgent": urgent, "waking": waking,
+            "cursor": {"click": n, "msg": m}}
+
+
+def wait_both(name: str, after: int, mafter: int, timeout: float, msgs: bool, wake: bool = False) -> dict:
+    """Block until a click for `name` or (with msgs) a message for `name` lands, or timeout. With
+    `wake`, only something worth a turn (msg_wakes, click_wakes) ends the wait early; whatever else
+    has landed by then comes back with it, or at the timeout."""
     end = time.time() + timeout
     after = _from_end(after)
     note_poll(name, "click", after)
@@ -666,8 +709,10 @@ def wait_both(name: str, after: int, mafter: int, timeout: float, msgs: bool) ->
                 n, clicks = clicks_for(name, after)
                 m, got = messages_for(name, mafter) if msgs else (mafter, [])
                 left = end - time.time()
-                if clicks or got or left <= 0 or STOPPING.is_set():
-                    return {"lines": n, "clicks": clicks, "msg_lines": m, "messages": got, "msgs": msgs}
+                waking, urgent = wake_counts(name, clicks, got)
+                if (waking if wake else (clicks or got)) or left <= 0 or STOPPING.is_set():
+                    return {"lines": n, "clicks": clicks, "msg_lines": m, "messages": got, "msgs": msgs,
+                            "waking": waking, "urgent": urgent}
                 WAKE.wait(min(left, 20))
     finally:
         with CLICK:
@@ -691,7 +736,7 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
-               "/api/message", "/api/inbox", "/api/board", "/api/wait"}
+               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal"}
 _dev_cache: tuple = (None, [])
 
 
@@ -2847,6 +2892,8 @@ def say_html(names: list) -> str:
     opts = "<option value='*'>everyone</option>" + "".join(f"<option value='{esc(n)}'>{esc(n)}</option>" for n in names)
     return ("<form id='say' class='say'><select id='say-to' aria-label='To'>" + opts + "</select>"
             "<textarea id='say-body' rows='2' maxlength='8000' placeholder='Message a session as yourself'></textarea>"
+            "<label class='meta' title='Reaches a running turn after its current tool call, instead of waiting for the turn to end'>"
+            "<input type='checkbox' id='say-urgent'> urgent</label>"
             "<button type='submit'>Send</button><span id='say-st' class='meta'></span></form>")
 
 
@@ -2926,7 +2973,8 @@ def board_page() -> bytes:
           "const sf=document.getElementById('say');if(sf)sf.addEventListener('submit',async e=>{e.preventDefault();"
           "const b=document.getElementById('say-body'),st=document.getElementById('say-st');if(!b.value.trim())return;"
           "const r=await fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},"
-          "body:JSON.stringify({to:document.getElementById('say-to').value,body:b.value})});"
+          "body:JSON.stringify({to:document.getElementById('say-to').value,body:b.value,"
+          "urgent:document.getElementById('say-urgent').checked})});"
           "if(r.ok){b.value='';location.reload()}else{st.textContent=await r.text()}});</script>"
     )
     return page("Sessions", body, "board", "", items)
@@ -3670,9 +3718,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not name:
                     return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
                 msgs = q.get("msgs", ["1"])[0] != "0" and self.has_key()
-                return self.send_json(200, wait_both(name, after, mafter, max(0.0, timeout), msgs))
+                return self.send_json(200, wait_both(name, after, mafter, max(0.0, timeout), msgs,
+                                                     wake=q.get("wake", ["0"])[0] == "1"))
             d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
             return self.send(200, json.dumps(d).encode(), "application/json")
+        if url.path == "/api/signal":
+            return self.signal_req(url.query)
         if url.path == "/api/listening":
             return self.send(200, json.dumps({k: listening(k) for k in LISTENERS}).encode(), "application/json")
         if url.path == "/api/sha":
@@ -3808,7 +3859,8 @@ class Handler(BaseHTTPRequestHandler):
             to = to if to == "*" else agent_name(to)
             if not to or to in RESERVED_NAMES or not isinstance(text, str) or not text.strip() or len(text) > 8000:
                 return self.send(400, b"bad request: needs to (a session name or *) and body (1-8000 chars)", "text/plain")
-            return self.send_json(201, {"id": post_message("user", to, text, verified=True)})
+            return self.send_json(201, {"id": post_message("user", to, text, verified=True,
+                                                           urgent=body.get("urgent") is True)})
         if path == "/api/draft":
             return self.create_draft(body)
         if path.startswith("/api/ref/"):
@@ -4059,7 +4111,21 @@ class Handler(BaseHTTPRequestHandler):
                 or not isinstance(text, str) or not text.strip() or len(text) > 8000 \
                 or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)):
             return self.send(400, b"bad request: needs from, to (a session name or *), body (1-8000 chars)", "text/plain")
-        self.send_json(201, {"id": post_message(frm, to, text, re_)})
+        self.send_json(201, {"id": post_message(frm, to, text, re_, urgent=body.get("urgent") is True)})
+
+    def signal_req(self, query: str) -> None:
+        if not self.token_ok():
+            return
+        q = urllib.parse.parse_qs(query)
+        name = sender_name(q.get("as", [""])[0])
+        try:
+            after = int(q["after"][0]) if "after" in q else None
+            mafter = int(q["mafter"][0]) if "mafter" in q else None
+        except ValueError:
+            return self.send(400, b"bad request", "text/plain")
+        if not name:
+            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        self.send_json(200, signal_counts(name, after, mafter))
 
     def inbox(self, query: str) -> None:
         if not self.token_ok():

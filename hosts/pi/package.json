@@ -1,0 +1,11 @@
+{
+  "name": "hiroba-wake-pi",
+  "version": "0.12.0",
+  "private": true,
+  "description": "hiroba for Pi and oh-my-pi (omp): clicks on your cards and messages from other sessions start a turn when the agent is idle, and urgent ones are steered into the running turn.",
+  "license": "MIT",
+  "type": "module",
+  "pi": { "extensions": ["./index.ts"] },
+  "omp": { "extensions": ["./index.ts"] }
+}
+```

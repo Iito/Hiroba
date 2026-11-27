@@ -343,6 +343,265 @@ class HirobaTest(unittest.TestCase):
         self.assertLess(time.time() - start, 3)
         self.assertEqual((got["clicks"], [m["body"] for m in got["messages"]], got["msg_lines"]), ([], ["now"], 2))
 
+    def test_an_urgent_message_keeps_its_flag_and_only_true_sets_it(self):
+        self.s.TOKEN = "secret-abc"
+        post = lambda **b: self.agent("POST", "/api/message", {"from": "alpha", "to": "beta", "body": "x", **b})[0]
+        self.assertEqual((post(), post(urgent=True), post(urgent="yes"), post(urgent=1)), (201, 201, 201, 201))
+        got = self.agent("GET", "/api/inbox?as=beta")[1]["messages"]
+        self.assertEqual([m.get("urgent") for m in got], [None, True, None, None])
+        cookie = self.signed_in()
+        self.assertEqual(self.call("POST", "/api/say", {"to": "beta", "body": "stop", "urgent": True}, headers=cookie)[0], 201)
+        last = self.agent("GET", "/api/inbox?as=beta&after=4")[1]["messages"][0]
+        self.assertEqual((last["from"], last["verified"], last["urgent"]), ("user", True, True))
+        # An agent can't make a broadcast urgent: that would wake and interrupt every session at once.
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "alpha", "to": "*", "body": "all", "urgent": True})[0], 201)
+        self.assertEqual(self.call("POST", "/api/say", {"to": "*", "body": "everyone stop", "urgent": True}, headers=cookie)[0], 201)
+        tail = self.agent("GET", "/api/inbox?as=beta&after=5")[1]["messages"]
+        self.assertEqual([(m["from"], m.get("urgent")) for m in tail], [("alpha", None), ("user", True)])
+        self.assertEqual(self.s.signal_counts("beta", 0, 5)["urgent"], 1)
+        page = self.call("GET", "/board", headers=cookie)[1]
+        self.assertIn("id='say-urgent'", page)
+        self.assertIn("urgent:document.getElementById('say-urgent').checked", page)
+
+    def test_wake_mode_sleeps_through_what_is_not_worth_a_turn(self):
+        mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
+        self.s.set_owner(mine, "alpha")
+        wakes = lambda **m: self.s.msg_wakes({"from": "beta", "to": "*", **m}, "alpha")
+        self.assertEqual((wakes(), wakes(to="alpha"), wakes(urgent=True), wakes(**{"from": "user", "verified": True}),
+                          wakes(**{"from": "user"})), (False, True, False, True, False))  # an agent's urgent broadcast wakes nobody
+        got = {}
+        t = threading.Thread(target=lambda: got.update(self.s.wait_both("alpha", 0, 0, 30, True, wake=True)))
+        start = time.time()
+        t.start()
+        time.sleep(0.3)
+        self.s.post_message("beta", "*", "fyi all")  # a broadcast: not worth a turn
+        self.s.record(free, "asked", "q", (self.tmp / free).read_bytes())  # a card nobody owns: neither
+        time.sleep(0.4)
+        self.assertTrue(t.is_alive())
+        self.s.record(mine, "accepted", "", (self.tmp / mine).read_bytes())
+        t.join(5)
+        self.assertLess(time.time() - start, 3)
+        # What was not worth a turn comes back with what was, so it is delivered once, together.
+        self.assertEqual((len(got["clicks"]), [m["body"] for m in got["messages"]], got["waking"], got["urgent"]),
+                         (2, ["fyi all"], 1, 0))
+        # At the timeout it hands over what there is, with waking 0.
+        d = self.s.wait_both("alpha", 2, 0, 0, True, wake=True)
+        self.assertEqual((d["clicks"], len(d["messages"]), d["waking"]), ([], 1, 0))
+        # Without wake=1 the endpoint behaves as before: anything for the name ends the wait.
+        self.s.TOKEN = "secret-abc"
+        d = self.agent("GET", "/api/wait?as=alpha&after=2&mafter=0&timeout=30")[1]
+        self.assertEqual((len(d["messages"]), d["waking"], d["urgent"]), (1, 0, 0))
+        self.s.post_message("beta", "alpha", "now", urgent=True)
+        d = self.agent("GET", "/api/wait?as=alpha&after=2&mafter=1&timeout=30&wake=1")[1]
+        self.assertEqual((d["waking"], d["urgent"], d["messages"][0]["urgent"]), (1, 1, True))
+
+    def test_signal_counts_what_waits_without_content_or_side_effects(self):
+        self.s.TOKEN = "secret-abc"
+        mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
+        self.s.set_owner(mine, "alpha")
+        sig = lambda q="": self.agent("GET", "/api/signal?as=Alpha" + q)[1]
+        self.assertEqual(sig(), {"pending": 0, "urgent": 0, "waking": 0, "cursor": {"click": 0, "msg": 0}})
+        self.s.record(mine, "accepted", "", (self.tmp / mine).read_bytes())
+        self.s.record(free, "asked", "q", (self.tmp / free).read_bytes())
+        self.s.post_message("beta", "alpha", "secret words", urgent=True)
+        self.s.post_message("beta", "*", "fyi")
+        self.s.post_message("beta", "gamma", "not alpha's")
+        # No cursor given and none polled yet: clicks count from now (as a first wait does), messages from the start.
+        self.assertEqual(sig(), {"pending": 2, "urgent": 1, "waking": 1, "cursor": {"click": 2, "msg": 3}})
+        self.assertEqual(sig("&after=0&mafter=0"), {"pending": 4, "urgent": 1, "waking": 2, "cursor": {"click": 2, "msg": 3}})
+        self.assertEqual(sig("&after=2&mafter=3")["pending"], 0)
+        self.assertNotIn("secret words", json.dumps(sig("&after=0&mafter=0")))
+        # Asking writes nothing: no cursor is remembered and the name doesn't count as listening.
+        self.assertEqual(self.s.polls(), {})
+        self.assertFalse(self.s.listening("alpha"))
+        # Once the session has polled, its own cursor is the default.
+        self.agent("GET", "/api/wait?as=alpha&after=1&mafter=1&timeout=0")
+        self.assertEqual(sig()["pending"], 2)
+        self.assertEqual(self.call("GET", "/api/signal?as=alpha")[0], 401)
+        self.assertEqual(self.agent("GET", "/api/signal?as=alpha", token="wrong")[0], 401)
+        self.assertEqual(self.agent("GET", "/api/signal?as=user")[0], 400)
+        self.assertEqual(self.agent("GET", "/api/signal?as=alpha&after=x")[0], 400)
+        self.assertIn("/api/signal", self.s.AGENT_PATHS)
+
+    def test_board_py_sends_urgent_and_reads_its_signal(self):
+        self.s.TOKEN = "secret-abc"
+        url = self.live()
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+        env = {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc", "XDG_STATE_HOME": str(state)}
+        cli = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), *a], env=env,
+                                        capture_output=True, text=True, timeout=20)
+        self.assertEqual(json.loads(cli("signal", "--as", "beta").stdout)["pending"], 0)
+        self.assertEqual(cli("send", "--as", "alpha", "--to", "beta", "--urgent", "stop the deploy").stdout.strip(), "sent #1 to beta")
+        self.assertEqual(cli("send", "--as", "alpha", "--to", "beta", "carry on").stdout.strip(), "sent #2 to beta")
+        self.assertEqual(json.loads(cli("signal", "--as", "beta").stdout),
+                         {"pending": 2, "urgent": 1, "waking": 2, "cursor": {"click": 0, "msg": 2}})
+        out = cli("inbox", "--as", "beta").stdout
+        self.assertRegex(out, r"#1 from alpha at \d\d:\d\d \[urgent\]: stop the deploy")
+        self.assertNotIn("[urgent]", out.splitlines()[1])
+        self.assertEqual(json.loads(cli("signal", "--as", "beta").stdout)["pending"], 0)  # its own cursor moved
+        self.assertNotIn("secret-abc", cli("signal", "--as", "beta").stdout + cli("signal", "--as", "beta").stderr)
+
+    def wake_hook(self, *argv, inp=None, env=None):
+        hook = ROOT / "plugins" / "hiroba" / "hooks" / "wake-hook.py"
+        p = subprocess.run([sys.executable, str(hook), *argv], input=json.dumps(inp) if inp is not None else "",
+                           capture_output=True, text=True, env=env, timeout=20)
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        return json.loads(p.stdout) if p.stdout.strip().startswith("{") else p.stdout
+
+    def wake_env(self, url):
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, ignore_errors=True)
+        return {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc", "XDG_STATE_HOME": str(state),
+                "HIROBA_CONFIG": str(state / "none.json"), "HIROBA_HOOK_INTERVAL": "10"}
+
+    def test_wake_hook_learns_the_name_then_continues_a_turn_for_what_waits(self):
+        self.s.TOKEN = "secret-abc"
+        env = self.wake_env(self.live())
+        ev = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-1", **inp}, env=env)
+        # No name yet: session start explains, everything else is silent.
+        self.assertIn("isn't listening yet", ev("session-start")["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(ev("stop"), "")
+        # The agent's own board.py call names the session.
+        out = ev("after-tool", tool_name="Bash", tool_input={"command": 'python3 "/x/board.py" status --as "Beta One" --task t'})
+        self.assertEqual(out["hookSpecificOutput"]["hookEventName"], "PostToolUse")
+        self.assertIn('listening as "beta-one"', out["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(ev("stop"), "")  # nothing waits
+        self.s.post_message("alpha", "*", "fyi")  # a broadcast is not worth a turn
+        self.assertEqual(ev("stop"), "")
+        self.s.post_message("alpha", "beta-one", "private words")
+        out = ev("stop")
+        self.assertEqual(out["decision"], "block")
+        self.assertIn('2 waiting for "beta-one" (1 worth a turn, 0 urgent)', out["reason"])
+        self.assertIn('board.py" wait --as "beta-one" --timeout 0', out["reason"])
+        self.assertNotIn("private words", out["reason"])
+        self.assertNotIn("secret-abc", json.dumps(out))
+        self.assertEqual(ev("stop", stop_hook_active=True), "")  # the same batch is announced once
+        # Reading with board.py moves the cursor the hook counts from.
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "wait", "--as", "beta-one", "--timeout", "0"],
+                           env=env, capture_output=True, text=True, timeout=20)
+        self.assertIn("private words", r.stdout)
+        self.assertEqual(ev("prompt"), "")
+
+    def test_wake_hook_caps_continuations_and_speaks_mid_turn_only_for_urgent(self):
+        self.s.TOKEN = "secret-abc"
+        env = self.wake_env(self.live())
+        env["HIROBA_AS"] = "beta"
+        ev = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-2", **inp}, env=env)
+        for n in range(4):
+            self.s.post_message("alpha", "beta", f"m{n}")
+            out = ev("stop")
+            self.assertEqual(bool(out), n < 3, n)  # three in a row, then it waits for the person
+        self.assertIn("while you were idle, 4 waiting", ev("prompt")["hookSpecificOutput"]["additionalContext"])
+        self.s.post_message("alpha", "beta", "m5")
+        self.assertEqual(ev("stop")["decision"], "block")  # the person's prompt reset the count
+        # After a tool call: quiet for a normal message, loud for an urgent one, and at most every interval.
+        env2 = dict(env, HIROBA_AS="gamma")
+        ev2 = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-3", **inp}, env=env2)
+        self.s.post_message("alpha", "gamma", "normal")
+        self.assertEqual(ev2("after-tool", tool_name="Bash", tool_input={"command": "ls"}), "")
+        self.s.post_message("alpha", "gamma", "now", urgent=True)
+        self.assertEqual(ev2("after-tool", tool_name="Bash", tool_input={"command": "ls"}), "")  # inside the interval
+        sf = next((Path(env2["XDG_STATE_HOME"]) / "hiroba" / "wake").glob("codex-s-3.json"))
+        st = json.loads(sf.read_text())
+        st["checked"] -= 60
+        sf.write_text(json.dumps(st))
+        self.assertEqual(oct(sf.stat().st_mode & 0o777), "0o600")
+        out = ev2("after-tool", tool_name="Bash", tool_input={"command": "ls"})
+        self.assertIn("an urgent message just arrived", out["hookSpecificOutput"]["additionalContext"])
+
+    def test_wake_hook_speaks_each_hosts_format_and_never_fails_a_turn(self):
+        self.s.TOKEN = "secret-abc"
+        env = self.wake_env(self.live())
+        env["HIROBA_AS"] = "beta"
+        self.s.post_message("alpha", "beta", "hi")
+        sid = iter(range(100))
+        ev = lambda host, kind: self.wake_hook(host, kind, inp={"session_id": f"h-{next(sid)}"}, env=env)
+        self.assertEqual(set(ev("gemini", "stop")), {"decision", "reason"})
+        self.assertEqual(ev("gemini", "stop")["decision"], "deny")
+        self.assertIn("additionalContext", ev("gemini", "prompt")["hookSpecificOutput"])
+        self.assertEqual(ev("vibe", "stop")["decision"], "deny")
+        self.assertIn("additional_context", ev("vibe", "prompt")["hook_specific_output"])
+        self.assertEqual(ev("claude", "stop")["decision"], "block")
+        # Garbage in, an unknown host, no session id: silence and exit 0.
+        self.assertEqual(self.wake_hook("codex", "stop", inp=[1, 2], env=env), "")
+        self.assertEqual(self.wake_hook("nope", "stop", inp={"session_id": "x"}, env=env), "")
+        self.assertEqual(self.wake_hook("codex", "stop", inp={}, env=env), "")
+        # An unreachable hub: silent twice, then said once (never at a turn end), then silent again.
+        dead = dict(env, HIROBA_URL="http://127.0.0.1:9")
+        sf = Path(dead["XDG_STATE_HOME"]) / "hiroba" / "wake" / "codex-d-1.json"
+        seen = []
+        for _ in range(4):
+            seen.append(self.wake_hook("codex", "prompt", inp={"session_id": "d-1"}, env=dead))
+            st = json.loads(sf.read_text())
+            st["quiet_until"] = 0
+            sf.write_text(json.dumps(st))
+        self.assertEqual([bool(x) for x in seen], [False, False, True, False])
+        self.assertIn("NOT delivering", seen[2]["hookSpecificOutput"]["additionalContext"])
+        back = self.wake_hook("codex", "prompt", inp={"session_id": "d-1"}, env=env)
+        self.assertIn("delivering to \"beta\" again", back["hookSpecificOutput"]["additionalContext"])
+
+    def test_wake_hook_installs_into_each_hosts_own_config_and_out_again(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        run = lambda verb, host, target: self.wake_hook(verb, host, env={**os.environ, "HIROBA_HOOK_TARGET": str(target)})
+        codex = tmp / "hooks.json"
+        codex.write_text(json.dumps({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}}))
+        self.assertIn("installed in", run("install", "codex", codex))
+        run("install", "codex", codex)  # twice: still one entry per event
+        d = json.loads(codex.read_text())
+        self.assertEqual(sorted(d["hooks"]), ["PostToolUse", "SessionStart", "Stop", "UserPromptSubmit"])
+        self.assertEqual([len(d["hooks"][e]) for e in ("Stop", "PostToolUse")], [2, 1])
+        self.assertTrue(d["hooks"]["Stop"][1]["hooks"][0]["command"].endswith('wake-hook.py" codex stop'))
+        self.assertTrue((tmp / "hooks.json.before-hiroba").exists())
+        run("uninstall", "codex", codex)
+        self.assertEqual(json.loads(codex.read_text()), {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "mine"}]}]}})
+        gem = tmp / "settings.json"
+        run("install", "gemini", gem)
+        g = json.loads(gem.read_text())["hooks"]
+        self.assertEqual((sorted(g), g["AfterAgent"][0]["matcher"], g["AfterAgent"][0]["hooks"][0]["timeout"]),
+                         (["AfterAgent", "AfterTool", "BeforeAgent", "SessionStart"], "*", 10000))
+        vibe = tmp / "hooks.toml"
+        vibe.write_text('[[hooks]]\nname = "mine"\ntype = "post_tool"\ncommand = "true"\n')
+        run("install", "vibe", vibe)
+        run("install", "vibe", vibe)
+        text = vibe.read_text()
+        self.assertEqual((text.count("[[hooks]]"), text.count('type = "post_agent"'), text.count('name = "mine"')), (5, 1, 1))
+        if sys.version_info >= (3, 11):
+            import tomllib
+            self.assertEqual(len(tomllib.loads(text)["hooks"]), 5)
+        run("uninstall", "vibe", vibe)
+        self.assertEqual(vibe.read_text(), '[[hooks]]\nname = "mine"\ntype = "post_tool"\ncommand = "true"\n')
+        bad = tmp / "bad.json"
+        bad.write_text("{not json")
+        self.assertIn("left", run("install", "codex", bad))
+        self.assertEqual(bad.read_text(), "{not json")
+
+    def test_the_watcher_runs_its_command_once_per_batch_worth_a_turn(self):
+        self.s.TOKEN = "secret-abc"
+        env = self.wake_env(self.live())
+        out = Path(env["XDG_STATE_HOME"]) / "woken.txt"
+        hook = ROOT / "plugins" / "hiroba" / "hooks" / "wake-hook.py"
+        cmd = [sys.executable, str(hook), "watch", "--as", "Beta", "--",
+               sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')", str(out), "{text}"]
+        self.s.post_message("alpha", "beta", "private words")
+        w = subprocess.Popen(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: w.poll() is None and w.kill())
+        for _ in range(40):
+            if out.exists():
+                break
+            time.sleep(0.25)
+        self.assertIn('1 waiting for "beta" (1 worth a turn, 0 urgent)', out.read_text())
+        self.assertNotIn("private words", out.read_text())
+        self.assertNotIn("secret-abc", out.read_text())
+        time.sleep(1)
+        self.assertEqual(out.read_text().count("\n"), 1)  # unread still, but announced once
+        w.kill()
+        # An unreachable hub: it says so on stderr at the third failed check and keeps trying.
+        dead = dict(env, HIROBA_URL="http://127.0.0.1:9")
+        r = subprocess.run(cmd[:5] + ["--once", "--"] + cmd[6:], env=dead, capture_output=True, text=True, timeout=20)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
     def test_banner_shows_while_nobody_listens(self):
         self.assertIn("id='deaf'", self.call("GET", "/slack")[1])
         self.assertEqual(self.api("/api/listening"), {})

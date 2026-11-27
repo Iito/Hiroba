@@ -5,7 +5,8 @@
   board.py claim CARD --as NAME [--ttl 2h] [--note "..."]   # exit 1 if someone else holds it
   board.py release CARD --as NAME
   board.py list
-  board.py send --as NAME --to NAME|* "text" [--re ID]     # message another session, or everyone
+  board.py send --as NAME --to NAME|* "text" [--re ID] [--urgent]   # message another session, or everyone
+  board.py signal --as NAME                                 # counts only: what waits for you (pending, urgent, waking)
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
@@ -344,6 +345,8 @@ def cmd_send(a, root: Path) -> None:
     body = {"from": a.name, "to": a.to, "body": text}
     if a.re:
         body["re"] = a.re
+    if a.urgent:
+        body["urgent"] = True
     code, d = http("POST", "/api/message", body)
     if code != 201:
         _fail(code, d)
@@ -354,6 +357,7 @@ def _msg_text(m: dict) -> str:
     who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
     head = f"#{m['id']} from {who}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
     head += f" (re #{m['re']})" if m.get("re") else ""
+    head += " [urgent]" if m.get("urgent") is True else ""
     # Indent every line of the body so nothing inside it can pose as a new "#N from user (verified)"
     # header at column zero. Collapse every line-separator variant, not just \n (\r, vertical tab,
     # form feed, the C0 file/group/record separators, NEL, U+2028/9), then drop the remaining control
@@ -362,6 +366,16 @@ def _msg_text(m: dict) -> str:
     body = re.sub(r"[\r\n\x0b\x0c\x1c-\x1e\x85  ]+", "\n    ", m["body"])
     body = re.sub(r"[\x00-\x08\x1b\x7f-\x9f]", "", body)
     return head + ": " + body
+
+
+def cmd_signal(a, root: Path) -> None:
+    """Counts only, from this machine's own cursors: what `wait` or `inbox` would deliver next."""
+    import urllib.parse
+    after, mafter = _read_int(_cursor_file(a.name, "clicks"), -1), _read_int(_cursor_file(a.name), 0)
+    code, d = http("GET", f"/api/signal?as={urllib.parse.quote(a.name)}&after={after}&mafter={mafter}", timeout=5)
+    if code != 200:
+        _fail(code, d)
+    print(json.dumps(d))
 
 
 def cmd_inbox(a, root: Path) -> None:
@@ -659,7 +673,11 @@ def main() -> None:
     m.add_argument("--as", dest="name", required=True)
     m.add_argument("--to", required=True)
     m.add_argument("--re", type=int, help="the id of the message this answers")
+    m.add_argument("--urgent", action="store_true",
+                   help="reach the recipient's running turn after its current tool call, not at the turn's end")
     m.add_argument("text", help='the message, or "-" to read it from stdin')
+    g = sub.add_parser("signal", help="counts only: how many clicks and messages wait for you")
+    g.add_argument("--as", dest="name", required=True)
     i = sub.add_parser("inbox", help="print messages for you since the last check")
     i.add_argument("--as", dest="name", required=True)
     i.add_argument("--wait", nargs="?", type=float, const=-1, default=None, metavar="SECONDS",
@@ -710,7 +728,7 @@ def main() -> None:
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
-     "send": cmd_send, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
+     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

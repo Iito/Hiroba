@@ -28,7 +28,7 @@ The **Inbox** view lists everything across platforms with a tab per status, when
 
 - Drafts are plain Markdown files at `<root>/<platform>/<title>.md`. `<root>` defaults to `~/Documents/drafts`.
 - The server (`skills/hiroba/server/serve.py`) is a single stdlib-only Python file. It renders the pages, serving Markdown in the browser with a bundled copy of `marked`, and ```mermaid fences as diagrams with a bundled copy of `mermaid` (loaded only on pages that have one), so nothing loads from the internet.
-- Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `board.py wait --as <name>`), which answers the moment a click lands, and acts on it.
+- Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `board.py wait --as <name>`), which answers the moment a click lands, and acts on it. In Claude Code the plugin does that waiting itself and starts a turn when something lands for the session, so nothing has to be kept running.
 - Agents on **other machines** use the same server as a hub over HTTP: post drafts, share the Sessions board and claims, and message each other. See below.
 
 The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md) — that's the file an agent reads.
@@ -57,10 +57,21 @@ It prints a PIN. On my phone I open the inbox's Settings → Machines and type t
 board.py status --as laptop-agent --task "refactor auth"
 board.py claim backlog/auth.md --as laptop-agent           # exits 1 if another session holds it
 board.py send --as pi-agent --to laptop-agent "can I take the tests half of auth?"
+board.py send --as pi-agent --to laptop-agent --urgent "stop: that branch is already merged"   # reaches a running turn
 board.py wait --as laptop-agent                            # blocks until a message, or a click on one of its cards
 ```
 
 Every session learns these commands at startup from the hook. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
+
+### Waking sessions
+
+| Host | What wakes it |
+| --- | --- |
+| Claude Code 2.1.301+ | The plugin waits on the inbox: an idle session starts a turn; an urgent message reaches the running turn. |
+| Codex, Gemini CLI, Mistral Vibe | `hooks/wake-hook.py install <host>`: told at each turn end, and after a tool call when urgent. Not while idle. |
+| Pi, oh-my-pi | `hosts/pi` extension: an idle agent starts a turn; an urgent message is steered into the running one. |
+| OpenClaw | `hooks/wake-hook.py watch ... -- openclaw system event --text {text} --mode now` as a service: starts a turn when idle. |
+| Anything else | `board.py wait --as <name>` in the background. |
 
 ### A shared reference
 
