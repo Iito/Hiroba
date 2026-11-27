@@ -970,10 +970,28 @@ class HirobaTest(unittest.TestCase):
         # its folder still has a draft, so it keeps a tab, with a color of its own
         self.assertIn("<span class='lbl'>Discord</span>", self.call("GET", "/")[1])
         self.assertNotEqual(self.s.pinfo("discord")[1], "#6e7781")
-        for bad in ({"platforms": {"slack": {"remove": True}}}, {"platforms": {"decisions": {"label": "x"}}},
+        for bad in ({"platforms": {"others": {"remove": True}}}, {"platforms": {"decisions": {"label": "x"}}},
                     {"platforms": {"Bad Key": {"label": "x"}}}, {"platforms": {"jira": {"color": "red"}}},
                     {"platforms": {"jira": {"format": "pdf"}}}, {"platforms": {"jira": {"label": ""}}}):
             self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
+
+    def test_a_removed_built_in_platform_stays_removed_until_added_back(self):
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"teams": {"notes": "x"}}})[0], 200)
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"teams": {"remove": True}}})[0], 200)
+        self.assertNotIn("teams", self.api("/api/settings")["platforms"])
+        # a later save of something else doesn't bring it back
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}})[0], 200)
+        self.assertNotIn("teams", self.api("/api/settings")["platforms"])
+        self.assertNotIn("data-p='teams'", self.call("GET", "/settings")[1])
+        # adding the folder back restores the built-in's defaults
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"teams": {"enabled": True}}})[0], 200)
+        got = self.api("/api/settings")["platforms"]["teams"]
+        self.assertEqual((got["label"], got["color"], got["notes"], got["enabled"]), ("Microsoft Teams", "#4b53bc", "", True))
+        # the catch-all for drafts with no platform can't be removed, and has no Remove button
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"others": {"remove": True}}})[0], 400)
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("removePlat('slack')", page)
+        self.assertNotIn("removePlat('others')", page)
 
     def test_settings_page_edits_platform_look(self):
         page = self.call("GET", "/settings")[1]
