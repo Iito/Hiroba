@@ -1164,6 +1164,32 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 201, d)
         return d
 
+    def test_settings_puts_a_pending_pairing_request_above_everything_else(self):
+        self.pair(ip="10.0.0.9")
+        page = self.call("GET", "/settings")[1]
+        order = [page.index(m) for m in ("wants to pair", "id='pair-pin'", "id='sec-update'", "id='sec-reviewer'",
+                                         "id='sec-features'", "id='sec-voice'", "id='sec-platforms'", "class='savebar'")]
+        self.assertEqual(order, sorted(order))
+        # The request and the PIN box sit in the block the page re-fetches, in a card flagged for attention.
+        machines = page[page.index("<div id='machines'>"):page.index("id='sec-update'")]
+        self.assertIn("class='card attn'", machines)
+        self.assertIn("wants to pair", machines)
+        self.assertIn("id='pair-msg'", machines)
+        for anchor in ("machines", "sec-update", "sec-reviewer", "sec-features", "sec-voice", "sec-platforms"):
+            self.assertIn(f"href='#{anchor}'", page)  # every jump link has its target
+            self.assertEqual(page.count(f"id='{anchor}'"), 1)
+
+    def test_settings_marks_revoking_a_machine_as_destructive_and_says_when_nothing_waits(self):
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("No machine is asking to pair right now.", page)
+        self.assertIn("No paired machines yet.", page)
+        self.assertNotIn("class='card attn'", page[page.index("<div id='machines'>"):page.index("id='sec-update'")])
+        dev = self.pair(ip="10.0.0.9")
+        self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("<button class='sm danger' onclick=\"pairAct('revoke',", page)
+        self.assertNotIn("No paired machines yet.", page)
+
     def test_pairing_gives_a_machine_its_own_key_after_the_pin(self):
         stranger = "10.0.0.9"
         self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)

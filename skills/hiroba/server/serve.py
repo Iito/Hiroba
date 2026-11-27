@@ -1337,7 +1337,7 @@ def update_html() -> str:
     """Settings → Hub version."""
     st = update_status()
     if not st:
-        return ("<h2>Hub version</h2><div class='card'><div class='row2'><div class='t'><b>Self-update isn't set up here</b>"
+        return ("<h2 id='sec-update'>Hub version</h2><div class='card'><div class='row2 none'><div class='t'><b>Self-update isn't set up here</b>"
                 "<span>Install the updater on the server (SKILL.md, \"Self-update\") to update the hub from this page.</span>"
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
@@ -1365,17 +1365,19 @@ def update_html() -> str:
                  + "</div></div>")
     pk = bool(getattr(_req, "pk_host", "")) and bool(passkeys(_req.pk_host))
     # Action row: "Check" needs no auth (plain inline button); apply/rollback open the confirm overlay.
-    btns = "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    # The update itself leads when there is one; checking again is the fallback.
+    btns = ""
     if newer and lat.get("fast_forward", True):
         lbl = esc(_ver_label(lat))
-        btns += f"<button class='sm' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
+        btns += f"<button class='sm pri' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
+    btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
     if prev.get("sha"):
         lbl = esc(_ver_label(prev))
         btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
     acts_hidden = " style='display:none'" if busy else ""
     rows += (f"<div class='row2' id='upacts'{acts_hidden}><div class='t'>"
-             f"<span>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
-             f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>{btns}</div>"
+             f"<div class='inl' style='margin-top:0'>{btns}</div>"
+             f"<span class='hint'>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
              "<div id='upm' class='meta'></div></div></div>")
     # Live progress, seeded server-side so a reload mid-update (or a second tab) shows real state at once.
     seed = esc(st.get("state") or "") + ((" — " + esc(st.get("message"))) if st.get("message") else "")
@@ -1393,7 +1395,7 @@ def update_html() -> str:
                "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
                "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
     js = "<script>" + PK_JS + _UPDATE_JS + ("upT0=Date.now();upPoll();" if busy else "") + "</script>"
-    return f"<h2>Hub version</h2><div class='card'>{rows}{overlay}</div>{js}"
+    return f"<h2 id='sec-update'>Hub version</h2><div class='card{' attn' if newer else ''}'>{rows}{overlay}</div>{js}"
 
 
 _UPDATE_JS = r"""
@@ -2428,11 +2430,27 @@ def settings_api() -> dict:
 
 
 SET_CSS = """
-.set h2{margin:26px 0 8px}.set .card{padding:6px 16px}
+.set h2{margin:28px 0 8px;font-size:17px;scroll-margin-top:68px}.set #machines{scroll-margin-top:68px}.set .card{padding:6px 16px}
+.set p.meta{display:block;margin:0 0 10px}.set code{overflow-wrap:anywhere}
+.set .snav{margin:0 0 4px}.set .snav a{padding:5px 12px}
 .set .row2{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
 .set .row2:last-child{border:0}.set .row2 .t{flex:1;min-width:0}.set .row2 .t b{display:block}
 .set .row2 .t span{color:var(--muted);font-size:13px}
-.set input[type=text],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
+.set .row2 .t{overflow-wrap:anywhere}.set .row2>button{flex:none;align-self:center}
+.set .row2 .t>.meta{display:block;margin:6px 0 0}.set .row2 .t>.meta:empty{display:none}
+.set .row2 .t>.hint{display:block;margin-top:8px}
+.set .row2.none .t,.set .row2.none .t span{color:var(--muted)}
+.set .sub{font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:10px 0 0}
+.set .card.attn{border-left:3px solid var(--warn)}.set .card.bad{border-left:3px solid var(--no)}
+.set button.sm{padding:5px 12px;font-size:13px}
+.set button.danger{color:var(--no);border-color:color-mix(in srgb,var(--no) 45%,var(--line))}
+.set button.danger:hover{background:var(--nobg);border-color:var(--no)}
+.set .inl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.set .inl input[type=text],.set .inl input[type=password]{flex:1;min-width:0;width:auto}
+.set .inl #pair-pin{max-width:150px;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+.set .grp{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:34px 0 -12px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.set .grp span{font-weight:500;letter-spacing:0;text-transform:none}
+.set input[type=text],.set input[type=password],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
 .set label.f{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
 .set .sw2{position:relative;width:40px;height:22px;flex:none}.set .sw2 input{opacity:0;width:0;height:0}
 .set .sw2 span{position:absolute;inset:0;background:var(--line);border-radius:999px;cursor:pointer;transition:.15s}
@@ -2443,7 +2461,14 @@ SET_CSS = """
 .set .pl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px}.set .pl .pn{flex:1;min-width:140px;font-weight:600}
 .set .pl .pk{width:150px}.set .pl select{width:auto}.set .pl .meta{margin:0;font-size:12px}
 .set .lock{font-size:12px;color:var(--muted)}
-.set .savebar{position:sticky;bottom:0;background:var(--bg);padding:12px 0;display:flex;gap:10px;align-items:center}
+.set .savebar{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);margin-top:6px;padding:12px 0;display:flex;gap:10px;align-items:center}
+.set .savebar .meta{margin:0}
+@media (max-width:600px){
+ .set input[type=text],.set input[type=password],.set select,.set textarea,.set .ovl-box input[type=password]{font-size:16px}
+ .set button.sm{min-height:38px;padding:6px 14px}
+ .set .pl .pk{width:auto;flex:1;min-width:120px}
+ .set .savebar .ok{min-width:120px;min-height:42px}
+}
 """
 
 
@@ -2455,32 +2480,37 @@ def _switch(name: str, on: bool, disabled: bool = False) -> str:
 def reviewer_html() -> str:
     """The Reviewer block on /settings: whether approvals need the passcode, and the signed-in browsers."""
     if not reviewer_required():
-        return ("<h2>Reviewer</h2><div class='card'><div class='row2'><div class='t'><b>Approvals aren't protected</b>"
+        return ("<h2 id='sec-reviewer'>Reviewer</h2><div class='card attn'><div class='row2'><div class='t'><b>Approvals aren't protected</b>"
                 "<span>Any program on an allowed device, agents included, can click Accept or save a rule. Set a passcode on the "
                 "server and sign in once per browser: <code>python3 serve.py set-passcode</code>, or in the container "
                 "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>.</span></div></div></div>")
     rows = "".join(
         f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a browser')}</b><span>{esc(x.get('ip') or '')} · "
         f"signed in {esc(ago(x.get('ts') or 0))} · seen {esc(ago(x.get('seen') or 0))}</span></div>"
-        f"<button class='sm' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
+        f"<button class='sm danger' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
         for x in reviewer_sessions()
-    ) or "<div class='row2'><div class='t'><span>No browser is signed in.</span></div></div>"
-    tries = ""
-    if _login_seen["n"]:
-        tries = (f"<div class='row2'><div class='t'><b style='color:var(--no)'>{_login_seen['n']} wrong passcode "
-                 f"tr{'y' if _login_seen['n'] == 1 else 'ies'} since the server started</b><span>last from "
-                 f"{esc(_login_seen['ip'])} · {esc(ago(_login_seen['ts']))}. If that wasn't you, something on that "
-                 "device is guessing.</span></div></div>")
+    ) or "<div class='row2 none'><div class='t'><span>No browser is signed in.</span></div></div>"
     return (
-        "<h2>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
-        + (f"<div class='card'>{tries}</div>" if tries else "") +
-        f"<div class='card'>{rows}<div class='row2'><div class='t'><span>This browser</span></div>"
+        "<h2 id='sec-reviewer'>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
+        f"<div class='card'><div class='sub'>Signed-in browsers</div>{rows}"
+        "<div class='row2'><div class='t'><b>This browser</b><span>Signing out here sends you to the sign-in page.</span></div>"
         "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
         + passkeys_html() +
-        "<script>async function revAct(a,id){const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
+        "<script>async function revAct(a,id){if(a==='pkdel'&&!confirm('Remove this passkey? It can no longer sign in or confirm an update.'))return;"
+        "const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
         "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
         "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
     )
+
+
+def login_tries_html() -> str:
+    """Wrong passcode tries since the server started, shown at the top of /settings: it may need acting on."""
+    if not reviewer_required() or not _login_seen["n"]:
+        return ""
+    return (f"<div class='card bad'><div class='row2'><div class='t'><b style='color:var(--no)'>{_login_seen['n']} wrong passcode "
+            f"tr{'y' if _login_seen['n'] == 1 else 'ies'} since the server started</b><span>last from "
+            f"{esc(_login_seen['ip'])} · {esc(ago(_login_seen['ts']))}. If that wasn't you, something on that "
+            "device is guessing.</span></div></div></div>")
 
 
 def passkeys_html() -> str:
@@ -2488,25 +2518,25 @@ def passkeys_html() -> str:
     rows = "".join(
         f"<div class='row2'><div class='t'><b>{esc(k.get('label') or 'a passkey')}</b><span>{esc(k.get('rp') or '')} · "
         f"added {esc(ago(k.get('ts') or 0))} · {'used ' + esc(ago(k['used'])) if k.get('used') else 'not used yet'}</span></div>"
-        f"<button class='sm' onclick=\"revAct('pkdel','{esc(k.get('id') or '')}')\">Remove</button></div>"
+        f"<button class='sm danger' onclick=\"revAct('pkdel','{esc(k.get('id') or '')}')\">Remove</button></div>"
         for k in passkeys()
-    )
+    ) or "<div class='row2 none'><div class='t'><span>No passkeys yet.</span></div></div>"
     host = getattr(_req, "pk_host", "")
     if host:
-        add = ("<div class='row2'><div class='t'><span>Add a passkey from this device: enter the passcode, then confirm with "
-               "Face ID, a fingerprint or the device PIN.</span><form id='pkf' style='display:flex;gap:8px;margin-top:8px'>"
-               "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode' "
-               "style='flex:1;font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px'>"
-               "<button class='sm'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
+        add = ("<div class='row2'><div class='t'><b>Add a passkey from this device</b><span>Enter the passcode, then confirm with "
+               "Face ID, a fingerprint or the device PIN.</span><form id='pkf' class='inl'>"
+               "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
+               "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
                f"<script>{PK_JS}document.getElementById('pkf').onsubmit=e=>{{e.preventDefault();"
                "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}}</script>")
     elif HOST_NAMES:
         links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
-        add = f"<div class='row2'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
+        add = f"<div class='row2 none'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
     else:
-        add = ("<div class='row2'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
+        add = ("<div class='row2 none'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
                "then list the name in <code>hostnames</code> and the proxy in <code>trusted_proxies</code>.</span></div></div>")
-    return f"<h2>Passkeys</h2><div class='card'>{rows}{add}</div>"
+    return ("<h2 id='sec-passkeys'>Passkeys</h2><p class='meta'>Sign in, or confirm an update, with Face ID or a fingerprint "
+            f"instead of typing the passcode.</p><div class='card'>{rows}{add}</div>")
 
 
 def machines_html() -> str:
@@ -2516,11 +2546,15 @@ def machines_html() -> str:
         f"<button class='sm' onclick=\"pairAct('deny','{esc(p['id'])}','')\">Deny</button></div>"
         for p in pending_pairs()
     )
+    waiting = (f"<div class='sub'>Waiting for your PIN</div>{reqs}" if reqs else
+               "<div class='row2 none'><div class='t'><span>No machine is asking to pair right now.</span></div></div>")
     approve = (
         "<div class='row2'><div class='t'><b>Approve with the PIN</b><span>The machine shows it after <code>board.py pair</code>. "
-        "Only approve a request you started yourself.</span><span id='pair-msg' class='meta'></span></div>"
-        "<input type='text' id='pair-pin' inputmode='numeric' autocomplete='off' placeholder='123-456' style='max-width:110px'>"
-        "<button class='sm' onclick='pairApprove()'>Approve</button></div>"
+        "Only approve a request you started yourself.</span>"
+        "<form class='inl' onsubmit='pairApprove();return false'>"
+        "<input type='text' id='pair-pin' inputmode='numeric' autocomplete='off' placeholder='123-456' aria-label='Pairing PIN'>"
+        "<button class='sm pri'>Approve</button></form>"
+        "<div id='pair-msg' class='meta'></div></div></div>"
     )
     rows = []
     for d in load_devices():
@@ -2528,16 +2562,18 @@ def machines_html() -> str:
         paired = datetime.fromtimestamp(d.get("created", 0)).strftime("%Y-%m-%d")
         rows.append(
             f"<div class='row2'><div class='t'><b>{esc(d.get('name', ''))}</b><span>{esc(d.get('ip', ''))} · paired {paired} · {esc(seen)}</span></div>"
-            f"<button class='sm' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
+            f"<button class='sm danger' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
         )
-    devs = "".join(rows) or "<div class='row2'><div class='t'><span>No paired machines yet.</span></div></div>"
+    devs = "".join(rows) or "<div class='row2 none'><div class='t'><span>No paired machines yet.</span></div></div>"
     shared = "is set" if TOKEN else "isn't set"
+    # Pending requests and the PIN box come first on the page: they are the one thing here with a clock on it.
     return (
         "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, run "
-        f"<code>board.py pair --url http://&lt;this inbox&gt;:{PORT}</code> on it. It shows a PIN; type it here. The machine "
-        "then gets a key of its own (stored here only as a hash) and access from its address. Revoking a machine cuts only its key.</p>"
-        f"<div class='card'>{reqs}{approve}</div><div class='card'>{devs}</div>"
-        f"<p class='meta'>The shared token in the config file {shared}; it keeps working alongside paired keys.</p></div>"
+        f"<code>board.py pair --url http://&lt;this inbox&gt;:{PORT}</code> on it, then type the PIN it shows here.</p>"
+        f"<div class='card{' attn' if reqs else ''}'>{waiting}{approve}</div>"
+        f"<div class='card'><div class='sub'>Paired machines</div>{devs}</div>"
+        "<p class='meta'>A paired machine gets a key of its own (stored here only as a hash) and access from its address. "
+        f"Revoking a machine cuts only its key. The shared token in the config file {shared}; it keeps working alongside paired keys.</p></div>"
     )
 
 
@@ -2572,7 +2608,7 @@ def settings_page() -> bytes:
             f"<input type='text' class='pn' data-k='platforms.{esc(k)}.label' value='{esc(p['label'])}' title='Name shown on the tab'>"
             f"<span class='meta'>folder <code>{esc(k)}/</code> · preview</span>"
             f"<select data-k='platforms.{esc(k)}.format' title='How the preview renders it'>{fmt_opts(p['format'])}</select>"
-            + (f"<button class='sm' onclick=\"removePlat('{esc(k)}')\">Remove</button>" if p.get("custom") else "")
+            + (f"<button class='sm danger' onclick=\"removePlat('{esc(k)}')\">Remove</button>" if p.get("custom") else "")
             + "</div>"
             f"<input type='text' data-k='platforms.{esc(k)}.connection' value='{esc(p['connection'])}' placeholder='How the agent sends it, e.g. Slack MCP, gh CLI, Jira MCP, Graph API, SMTP'>"
             f"<input type='text' style='margin-top:6px' data-k='platforms.{esc(k)}.notes' value='{esc(p['notes'])}' placeholder='Notes for agents (channels, recipients, formatting rules)'>"
@@ -2587,17 +2623,24 @@ def settings_page() -> bytes:
     )
     body = (
         f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
-        "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
-        "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
-        + reviewer_html()
-        + update_html()
+        "<nav class='tabs snav'><a href='#machines'>Machines</a><a href='#sec-update'>Hub version</a>"
+        "<a href='#sec-reviewer'>Reviewer</a><a href='#sec-features'>Features</a><a href='#sec-voice'>Voice</a>"
+        "<a href='#sec-platforms'>Platforms</a></nav>"
+        # Order: what has a clock on it or gets opened for a task (a pairing PIN, an update, sign-ins) first;
+        # the preferences that wait for Save last, under their own divider.
+        + login_tries_html()
         + machines_html()
-        + f"<h2>Features</h2><div class='card'>{feats}</div>"
-        f"<h2>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
-        "<h2>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
+        + update_html()
+        + reviewer_html()
+        + "<div class='grp'>Preferences <span>Nothing below changes until you press Save.</span></div>"
+        f"<h2 id='sec-features'>Features</h2><div class='card'>{feats}</div>"
+        f"<h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
+        "<h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
         "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
         "so a platform with no connection stays draft-only.</p>"
         f"<div class='card'>{plats}</div>"
+        "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
+        "Access rules (allowed devices, port) stay in the config file on this machine.</p>"
         "<div class='savebar'><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'></span></div></div>"
         "<script>"
         "function collect(){const out={features:{},voice:{},platforms:{}};"
@@ -2607,6 +2650,8 @@ def settings_page() -> bytes:
         "async function post(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
         "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
         "function saveSettings(){post(collect())}"
+        "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)"
+        "document.getElementById('saved').textContent='Unsaved changes'});"
         "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
         "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
         "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};post(out)}"
