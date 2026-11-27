@@ -127,6 +127,28 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertEqual(st["previous"]["sha"], two)
 
+    def test_manual_rollback_keeps_the_host_env(self):
+        two = self.push("v2")
+        self.ask("apply", two)
+        # The operator rotated the host-only env after deploying v2. A rollback restores the previous
+        # code but must not overwrite the live container/.env with the old copy's stale one.
+        (self.deploy / "container" / ".env").write_text("HIROBA_GID=2004\n")
+        st = self.ask("rollback")
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertEqual((self.deploy / "container" / ".env").read_text(), "HIROBA_GID=2004\n")
+
+    def test_prev_copy_only_refreshes_from_a_healthy_deploy(self):
+        two = self.push("v2")
+        self.ask("apply", two)                     # .prev becomes v1
+        three = self.push("v3")
+        (self.fake / "broken").write_text(two)     # the running v2 stops answering
+        st = self.ask("apply", three)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), three)
+        # v2 was unhealthy when v3 deployed, so the kept previous copy stays the last good one (v1), not v2.
+        self.assertEqual(st["previous"]["sha"], self.first)
+
     def test_failing_tests_leave_the_running_hub_alone(self):
         two = self.push("v2")
         (self.fake / "fail-tests").write_text("")
