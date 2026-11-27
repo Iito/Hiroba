@@ -163,7 +163,7 @@ const follow = async ($: EngineInterface, live: Live, name: string): Promise<voi
   if (name === live.name) return;
   live.name = name;
   const stored = name === "" ? null : await $.store.get(key(live));
-  live.saved = isSaved(stored) ? stored : { click: -1, msg: 0, queue: [] };
+  live.saved = isSaved(stored) ? stored : { click: -1, msg: -1, queue: [] };
 };
 
 /** Urgent items into a running turn; everything queued as one prompt once idle. */
@@ -273,6 +273,21 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
   if (live.name === "") return 5_000; // unnamed so far: look again soon
   const config = await configOf($);
   if (config === null) return 60_000;
+  if (live.saved.msg < 0) {
+    // A name never followed here starts at the end of both logs: replaying every past broadcast to a
+    // new session would wake it with old news. (The hub reads a cursor past the end as "from the top".)
+    try {
+      const got = await getHub($, live, `${config.url}/api/signal?as=${encodeURIComponent(live.name)}`, config.token);
+      const cur = (JSON.parse(got.text) as { cursor?: { click?: unknown; msg?: unknown } }).cursor;
+      if (!got.ok || typeof cur?.click !== "number" || typeof cur.msg !== "number") throw new Error("no cursor");
+      live.saved.click = cur.click;
+      live.saved.msg = cur.msg;
+      await save($, live);
+    } catch {
+      await failed($, live, "the inbox can't be reached");
+      return Math.min(60_000, 5_000 * live.fails);
+    }
+  }
   const query =
     `as=${encodeURIComponent(live.name)}&after=${live.saved.click}&mafter=${live.saved.msg}` +
     `&timeout=${live.waitSeconds}&wake=1`;
@@ -337,7 +352,7 @@ export const register: Register = (on, options) => {
     isOn: false,
     title: "",
     name: "",
-    saved: { click: -1, msg: 0, queue: [] },
+    saved: { click: -1, msg: -1, queue: [] },
     running: null,
     starts: 0,
     fails: 0,

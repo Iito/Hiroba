@@ -1939,6 +1939,13 @@ td,th{vertical-align:top}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .resolved-tag{color:#4ac26b}}
 .qhint,.qhint2{font-size:11px;font-weight:600;color:#7a5200;background:#fff3d6;border:1px solid #f0d58a;padding:1px 6px;border-radius:999px;margin-left:8px;vertical-align:middle}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .qhint,:root:not([data-theme=light]) .qhint2{color:#f0d58a;background:#3a2e00;border-color:#6b5500}}
+.stab{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:4px 0 18px;overflow-x:auto;scrollbar-width:none}
+.stab::-webkit-scrollbar{display:none}
+.stab a{flex:none;padding:9px 14px;font-size:14px;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;text-decoration:none}
+.stab a:hover{color:var(--fg);text-decoration:none}.stab a.on{color:var(--fg);border-bottom-color:var(--fg);font-weight:600}
+.stab a .n{margin-left:6px;font-size:12px;color:var(--muted);font-weight:500;font-variant-numeric:tabular-nums}
+.stab a.flag:after{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-left:6px;vertical-align:middle}
+.tp[hidden]{display:none}
 /* Menu: hide button in the sidebar header; a slim top bar with the opener when the sidebar is hidden or on a phone */
 #topbar{position:sticky;top:0;z-index:20;margin-left:250px;transition:margin-left .2s ease}
 #mtop{display:none;align-items:center;gap:10px;padding:8px 14px;background:var(--card);border-bottom:1px solid var(--line)}
@@ -2497,12 +2504,7 @@ def settings_api() -> dict:
 SET_CSS = """
 .set h2{margin:28px 0 8px;font-size:17px;scroll-margin-top:68px}.set #machines{scroll-margin-top:68px}.set .card{padding:6px 16px}
 .set p.meta{display:block;margin:0 0 10px}.set code{overflow-wrap:anywhere}
-.set .stab{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:4px 0 18px;overflow-x:auto;scrollbar-width:none}
-.set .stab::-webkit-scrollbar{display:none}
-.set .stab a{flex:none;padding:9px 14px;font-size:14px;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;text-decoration:none}
-.set .stab a:hover{color:var(--fg)}.set .stab a.on{color:var(--fg);border-bottom-color:var(--fg);font-weight:600}
-.set .stab a.flag:after{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--warn);margin-left:6px;vertical-align:middle}
-.set .tp[hidden],.set .savebar[hidden]{display:none}
+.set .savebar[hidden]{display:none}
 .set .tp>h2:first-child,.set #machines>h2{display:none}
 .set .row2{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
 .set .row2:last-child{border:0}.set .row2 .t{flex:1;min-width:0}.set .row2 .t b{display:block}
@@ -2663,6 +2665,19 @@ def machines_html() -> str:
     )
 
 
+def tabs_js(first: str, aliases: str = "{}", after: str = "") -> str:
+    """Tabs driven by the URL hash, so a reload (Save, auto-refresh) and a shared link land on the same tab.
+    `after(t)` runs on every switch; `aliases` maps old anchors to their tab."""
+    return ("<script>(function(){const A=" + aliases + ";"
+            "function show(t){t=A[t]||t;let el=null;"
+            "if(!document.querySelector('.tp[data-t=\"'+t+'\"]')){el=t&&document.getElementById(t);const p=el&&el.closest('.tp');t=p?p.dataset.t:'" + first + "'}"
+            "document.querySelectorAll('.tp').forEach(p=>p.hidden=p.dataset.t!==t);"
+            "document.querySelectorAll('.stab a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+t));"
+            "if(el)el.scrollIntoView({block:'center'});else history.replaceState(null,'','#'+t);" + after + "}"
+            "document.querySelectorAll('.stab a').forEach(a=>a.onclick=e=>{e.preventDefault();show(a.getAttribute('href').slice(1))});"
+            "addEventListener('hashchange',()=>show(location.hash.slice(1)));show(location.hash.slice(1))})()</script>")
+
+
 SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"),
             ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
 
@@ -2739,15 +2754,8 @@ def settings_page() -> bytes:
         "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice and Platforms save together.</span></div></div>"
         "<script>"
         # Tabs: the hash picks the panel, so a reload (after Save) and old #sec-… links land on the same tab.
-        "const PREFS=['sec-features','sec-voice','sec-platforms'];"
-        "function showTab(t){t=t==='sec-passkeys'?'sec-reviewer':t;if(!document.querySelector('.tp[data-t=\"'+t+'\"]'))t='machines';"
-        "document.querySelectorAll('.set .tp').forEach(p=>p.hidden=p.dataset.t!==t);"
-        "document.querySelectorAll('.stab a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+t));"
-        "document.querySelector('.set .savebar').hidden=!PREFS.includes(t);history.replaceState(null,'','#'+t)}"
         "function markTabs(){document.querySelectorAll('.stab a').forEach(a=>{const p=document.querySelector('.tp[data-t=\"'+a.getAttribute('href').slice(1)+'\"]');"
-        "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}"
-        "document.querySelectorAll('.stab a').forEach(a=>a.onclick=e=>{e.preventDefault();showTab(a.getAttribute('href').slice(1))});"
-        "showTab(location.hash.slice(1));markTabs();addEventListener('hashchange',()=>showTab(location.hash.slice(1)));"
+        "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}markTabs();"
         "function collect(){const out={features:{},voice:{},platforms:{}};"
         "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
         "const v=e.type==='checkbox'?e.checked:e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
@@ -2775,6 +2783,8 @@ def settings_page() -> bytes:
         "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
         "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
         "</script>"
+        + tabs_js("machines", "{'sec-passkeys':'sec-reviewer'}",
+                  "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms'].includes(t);")
     )
     return page("Settings", body, "settings", "", drafts())
 
@@ -3020,14 +3030,27 @@ def board_page() -> bytes:
     msgs = "".join(message_html(m, seen) for m in recent_messages()) if f["messages"] else ""
     msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
     body = (
-        f"<style>{BOARD_CSS}</style><h1>Sessions</h1><div class='summary'>{summary}</div>"
+        f"<style>{BOARD_CSS}</style><h1>Sessions</h1>"
+        + "<nav class='stab' role='tablist'>"
+        + "".join(f"<a href='#{t}' role='tab'{' class=flag' if hot else ''}>{lbl}<span class='n'>{n}</span></a>"
+                  for t, lbl, n, hot, on in (
+                      ("sessions", "Sessions", len(cards), counts.get("waiting", 0) > 0, True),
+                      ("messages", "Messages", len(recent_messages()) if f["messages"] else 0, False, f["messages"]),
+                      ("inbox", "Inbox", len(pending), bool(pending), True),
+                      ("backlog", "Backlog", len(backlog), False, f["backlog"]),
+                      ("claims", "Claims", len(other), False, bool(other) and f["claims"]),
+                  ) if on)
+        + "</nav>"
+        + f"<div class='tp' data-t='sessions'><div class='summary'>{summary}</div>"
         f"<div class='grid'>{''.join(cards) or ('' if quiet else '<div class=empty>No session has reported yet.</div>')}</div>"
         + (f"<details class='quiet'><summary><h2>Quiet ({len(quiet)})</h2><span class='meta'>idle or silent for over {QUIET_AFTER // 3600}h</span></summary>"
            f"<div class='grid'>{''.join(quiet)}</div></details>" if quiet else "")
-        + (f"<h2>Agent messages</h2>{say_html(names)}<div class='msgs'>{msgs}</div>" if f["messages"] else "")
-        + f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table>"
-        + (f"<h2>Ready backlog</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table>" if f["backlog"] else "")
-        + (f"<h2>Other claims</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table>" if oc and f["claims"] else "")
+        + "</div>"
+        + (f"<div class='tp' data-t='messages' hidden>{say_html(names)}<div class='msgs'>{msgs}</div></div>" if f["messages"] else "")
+        + f"<div class='tp' data-t='inbox' hidden><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table></div>"
+        + (f"<div class='tp' data-t='backlog' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table></div>" if f["backlog"] else "")
+        + (f"<div class='tp' data-t='claims' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table></div>" if oc and f["claims"] else "")
+        + tabs_js("sessions")
         + "<script>setInterval(()=>{const b=document.getElementById('say-body');"
           "if((b&&b.value)||(document.activeElement&&document.activeElement!==document.body))return;location.reload()},20000);"
           "const sf=document.getElementById('say');if(sf)sf.addEventListener('submit',async e=>{e.preventDefault();"

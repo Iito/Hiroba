@@ -14,7 +14,8 @@ const message = (id: number, body: string, urgent = false) => ({
 });
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
-const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "curl" | "none" = "host") => {
+const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "curl" | "none" = "host",
+             signal = { pending: 0, urgent: 0, waking: 0, cursor: { click: 0, msg: 0 } }) => {
   const curls: { argv: readonly string[]; stdin: string }[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
@@ -28,6 +29,8 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
   };
   on("process.run", async (_$, e) => {
+    if (lan === "curl" && String(e.argv.at(-1)).includes("/api/signal?"))
+      return { value: { exitCode: 0, stdout: `${JSON.stringify(signal)}\n200`, stderr: "" } };
     curls.push({ argv: e.argv, stdin: e.init?.stdin ?? "" });
     if (lan !== "curl") return { value: { exitCode: 7, stdout: "", stderr: "Failed to connect" } };
     const got = await answer();
@@ -35,6 +38,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   });
   on("http.fetch", async (_$, e) => {
     if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
+    if (e.url.includes("/api/signal?")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(signal) } };
     urls.push(e.url);
     auth.push(e.init?.headers?.["Authorization"] ?? "");
     const next = pages.shift();
@@ -80,7 +84,7 @@ test("an idle session is woken once with everything queued, and the cursor moves
   const rig = hub(on, clock, [{ lines: 7, clicks: ['{"path":"a.md","action":"accepted"}'], msg_lines: 3, messages: [message(3, "ping")] }]);
   await $.session.start(start);
   await clock.advance(1_000);
-  expect(rig.urls[0]).toBe("http://hub.test:8790/api/wait?as=alpha&after=-1&mafter=0&timeout=25&wake=1");
+  expect(rig.urls[0]).toBe("http://hub.test:8790/api/wait?as=alpha&after=0&mafter=0&timeout=25&wake=1");
   expect(rig.auth[0]).toBe("Bearer k-123");
   expect(rig.submitted.length).toBe(1);
   expect(rig.submitted[0]).toMatch(/1 message\(s\), 1 click\(s\)/);
@@ -133,7 +137,7 @@ test("cut off from the LAN, the module reads the hub through curl, the key on st
   expect(rig.submitted.length).toBe(1);
   expect(rig.submitted[0]).toMatch(/via curl/);
   expect(rig.curls[0]?.argv[0]).toBe("/usr/bin/curl");
-  expect(rig.curls[0]?.argv.at(-1)).toBe("http://hub.test:8790/api/wait?as=alpha&after=-1&mafter=0&timeout=25&wake=1");
+  expect(rig.curls[0]?.argv.at(-1)).toBe("http://hub.test:8790/api/wait?as=alpha&after=0&mafter=0&timeout=25&wake=1");
   expect(rig.curls[0]?.argv.join(" ")).not.toMatch(/k-123/);
   expect(rig.curls[0]?.stdin).toBe('header = "Authorization: Bearer k-123"\n');
   expect(rig.curls[1]?.argv.at(-1)).toMatch(/after=4&mafter=1/);
@@ -147,6 +151,16 @@ test("when neither the host nor curl reaches the hub, it says so", async ($, on)
   await $.session.start(start);
   await clock.advance(16_000);
   expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox can't be reached)");
+});
+
+test("a name followed for the first time starts at the end of the logs, not with old news", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(51, 184)], "host", { pending: 35, urgent: 0, waking: 1, cursor: { click: 51, msg: 184 } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.urls[0]).toMatch(/after=51&mafter=184&/);
+  expect(rig.submitted).toEqual([]);
 });
 
 test("at most three turns in a row are started; the rest ride the person's next prompt", async ($, on) => {

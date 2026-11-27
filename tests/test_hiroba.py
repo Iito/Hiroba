@@ -1355,7 +1355,9 @@ class HirobaTest(unittest.TestCase):
 
     def test_board_shows_agent_messages_newest_first_and_escaped(self):
         page = self.call("GET", "/board")[1]
-        self.assertIn("<h2>Agent messages</h2>", page)
+        self.assertIn("<a href='#messages' role='tab'>Messages<span class='n'>0</span></a>", page)
+        self.assertIn("<div class='tp' data-t='messages' hidden>", page)
+        self.assertIn("<div class='tp' data-t='sessions'>", page)  # the tab shown before the script runs
         self.assertIn("No messages yet.", page)
         self.s.post_message("alpha", "beta", "parser is yours, see https://example.com/pr/1")
         self.s.post_message("beta", "*", "deploying at 18:00")
