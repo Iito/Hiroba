@@ -4012,8 +4012,17 @@ class Handler(BaseHTTPRequestHandler):
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
         if owner:
-            set_owner(rel.as_posix(), owner, sid if SID_RE.match(sid) else "")
-            reply["owner"] = owner
+            # Don't let a re-post hand another session's card to a new owner (clicks route to the
+            # owner): if a different session already holds it by a live claim or an earlier post,
+            # keep that owner. A weak "working" link (just a status --card mention) doesn't block a
+            # real post. Names aren't authenticated, so this is integrity for distinct names, not
+            # proof of identity.
+            held = card_owners().get(rel.as_posix())
+            if held and held[0] != owner and held[1] in ("posted", "claimed"):
+                reply["owner"] = held[0]
+            else:
+                set_owner(rel.as_posix(), owner, sid if SID_RE.match(sid) else "")
+                reply["owner"] = owner
         self.send(201, json.dumps(reply).encode(), "application/json")
 
     def draft(self, target: Path, rel: Path) -> bytes:
