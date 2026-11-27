@@ -1624,7 +1624,8 @@ class HirobaTest(unittest.TestCase):
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5")[0], 401)  # not signed in
         page = self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1]
-        self.assertIn("Newer on main: bbbbbbb", page)
+        self.assertIn("Newer on main", page)
+        self.assertIn("bbbbbbb", page)  # no version in the subject, so the short sha stands in
         self.assertIn("Update to bbbbbbb", page)
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 202)
         self.assertEqual(json.loads((d / "request.json").read_text())["action"], "check")
@@ -1658,8 +1659,56 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 202, out)
         self.assertEqual(json.loads((d / "request.json").read_text())["action"], "apply")
         self.assertEqual(len(self.s.reviewer_sessions()), 1)  # confirming doesn't sign in another browser
+        self.updater_ready()  # apply flipped status to "queued"; reset so the tamper check isn't busy-blocked first
         opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
         self.assertEqual(self.via_proxy("POST", "/api/update/rollback", {"assertion": dev.get(opts, tamper=True)}, **cookie)[0], 401)
+
+    def test_ver_of_parses_the_plugin_version_from_a_commit_subject(self):
+        self.assertEqual(self.s._ver_of("hiroba 0.11.1: x"), "0.11.1")
+        self.assertEqual(self.s._ver_of("hiroba 10.2.30: big"), "10.2.30")
+        self.assertEqual(self.s._ver_of("some other commit"), "")
+        self.assertEqual(self.s._ver_of(""), "")
+        self.assertEqual(self.s._ver_of(None), "")
+
+    def test_hub_version_leads_with_the_version_and_keeps_the_short_sha(self):
+        self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("v0.11.1", page)  # version is the primary label
+        self.assertIn("af129a2", page)  # short sha kept as the secondary
+
+    def test_hub_version_renders_each_newer_commit_on_its_own_block_line(self):
+        commits = [{"sha": f"{i:07d}" + "0" * 33, "subject": f"hiroba 0.12.{i}: step {i}"} for i in range(4)]
+        self.updater_ready(latest={"sha": "b" * 40, "subject": "new", "checked": time.time(),
+                                   "fast_forward": True, "commits": commits})
+        page = self.call("GET", "/settings")[1]
+        self.assertEqual(page.count("class='uc'"), len(commits))  # one block line per commit
+
+    def test_hub_version_hides_the_passcode_field_until_the_overlay_opens(self):
+        self.updater_ready()
+        page = self.call("GET", "/settings")[1]
+        # The passcode input exists only inside the confirm overlay, not in the always-visible action row.
+        self.assertIn("id='upp'", page)
+        ov = page[page.index("id='upov'"):]
+        self.assertIn("id='upp'", ov)  # inside the overlay container
+        self.assertNotIn("id='upp'", page[:page.index("id='upov'")])  # not before it (not in the action row)
+        self.assertNotIn("id='uppk'", page[:page.index("id='upov'")])  # passkey checkbox isn't inline either
+
+    def test_update_apply_writes_a_queued_status_immediately(self):
+        d = self.updater_ready()
+        self.s.set_passcode("correct horse")
+        cookie = self.cookie_for("correct horse")
+        code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "correct horse"},
+                              ip="10.0.0.5", headers=cookie)
+        self.assertEqual(code, 202, out)
+        st = json.loads((d / "status.json").read_text())
+        self.assertEqual(st["state"], "queued")  # busy at once, before the host updater wakes
+        self.assertEqual(self.api("/api/update")["state"], "queued")
+        self.assertEqual(st["running"]["sha"], "a" * 40)  # existing fields preserved
+
+    def test_update_check_does_not_write_a_queued_status(self):
+        d = self.updater_ready()
+        self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")  # unchanged
 
     def test_proposal_cards_offer_save_and_drop(self):
         st = self.ref_on()
