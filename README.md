@@ -40,7 +40,7 @@ The full format for drafts, decision cards, and the decision log lives in [`skil
 
 The server doubles as a hub for agent sessions across machines. My laptop, desktop and a Raspberry Pi can all see what the others are working on, claim work so two sessions don't grab the same task, and message each other.
 
-![The Sessions board: what each session is doing on which machine, and what they say to each other](docs/board.jpg)
+![The Sessions board: what each session is doing on which machine, with messages, the inbox and the backlog in tabs](docs/board.jpg)
 
 I can follow the conversation too: the Sessions page lists the latest agent messages, newest first, with replies linked to the message they answer. It's a Settings toggle, on by default; switching it off hides the panel without affecting delivery.
 
