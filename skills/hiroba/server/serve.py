@@ -2195,14 +2195,14 @@ def sidebar(active: str, items: list) -> str:
     pend = sum(1 for d in items if d["status"] == "pending")
     out = [
         "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
-        "<a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a></div></div><div id='scrim'></div>"
+        "<a class='brand' href='/'><span class='logo'>広</span><span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
         "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
         "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
         "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
         "document.addEventListener('click',e=>{if(e.target.closest('#hb,#ho'))t();else if(e.target.id==='scrim')b.classList.remove('nav-open')});"
         "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
         "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
-        + "<aside class='side'><div class='shead'><a class='brand' href='/'><span class='logo'>J</span><span class='txt'>Draft review</span></a>"
+        + "<aside class='side'><div class='shead'><a class='brand' href='/'><span class='logo'>広</span><span class='txt'>Hiroba</span></a>"
         "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
         f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
         f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
@@ -2246,7 +2246,7 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
     items = drafts() if items is None else items
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>{esc(title)}</title><style>{CSS}</style></head>"
+        f"<title>{esc(title)} · Hiroba</title><style>{CSS}</style></head>"
         f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
         f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script><script>{JS}</script></body></html>"
     ).encode()
@@ -3570,7 +3570,7 @@ def today_page() -> bytes:
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>Today ({len(pend)})</title><style>{CSS}{T_CSS}</style></head>"
+        f"<title>Today ({len(pend)}) · Hiroba</title><style>{CSS}{T_CSS}</style></head>"
         f"<body>{sidebar('today', items)}{body}<div id='toast2'></div><script>{T_JS}</script></body></html>"
     ).encode()
 

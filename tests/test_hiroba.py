@@ -698,7 +698,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_today_lists_pending_cards_with_inline_actions(self):
         page = self.call("GET", "/")[1]
-        self.assertIn("<title>Today (3)</title>", page)
+        self.assertIn("<title>Today (3) · Hiroba</title>", page)
         self.assertLess(page.index("Decisions (2)"), page.index("Messages to send (1)"))
         self.assertIn("data-path='decisions/[decision] pr 8.md'", page)
         self.assertIn("data-multi='1' data-qs='[&quot;1&quot;, &quot;2&quot;]' data-rec='1:b 2:a+b'", page)
