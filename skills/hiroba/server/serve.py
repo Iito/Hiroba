@@ -154,6 +154,7 @@ PLATFORM_DEFS = {
     "email": ("Email", "#c5221f", "text", False),
     "others": ("Other", "#6e7781", "text", True),
 }
+FALLBACK_PLATFORM = "others"  # where a draft with no platform lands, so it can't be removed
 # Folders that aren't platforms: the inbox's own queues.
 SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37")}
 FORMATS = ("slack", "markdown", "whatsapp", "text")
@@ -2375,6 +2376,10 @@ def load_settings() -> dict:
     for k, got in (saved.get("platforms") or {}).items():
         if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
             continue
+        if got.get("removed") is True:  # a built-in the reviewer removed; the defaults would bring it back
+            if k != FALLBACK_PLATFORM:
+                out["platforms"].pop(k, None)
+            continue
         if k not in out["platforms"]:  # one the reviewer added
             out["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
                                    "connection": "", "notes": "", "custom": True}
@@ -2434,6 +2439,7 @@ def clean_settings(body) -> dict:
     if not isinstance(body, dict):
         raise ValueError("settings must be an object")
     cur = load_settings()
+    removed = {k for k in PLATFORM_DEFS if k not in cur["platforms"]}
     for k, v in (body.get("features") or {}).items():
         if k not in FEATURES or not isinstance(v, bool):
             raise ValueError(f"unknown feature {k}")
@@ -2448,17 +2454,24 @@ def clean_settings(body) -> dict:
         if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
             raise ValueError(f"bad platform {k}")
         if v.get("remove") is True:
-            if k in PLATFORM_DEFS:
-                raise ValueError(f"{k} is built in: switch it off instead")
+            if k == FALLBACK_PLATFORM:
+                raise ValueError(f"{k} catches drafts with no platform: switch it off instead")
             cur["platforms"].pop(k, None)
+            if k in PLATFORM_DEFS:
+                removed.add(k)
             continue
-        if k not in cur["platforms"]:  # adding one
+        removed.discard(k)
+        if k not in cur["platforms"] and k in PLATFORM_DEFS:  # adding a removed built-in back: its defaults return
+            cur["platforms"][k] = dict(default_settings()["platforms"][k])
+        elif k not in cur["platforms"]:  # adding one
             cur["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
                                    "connection": "", "notes": "", "custom": True}
         try:
             _apply_platform(cur["platforms"][k], v, strict=True)
         except ValueError as e:
             raise ValueError(f"{k}: {e}") from None
+    for k in removed:
+        cur["platforms"][k] = {"removed": True}
     return cur
 
 
@@ -2525,7 +2538,8 @@ SET_CSS = """
 .set .pg{display:grid;grid-template-columns:minmax(130px,170px) 1fr;gap:10px 12px;margin:12px 0 0 46px}
 .set .pg label{display:flex;flex-direction:column;gap:4px;min-width:0}.set .pg label.wide{grid-column:1/-1}
 .set .pg label span{font-size:12px;font-weight:600;color:var(--muted)}
-.set .pa{display:flex;justify-content:flex-end;margin-top:10px}
+.set .pdel,.set .ph button.pdel{width:32px;height:32px;flex:none;padding:0;display:flex;align-items:center;justify-content:center;border:1px solid transparent;border-radius:8px;background:none;color:var(--muted);cursor:pointer}
+.set button.pdel:hover{color:var(--no);background:var(--nobg);border-color:transparent}
 .set .plat.add .sub{padding:0 0 8px}
 .set .plat input[type=text],.set .plat select{height:36px;padding-top:0;padding-bottom:0;line-height:normal}
 .set select{appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 8px}
@@ -2684,14 +2698,16 @@ def settings_page() -> bytes:
             f"<input type='color' class='pc' data-k='platforms.{ek}.color' value='{esc(p['color'])}' title='Tab and chip color' aria-label='Color'>"
             f"<input type='text' class='pn' data-k='platforms.{ek}.label' value='{esc(p['label'])}' title='Name shown on the tab' aria-label='Name'>"
             f"<code class='pf' title='Folder agents write drafts in'>{ek}/</code>"
-            f"{_switch('platforms.' + k + '.enabled', p['enabled'])}</div>"
+            f"{_switch('platforms.' + k + '.enabled', p['enabled'])}"
+            + (f"<button class='pdel' onclick=\"removePlat('{ek}')\" title='Remove platform' aria-label='Remove {esc(p['label'])}'><svg width='15' height='15' viewBox='0 0 16 16' aria-hidden='true'><path d='M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5' fill='none' stroke='currentColor' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg></button>"
+               if k != FALLBACK_PLATFORM else "<span class='pdel'></span>")
+            + "</div>"
             "<div class='pg'>"
             f"<label><span>Preview</span><select data-k='platforms.{ek}.format'>{fmt_opts(p['format'])}</select></label>"
             f"<label><span>Sends through</span><input type='text' data-k='platforms.{ek}.connection' value='{esc(p['connection'])}' "
             "placeholder='e.g. Slack MCP, gh CLI, SMTP'></label>"
             f"<label class='wide'><span>Notes for agents</span><input type='text' data-k='platforms.{ek}.notes' value='{esc(p['notes'])}' "
             "placeholder='Channels, recipients, formatting rules'></label></div>"
-            + (f"<div class='pa'><button class='sm danger' onclick=\"removePlat('{ek}')\">Remove platform</button></div>" if p.get("custom") else "")
             + "</div>"
         )
     plats += (
@@ -2744,7 +2760,7 @@ def settings_page() -> bytes:
         "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
         "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
         "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};post(out)}"
-        "function removePlat(k){const out=collect();out.platforms[k]={remove:true};post(out)}"
+        "function removePlat(k){if(!confirm('Remove this platform? Drafts already in its folder stay there. Add it back with the same folder to restore it.'))return;const out=collect();out.platforms[k]={remove:true};post(out)}"
         "document.getElementById('np-label').addEventListener('input',e=>{const k=document.getElementById('np-key');"
         "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
         "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1');"
