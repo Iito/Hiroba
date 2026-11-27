@@ -7,6 +7,7 @@
   board.py list
   board.py send --as NAME --to NAME|* "text" [--re ID]     # message another session, or everyone
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
+  board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
@@ -100,9 +101,12 @@ def set_status(root: Path, name: str, task: str | None = None, card: str | None 
         pts.append({"ts": now, "text": p[:300]})
     d["points"] = pts[-5:]
     if blocker:
+        if blocker[:300] != d.get("blocker"):
+            d["blocker_since"] = now  # when this blocker was first reported, not the last status call
         d["blocker"] = blocker[:300]
     if clear_blocker:
         d.pop("blocker", None)
+        d.pop("blocker_since", None)
     if sid:  # ties the status to the session's heartbeat when the two use different names
         d["sid"] = sid
     d.update(name=name, ts=now)
@@ -328,10 +332,11 @@ def cmd_list(a, root: Path) -> None:
         print(out)
 
 
-def _cursor_file(name: str) -> Path:
-    # On the agent's own machine, so each machine/agent keeps its own place in the log.
+def _cursor_file(name: str, kind: str = "inbox") -> Path:
+    # On the agent's own machine, so each machine/agent keeps its own place in the log:
+    # inbox-<name>.cursor for messages, clicks-<name>.cursor for clicks.
     state = Path(os.environ.get("XDG_STATE_HOME") or "~/.local/state").expanduser() / "hiroba"
-    return state / ("inbox-" + re.sub(r"[^\w.-]", "_", name) + ".cursor")
+    return state / (f"{kind}-" + re.sub(r"[^\w.-]", "_", name) + ".cursor")
 
 
 def cmd_send(a, root: Path) -> None:
@@ -343,6 +348,20 @@ def cmd_send(a, root: Path) -> None:
     if code != 201:
         _fail(code, d)
     print(f"sent #{d['id']} to {a.to}")
+
+
+def _msg_text(m: dict) -> str:
+    who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
+    head = f"#{m['id']} from {who}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
+    head += f" (re #{m['re']})" if m.get("re") else ""
+    # Indent every line of the body so nothing inside it can pose as a new "#N from user (verified)"
+    # header at column zero. Collapse every line-separator variant, not just \n (\r, vertical tab,
+    # form feed, the C0 file/group/record separators, NEL, U+2028/9), then drop the remaining control
+    # chars that could move the cursor or smuggle a terminal escape. The real trust signal is the
+    # JSON `verified` field (board.py --json); this is defence for the human-readable rendering.
+    body = re.sub(r"[\r\n\x0b\x0c\x1c-\x1e\x85  ]+", "\n    ", m["body"])
+    body = re.sub(r"[\x00-\x08\x1b\x7f-\x9f]", "", body)
+    return head + ": " + body
 
 
 def cmd_inbox(a, root: Path) -> None:
@@ -372,14 +391,113 @@ def cmd_inbox(a, root: Path) -> None:
         if a.json:
             print(json.dumps(m, ensure_ascii=False))
             continue
-        head = f"#{m['id']} from {m['from']}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
-        head += f" (re #{m['re']})" if m.get("re") else ""
-        print(head + ": " + m["body"].replace("\n", "\n    "))
+        print(_msg_text(m))
     if not d["messages"]:
         print("no new messages")
     # Saved after printing: a crash re-delivers rather than drops.
     cf.parent.mkdir(parents=True, exist_ok=True)
     cf.write_text(str(after))
+
+
+# Actions that wake a waiting agent; the same tuple as serve.py's SIGNAL (a test compares them).
+SIGNAL = ("accepted", "rejected", "refresh", "chose", "dismissed", "asked", "reopened")
+
+
+def _norm(name: str) -> str:
+    """A session name as the server normalizes it (serve.py's agent_name)."""
+    return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:63].rstrip("-")
+
+
+def _out(text: str) -> None:
+    # UTF-8 bytes, whatever the console's encoding: a click's note can hold any character, and
+    # Windows' default code page would fail on it.
+    sys.stdout.buffer.write(text.encode("utf-8") + b"\n")
+    sys.stdout.buffer.flush()
+
+
+def _read_int(p: Path, default: int) -> int:
+    try:
+        return int(p.read_text().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def _save_int(p: Path, n: int) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(str(n))
+
+
+def local_clicks(root: Path, name: str | None, after: int) -> tuple:
+    """(line count, click lines past `after`) read straight from decisions.jsonl: what `wait` falls
+    back to while the inbox server on this machine is down. The server's rules: lines split on
+    "\\n" only (a note can hold U+2028), a click on a card another session owns is skipped, and a
+    cursor below 0 or past the end means "from now". name None means every click."""
+    try:
+        lines = (root / ".review" / "decisions.jsonl").read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
+    except OSError:
+        return max(after, 0), []
+    if after < 0 or after > len(lines):
+        return len(lines), []
+    out = []
+    for line in lines[after:]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("action") in SIGNAL and (name is None or e.get("owner") in (None, "", name)):
+            out.append(line)
+    return len(lines), out
+
+
+def cmd_wait(a, root: Path) -> None:
+    """Block until the user clicks one of your cards or a message lands for you; print it and exit.
+    Run it in the background and start it again each time it returns."""
+    import urllib.parse
+    name, is_remote = a.name, bool(remote()[0])
+    who = os.environ.get("HIROBA_WATCHER") or "agent"
+    if name:
+        cfile, mfile = _cursor_file(name, "clicks"), _cursor_file(name)
+    else:  # no name is what watch.sh was: every click, no messages, one shared cursor
+        cfile, mfile = (_cursor_file(who, "clicks") if is_remote else root / ".review" / ".watch_cursor"), None
+    want_msgs = bool(name) and not a.clicks_only
+    after, mafter = _read_int(cfile, -1), (_read_int(mfile, 0) if mfile else 0)
+    end = float("inf") if a.timeout is None else time.time() + a.timeout
+    warned = False
+    while True:
+        left = max(0.0, min(end - time.time(), 1500))
+        if name:
+            path = (f"/api/wait?as={urllib.parse.quote(name)}&after={after}&mafter={mafter}"
+                    f"&timeout={left:.0f}&msgs={1 if want_msgs else 0}")
+        else:
+            path = f"/api/wait?who={urllib.parse.quote(who)}&after={after}&timeout={left:.0f}"
+        code, d = http("GET", path, timeout=left + 30, fatal=False)
+        clicks, msgs = [], []
+        if code == 200:
+            after, clicks = d["lines"], d["clicks"]
+            if name:
+                mafter, msgs = d["msg_lines"], d["messages"]
+                if want_msgs and not d["msgs"] and not warned:
+                    print("note: the inbox didn't get a valid key from this machine, so messages aren't included (clicks only)",
+                          file=sys.stderr)
+                    warned = True
+        elif code is None and not is_remote:
+            # The server on this machine is down: read the log directly, as watch.sh did.
+            after, clicks = local_clicks(root, _norm(name) if name else None, after)
+        elif code is not None:
+            _fail(code, d)
+        for line in clicks:
+            _out(line)
+        for m in msgs:
+            _out(json.dumps(m, ensure_ascii=False) if a.json else _msg_text(m))
+        # Saved after printing: a crash re-delivers rather than drops.
+        if after >= 0:
+            _save_int(cfile, after)
+        if mfile and want_msgs:
+            _save_int(mfile, mafter)
+        if clicks or msgs or time.time() >= end:
+            return
+        if code is None:  # unreachable: look again in 15 s, like watch.sh
+            time.sleep(max(0.0, min(15, end - time.time())))
 
 
 def _config_path() -> Path:
@@ -547,6 +665,11 @@ def main() -> None:
     i.add_argument("--wait", nargs="?", type=float, const=-1, default=None, metavar="SECONDS",
                    help="block until one arrives (no value: wait for good)")
     i.add_argument("--json", action="store_true", help="one JSON object per line")
+    w = sub.add_parser("wait", help="block until the user clicks one of your cards or a message lands for you")
+    w.add_argument("--as", dest="name", help="your session name; without it: every click and no messages, as watch.sh did")
+    w.add_argument("--timeout", type=float, metavar="SECONDS", help="give up after this long (default: wait for good)")
+    w.add_argument("--clicks-only", action="store_true", help="leave messages for board.py inbox")
+    w.add_argument("--json", action="store_true", help="messages as one JSON object per line (clicks always are)")
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
@@ -587,7 +710,7 @@ def main() -> None:
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
-     "send": cmd_send, "inbox": cmd_inbox, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
+     "send": cmd_send, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":
