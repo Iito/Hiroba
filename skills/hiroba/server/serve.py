@@ -43,6 +43,14 @@ HERE = Path(__file__).resolve().parent
 # Served at /_static/<name>. preview.js renders each platform's text as that app shows it (tests run it under node).
 STATIC = {"marked.min.js": "vendor/marked.min.js", "mermaid.min.js": "vendor/mermaid.min.js",
           "preview.js": "static/preview.js"}
+# Headers on the inbox's own HTML pages. frame-ancestors + X-Frame-Options stop clickjacking; the
+# rest keeps a page (or a snippet injected into one, e.g. through a diagram) from reaching off-origin.
+# script-src keeps 'unsafe-inline': the pages carry inline <script> blocks and ~70 inline event
+# handlers (onclick=, onsubmit=, ...), which a nonce does not cover, so a nonce would mean rewriting
+# the whole UI to addEventListener. The mermaid bundle loads from 'self' (/_static/), no external origin.
+HTML_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+            "object-src 'none'; form-action 'self'")
 
 CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
 try:
@@ -347,7 +355,9 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         elif action == "reopened":
             state.pop(rel, None)
-        STATE.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+        tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+        os.replace(tmp, STATE)
         with DECISIONS.open("a") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
     if action in SIGNAL:
@@ -698,7 +708,16 @@ def _rev_save(d: dict) -> None:
 
 
 def reviewer_required() -> bool:
-    return bool(_rev_load().get("passcode"))
+    """Whether a reviewer passcode is set. Only a genuinely missing file means "no passcode" (first
+    run); any other problem reading it (unreadable, truncated, corrupt, not an object) fails CLOSED,
+    so a damaged reviewer.json can't silently drop the gate and let approvals through unauthenticated."""
+    try:
+        d = json.loads(REVIEWER.read_text())
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return True if not isinstance(d, dict) else bool(d.get("passcode"))
 
 
 def set_passcode(pw: str) -> None:
@@ -1029,12 +1048,28 @@ UPDATE_DIR = REVIEW / "update"
 UPDATE_ACTIONS = ("check", "apply", "rollback")
 
 
+UPDATE_BUSY_STATES = ("queued", "checking", "testing", "switching", "health", "rolling-back")
+# A busy status older than this means the updater was killed mid-run and won't finish: don't wedge the
+# buttons at "testing"/"switching" forever. Longer than the health wait, so a real run isn't cut off.
+UPDATE_BUSY_TTL = 3600
+
+
 def update_status() -> dict:
     try:
         d = json.loads((UPDATE_DIR / "status.json").read_text())
         return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def update_busy(st: dict) -> bool:
+    """Whether an update is actively running. A busy state whose status hasn't been touched within the
+    TTL is treated as stale (a killed updater left it behind), so the buttons unwedge. A busy status
+    with no timestamp to age it by is treated as live (the updater stamps one on every step)."""
+    if st.get("state") not in UPDATE_BUSY_STATES:
+        return False
+    updated = st.get("updated")
+    return not updated or time.time() - updated < UPDATE_BUSY_TTL
 
 
 def update_request(action: str, sha_: str = "", by: str = "") -> dict:
@@ -1070,7 +1105,7 @@ def update_html() -> str:
                 "<span>Install the updater on the server (SKILL.md, \"Self-update\") to update the hub from this page.</span>"
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
-    busy = st.get("state") in ("queued", "checking", "testing", "switching", "health", "rolling-back")
+    busy = update_busy(st)
     rows = (f"<div class='row2'><div class='t'><b>Running {esc((run.get('sha') or 'unknown')[:7])}</b>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
     newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
@@ -1234,7 +1269,13 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
         dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
         picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
         body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"[:refmod.MAX_BODY]
-        st.put("decision", agent_name(title), title[:refmod.MAX_TITLE], body,
+        # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
+        # and never force-overwrite a different card already parked at this id: append the sha instead.
+        cid = agent_name(title) or ("decision-" + card_sha[:8])
+        existing = st.get("decision", cid)
+        if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
+            cid = f"{cid}-{card_sha[:8]}"
+        st.put("decision", cid, title[:refmod.MAX_TITLE], body,
                {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300]},
                source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True)
     except Exception as e:
@@ -1714,7 +1755,7 @@ function renderMd(){
   });
   renderMermaid();
 }
-// mermaid.min.js is ~2.5 MB, so it loads only on a page that has a diagram. securityLevel strict:
+// mermaid.min.js is ~2.7 MB, so it loads only on a page that has a diagram. securityLevel strict:
 // labels are sanitized and click handlers are off, since a diagram may come from outside text.
 // Tapping a diagram opens it full screen: pinch or the +/- buttons zoom, drag scrolls, Esc or x closes.
 function zoomDiagram(n){
@@ -3058,7 +3099,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(401, b"Sign in first: open /login in this browser.", "text/plain")
         if not update_status():
             return self.send(409, b"Self-update isn't set up on this server.", "text/plain")
-        if update_status().get("state") in ("queued", "checking", "testing", "switching", "health", "rolling-back"):
+        if update_busy(update_status()):
             return self.send(409, b"An update is already running.", "text/plain")
         if action != "check":
             st, why = reauth(body, self.headers.get("Host", ""), ip)
@@ -3098,9 +3139,25 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         return auth[7:] if auth.startswith("Bearer ") else ""
 
+    def via_proxy(self) -> bool:
+        """Whether this request reached us through a trusted reverse proxy, so client_ip() is a
+        forwarded address (X-Real-IP) and the socket peer is the proxy, not the client. A forwarded
+        address is attacker-controlled, so it must never earn the machine-local shortcut below."""
+        peer = self.client_address[0].removeprefix("::ffff:")
+        if peer not in TRUSTED_PROXIES or getattr(self, "headers", None) is None:
+            return False
+        real = str(self.headers.get("X-Real-IP", "")).strip().removeprefix("::ffff:")
+        try:
+            ipaddress.ip_address(real)
+            return True
+        except ValueError:
+            return False
+
     def allowed(self) -> bool:
         ip = self.client_ip()
-        if ip in own_addresses():
+        # The "this machine" shortcut is only for a genuine direct connection from a loopback/own
+        # address: a proxied request claiming X-Real-IP: 127.0.0.1 gets the normal allowlist/auth.
+        if not self.via_proxy() and ip in own_addresses():
             return True
         mac = mac_of(ip)
         self.mac = mac
@@ -3114,14 +3171,24 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def resolve(self, raw: str):
-        rel = Path(urllib.parse.unquote(raw).lstrip("/"))
-        target = (ROOT / rel).resolve()
-        if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or not target.exists():
+        # A non-str path (bad JSON body) or an embedded NUL byte would raise rather than 404, dropping
+        # the connection; treat anything malformed as "not found" so the caller answers a clean 4xx.
+        try:
+            rel = Path(urllib.parse.unquote(raw).lstrip("/"))
+            target = (ROOT / rel).resolve()
+            if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or not target.exists():
+                return None, None
+        except (TypeError, ValueError):
             return None, None
         return rel, target
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
+        # DNS-rebinding: a page on an attacker's domain that re-points at this inbox's address would be
+        # same-origin and could read these responses. The POST side checks the Host in same_site(); do
+        # the same for GET, so the inbox answers only to an IP, a local name, or a configured hostname.
+        if not local_host(self.headers.get("Host", "")):
+            return self.send(403, b"forbidden: unexpected host", "text/plain")
         if url.path == "/api/pair/poll":  # the asking machine isn't allowlisted yet; see pairing above
             return self.pair_poll_req(url.query)
         if not self.allowed():
@@ -3346,8 +3413,13 @@ class Handler(BaseHTTPRequestHandler):
         # The agent API (drafts, presence, claims, messages) needs a key: the shared TOKEN from the
         # config file, or a machine's own key from pairing. Fail closed: with neither, it answers 401.
         sent = self.bearer()
-        if TOKEN and hmac.compare_digest(sent, TOKEN):
-            return True
+        # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must 401, not drop the
+        # connection. A non-ASCII token can't match the hex TOKEN anyway, so treat the raise as no match.
+        try:
+            if TOKEN and hmac.compare_digest(sent, TOKEN):
+                return True
+        except TypeError:
+            pass
         dev = device_for_token(sent)
         if dev:
             touch_device(dev, self.client_ip())
@@ -3370,7 +3442,12 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     def pair_start_req(self) -> None:
-        # Open to any device that reaches the port: small body, capped and expiring requests.
+        # Open to any device that reaches the port directly (LAN pairing): small body, capped and
+        # expiring requests. Through a trusted proxy the source address is whatever the proxy forwarded
+        # and a stranger can forge it, so a proxied request must already be allowlisted; that keeps the
+        # internet from exhausting the pending-pairing slots. Pairing is a reviewer-present LAN flow.
+        if self.via_proxy() and not self.allowed():
+            return
         body = self.read_json(limit=2048)
         name = agent_name((body or {}).get("name")) if isinstance(body, dict) else ""
         if not name:
@@ -3848,8 +3925,14 @@ class Handler(BaseHTTPRequestHandler):
         return page(title, body, plat, "", items)
 
     def send(self, code: int, data: bytes, ctype: str = "text/html; charset=utf-8", headers: dict | None = None):
+        headers = dict(headers or {})
+        # Clickjacking + injection defence on the inbox's own HTML. Agent-written files under the
+        # drafts folder pass their own stricter sandbox CSP, which setdefault leaves in place.
+        if ctype.startswith("text/html"):
+            headers.setdefault("Content-Security-Policy", HTML_CSP)
+            headers.setdefault("X-Frame-Options", "DENY")
         self.send_response(code)
-        for k, v in (headers or {}).items():
+        for k, v in headers.items():
             self.send_header(k, v)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))

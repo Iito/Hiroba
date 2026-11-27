@@ -208,11 +208,20 @@ def apply(want: str) -> None:
         return
     test(tip)
     step("switching", f"switching the hub to {tip[:7]}")
-    copy_tree(DEPLOY, PREV, keep_host_files=False)  # the running version, .env and marker included
+    # Only snapshot a deploy that actually answers as the rollback target: a broken running version
+    # must not overwrite a known-good .prev. If it isn't healthy, keep the existing .prev instead.
+    if healthy():
+        copy_tree(DEPLOY, PREV, keep_host_files=False)  # the running version, .env and marker included
+    elif not PREV.exists():
+        raise RuntimeError("the running hub isn't answering and there's no previous copy to fall back to; deploy by hand")
+    else:
+        log("the running hub isn't answering; keeping the existing previous copy as the rollback target")
     git("checkout", "--quiet", "--detach", tip)
-    copy_tree(SRC / SUB, DEPLOY, keep_host_files=True)
-    (DEPLOY / MARK).write_text(tip + "\n")
     try:
+        # Inside the rollback try: a mid-copy failure (killed, out of disk) now rolls back instead of
+        # leaving a half-old/half-new deploy.
+        copy_tree(SRC / SUB, DEPLOY, keep_host_files=True)
+        (DEPLOY / MARK).write_text(tip + "\n")
         compose_up(DEPLOY)
         step("health", "waiting for the hub to answer")
         if not healthy():
@@ -230,7 +239,13 @@ def apply(want: str) -> None:
 
 def restore() -> None:
     status["state"] = "rolling-back"
-    copy_tree(PREV, DEPLOY, keep_host_files=False)
+    prev_sha = deployed(PREV)
+    # Keep the host-only files (container/.env) and don't let rsync clobber the marker, same as the
+    # forward path; then stamp the marker to the version actually restored. Overwriting the live .env
+    # with a stale one from an older previous copy could break the container's secrets/config.
+    copy_tree(PREV, DEPLOY, keep_host_files=True)
+    if prev_sha:
+        (DEPLOY / MARK).write_text(prev_sha + "\n")
     compose_up(DEPLOY)
     if not healthy():
         raise RuntimeError("the previous version didn't answer either: look at `docker logs hiroba`")

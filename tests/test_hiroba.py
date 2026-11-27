@@ -1160,6 +1160,60 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "10.0.0.5"})[0], 403)
         self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "127.0.0.1"})[0], 403)
 
+    def test_a_proxied_request_cannot_claim_the_machine_local_shortcut(self):
+        # A genuine direct loopback connection is "this machine" and gets the shortcut; a request that
+        # arrived via the trusted proxy carrying X-Real-IP: 127.0.0.1 must get the normal allowlist/auth
+        # treatment, not a free pass, or a stranger would forge loopback to skip the allowlist entirely.
+        self.proxied()
+        self.assertEqual(self.call("GET", "/", ip="127.0.0.1")[0], 200)          # direct loopback: this machine
+        self.assertEqual(self.via_proxy("GET", "/", real="127.0.0.1")[0], 403)   # proxied, forging loopback: refused
+        self.assertEqual(self.via_proxy("GET", "/", real="::1")[0], 403)
+
+    def test_pairing_via_the_proxy_requires_the_allowlist(self):
+        # A LAN device can start pairing directly; through the proxy the source is forgeable, so a
+        # proxied request must already be allowlisted or it can't exhaust the pending-pairing slots.
+        self.proxied()
+        self.assertEqual(self.call("POST", "/api/pair/start", {"name": "lan-box"}, ip="127.0.0.1")[0], 201)
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "known"}, real="10.0.0.5")[0], 201)
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "stranger"}, real="203.0.113.9")[0], 403)
+
+    def test_reviewer_gate_fails_closed_when_the_file_is_unreadable(self):
+        rv = self.tmp / ".review" / "reviewer.json"
+        self.assertFalse(rv.exists())
+        self.assertFalse(self.s.reviewer_required())          # missing file: first run, no passcode
+        rv.write_text("{ not json")
+        self.assertTrue(self.s.reviewer_required())           # corrupt/truncated: fail closed
+        rv.write_text("[]")
+        self.assertTrue(self.s.reviewer_required())           # valid JSON but not an object: fail closed
+        if os.geteuid() != 0:                                 # root ignores the mode, so only assert as a normal user
+            rv.write_text(json.dumps({"passcode": "scrypt$x"}))
+            os.chmod(rv, 0o000)
+            try:
+                self.assertTrue(self.s.reviewer_required())   # unreadable (permissions): fail closed
+            finally:
+                os.chmod(rv, 0o600)
+
+    def test_malformed_input_gets_a_4xx_not_a_dropped_connection(self):
+        self.s.TOKEN = "secret-abc"
+        # A non-ASCII bearer would raise TypeError in compare_digest; answer 401, don't drop the socket.
+        self.assertEqual(self.call("POST", "/api/draft", {"text": "hi"},
+                                   headers={"Authorization": "Bearer café"})[0], 401)
+        # A NUL byte or a non-str path would raise in resolve(); answer a clean 4xx.
+        self.assertIn(self.call("POST", "/api/save", {"path": "a\x00b.md", "sha": "", "content": ""})[0], (400, 404))
+        self.assertIn(self.call("POST", "/api/save", {"path": 123, "sha": "", "content": ""})[0], (400, 404))
+
+    def test_html_pages_carry_clickjacking_and_csp_headers(self):
+        resp = self.call("GET", "/")[1]
+        self.assertIn("X-Frame-Options: DENY", resp)
+        self.assertIn("Content-Security-Policy:", resp)
+        self.assertIn("frame-ancestors 'none'", resp)
+
+    def test_the_vendored_mermaid_is_past_the_cve(self):
+        js = (SERVER / "vendor" / "mermaid.min.js").read_text()
+        self.assertIn('version:"11.10.1"', js)      # >= 11.10.0, past CVE-2025-54880/54881 (was 11.4.1)
+        self.assertNotIn('version:"11.4.1"', js)
+        self.assertRegex(js, r"globalThis\[?.mermaid.\]?\s*=")  # still exposes window.mermaid for the loader
+
     def test_the_sign_in_cookie_is_secure_over_https(self):
         self.proxied()
         self.s.set_passcode("correct horse")
@@ -1526,6 +1580,21 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/decision", {"path": rel7, "action": "rejected", "sha": self.sha(rel7)})
         self.call("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")})
         self.assertEqual(st.index()["counts"], {"decision": 1})
+
+    def test_non_ascii_decision_titles_do_not_collide(self):
+        # agent_name() drops a non-ASCII title to "", so two Japanese-titled cards once overwrote each
+        # other at an empty id. They must land as two distinct entries, neither at an empty id.
+        st = self.ref_on()
+        (self.tmp / "decisions" / "[decision] 本番デプロイ.md").write_text("Destination: prod\n\n## Decision\n\nShip it.\n")
+        (self.tmp / "decisions" / "[decision] 設定変更.md").write_text("Destination: prod\n\n## Decision\n\nChange it.\n")
+        for rel in ("decisions/[decision] 本番デプロイ.md", "decisions/[decision] 設定変更.md"):
+            self.assertEqual(self.call("POST", "/api/decision",
+                                       {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        refs = [e["ref"] for e in st.index()["entries"] if e["ref"].startswith("decision/")]
+        self.assertEqual(len(refs), 2, refs)                       # two cards, two entries, no overwrite
+        self.assertTrue(all(r != "decision/" for r in refs), refs)  # never an empty id
+        titles = sorted(st.get("decision", r.split("/", 1)[1])["title"] for r in refs)
+        self.assertEqual(titles, sorted(["本番デプロイ", "設定変更"]))
 
     def test_acknowledging_a_heads_up_or_done_card_records_no_decision(self):
         st = self.ref_on()
