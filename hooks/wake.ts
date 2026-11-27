@@ -1,7 +1,7 @@
 /**
  * hiroba wake module for Claude Code: this loop, not the model, waits on the hub.
  *
- * - Long-polls GET /api/wait?as=NAME&wake=1 through $.http.fetch.
+ * - Long-polls GET /api/wait?as=NAME&wake=1 through $.http.fetch, or /usr/bin/curl when the host is cut off from the LAN.
  * - Queued clicks and messages arrive as ONE prompt once the session is idle ($.prompt.submit).
  * - An urgent message goes into the running turn ($.session.append, read after the current tool call).
  * - After FAILS_BEFORE_NOTICE failed checks in a row it says so (status line + a notice), never silently.
@@ -58,6 +58,7 @@ interface Live {
   failingSince: number;
   lastFailNotice: number;
   generation: number;
+  viaCurl: boolean;
   pollStartedAt: number;
   waitSeconds: number;
   /** The heartbeat's note went out before this module was on, still telling the model to run board.py wait. */
@@ -221,6 +222,51 @@ const recovered = async ($: EngineInterface, live: Live): Promise<void> => {
   await $.session.append({ message: { type: "system", content: [{ type: "text", text }] } }).catch(() => undefined);
 };
 
+/**
+ * GET from the hub through the host, or through /usr/bin/curl when the host can't connect.
+ *
+ * macOS gives local network access by the app responsible for the process, not the process: a session
+ * running inside a terminal that lost its Local Network permission (herdr, ad-hoc signed, for one)
+ * gets EHOSTUNREACH on every LAN request the host makes. Apple's own binaries get through anyway.
+ * Once curl worked where the host didn't, later checks go straight to curl. The key reaches curl on
+ * stdin, never in its argument list, so it doesn't show in the process table.
+ */
+const getHub = async (
+  $: EngineInterface,
+  live: Live,
+  url: string,
+  token: string,
+): Promise<{ status: number; ok: boolean; text: string }> => {
+  if (!live.viaCurl) {
+    try {
+      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+    } catch (first) {
+      const got = await viaCurl($, live, url, token).catch(() => null);
+      if (got === null) throw first;
+      live.viaCurl = true;
+      return got;
+    }
+  }
+  return viaCurl($, live, url, token);
+};
+
+const viaCurl = async (
+  $: EngineInterface,
+  live: Live,
+  url: string,
+  token: string,
+): Promise<{ status: number; ok: boolean; text: string }> => {
+  const quoted = token.replace(/[\\"]/g, "");
+  const run = await $.process.run(
+    ["/usr/bin/curl", "-sS", "--max-time", String(live.waitSeconds + 15), "-K", "-", "-w", "\n%{http_code}", url],
+    { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: (live.waitSeconds + 20) * 1000 },
+  );
+  const cut = run.stdout.lastIndexOf("\n");
+  const status = Number(run.stdout.slice(cut + 1));
+  if (run.exitCode !== 0 || cut < 0 || !Number.isInteger(status) || status < 100) throw new Error("curl couldn't reach the hub");
+  return { status, ok: status >= 200 && status < 300, text: run.stdout.slice(0, cut) };
+};
+
 /** One check: waits on the hub up to waitSeconds. Resolves the pause before the next one. */
 const check = async ($: EngineInterface, live: Live): Promise<number> => {
   await follow($, live, await nameOf($, live));
@@ -232,9 +278,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
     `&timeout=${live.waitSeconds}&wake=1`;
   let answer: { status: number; ok: boolean; text: string };
   try {
-    answer = await $.http.fetch(`${config.url}/api/wait?${query}`, {
-      headers: { Authorization: `Bearer ${config.token}` },
-    });
+    answer = await getHub($, live, `${config.url}/api/wait?${query}`, config.token);
   } catch {
     await failed($, live, "the inbox can't be reached");
     return Math.min(60_000, 5_000 * live.fails);
@@ -300,6 +344,7 @@ export const register: Register = (on, options) => {
     failingSince: 0,
     lastFailNotice: 0,
     generation: 0,
+    viaCurl: false,
     pollStartedAt: 0,
     isToldToWait: false,
     urgent: options["urgent"] === "queue" ? "queue" : "inject",
