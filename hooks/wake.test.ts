@@ -14,13 +14,27 @@ const message = (id: number, body: string, urgent = false) => ({
 });
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
-const hub = (on: On, clock: MockClock, pages: (Page | number)[]) => {
+const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "curl" | "none" = "host") => {
+  const curls: { argv: readonly string[]; stdin: string }[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
   const status: (string | undefined)[] = [];
   const store = new Map<string, unknown>();
+  const answer = async (): Promise<{ status: number; text: string }> => {
+    const next = pages.shift();
+    if (typeof next === "number") return { status: next, text: "no" };
+    if (next === undefined) await clock.sleep(25_000);
+    return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
+  };
+  on("process.run", async (_$, e) => {
+    curls.push({ argv: e.argv, stdin: e.init?.stdin ?? "" });
+    if (lan !== "curl") return { value: { exitCode: 7, stdout: "", stderr: "Failed to connect" } };
+    const got = await answer();
+    return { value: { exitCode: 0, stdout: `${got.text}\n${got.status}`, stderr: "" } };
+  });
   on("http.fetch", async (_$, e) => {
+    if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
     urls.push(e.url);
     auth.push(e.init?.headers?.["Authorization"] ?? "");
     const next = pages.shift();
@@ -55,7 +69,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[]) => {
     status.push(e.text);
     return { value: undefined };
   });
-  return { urls, auth, submitted, status, store };
+  return { urls, auth, submitted, status, store, curls };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -108,6 +122,31 @@ test("three failed checks in a row are announced, and so is the recovery", async
   await clock.advance(16_000);
   expect(rig.status.at(-1)).toBe(undefined);
   expect(session.appended().some((row) => /delivering to \\?"alpha\\?" again/.test(JSON.stringify(row.message.content)))).toBe(true);
+});
+
+test("cut off from the LAN, the module reads the hub through curl, the key on stdin only", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [{ lines: 4, clicks: [], msg_lines: 1, messages: [message(1, "via curl")] }, empty(4, 1)], "curl");
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.submitted.length).toBe(1);
+  expect(rig.submitted[0]).toMatch(/via curl/);
+  expect(rig.curls[0]?.argv[0]).toBe("/usr/bin/curl");
+  expect(rig.curls[0]?.argv.at(-1)).toBe("http://hub.test:8790/api/wait?as=alpha&after=-1&mafter=0&timeout=25&wake=1");
+  expect(rig.curls[0]?.argv.join(" ")).not.toMatch(/k-123/);
+  expect(rig.curls[0]?.stdin).toBe('header = "Authorization: Bearer k-123"\n');
+  expect(rig.curls[1]?.argv.at(-1)).toMatch(/after=4&mafter=1/);
+  expect(rig.status.at(-1)).toBe(undefined); // nothing announced: it was never failing
+});
+
+test("when neither the host nor curl reaches the hub, it says so", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [], "none");
+  await $.session.start(start);
+  await clock.advance(16_000);
+  expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox can't be reached)");
 });
 
 test("at most three turns in a row are started; the rest ride the person's next prompt", async ($, on) => {
