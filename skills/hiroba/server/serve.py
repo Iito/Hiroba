@@ -86,6 +86,19 @@ def agent_name(raw) -> str:
     Session titles carry spaces ("Hiroba" -> "hiroba"); "" means nothing usable was left."""
     return re.sub(r"[^a-z0-9]+", "-", str(raw or "").lower()).strip("-")[:63].rstrip("-")
 
+
+# The reviewer. Only the signed-in reviewer's compose box sends as "user" (POST /api/say), so a
+# message from "user" marked verified is the user's own words; no agent may take the name.
+RESERVED_NAMES = {"user"}
+
+
+def sender_name(raw) -> str:
+    """agent_name for a caller naming itself (`as`, `from`, a heartbeat's `name`): a reserved name
+    comes back as "", which every caller already treats as "no usable name"."""
+    n = agent_name(raw)
+    return "" if n in RESERVED_NAMES else n
+
+
 SID_RE = re.compile(r"^[\w-]{1,64}$")
 BEAT_STATES = ("working", "idle", "waiting", "ended")
 BOARD_LOCK = threading.Lock()
@@ -123,7 +136,9 @@ SIGNAL = CLICKS + ("asked", "reopened")
 # Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
 CLICK = threading.Condition()
 LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}
-# watch.sh's cursor (a line count of decisions.jsonl); the Today feed shows ✓ for clicks it has passed.
+# Notified on every click and every message: /api/wait?as= sleeps on it, so one long-poll wakes for either.
+WAKE = threading.Condition()
+# The shared cursor of a nameless `board.py wait` (watch.sh): a line count of decisions.jsonl. Named waits are in polls.json.
 WATCH_CURSOR = _setting("watch_cursor", ".watch_cursor")
 
 # Platforms a draft can go to: folder -> (label, color, preview format, on by default).
@@ -262,6 +277,53 @@ def status_of(state: dict, rel: str, data: bytes) -> str:
     return s["status"]
 
 
+# ---------- card owners: the session a card belongs to ----------
+# Kept beside the cards, never in them: writing the owner into a card would change its sha, and
+# a click is only valid for the exact text the reviewer saw.
+
+OWNERS = REVIEW / "owners.json"  # {rel: {"owner": name, "sid": session id or "", "ts": iso}}
+OWNERS_LOCK = threading.Lock()
+
+
+def load_owners() -> dict:
+    try:
+        d = json.loads(OWNERS.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_owner(rel: str, name: str, sid: str = "") -> None:
+    """Record `name` as the session that posted the card, and drop entries whose card is gone."""
+    with OWNERS_LOCK:
+        REVIEW.mkdir(exist_ok=True)
+        d = {k: v for k, v in load_owners().items() if (ROOT / k).is_file()}
+        d[rel] = {"owner": name, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds")}
+        tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
+        os.replace(tmp, OWNERS)
+
+
+def card_owners(claims: list | None = None, stats: dict | None = None) -> dict:
+    """{rel: (name, how)} for every card with a known owner. how is "posted" (the session that
+    posted it over /api/draft), else "claimed" (a live claim), else "working" (the newest status
+    whose --card is this card). Pass a board_data()'s claims and stats to skip reading them again."""
+    if claims is None or stats is None:
+        bd = board_data()
+        claims, stats = bd["claims"], bd["stats"]
+    out = {}
+    for s in sorted(stats.values(), key=lambda s: s.get("ts", 0)):
+        if s.get("card") and s.get("name"):
+            out[s["card"]] = (s["name"], "working")
+    for c in claims:
+        if c.get("card") and c.get("owner"):
+            out[c["card"]] = (c["owner"], "claimed")
+    for rel, o in load_owners().items():
+        if isinstance(o, dict) and o.get("owner"):
+            out[rel] = (str(o["owner"]), "posted")
+    return out
+
+
 VERSIONS = REVIEW / "versions"
 VERSION_LOG = REVIEW / "versions.jsonl"
 
@@ -346,10 +408,13 @@ def history(rel: str) -> list:
 
 def record(rel: str, action: str, note: str, data: bytes) -> None:
     snapshot(rel, data)
+    owner = card_owners().get(rel, ("", ""))[0]  # read before taking LOCK: it only reads other files
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
+        if owner:  # the session the click is for; absent when nobody owns the card
+            entry["owner"] = owner
         if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
@@ -363,6 +428,8 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
     if action in SIGNAL:
         with CLICK:
             CLICK.notify_all()
+        with WAKE:
+            WAKE.notify_all()
     if action == "rejected" and rel.startswith("decisions/"):
         with LOCK:
             props = _load_props()
@@ -391,8 +458,36 @@ def new_clicks(after: int) -> tuple:
     return len(lines), out
 
 
+def _from_end(after: int) -> int:
+    """A cursor below 0 (a first run) or past the end of the log (it was truncated) means "from now"."""
+    try:
+        n = len(jsonl_lines(DECISIONS))
+    except OSError:
+        n = 0
+    return n if after < 0 or after > n else after
+
+
+def clicks_for(name: str, after: int) -> tuple:
+    """(log line count, click lines past line `after` that are for `name`): clicks on a card `name`
+    owns, and clicks on a card nobody owns, which go to every listener as they always did."""
+    try:
+        lines = jsonl_lines(DECISIONS)
+    except OSError:
+        return 0, []
+    out = []
+    for line in lines[after:]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("action") in SIGNAL and e.get("owner") in (None, "", name):
+            out.append(line)
+    return len(lines), out
+
+
 def wait_clicks(who: str, after: int, timeout: float) -> dict:
     """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks."""
+    after = _from_end(after)
     end = time.time() + timeout
     with CLICK:
         LISTENERS.setdefault(who, {"active": 0, "ts": 0})["active"] += 1
@@ -416,9 +511,19 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:
 
 MSGLOG = ROOT / ".messages" / "log.jsonl"
 MSG = threading.Condition()  # held while appending; wakes agents blocked in /api/inbox
+MSG_LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}: sessions polling for their messages
+LISTEN_LOCK = threading.Lock()
 
 
-def post_message(frm: str, to: str, body: str, re_: int | None = None) -> int:
+def _listen(name: str, delta: int) -> None:
+    """Count `name` into (+1) or out of (-1) a message poll, or just mark it seen now (0)."""
+    with LISTEN_LOCK:
+        l = MSG_LISTENERS.setdefault(name, {"active": 0, "ts": 0})
+        l["active"] += delta
+        l["ts"] = time.time()
+
+
+def post_message(frm: str, to: str, body: str, re_: int | None = None, verified: bool = False) -> int:
     with MSG:
         MSGLOG.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -428,9 +533,13 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None) -> int:
         m = {"id": n + 1, "ts": datetime.now().isoformat(timespec="seconds"), "from": frm, "to": to, "body": body}
         if re_:
             m["re"] = re_
+        if verified:  # set only by POST /api/say, behind the reviewer sign-in
+            m["verified"] = True
         with MSGLOG.open("a") as f:
             f.write(json.dumps(m, ensure_ascii=False) + "\n")
         MSG.notify_all()
+    with WAKE:
+        WAKE.notify_all()
     return n + 1
 
 
@@ -470,14 +579,102 @@ def recent_messages(n: int = 30) -> list:
 
 def wait_messages(name: str, after: int, timeout: float) -> dict:
     end = time.time() + timeout
-    # Check and wait under the lock post_message holds, so a message can't land in between.
-    with MSG:
-        while True:
-            n, out = messages_for(name, after)
-            left = end - time.time()
-            if out or left <= 0 or STOPPING.is_set():
-                return {"lines": n, "messages": out}
-            MSG.wait(min(left, 20))
+    note_poll(name, "msg", after)  # the cursor it sends is how far it has read
+    _listen(name, 1)
+    try:
+        # Check and wait under the lock post_message holds, so a message can't land in between.
+        with MSG:
+            while True:
+                _listen(name, 0)
+                n, out = messages_for(name, after)
+                left = end - time.time()
+                if out or left <= 0 or STOPPING.is_set():
+                    return {"lines": n, "messages": out}
+                MSG.wait(min(left, 20))
+    finally:
+        _listen(name, -1)
+
+
+def _iso_ts(s) -> float:
+    try:
+        return datetime.fromisoformat(str(s)).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def msg_state(name: str) -> dict:
+    """How `name` stands with its messages. listening: blocked in a poll now, or polled within the
+    last minute (a waiter re-arms between polls). last: when it last polled, 0 for never. unread:
+    messages past the cursor it last sent. waiting_since: when the oldest unread message addressed
+    to it by name was sent, 0 for none; broadcasts don't count, or one "*" would flag every session."""
+    p = polls().get(name, {})
+    l = MSG_LISTENERS.get(name)
+    unread = messages_for(name, p.get("msg", 0))[1]
+    direct = [_iso_ts(m.get("ts")) for m in unread if m.get("to") == name]
+    return {"listening": bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60)),
+            "last": max(l["ts"] if l else 0, p.get("msg_ts", 0)),
+            "unread": len(unread), "waiting_since": min(direct) if direct else 0}
+
+
+# ---------- how far each session has read ----------
+# The cursor a session sends with a poll is the last line it has safely handled. Remembering it
+# lets the pages say whether a click or a message has been picked up, per session.
+
+POLLS = REVIEW / "polls.json"  # {name: {"click": line, "click_ts": ts, "msg": line, "msg_ts": ts}}
+POLLS_LOCK = threading.Lock()
+
+
+def polls() -> dict:
+    try:
+        d = json.loads(POLLS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+
+
+def note_poll(name: str, kind: str, after: int) -> None:
+    """Remember that `name` has read its clicks (kind "click") or messages ("msg") up to line `after`."""
+    if after < 0:
+        return
+    with POLLS_LOCK:
+        d = polls()
+        d.setdefault(name, {}).update({kind: after, kind + "_ts": int(time.time())})
+        REVIEW.mkdir(exist_ok=True)
+        tmp = POLLS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, ensure_ascii=False))
+        os.replace(tmp, POLLS)
+
+
+def wait_both(name: str, after: int, mafter: int, timeout: float, msgs: bool) -> dict:
+    """Block until a click for `name` or (with msgs) a message for `name` lands, or timeout."""
+    end = time.time() + timeout
+    after = _from_end(after)
+    note_poll(name, "click", after)
+    if msgs:
+        note_poll(name, "msg", mafter)
+        _listen(name, 1)
+    with CLICK:
+        LISTENERS.setdefault(name, {"active": 0, "ts": 0})["active"] += 1
+    try:
+        # Checked and slept on under WAKE, which every click and message takes to notify,
+        # so neither can land between the check and the sleep.
+        with WAKE:
+            while True:
+                LISTENERS[name]["ts"] = time.time()
+                if msgs:
+                    _listen(name, 0)
+                n, clicks = clicks_for(name, after)
+                m, got = messages_for(name, mafter) if msgs else (mafter, [])
+                left = end - time.time()
+                if clicks or got or left <= 0 or STOPPING.is_set():
+                    return {"lines": n, "clicks": clicks, "msg_lines": m, "messages": got, "msgs": msgs}
+                WAKE.wait(min(left, 20))
+    finally:
+        with CLICK:
+            LISTENERS[name]["active"] -= 1
+            LISTENERS[name]["ts"] = time.time()
+        if msgs:
+            _listen(name, -1)
 
 
 # ---------- pairing: a key per machine, approved with a PIN on /settings ----------
@@ -494,7 +691,7 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
-               "/api/message", "/api/inbox", "/api/board"}
+               "/api/message", "/api/inbox", "/api/board", "/api/wait"}
 _dev_cache: tuple = (None, [])
 
 
@@ -643,7 +840,7 @@ def revoke_device(dev_id: str) -> bool:
 
 
 def listening(who: str | None = None) -> bool:
-    # Waiting now, or seen in the last minute (watch.sh re-arms between long-polls).
+    # Waiting now, or seen in the last minute (board.py wait re-arms between long-polls).
     if who is None:
         return any(listening(k) for k in list(LISTENERS))
     l = LISTENERS.get(who)
@@ -660,7 +857,7 @@ def listening(who: str | None = None) -> bool:
 REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{id, sha, label, ip, ts, seen}]}
 REVIEWER_COOKIE = "di_review"
 REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
-REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/pair/approve", "/api/pair/deny",
+REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke",
                   "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
                   "/api/update/check", "/api/update/apply", "/api/update/rollback"}
@@ -1992,7 +2189,7 @@ SETTINGS = REVIEW / "settings.json"
 FEATURES = {
     "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
     "today_sessions": ("Sessions on Today", "The column of sessions next to the Today lane.", True),
-    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the agent picked them up.", True),
+    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the card's session picked them up.", True),
     "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
     "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
     "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
@@ -2371,6 +2568,7 @@ BOARD_CSS = """
 .st.working{color:var(--ok)}.st.waiting{color:var(--warn)}.st.idle,.st.stale{color:var(--muted)}
 .sc .meta{color:var(--muted);font-size:12px;word-break:break-all}.sc .task{margin:6px 0 2px;font-weight:600}
 .sc ul{margin:4px 0 0;padding-left:18px;font-size:13px}.sc .blk{color:var(--no);font-size:13px;margin-top:4px}
+.sc .ls.on{color:var(--ok)}.sc .ls b{color:var(--no)}
 .sc .ask{font-size:12px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .summary{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px}.summary span{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:2px 12px;font-size:13px}
 table.cl{display:table;width:100%;font-size:13px;background:var(--card)}
@@ -2378,6 +2576,9 @@ table.cl{display:table;width:100%;font-size:13px;background:var(--card)}
 .msg{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;box-shadow:var(--shadow)}
 .msg:target{border-color:var(--acc)}
 .msg .mh{font-size:13px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}.msg .mt{margin-left:auto;color:var(--muted);font-size:12px}
+.msg .tk{color:var(--muted);margin-right:6px}.msg .tk.ok{color:var(--ok)}
+.msg .vf{font-size:11px;color:var(--ok);border:1px solid var(--ok);border-radius:999px;padding:0 6px}
+.say{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin:8px 0}.say textarea{flex:1;min-width:200px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
 .msg .mb{margin-top:4px;font-size:14px;white-space:pre-wrap;word-break:break-word}
 """
 
@@ -2465,7 +2666,21 @@ def linkify(text: str, short: bool = True) -> str:
     return "".join(out)
 
 
-def message_html(m: dict) -> str:
+def listen_html(name: str) -> str:
+    """One line on a session's board card: is it listening for messages, and how many wait for it."""
+    s = msg_state(name)
+    if s["listening"]:
+        txt, cls = "listening", "on"
+    elif s["last"]:
+        t = datetime.fromtimestamp(s["last"])
+        txt, cls = "deaf since " + t.strftime("%H:%M" if t.date() == datetime.now().date() else "%b %d %H:%M"), "off"
+    else:
+        txt, cls = "never listened", "off"
+    unread = f" · <b>{s['unread']} unread</b>" if s["unread"] else ""
+    return f"<div class='meta ls {cls}'>messages: {txt}{unread}</div>"
+
+
+def message_html(m: dict, seen: dict | None = None) -> str:
     try:
         ts = datetime.fromisoformat(m["ts"]).timestamp()
         when = f"<span title='{esc(m['ts'])}'>{esc(ago(ts))}</span>"
@@ -2475,9 +2690,29 @@ def message_html(m: dict) -> str:
     re_ = m.get("re")
     reply = f" · re <a href='#m{re_}'>#{re_}</a>" if isinstance(re_, int) else ""
     mid = int(m.get("id", 0))
-    return (f"<div class='msg' id='m{mid}'><div class='mh'><b>{esc(str(m.get('from', '')))}</b> → {to}{reply}"
-            f"<span class='mt'>#{mid} · {when}</span></div>"
+    tick, to_name = "", str(m.get("to", ""))
+    if seen is not None and to_name not in ("*", "user"):  # one named reader: has its cursor passed this message?
+        tick = (f"<span class='tk ok' title='read by {esc(to_name)}'>✓</span>" if mid <= seen.get(to_name, 0)
+                else f"<span class='tk' title='not read by {esc(to_name)} yet'>…</span>")
+    vf = ("<span class='vf' title='sent by the signed-in reviewer'>verified</span>"
+          if m.get("verified") is True and m.get("from") == "user" else "")
+    return (f"<div class='msg' id='m{mid}'><div class='mh'><b>{esc(str(m.get('from', '')))}</b>{vf} → {to}{reply}"
+            f"<span class='mt'>{tick}#{mid} · {when}</span></div>"
             f"<div class='mb'>{linkify(str(m.get('body', '')))}</div></div>")
+
+
+def say_html(names: list) -> str:
+    """The reviewer's compose box on the Sessions page. Only a signed-in reviewer gets it: what it
+    sends is stamped from "user" and verified, so it must never be open to every allowed device."""
+    if not getattr(_req, "required", False):
+        return ("<div class='meta'>To message sessions from here, set a reviewer passcode "
+                "(<code>serve.py set-passcode</code>) and sign in.</div>")
+    if not getattr(_req, "signed_in", False):
+        return "<div class='meta'><a href='/login'>Sign in</a> to message sessions from here.</div>"
+    opts = "<option value='*'>everyone</option>" + "".join(f"<option value='{esc(n)}'>{esc(n)}</option>" for n in names)
+    return ("<form id='say' class='say'><select id='say-to' aria-label='To'>" + opts + "</select>"
+            "<textarea id='say-body' rows='2' maxlength='8000' placeholder='Message a session as yourself'></textarea>"
+            "<button type='submit'>Send</button><span id='say-st' class='meta'></span></form>")
 
 
 def board_page() -> bytes:
@@ -2519,14 +2754,15 @@ def board_page() -> bytes:
         blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
         wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
         ask = f"<div class='ask' title='{esc(b['last_prompt'])}'>last ask: {esc(b['last_prompt'])}</div>" if f["prompts"] and b.get("last_prompt") else ""
+        lis = listen_html(n) if f["messages"] else ""
         (quiet if q else cards).append(
             f"<div class='sc {cls}'><h3>{esc(n)}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
-            f"<div class='meta'>{where}</div>{task}{card}{held}{pts}{blk}{wait}{ask}</div>"
+            f"<div class='meta'>{where}</div>{task}{card}{held}{pts}{blk}{wait}{lis}{ask}</div>"
         )
     summary = "".join(f"<span>{k}: <b>{v}</b></span>" for k, v in sorted(counts.items(), key=lambda kv: order.get(kv[0], 9)))
     items = drafts()
     pending = [x for x in items if x["status"] == "pending"]
-    owner_of = {c["card"]: c["owner"] for c in claims}
+    owner_of = {rel: o[0] for rel, o in card_owners(claims, stats).items()}
     inbox = "".join(
         f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td><td>{esc(owner_of.get(x['rel'], ''))}</td><td>{ago(x['mtime'])}</td></tr>"
         for x in pending
@@ -2538,18 +2774,25 @@ def board_page() -> bytes:
     ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
     other = [c for c in claims if c["card"] not in {x["rel"] for x in items}]
     oc = "".join(f"<tr><td>{esc(c['card'])}</td><td>{esc(c['owner'])}</td><td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
-    msgs = "".join(message_html(m) for m in recent_messages()) if f["messages"] else ""
+    seen = {k: v.get("msg", 0) for k, v in polls().items()}  # how far each session has read
+    msgs = "".join(message_html(m, seen) for m in recent_messages()) if f["messages"] else ""
     msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
     body = (
         f"<style>{BOARD_CSS}</style><h1>Sessions</h1><div class='summary'>{summary}</div>"
         f"<div class='grid'>{''.join(cards) or ('' if quiet else '<div class=empty>No session has reported yet.</div>')}</div>"
         + (f"<details class='quiet'><summary><h2>Quiet ({len(quiet)})</h2><span class='meta'>idle or silent for over {QUIET_AFTER // 3600}h</span></summary>"
            f"<div class='grid'>{''.join(quiet)}</div></details>" if quiet else "")
-        + (f"<h2>Agent messages</h2><div class='msgs'>{msgs}</div>" if f["messages"] else "")
-        + f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Claimed by</th><th>Updated</th></tr>{inbox}</table>"
+        + (f"<h2>Agent messages</h2>{say_html(names)}<div class='msgs'>{msgs}</div>" if f["messages"] else "")
+        + f"<h2>Inbox, pending ({len(pending)})</h2><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table>"
         + (f"<h2>Ready backlog</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table>" if f["backlog"] else "")
         + (f"<h2>Other claims</h2><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table>" if oc and f["claims"] else "")
-        + "<script>setTimeout(()=>{if(!document.activeElement||document.activeElement===document.body)location.reload()},20000)</script>"
+        + "<script>setInterval(()=>{const b=document.getElementById('say-body');"
+          "if((b&&b.value)||(document.activeElement&&document.activeElement!==document.body))return;location.reload()},20000);"
+          "const sf=document.getElementById('say');if(sf)sf.addEventListener('submit',async e=>{e.preventDefault();"
+          "const b=document.getElementById('say-body'),st=document.getElementById('say-st');if(!b.value.trim())return;"
+          "const r=await fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},"
+          "body:JSON.stringify({to:document.getElementById('say-to').value,body:b.value})});"
+          "if(r.ok){b.value='';location.reload()}else{st.textContent=await r.text()}});</script>"
     )
     return page("Sessions", body, "board", "", items)
 
@@ -2737,6 +2980,7 @@ T_CSS = r"""
 .c.go .kind{background:var(--no)}.c.decision .kind{background:var(--warn)}.c.draft .kind{background:var(--pc,var(--acc))}.c .hd .chip{font-size:11px;padding:1px 8px}
 .c .t{font-weight:650;font-size:15px;flex:1;min-width:200px}.c .t a{color:var(--fg)}
 .c .age{font-size:12px;color:var(--muted)}
+.c .own{font-size:11px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:0 8px;white-space:nowrap}
 .c .dest{font-size:12px;color:var(--muted);margin-top:2px;word-break:break-all}
 .c .warn{background:var(--nobg);color:var(--no);border-radius:8px;padding:8px 10px;font-size:13px;margin:10px 0}
 .c .goline{display:flex;gap:8px;align-items:center;margin-top:6px}.c .goline code{flex:1;padding:6px 8px;color:var(--fg)}
@@ -2890,7 +3134,7 @@ def _kind(d: dict) -> str:
     return "draft"
 
 
-def _card(d: dict) -> str:
+def _card(d: dict, owner: tuple | None = None) -> str:
     target = ROOT / d["rel"]
     raw = target.read_bytes()
     text = raw.decode("utf-8", errors="replace")
@@ -2901,8 +3145,12 @@ def _card(d: dict) -> str:
     if k == "draft":  # a message card takes its platform's color, as in the menu
         attrs += f" style='--pc:{pinfo(d['platform'])[1]}'"
     ctx = context_chip(d.get("dest", "")) if k in ("go", "decision", "resolved", "rec") else ""
+    own = ""
+    if owner:  # (name, how) from card_owners()
+        how = {"posted": "posted by", "claimed": "claimed by", "working": "status card of"}.get(owner[1], "owner")
+        own = f"<span class='own' title='{how} {esc(owner[0])}'>{esc(owner[0])}</span>"
     head = (
-        f"<div class='hd'><span class='kind'>{esc(label)}</span>{ctx}<span class='t'><a href='{href(d['rel'])}'>{esc(title)}</a></span>"
+        f"<div class='hd'><span class='kind'>{esc(label)}</span>{ctx}{own}<span class='t'><a href='{href(d['rel'])}'>{esc(title)}</a></span>"
         f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div>"
     )
     if d.get("dest"):
@@ -2968,20 +3216,44 @@ def _feed() -> str:
         cursor = int((REVIEW / WATCH_CURSOR).read_text().strip() or 0)
     except Exception:
         cursor = 0
+    seen = {k: v.get("click", 0) for k, v in polls().items()}  # how far each named session has read
+    anyone = max([0, *seen.values()])
     out = []
     for n in range(len(lines), max(0, len(lines) - 12), -1):
         try:
             e = json.loads(lines[n - 1])
         except Exception:
             continue
-        ok = n <= cursor
+        owner = e.get("owner") or ""
+        # Picked up: watch.sh's shared cursor passed it, or its owner did (anyone, when nobody owns it).
+        ok = n <= cursor or n <= (seen.get(owner, 0) if owner else anyone)
         what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
         name = re.sub(r"^\[(go|done|decision)\]\s*", "", Path(e["path"]).stem, flags=re.I)
         out.append(
             f"<div title='{esc(e.get('note', ''))}'><span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
-            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(name)}</span></div>"
+            f"<span>{esc(e['ts'][11:16])}</span><b>{esc(what)}</b><span class='w'>{esc(name)}{' → ' + esc(owner) if owner else ''}</span></div>"
         )
     return "".join(out)
+
+
+STUCK_AFTER = 15 * 60  # blocked, or holding an unread message, for this long: Today says so
+
+
+def stuck(names: list, stats: dict, now: float) -> list:
+    """(name, kind, text, since) for each session blocked for over 15 minutes ("BLOCKED"), or with a
+    message addressed to it that it hasn't read for that long ("UNREAD")."""
+    out = []
+    msgs = feature("messages")
+    for n in names:
+        s = stats.get(n, {})
+        since = s.get("blocker_since") or s.get("ts") or now
+        if s.get("blocker") and now - since > STUCK_AFTER:
+            out.append((n, "BLOCKED", s["blocker"], since))
+        m = msg_state(n) if msgs else {"waiting_since": 0}
+        if m["waiting_since"] and now - m["waiting_since"] > STUCK_AFTER:
+            k = m["unread"]
+            out.append((n, "UNREAD", f"{k} message{'' if k == 1 else 's'} waiting, not picked up", m["waiting_since"]))
+    return out
 
 
 def today_page() -> bytes:
@@ -2990,6 +3262,7 @@ def today_page() -> bytes:
     rank = {"go": 0, "decision": 1, "draft": 2, "rec": 3, "resolved": 4}
     pend.sort(key=lambda d: (rank[_kind(d)], -d["mtime"]))
     bd = board_data()
+    who = card_owners(bd["claims"], bd["stats"]) if feature("claims") else {}
     now, beats, stats = bd["now"], bd["beats"], bd["stats"]
     names = sorted(set(beats) | set(stats))
     sess = []
@@ -3010,6 +3283,13 @@ def today_page() -> bytes:
             f"<div class='dest'>{esc(b.get('detail') or 'needs your input in its terminal')}</div></article>"
             for _, _, n, b, s, st in waiting
         )
+    stk = stuck([x[2] for x in sess], stats, now)
+    if stk:
+        lane += f"<h2>Blocked or unanswered over 15 min ({len(stk)})</h2>" + "".join(
+            f"<article class='c go' tabindex='0'><div class='hd'><span class='kind'>{k}</span><span class='t'>{esc(n)}</span>"
+            f"<span class='age'>{ago(since)}</span></div><div class='dest'>{linkify(text)}</div></article>"
+            for n, k, text, since in stk
+        )
     # Today means today (local time): cards last written before midnight fold away below, so an
     # old prod go isn't sitting at the top looking current.
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
@@ -3018,16 +3298,16 @@ def today_page() -> bytes:
     for k, label in groups:
         mine = [d for d in pend if _kind(d) == k and d["mtime"] >= midnight]
         if mine:
-            lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d) for d in mine)
+            lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d, who.get(d["rel"])) for d in mine)
     if older:
         lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
                  "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
-                 + "".join(_card(d) for d in older) + "</details>")
+                 + "".join(_card(d, who.get(d["rel"])) for d in older) + "</details>")
     done = [d for d in pend if _kind(d) == "resolved"]
     if done:
-        lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d) for d in done) + "</details>"
+        lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
     pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
-    if not pend and not waiting:
+    if not pend and not waiting and not stk:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
     lane += "<div class='hint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
@@ -3241,8 +3521,16 @@ class Handler(BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(url.query)
             try:
                 after, timeout = int(q.get("after", ["0"])[0]), min(float(q.get("timeout", ["1500"])[0]), 3000)
+                mafter = max(0, int(q.get("mafter", ["0"])[0]))
             except ValueError:
                 return self.send(400, b"bad request", "text/plain")
+            if "as" in q:
+                # One session's wait: clicks on its cards, and, with a key, its messages too.
+                name = sender_name(q["as"][0])
+                if not name:
+                    return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+                msgs = q.get("msgs", ["1"])[0] != "0" and self.has_key()
+                return self.send_json(200, wait_both(name, after, mafter, max(0.0, timeout), msgs))
             d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
             return self.send(200, json.dumps(d).encode(), "application/json")
         if url.path == "/api/listening":
@@ -3370,6 +3658,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self.send(400, str(e).encode(), "text/plain")
             return self.send(200, b"ok", "text/plain")
+        if path == "/api/say":
+            # The reviewer's own words to a session: stamped from "user" and verified. The gate above
+            # already required the reviewer's cookie when a passcode is set; with none set, any
+            # allowed device could post here, so it stays off.
+            if not reviewer_required():
+                return self.send(409, b"Set a reviewer passcode first: only the signed-in reviewer can message sessions as the user.", "text/plain")
+            to, text = str(body.get("to") or "").strip(), body.get("body")
+            to = to if to == "*" else agent_name(to)
+            if not to or to in RESERVED_NAMES or not isinstance(text, str) or not text.strip() or len(text) > 8000:
+                return self.send(400, b"bad request: needs to (a session name or *) and body (1-8000 chars)", "text/plain")
+            return self.send_json(201, {"id": post_message("user", to, text, verified=True)})
         if path == "/api/draft":
             return self.create_draft(body)
         if path.startswith("/api/ref/"):
@@ -3409,12 +3708,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         self.send(200, b"ok", "text/plain")
 
-    def token_ok(self) -> bool:
-        # The agent API (drafts, presence, claims, messages) needs a key: the shared TOKEN from the
-        # config file, or a machine's own key from pairing. Fail closed: with neither, it answers 401.
+    def has_key(self) -> bool:
+        """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
+        a machine's own key from pairing. Sends nothing, so a caller can serve less instead of refusing."""
         sent = self.bearer()
-        # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must 401, not drop the
-        # connection. A non-ASCII token can't match the hex TOKEN anyway, so treat the raise as no match.
+        # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
+        # the connection. A non-ASCII token can't match the hex TOKEN anyway.
         try:
             if TOKEN and hmac.compare_digest(sent, TOKEN):
                 return True
@@ -3423,6 +3722,12 @@ class Handler(BaseHTTPRequestHandler):
         dev = device_for_token(sent)
         if dev:
             touch_device(dev, self.client_ip())
+            return True
+        return False
+
+    def token_ok(self) -> bool:
+        # The agent API (drafts, presence, claims, messages) needs a key. Fail closed: without one, 401.
+        if self.has_key():
             return True
         self.send(401, b"unauthorized", "text/plain")
         return False
@@ -3609,7 +3914,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return
         to = str(body.get("to") or "").strip()
-        frm, to, text, re_ = agent_name(body.get("from")), to if to == "*" else agent_name(to), body.get("body"), body.get("re")
+        frm, to, text, re_ = sender_name(body.get("from")), to if to == "*" else agent_name(to), body.get("body"), body.get("re")
         if not frm or not to \
                 or not isinstance(text, str) or not text.strip() or len(text) > 8000 \
                 or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)):
@@ -3620,7 +3925,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return
         q = urllib.parse.parse_qs(query)
-        name = agent_name(q.get("as", [""])[0])
+        name = sender_name(q.get("as", [""])[0])
         try:
             after = max(0, int(q.get("after", ["0"])[0]))
             timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 3000)
@@ -3636,7 +3941,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.token_ok():
             return
         if path == "/api/beat":
-            sid, state, name = str(body.get("sid") or ""), body.get("state"), agent_name(body.get("name"))
+            sid, state, name = str(body.get("sid") or ""), body.get("state"), sender_name(body.get("name"))
             if not SID_RE.match(sid) or state not in BEAT_STATES:
                 return self.send(400, b"bad request", "text/plain")
             beat = {k: str(body.get(k) or "")[:200] for k in ("event", "cwd", "branch", "detail", "host")}
@@ -3647,7 +3952,7 @@ class Handler(BaseHTTPRequestHandler):
             SESSIONS.mkdir(parents=True, exist_ok=True)
             board.write(SESSIONS / f"{sid}.json", beat)
             return self.send_json(200, {"ok": True})
-        name = agent_name(body.get("as"))
+        name = sender_name(body.get("as"))
         if not name:
             return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
         if path == "/api/status":
@@ -3690,6 +3995,10 @@ class Handler(BaseHTTPRequestHandler):
                 or ".." in platform or ".." in title \
                 or not SAFE_SEG.match(platform) or not SAFE_SEG.match(title):
             return self.send(400, b"bad request", "text/plain")
+        # Who the card belongs to: optional, so older clients keep working. Kept in owners.json.
+        owner, sid = sender_name(body.get("as")), str(body.get("sid") or "")
+        if body.get("as") is not None and not owner:
+            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
         rel = Path(platform) / f"{title}.md"
         target = (ROOT / rel).resolve()
         # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
@@ -3701,7 +4010,11 @@ class Handler(BaseHTTPRequestHandler):
         target.write_bytes(content.replace("\r\n", "\n").encode())
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
-        self.send(201, json.dumps({"path": rel.as_posix()}).encode(), "application/json")
+        reply = {"path": rel.as_posix()}
+        if owner:
+            set_owner(rel.as_posix(), owner, sid if SID_RE.match(sid) else "")
+            reply["owner"] = owner
+        self.send(201, json.dumps(reply).encode(), "application/json")
 
     def draft(self, target: Path, rel: Path) -> bytes:
         items = drafts()
@@ -3995,7 +4308,7 @@ def main() -> None:
         # Graceful: stop accepting, answer the long-polls now (their clients reconnect to the next
         # process), and give requests in flight a moment to finish.
         STOPPING.set()
-        for cond in (CLICK, MSG, PAIR):
+        for cond in (CLICK, MSG, PAIR, WAKE):
             with cond:
                 cond.notify_all()
         threading.Thread(target=srv.shutdown, daemon=True).start()
