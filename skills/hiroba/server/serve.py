@@ -1294,6 +1294,45 @@ def reauth(body: dict, host: str, ip: str) -> tuple:
     return ("wait", wait) if st == "wait" else (st, "Wrong passcode." if st == "wrong" else "")
 
 
+_UPDATE_VER_RE = re.compile(r"hiroba\s+(\d+\.\d+\.\d+)\b")
+
+
+def _ver_of(subject: str) -> str:
+    """The plugin version in a commit subject like "hiroba 0.11.1: ...", or "" when none parses."""
+    m = _UPDATE_VER_RE.search(str(subject or ""))
+    return m.group(1) if m else ""
+
+
+def _ver_badge(obj: dict) -> str:
+    """vX.Y.Z big and bold with the short sha muted beside it, or the short sha alone when no version
+    parses from the subject. obj is a status.json running/latest/previous dict."""
+    sha7 = esc((obj.get("sha") or "")[:7])
+    ver = _ver_of(obj.get("subject") or "")
+    return f"<b class='uv'>v{esc(ver)}</b> <span class='us'>({sha7})</span>" if ver else f"<span class='us'>{sha7}</span>"
+
+
+def _ver_label(obj: dict) -> str:
+    """Plain (no-markup) "vX.Y.Z" or short sha, for button text and overlay titles."""
+    ver = _ver_of(obj.get("subject") or "")
+    return f"v{ver}" if ver else (obj.get("sha") or "")[:7]
+
+
+def update_write_queued(label: str) -> None:
+    """Mark the update busy the instant a request is written, before the host updater wakes: this makes
+    update_busy() true at once (so a second tab can't double-submit) and gives the poller something to
+    show. A full-dict atomic write that preserves running/latest/previous; the host updater overwrites
+    "queued" within seconds. Any failure here is logged and swallowed so it never breaks the 202."""
+    try:
+        st = update_status()
+        st.update(state="queued", message=f"update requested by {label}"[:200], updated=int(time.time()))
+        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = UPDATE_DIR / f".status.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(st))
+        os.replace(tmp, UPDATE_DIR / "status.json")
+    except Exception as e:
+        print(f"update: couldn't write queued status: {e}", flush=True)
+
+
 def update_html() -> str:
     """Settings → Hub version."""
     st = update_status()
@@ -1303,42 +1342,72 @@ def update_html() -> str:
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
     busy = update_busy(st)
-    rows = (f"<div class='row2'><div class='t'><b>Running {esc((run.get('sha') or 'unknown')[:7])}</b>"
+    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {_ver_badge(run)}</div>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
     newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
     if lat:
-        commits = "".join(f"<li><code>{esc(c.get('sha', '')[:7])}</code> {esc(c.get('subject', ''))}</li>" for c in (lat.get("commits") or [])[:15])
-        rows += (f"<div class='row2'><div class='t'><b>{'Newer on main: ' + esc(lat['sha'][:7]) if newer else 'Up to date with main'}</b>"
+        cs = ""
+        for c in (lat.get("commits") or [])[:15]:
+            csha = esc((c.get("sha") or "")[:7])
+            cver = _ver_of(c.get("subject") or "")
+            head = f"<b>v{esc(cver)}</b> <span class='us'>({csha})</span>" if cver else f"<span class='us'>({csha})</span>"
+            cs += f"<div class='uc'>{head} — {esc(c.get('subject') or '')}</div>"
+        rows += (f"<div class='row2'><div class='t'><div class='uhead'>{('Newer on main: ' + _ver_badge(lat)) if newer else 'Up to date with main'}</div>"
                  f"<span>checked {esc(ago(lat.get('checked') or 0))}"
                  + ("" if lat.get("fast_forward", True) else " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
-                 + "</span>" + (f"<ul class='meta' style='margin:6px 0'>{commits}</ul>" if newer and commits else "") + "</div></div>")
-    if st.get("state"):
+                 + "</span>" + (f"<div class='ucommits'>{cs}</div>" if newer and cs else "") + "</div></div>")
+    # Last outcome, at rest. While an update runs, the live progress view below shows this instead.
+    if st.get("state") and not busy:
         color = "var(--no)" if st["state"] in ("failed", "rolled-back") else "var(--muted)"
         rows += (f"<div class='row2'><div class='t'><b style='color:{color}'>{esc(st['state'])}</b><span>{esc(st.get('message') or '')} · "
                  f"{esc(ago(st.get('updated') or 0))}</span>"
                  + (f"<details><summary class='meta'>Log</summary><pre>{esc(chr(10).join((st.get('log') or [])[-40:]))}</pre></details>" if st.get("log") else "")
                  + "</div></div>")
-    auth = ("<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode' "
-            "style='font:inherit;padding:6px 10px;border:1px solid var(--line);border-radius:8px'>")
     pk = bool(getattr(_req, "pk_host", "")) and bool(passkeys(_req.pk_host))
-    btns = "" if busy else "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
-    if not busy and newer and lat.get("fast_forward", True):
-        btns += f"<button class='sm' onclick=\"updAct('apply','{esc(lat['sha'])}')\">Update to {esc(lat['sha'][:7])}</button>"
-    if not busy and prev.get("sha"):
-        btns += f"<button class='sm' onclick=\"updAct('rollback')\">Roll back to {esc(prev['sha'][:7])}</button>"
-    rows += (f"<div class='row2'><div class='t'><span>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
-             f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>{auth if not busy else ''}{btns}"
-             + ("<label class='meta'><input type='checkbox' id='uppk'> use my passkey</label>" if pk and not busy else "")
-             + "</div><div id='upm' class='meta'></div></div></div>")
-    js = (f"<script>{PK_JS}async function updAct(a,sha){{const m=document.getElementById('upm');const b={{action:a,sha:sha||''}};"
-          "try{if(a!=='check'){const k=document.getElementById('uppk');if(k&&k.checked){"
-          "const r=await pkPost('/api/passkey/login/options');if(!r.ok)throw new Error(await r.text());const o=await r.json();o.challenge=pkB(o.challenge);"
-          "const c=await navigator.credentials.get({publicKey:o});const q=c.response;"
-          "b.assertion={id:c.id,clientDataJSON:pkS(q.clientDataJSON),authenticatorData:pkS(q.authenticatorData),signature:pkS(q.signature)}}"
-          "else{b.passcode=document.getElementById('upp').value}}"
-          "const r=await pkPost('/api/update/'+a,b);if(r.ok){location.reload()}else{m.textContent=await r.text()}}catch(e){m.textContent=e.message||String(e)}}"
-          + ("setTimeout(()=>location.reload(),5000);" if busy else "") + "</script>")
-    return f"<h2>Hub version</h2><div class='card'>{rows}</div>{js}"
+    # Action row: "Check" needs no auth (plain inline button); apply/rollback open the confirm overlay.
+    btns = "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    if newer and lat.get("fast_forward", True):
+        lbl = esc(_ver_label(lat))
+        btns += f"<button class='sm' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
+    if prev.get("sha"):
+        lbl = esc(_ver_label(prev))
+        btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
+    acts_hidden = " style='display:none'" if busy else ""
+    rows += (f"<div class='row2' id='upacts'{acts_hidden}><div class='t'>"
+             f"<span>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
+             f"<div style='display:flex;gap:8px;flex-wrap:wrap;margin-top:8px'>{btns}</div>"
+             "<div id='upm' class='meta'></div></div></div>")
+    # Live progress, seeded server-side so a reload mid-update (or a second tab) shows real state at once.
+    seed = esc(st.get("state") or "") + ((" — " + esc(st.get("message"))) if st.get("message") else "")
+    rows += (f"<div class='row2 uprog{' open' if busy else ''}' id='upprog'><div class='t' style='width:100%'>"
+             "<div class='uprog-track'><div class='uprog-bar' id='upbar'></div></div>"
+             f"<b id='upstate'>{seed}</b>"
+             f"<pre class='ulog' id='uplog'>{esc(chr(10).join((st.get('log') or [])[-12:]))}</pre>"
+             "<div id='updone' class='meta'></div></div></div>")
+    pk_opt = "<label class='meta'><input type='checkbox' id='uppk'> use my passkey</label>" if pk else ""
+    overlay = ("<div class='ovl' id='upov'><div class='ovl-box'>"
+               "<h3 id='uptitle'>Confirm</h3>"
+               f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
+               "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>"
+               f"{pk_opt}<div id='upovm' class='meta'></div>"
+               "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
+               "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
+    js = "<script>" + PK_JS + _UPDATE_JS + ("upT0=Date.now();upPoll();" if busy else "") + "</script>"
+    return f"<h2>Hub version</h2><div class='card'>{rows}{overlay}</div>{js}"
+
+
+_UPDATE_JS = r"""
+let upAction='',upSha='',upT0=0;
+function updShow(a,sha,title){upAction=a;upSha=sha||'';document.getElementById('uptitle').textContent=title||'Confirm';document.getElementById('upovm').textContent='';var i=document.getElementById('upp');i.value='';document.getElementById('upov').classList.add('open');setTimeout(function(){i.focus();},30);}
+function updHide(){document.getElementById('upov').classList.remove('open');}
+async function updConfirm(){var m=document.getElementById('upovm');var b={action:upAction,sha:upSha};try{var k=document.getElementById('uppk');if(k&&k.checked){var r=await pkPost('/api/passkey/login/options');if(!r.ok)throw new Error(await r.text());var o=await r.json();o.challenge=pkB(o.challenge);var c=await navigator.credentials.get({publicKey:o});var q=c.response;b.assertion={id:c.id,clientDataJSON:pkS(q.clientDataJSON),authenticatorData:pkS(q.authenticatorData),signature:pkS(q.signature)};}else{b.passcode=document.getElementById('upp').value;}var r2=await pkPost('/api/update/'+upAction,b);if(r2.ok){updHide();upStart('starting…');}else{m.textContent=await r2.text();}}catch(e){m.textContent=e.message||String(e);}}
+async function updAct(a){var m=document.getElementById('upm');try{var r=await pkPost('/api/update/'+a,{action:a});if(r.ok){upStart('checking…');}else{m.textContent=await r.text();}}catch(e){m.textContent=e.message||String(e);}}
+var UPPCT={queued:10,checking:25,testing:45,switching:70,health:88,'rolling-back':50,done:100,idle:100};
+function upSet(st){var bar=document.getElementById('upbar'),lab=document.getElementById('upstate'),lg=document.getElementById('uplog');var s=(st&&st.state)||'';var bad=(s==='failed'||s==='rolled-back');var p=UPPCT[s];if(p==null)p=bad?100:5;bar.style.width=p+'%';bar.className='uprog-bar'+(bad?' bad':'');lab.textContent=s+((st&&st.message)?' — '+st.message:'');var log=((st&&st.log)||[]).slice(-12).join('\n');if(log){lg.textContent=log;lg.scrollTop=lg.scrollHeight;}}
+function upStart(label){var acts=document.getElementById('upacts');if(acts)acts.style.display='none';document.getElementById('upprog').classList.add('open');upSet({state:'starting',message:label||'starting…'});upT0=Date.now();upPoll();}
+function upFinal(st,bad){var d=document.getElementById('updone');d.textContent='';if(bad){var s=document.createElement('span');s.style.color='var(--no)';s.textContent=(st&&st.message)||'Update failed.';d.appendChild(s);d.appendChild(document.createTextNode(' '));}var b=document.createElement('button');b.className='sm';b.textContent='Reload';b.onclick=function(){location.reload();};d.appendChild(b);}
+async function upPoll(){try{var r=await fetch('/api/update',{headers:{'Accept':'application/json'}});if(r.ok){var st=await r.json();upSet(st);var s=st.state||'';if(s==='done'||s==='idle'){setTimeout(function(){location.reload();},1500);return;}if(s==='failed'||s==='rolled-back'){upFinal(st,true);return;}}}catch(e){}if(Date.now()-upT0<90000){setTimeout(upPoll,1500);}else{upFinal(null,false);}}
+"""
 
 
 # ---------- reference store: facts agents look up before asking ----------
@@ -1836,6 +1905,27 @@ body.nav-open .side{transform:none}
 body.nav-open #scrim{display:block;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:25}
 main,.tw{margin-left:0!important;padding-top:60px!important}
 }
+
+/* Settings → Hub version */
+.uhead{font-weight:700;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.uv{font-size:19px;font-weight:700}
+.us{color:var(--muted);font-weight:500}
+.ucommits{display:flex;flex-direction:column;gap:3px;margin-top:8px}
+.uc{font-size:13px;color:var(--muted);word-break:break-word}
+.uc b{color:var(--fg)}
+.ovl{display:none;position:fixed;inset:0;z-index:120;background:rgba(0,0,0,.45);align-items:center;justify-content:center;padding:16px}
+.ovl.open{display:flex}
+.ovl-box{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 40px rgba(0,0,0,.35);padding:18px;width:min(380px,100%)}
+.ovl-box h3{margin:0 0 4px;font-size:15px}
+.ovl-box input[type=password]{width:100%;box-sizing:border-box;font:inherit;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);margin:10px 0 4px}
+.ovl-row{display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:12px}
+.uprog{display:none}
+.uprog.open{display:block}
+.uprog-track{height:8px;border-radius:999px;background:var(--code);overflow:hidden;margin:2px 0 8px}
+.uprog-bar{height:100%;width:5%;background:var(--acc);border-radius:999px;transition:width .4s ease}
+.uprog-bar.bad{background:var(--no)}
+.ulog{font:12px/1.5 ui-monospace,Menlo,monospace;background:var(--code);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:8px 0 0}
+.ulog:empty{display:none}
 """
 
 JS = r"""
@@ -3392,7 +3482,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "apply" and not re.fullmatch(r"[0-9a-f]{7,40}", sha_):
             return self.send(400, b"bad request: sha", "text/plain")
         sess = reviewer_session(self.headers.get("Cookie", "")) or {}
-        req = update_request(action, sha_, sess.get("label") or "the reviewer")
+        label = sess.get("label") or "the reviewer"
+        req = update_request(action, sha_, label)
+        # Flip the status to "queued" at once (guarded) so update_busy() is true before the host updater
+        # wakes and the page's poller has something to show. Never for "check", which only fetches.
+        if action in ("apply", "rollback"):
+            update_write_queued(label)
         print(f"update requested: {action} {sha_[:12]} from {ip}", flush=True)
         return self.send_json(202, req)
 
