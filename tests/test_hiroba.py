@@ -1250,12 +1250,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(n("日本語"), "")
         self.s.TOKEN = "secret-abc"
         # Before, a title with a space got a 400 on every call; now every spelling reaches one name.
-        self.assertEqual(self.agent("POST", "/api/message", {"from": "Pi Agent", "to": "Hiroba", "body": "hi"})[0], 201)
-        d = self.agent("GET", "/api/inbox?as=" + urllib.parse.quote("HIROBA"))[1]
-        self.assertEqual([(m["from"], m["to"]) for m in d["messages"]], [("pi-agent", "hiroba")])
-        self.assertEqual(self.agent("POST", "/api/status", {"as": "Hiroba", "task": "names"})[0], 200)
-        self.assertEqual(self.agent("POST", "/api/beat", {"sid": "s1", "state": "working", "name": "Hiroba"})[0], 200)
-        self.assertEqual(json.loads((self.s.SESSIONS / "s1.json").read_text())["name"], "hiroba")
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "Pi Agent", "to": "Hub Watch", "body": "hi"})[0], 201)
+        d = self.agent("GET", "/api/inbox?as=" + urllib.parse.quote("HUB_watch"))[1]
+        self.assertEqual([(m["from"], m["to"]) for m in d["messages"]], [("pi-agent", "hub-watch")])
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "Hub Watch", "task": "names"})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/beat", {"sid": "s1", "state": "working", "name": "Hub Watch"})[0], 200)
+        self.assertEqual(json.loads((self.s.SESSIONS / "s1.json").read_text())["name"], "hub-watch")
 
     def test_inbox_gets_direct_messages_and_broadcasts_from_others(self):
         self.s.TOKEN = "secret-abc"
