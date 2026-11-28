@@ -43,7 +43,7 @@ The exact text that gets sent, in the platform's format (<url|text> links, <@U12
 - Fence the platform text with ``` or `~~~`. Use `~~~` when the message itself contains ``` code blocks.
 - **Several messages** in one draft: put each under `### Message 1`, `### Message 2`... inside the platform section, each in its own fence. Or, in a single Slack fence, a line `--- thread reply ---` (or `--- next message ---`) starts the next message. The preview shows each one as a separate Slack message.
 - A file with no `## Draft` section still works: its first `## <Platform> (<format>)` section is the text to send.
-- The preview renders the platform text as the app shows it: Slack mrkdwn with mentions, channels, `<!here>`, emoji, code and quotes; WhatsApp formatting; Markdown for GitHub, Linear, Jira and Teams; plain text for email.
+- The preview renders the platform text as the app shows it: Slack mrkdwn with mentions, channels, `<!here>`, emoji, code and quotes; WhatsApp formatting; Markdown for GitHub, Linear, Jira and Teams, with GitHub's extras (alerts like `> [!WARNING]`, `<details>`, `<kbd>`, `<sub>`/`<sup>`, footnotes, `:emoji:`, `@user` and `#123`, suggested changes) and Linear's (`+++ Title` collapsible sections, `ENG-123` issue keys); plain text for email. Mermaid fences draw as diagrams. Other raw HTML shows as text, and web images show as links.
 - The editor's "Sync from draft" turns Markdown into Slack mrkdwn, and pairs `@Name` with the `<@ID>` mentions already in the Slack section, in order.
 
 ## Writing a decision card

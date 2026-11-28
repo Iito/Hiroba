@@ -255,9 +255,9 @@
   // Drafts quote outside text, so what marked emits is parsed into an inert <template> and only the
   // tags and attributes Markdown needs survive: no event handlers, no styles. A script run here could
   // press Accept. Images from the internet become links, so opening a draft fetches nothing off the hub.
-  const TAGS = new Set(("a b blockquote br code del div em h1 h2 h3 h4 h5 h6 hr i img input li ol p pre s span " +
-                        "strong sub sup table tbody td th thead tr ul").split(" "));
-  const ATTRS = { a: ["href", "title"], img: ["src", "alt", "title"], code: ["class"], ol: ["start"],
+  const TAGS = new Set(("a b blockquote br code del details div em h1 h2 h3 h4 h5 h6 hr i img input ins kbd li ol p " +
+                        "pre s span strong sub summary sup table tbody td th thead tr ul").split(" "));
+  const ATTRS = { a: ["href", "title"], img: ["src", "alt", "title"], code: ["class"], ol: ["start"], details: ["open"],
                   input: ["type", "checked", "disabled"], td: ["align"], th: ["align"] };
   function cleanMd(frag) {
     frag.querySelectorAll("*").forEach((el) => {
@@ -283,15 +283,130 @@
     return frag;
   }
 
-  function safeMarkdown(src) {
+  // The raw HTML GitHub renders in a comment and that can't run anything (<details>, <kbd>, <sub>...).
+  // An HTML chunk made only of these tags and plain text passes, and cleanMd still strips every
+  // attribute but <details open>; anything else shows as text. HTML comments are hidden, as on GitHub.
+  const RAW_TAGS = new Set("b br del details em hr i ins kbd p s sub summary sup strong".split(" "));
+  function rawHtml(h) {
+    const bare = h.replace(/<!--[\s\S]*?-->/g, "");
+    const left = bare.replace(/<\/?([a-z]+)(?:\s+open(?:="[^"<>]*")?)?\s*\/?>/gi, (m, t) => (RAW_TAGS.has(t.toLowerCase()) ? "" : "<"));
+    return left.indexOf("<") === -1 ? bare : esc(h);
+  }
+
+  // Walks the text outside code, pre and links, replacing what `re` matches with make(match) (a node or a string).
+  function eachText(frag, re, make) {
+    const doc = frag.ownerDocument || document;
+    const walk = doc.createTreeWalker(frag, 4 /* NodeFilter.SHOW_TEXT */);
+    const hits = [];
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.parentElement && n.parentElement.closest("code, pre, a")) continue;
+      re.lastIndex = 0;
+      if (re.test(n.data)) hits.push(n);
+    }
+    hits.forEach((n) => {
+      const out = doc.createDocumentFragment();
+      let last = 0;
+      re.lastIndex = 0;
+      for (let m = re.exec(n.data); m; m = re.exec(n.data)) {
+        const got = make(m);
+        if (got === null) continue;
+        out.append(n.data.slice(last, m.index), got);
+        last = m.index + m[0].length;
+      }
+      out.append(n.data.slice(last));
+      n.replaceWith(out);
+    });
+  }
+
+  let fnSeq = 0;
+  // What GitHub adds on top of Markdown: alerts, emoji shortcodes, @mentions and #refs, footnotes,
+  // and the label on a suggested change. Runs on the cleaned fragment; adds only its own classes.
+  function githubize(frag, platform) {
+    const doc = frag.ownerDocument || document;
+    const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+    frag.querySelectorAll("blockquote").forEach((q) => {
+      const p = q.firstElementChild;
+      const t = p && p.tagName === "P" ? p.firstChild : null;
+      const m = t && t.nodeType === 3 ? t.data.match(/^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*/i) : null;
+      if (!m) return;
+      const kind = m[1].toLowerCase();
+      t.data = t.data.slice(m[0].length);
+      if (!t.data && t.nextSibling && t.nextSibling.nodeName === "BR") t.nextSibling.remove();
+      if (!p.textContent.trim() && !p.querySelector("*")) p.remove();
+      q.className = "gh-alert gh-" + kind;
+      q.prepend(el("p", "gh-alert-t", kind[0].toUpperCase() + kind.slice(1)));
+    });
+    frag.querySelectorAll("pre > code.language-suggestion").forEach((c) => {
+      c.parentNode.classList.add("gh-sugg");
+      c.parentNode.before(el("div", "gh-sugg-t", "Suggested change"));
+    });
+    const notes = {};
+    frag.querySelectorAll("p").forEach((p) => {
+      const t = p.firstChild;
+      const m = t && t.nodeType === 3 ? t.data.match(/^\[\^([^\]\s]+)\]:\s*/) : null;
+      if (!m) return;
+      t.data = t.data.slice(m[0].length);
+      notes[m[1]] = p;
+    });
+    const ids = Object.keys(notes);
+    if (ids.length) {
+      const pre = "fn" + ++fnSeq + "-";
+      const order = [];
+      eachText(frag, /\[\^([^\]\s]+)\](?!:)/g, (m) => {
+        if (!notes[m[1]]) return null;
+        if (!order.includes(m[1])) order.push(m[1]);
+        const sup = el("sup", "gh-fnref"), a = el("a", "", String(order.indexOf(m[1]) + 1));
+        a.href = "#" + pre + order.indexOf(m[1]);
+        sup.append(a);
+        return sup;
+      });
+      const ol = el("ol", "gh-fn");
+      ids.forEach((id) => notes[id].remove());
+      // numbered in the order they're first cited, as GitHub does; uncited ones last
+      order.concat(ids.filter((id) => !order.includes(id))).forEach((id, i) => {
+        const li = el("li"); li.id = pre + i; li.append(...notes[id].childNodes); ol.append(li);
+      });
+      frag.append(el("hr", "gh-fn-hr"), ol);
+    }
+    eachText(frag, /:([a-z0-9_+-]+):/g, (m) => EMOJI[m[1]] || null);
+    // Linear links issue keys (ENG-123) the way GitHub links #123. Only there: elsewhere UTF-8 would match.
+    if (platform === "linear")
+      eachText(frag, /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g, (m) => el("span", "gh-ref", m[0]));
+    eachText(frag, /(^|[^\w`/])(@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\/[A-Za-z0-9._-]+)?|(?:[A-Za-z0-9-]+\/[A-Za-z0-9._-]+)?#\d+)\b/g, (m) => {
+      const f = doc.createDocumentFragment();
+      f.append(m[1], el("span", m[2][0] === "@" ? "gh-mention" : "gh-ref", m[2]));
+      return f;
+    });
+    return frag;
+  }
+
+  // Markdown as GitHub shows it, as a cleaned fragment ready to insert. Null when marked isn't loaded.
+  // Linear's collapsible section: a line "+++ Title", the body, then a line "+++".
+  function linearCollapsibles(src) {
+    return src.replace(/^\+\+\+[ \t]*(.*)\n([\s\S]*?)^\+\+\+[ \t]*$/gm,
+      (m, title, body) => `<details><summary>${esc(title.trim() || "Details")}</summary>\n\n${body}\n</details>\n`);
+  }
+
+  function renderGfm(src, platform) {
     const M = root.marked;
-    const html = M.Marked ? new M.Marked({ renderer: { html: (t) => esc(t.text) } }).parse(src, { gfm: true, breaks: true })
-                          : esc(src);
-    if (typeof document === "undefined") return html;
+    if (!M || !M.Marked || typeof document === "undefined") return null;
+    src = String(src || "");
+    if (platform === "linear") src = linearCollapsibles(src);
+    const html = new M.Marked({ renderer: { html: (t) => rawHtml(t.text) } }).parse(src, { gfm: true, breaks: true });
     const tpl = document.createElement("template");
     tpl.innerHTML = html;
-    cleanMd(tpl.content);
-    return tpl.innerHTML;
+    return githubize(cleanMd(tpl.content), platform);
+  }
+
+  function safeMarkdown(src, platform) {
+    const M = root.marked;
+    if (typeof document === "undefined" && M && M.Marked)  // no DOM to clean in (tests under node): all raw HTML as text
+      return new M.Marked({ renderer: { html: (t) => esc(t.text) } }).parse(String(src || ""), { gfm: true, breaks: true });
+    const frag = renderGfm(src, platform);
+    if (!frag) return esc(src);
+    const box = document.createElement("div");
+    box.append(frag);
+    return box.innerHTML;
   }
 
   function platformRender(fmt, text, opts) {
@@ -302,7 +417,7 @@
     text = msgs[0].text;
     if (fmt === "slack") return slackRender(text, opts);
     if (fmt === "whatsapp") return whatsappRender(text);
-    if (fmt === "markdown" && root.marked) return `<div class="md">${safeMarkdown(String(text || ""))}</div>`;
+    if (fmt === "markdown" && root.marked) return `<div class="md">${safeMarkdown(String(text || ""), (opts || {}).platform)}</div>`;
     return `<pre class="txt">${esc(text)}</pre>`;
   }
 
@@ -310,6 +425,7 @@
   root.whatsappRender = whatsappRender;
   root.platformRender = platformRender;
   root.cleanMd = cleanMd;
+  root.renderGfm = renderGfm;
   root.splitMessages = splitMessages;
   if (typeof module !== "undefined") module.exports = { slackRender, whatsappRender, platformRender, splitMessages };
 })(typeof window !== "undefined" ? window : globalThis);
