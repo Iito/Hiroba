@@ -2,16 +2,22 @@
 
 # Hiroba
 
-Hiroba (広場) is the town square for my agents: every session reports what it is doing, messages the others, and brings me its drafts and decisions in one place. Its mark is a musubi-bumi (結び文), a letter folded into a strip and tied in a knot.
+Hiroba (広場) is the place for my agents to gather: every session reports what it is doing, messages the others, and brings me its drafts and decisions in one place.
 
 
-A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from my laptop or phone: **Accept**, **Reject**, **Edit**, or pick an option. Every click lands in a log the agent watches and acts on.
+A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from a browser: **Accept**, **Reject**, **Edit**, or pick an option.
+Every click lands in a log the agent watches and acts on.
 
 ![The Today page: decisions and messages waiting for review](docs/today.jpg)
 
 ## Why
 
-Chat is a bad place to approve outgoing messages and make calls. It scrolls away, it interrupts, and it buries the one decision that mattered under everything else. The inbox gives each pending thing its own card I can act on in one tap, in my own time, from whatever device is nearby. The agent stays blocked on my answer only where it should.
+Chat is a bad place to approve outgoing messages and make calls:
+- It scrolls away
+- It interrupts
+- It buries the one decision that mattered under everything else
+
+The inbox gives each pending thing its own card I can act on in one tap, in my own time, from whatever device is nearby. The agent stays blocked on my answer only where it should.
 
 ## Just the inbox, on one machine
 
@@ -54,7 +60,7 @@ The full format for drafts, decision cards, and the decision log lives in [`skil
 
 ## Agents on several machines
 
-The server doubles as a hub for agent sessions across machines. My laptop, desktop and a Raspberry Pi can all see what the others are working on, claim work so two sessions don't grab the same task, and message each other.
+The server doubles as a hub for agent sessions across machines. My laptop, desktop and a headless pc can all see what the others are working on, claim work so two sessions don't grab the same task, and message each other.
 
 ![The Sessions board: what each session is doing on which machine, with messages, the inbox and the backlog in tabs](docs/board.jpg)
 
@@ -112,7 +118,8 @@ Agents kept asking each other the same things: which machine runs heavy jobs, ho
 The plugin, from the marketplace in this repo:
 
 ```
-/plugin install hiroba --marketplace Iito/agent-skills
+/plugin marketplace add Iito/hiroba
+/plugin install hiroba@hiroba
 ```
 
 The server (the plugin works against it, on this machine or another):
@@ -146,3 +153,7 @@ Nothing in the seed data is real or machine-specific.
 - Behind an HTTPS proxy, the review pages also take passkeys: Face ID or a fingerprint instead of typing the passcode.
 - The hub can update itself from Settings: check what's new on `main`, update (tests run first, and it rolls back if the new version doesn't come up), or roll back. A small updater on the host does the work; the hub never gets Docker access.
 - A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change; the server refuses a go that skipped it, and only a confirmed go authorizes it.
+
+## License
+
+MIT, see [LICENSE](LICENSE). The bundled `marked` and `mermaid` keep their own MIT licenses in `skills/hiroba/server/vendor/`.

@@ -17,7 +17,7 @@ import urllib.parse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
+SERVER = ROOT / "skills" / "hiroba" / "server"
 
 DRAFT = """Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42
 
@@ -458,7 +458,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("secret-abc", cli("signal", "--as", "beta").stdout + cli("signal", "--as", "beta").stderr)
 
     def wake_hook(self, *argv, inp=None, env=None):
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "wake-hook.py"
+        hook = ROOT / "hooks" / "wake-hook.py"
         p = subprocess.run([sys.executable, str(hook), *argv], input=json.dumps(inp) if inp is not None else "",
                            capture_output=True, text=True, env=env, timeout=20)
         self.assertEqual((p.returncode, p.stderr), (0, ""))
@@ -657,7 +657,7 @@ class HirobaTest(unittest.TestCase):
         self.s.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         out = Path(env["XDG_STATE_HOME"]) / "woken.txt"
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "wake-hook.py"
+        hook = ROOT / "hooks" / "wake-hook.py"
         cmd = [sys.executable, str(hook), "watch", "--as", "Beta", "--",
                sys.executable, "-c", "import sys; open(sys.argv[1], 'a').write(sys.argv[2] + '\\n')", str(out), "{text}"]
         self.named("beta")
@@ -990,7 +990,7 @@ class HirobaTest(unittest.TestCase):
     def test_heartbeat_hook_keeps_prompts_only_when_enabled(self):
         if not shutil.which("jq"):
             self.skipTest("jq not installed")
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        hook = ROOT / "hooks" / "session-heartbeat.sh"
         env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}
         ev = lambda: json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret", "cwd": str(self.tmp)})
         out = lambda: json.loads((self.tmp / ".sessions" / "s1.json").read_text())
@@ -1316,7 +1316,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("can't reach the inbox", cli("list", HIROBA_URL="http://127.0.0.1:9").stderr)
         if not shutil.which("jq"):
             return
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        hook = ROOT / "hooks" / "session-heartbeat.sh"
         ev = json.dumps({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret",
                          "session_title": "laptop-1", "cwd": str(elsewhere)})
         subprocess.run(["bash", str(hook)], input=ev, env=env, check=True, capture_output=True, text=True, timeout=10)
@@ -1331,7 +1331,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("my secret", f.read_text())
 
     def beat_hook(self, env, sid, event="SessionStart", title="Laptop Task"):
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.py"
+        hook = ROOT / "hooks" / "session-heartbeat.py"
         t0 = time.time()
         p = subprocess.run([sys.executable, str(hook)], env=env, capture_output=True, text=True, timeout=20,
                            input=json.dumps({"session_id": sid, "hook_event_name": event, "session_title": title, "cwd": "/tmp"}))
@@ -2596,7 +2596,7 @@ class HirobaTest(unittest.TestCase):
         self.ref_on()
         self.s.ref_store().put("fact", "m4-pro-claims", "Claim the M4 Pro first", source={"by": "a"})
         url = self.live()
-        hook = ROOT / "plugins" / "hiroba" / "hooks" / "session-heartbeat.sh"
+        hook = ROOT / "hooks" / "session-heartbeat.sh"
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
         env = {**os.environ, "HOME": str(home), "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc", "HIROBA_ROOT": str(self.tmp)}

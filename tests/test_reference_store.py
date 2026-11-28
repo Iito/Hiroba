@@ -8,7 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 
-SERVER = Path(__file__).resolve().parents[1] / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
+SERVER = Path(__file__).resolve().parents[1] / "skills" / "hiroba" / "server"
 sys.path.insert(0, str(SERVER))
 import ref  # noqa: E402
 

@@ -12,8 +12,8 @@ The hub's Settings page writes <drafts>/.review/update/request.json; a systemd p
 
 It writes <drafts>/.review/update/status.json for the page. Stdlib only, like the hub.
 
-Paths (environment overrides): HIROBA_SRC (a clone of the repo, fetched with a read-only
-deploy key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
+Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
+needs no key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
 folder the container mounts).
 """
 from __future__ import annotations
@@ -35,7 +35,7 @@ DEPLOY = Path(os.environ.get("HIROBA_DEPLOY", HOME / "hiroba-server"))
 PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
 DATA = Path(os.environ.get("HIROBA_DATA", HOME / "drafts"))
 DIR = DATA / ".review" / "update"
-SUB = "plugins/hiroba/skills/hiroba/server"
+SUB = os.environ.get("HIROBA_SUB", "skills/hiroba/server")  # the server folder inside the repo
 TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py"]
 BRANCH = os.environ.get("HIROBA_BRANCH", "main")
 HEALTH = os.environ.get("HIROBA_HEALTH", "http://127.0.0.1:8790/login")

@@ -13,8 +13,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-UPDATER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server" / "updater" / "updater.py"
-SUB = "plugins/hiroba/skills/hiroba/server"
+UPDATER = ROOT / "skills" / "hiroba" / "server" / "updater" / "updater.py"
+SUB = "skills/hiroba/server"
 
 FAKE_DOCKER = """#!/bin/sh
 echo "$*" >> "$FAKE_LOG"
