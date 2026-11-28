@@ -1,0 +1,663 @@
+import importlib, json, os, re, shutil, sys, tempfile, threading, time, unittest, unittest.mock
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SERVER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
+
+
+class IdsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        (self.tmp / ".review").mkdir()
+        (self.tmp / ".sessions").mkdir()
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import ids
+        self.ids = importlib.reload(ids)
+
+    def beat(self, sid, state="idle", ts=None, **kw):
+        (self.tmp / ".sessions" / f"{sid}.json").write_text(
+            json.dumps({"sid": sid, "state": state, "ts": int(ts or time.time()), **kw}))
+
+    def live(self, sid, name, **kw):
+        self.beat(sid)
+        return self.ids.ensure(self.tmp, sid, name=name, **kw)[0]
+
+    def stub(self, chars):
+        it = iter(chars)
+        return lambda _seq: next(it)
+
+    # ---- task 1 ----
+    def test_an_id_is_four_safe_characters_with_a_letter_first_and_a_digit(self):
+        ids = self.ids
+        for _ in range(300):
+            i = ids.new_id(set(), set())
+            self.assertRegex(i, r"^[a-hjkmnp-z][a-hjkmnp-z2-9]{3}$")
+            self.assertTrue(any(c.isdigit() for c in i))
+            self.assertFalse(set(i) & set("il o01".replace(" ", "")))
+        self.assertTrue(ids.is_id("k7q2"))
+        for bad in ("main", "1234", "user", "K7Q2", "k7"):
+            self.assertFalse(ids.is_id(bad), bad)
+
+    def test_an_id_is_never_issued_twice_and_never_equals_a_known_name(self):
+        ids = self.ids
+        seq = list("k7q2p4m8")
+        self.assertEqual(ids.new_id({"k7q2"}, set(), pick=self.stub(seq)), "p4m8")
+        self.assertEqual(ids.new_id(set(), {"k7q2"}, pick=self.stub(seq)), "p4m8")
+
+    def test_ids_grow_a_character_when_the_short_ones_run_out(self):
+        import itertools
+        cyc = itertools.cycle("a222")
+        got = self.ids.new_id({"a222"}, set(), pick=lambda _s: next(cyc))
+        self.assertEqual(len(got), 5)
+
+    def test_norm_matches_the_hubs_agent_name(self):
+        env = {"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json")}
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        try:
+            import serve
+            serve = importlib.reload(serve)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        for x in ("Hiroba Dev", "  --A__b--  ", "日本語", "x" * 80, None, ""):
+            self.assertEqual(self.ids.norm(x), serve.agent_name(x))
+
+    def test_a_missing_registry_is_empty_but_a_blank_or_garbled_one_fails_closed(self):
+        p = self.tmp / ".review" / "ids.json"
+        self.assertEqual(self.ids.load(self.tmp), {"v": 1, "sessions": {}})
+        rec, _ = self.ids.ensure(self.tmp, "s1")
+        good = p.read_text()
+        for text in ("", "{", "[]", "   "):
+            p.write_text(text)
+            with self.assertRaises(self.ids.IdError) as cm:
+                self.ids.load(self.tmp)
+            self.assertEqual(cm.exception.code, 503, text)
+            with self.assertRaises(self.ids.IdError):
+                self.ids.ensure(self.tmp, "s2")
+            with self.assertRaises(self.ids.IdError):
+                self.ids.actor(self.tmp, "newname")
+            self.assertEqual(p.read_text(), text)  # never overwritten
+        p.write_text(good)
+        self.assertEqual(self.ids.load(self.tmp)["sessions"][rec["id"]]["sid"], "s1")
+
+    def test_the_registry_is_written_atomically_without_leftovers(self):
+        self.ids.ensure(self.tmp, "s1")
+        self.assertEqual(sorted(x.name for x in (self.tmp / ".review").iterdir()), ["ids.json"])
+
+    def test_a_newer_registry_is_read_but_never_written(self):
+        (self.tmp / ".review" / "ids.json").write_text(json.dumps({"v": 2, "sessions": {}}))
+        self.assertEqual(self.ids.load(self.tmp)["v"], 2)
+        with self.assertRaises(self.ids.IdError) as cm:
+            self.ids.ensure(self.tmp, "s1")
+        self.assertEqual(cm.exception.code, 503)
+
+    # ---- task 2 ----
+    def test_the_first_sight_of_a_session_mints_an_id_and_the_second_returns_it(self):
+        ids = self.ids
+        self.beat("s1")
+        rec, ev = ids.ensure(self.tmp, "s1", name="Hiroba Dev")
+        self.assertEqual(ev, ["new"])
+        self.assertEqual(rec["name"], "hiroba-dev")
+        self.assertTrue(ids.is_id(rec["id"]))
+        rec2, ev2 = ids.ensure(self.tmp, "s1", name="Hiroba Dev")
+        self.assertEqual((rec2["id"], ev2), (rec["id"], []))
+        self.assertEqual(len(json.loads((self.tmp / ".review" / "ids.json").read_text())["sessions"]), 1)
+
+    def test_a_new_session_starts_past_the_logs_that_exist(self):
+        (self.tmp / ".messages").mkdir()
+        (self.tmp / ".messages" / "log.jsonl").write_text("{}\n{}\n{}\n")
+        (self.tmp / ".review" / "decisions.jsonl").write_text("{}\n{}\n")
+        rec, _ = self.ids.ensure(self.tmp, "s1")
+        self.assertEqual((rec["m0"], rec["c0"]), (3, 2))
+        rec, _ = self.ids.ensure(self.tmp, "s2", born=lambda: (0, 0))
+        self.assertEqual((rec["m0"], rec["c0"]), (0, 0))
+
+    def test_a_rename_keeps_the_id_and_remembers_the_old_name(self):
+        ids = self.ids
+        now = int(time.time())
+        a, _ = ids.ensure(self.tmp, "s1", name="alpha", now=now)
+        b, ev = ids.ensure(self.tmp, "s1", name="beta", now=now + 10)
+        self.assertEqual((b["id"], ev, b["name"]), (a["id"], ["renamed"], "beta"))
+        self.assertEqual(ids.names_of(b), {"alpha", "beta"})
+        self.assertEqual(ids.was(b, now + 10), "alpha")
+        self.assertEqual(ids.was(b, now + 10 + 2 * 86400), "")
+
+    def test_the_first_name_of_an_unnamed_session_is_not_a_rename(self):
+        ids = self.ids
+        ids.ensure(self.tmp, "s1", name="")
+        rec, ev = ids.ensure(self.tmp, "s1", name="alpha")
+        self.assertEqual(ev, [])
+        self.assertEqual(ids.was(rec), "")
+
+    def test_resume_reopens_the_same_id(self):
+        ids = self.ids
+        self.beat("s1", "ended")
+        rec, _ = ids.ensure(self.tmp, "s1")
+        self.assertFalse(ids.is_live(self.tmp, rec))
+        self.assertEqual(ids.state_of(self.tmp, rec), "ended")
+        self.beat("s1", "idle")
+        again, _ = ids.ensure(self.tmp, "s1")
+        self.assertTrue(ids.is_live(self.tmp, again))
+        self.assertEqual(again["id"], rec["id"])
+
+    def test_a_session_is_live_by_heartbeat_or_by_being_seen(self):
+        ids = self.ids
+        now = int(time.time())
+        self.beat("s1", ts=now - 4 * 86400)
+        rec, _ = ids.ensure(self.tmp, "s1", now=now - 4 * 86400)
+        self.assertFalse(ids.is_live(self.tmp, rec, now))
+        cli, _ = ids.ensure(self.tmp, "c1", kind="cli", now=now)
+        self.assertTrue(ids.is_live(self.tmp, cli, now))
+        self.assertFalse(ids.is_live(self.tmp, cli, now + 4 * 86400))
+        cx, _ = ids.ensure(self.tmp, "x1", kind="codex", now=now)
+        self.assertTrue(ids.is_live(self.tmp, cx, now))
+
+    def test_a_host_session_id_is_one_session_whatever_host_label_it_comes_with(self):
+        ids = self.ids
+        a, _ = ids.ensure(self.tmp, "s1", host="laptop")
+        b, ev = ids.ensure(self.tmp, "s1", host="laptop-2")  # the machine was renamed mid-session
+        self.assertEqual(a["id"], b["id"])
+        self.assertEqual(b["host"], "laptop-2")
+        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
+        self.assertEqual(ids.by_sid(self.tmp, "s1")["id"], a["id"])
+        self.assertEqual(ids.by_sid(self.tmp, "s1", "anything")["id"], a["id"])
+
+    def test_another_machine_cannot_take_a_sid_by_sending_a_different_host(self):
+        ids = self.ids
+        a, _ = ids.ensure(self.tmp, "s1", host="laptop", caller="dev:k1", devices={"k1", "k2"})
+        with self.assertRaises(ids.IdError) as cm:
+            ids.ensure(self.tmp, "s1", host="pi", caller="dev:k2", devices={"k1", "k2"})
+        self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, "whatever", sid="s1", host="pi", caller="dev:k2", devices={"k1", "k2"})
+        self.assertEqual(cm.exception.code, 403)
+        self.assertEqual(ids.get(self.tmp, a["id"])["host"], "laptop")
+        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
+
+    def test_a_host_label_is_stripped_of_control_characters_and_capped(self):
+        rec, _ = self.ids.ensure(self.tmp, "s1", host="lap\x1b[31mtop\n" + "x" * 100)
+        self.assertEqual(len(rec["host"]), 40)
+        self.assertTrue(rec["host"].isprintable())
+
+    def test_reserved_and_unusable_names_become_no_name(self):
+        ids = self.ids
+        rec, _ = ids.ensure(self.tmp, "s1", name="user")
+        self.assertEqual(rec["name"], "")
+        self.assertEqual(ids.label(rec), rec["id"])
+        rec, _ = ids.ensure(self.tmp, "s1", name="alpha")
+        self.assertEqual(ids.label(rec), "alpha · " + rec["id"])
+
+    def test_two_threads_minting_at_once_get_two_ids_and_both_are_saved(self):
+        ids = self.ids
+        errs = []
+
+        def run(i):
+            try:
+                ids.ensure(self.tmp, f"s{i}")
+            except Exception as e:  # pragma: no cover
+                errs.append(e)
+        ts = [threading.Thread(target=run, args=(i,)) for i in range(20)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(errs, [])
+        sessions = json.loads((self.tmp / ".review" / "ids.json").read_text())["sessions"]
+        self.assertEqual(len(sessions), 20)
+        self.assertEqual(len(set(sessions)), 20)
+
+    def test_a_stale_lock_file_is_broken(self):
+        lock = self.tmp / ".review" / "ids.lock"
+        lock.write_text("")
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        t0 = time.monotonic()
+        self.ids.ensure(self.tmp, "s1")
+        self.assertLess(time.monotonic() - t0, 1)
+        self.assertFalse(lock.exists())
+
+    # ---- task 3 ----
+    def test_an_id_registered_with_a_machines_key_answers_only_to_that_machine(self):
+        ids = self.ids
+        dv = {"aa", "bb"}
+        rec, _ = ids.ensure(self.tmp, "s1", caller="dev:aa", devices=dv)
+        self.assertTrue(ids.may_act(rec, "dev:aa", dv))
+        self.assertFalse(ids.may_act(rec, "dev:bb", dv))
+        self.assertFalse(ids.may_act(rec, "shared", dv))
+        self.assertTrue(ids.may_act(rec, "local", dv))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.ensure(self.tmp, "s1", caller="dev:bb", devices=dv)
+        self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
+
+    def test_a_shared_token_id_moves_to_the_first_machine_key_that_beats_for_it(self):
+        ids = self.ids
+        ids.ensure(self.tmp, "s1", caller="shared")
+        rec, ev = ids.ensure(self.tmp, "s1", caller="dev:aa")
+        self.assertEqual(ev, ["rebound"])
+        self.assertEqual(rec["owner"], "dev:aa")
+
+    def test_a_revoked_machines_ids_can_be_picked_up_again(self):
+        ids = self.ids
+        rec, _ = ids.ensure(self.tmp, "s1", caller="dev:aa", devices={"aa"})
+        self.assertTrue(ids.may_act(rec, "dev:bb", {"bb"}))
+        rec, ev = ids.ensure(self.tmp, "s1", caller="dev:bb", devices={"bb"})
+        self.assertEqual((ev, rec["owner"]), (["rebound"], "dev:bb"))
+
+    def test_local_ids_are_for_local_callers_only(self):
+        ids = self.ids
+        rec, _ = ids.ensure(self.tmp, "s1", caller="local")
+        self.assertEqual(rec["owner"], "local")
+        self.assertTrue(ids.may_act(rec, "local"))
+        self.assertFalse(ids.may_act(rec, "shared"))
+        self.assertFalse(ids.may_act(rec, "dev:aa"))
+
+    # ---- task 4 ----
+    def test_an_actor_is_found_by_id_then_by_host_session_id_then_by_name(self):
+        ids = self.ids
+        a = self.live("s1", "alpha")
+        self.assertEqual(ids.actor(self.tmp, a["id"])["id"], a["id"])
+        self.assertEqual(ids.actor(self.tmp, "whatever", sid="s1")["id"], a["id"])
+        self.assertEqual(ids.actor(self.tmp, "Alpha")["id"], a["id"])
+        self.assertEqual(ids.aka(ids.get(self.tmp, a["id"])), ["whatever"])
+
+    def test_a_name_nobody_answers_to_becomes_a_named_session(self):
+        ids = self.ids
+        r = ids.actor(self.tmp, "scratch")
+        self.assertEqual(r["kind"], "name")
+        self.assertTrue(ids.is_live(self.tmp, r))
+        self.assertEqual(ids.actor(self.tmp, "scratch")["id"], r["id"])
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, "nobody", mint=False)
+        self.assertEqual((cm.exception.code, cm.exception.error), (404, "unknown"))
+
+    def test_two_live_sessions_with_one_name_make_the_name_ambiguous_for_an_actor(self):
+        ids = self.ids
+        self.live("s1", "atlas")
+        b = self.live("s2", "atlas")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, "atlas")
+        self.assertEqual((cm.exception.code, len(cm.exception.candidates)), (409, 2))
+        self.assertEqual(ids.actor(self.tmp, "atlas", sid="s2")["id"], b["id"])
+
+    def test_a_name_picks_the_callers_own_session_when_another_machine_has_the_same_name(self):
+        ids = self.ids
+        dv = {"aa", "bb"}
+        self.live("s1", "atlas", host="laptop", caller="dev:aa", devices=dv)
+        b = self.live("s2", "atlas", host="pi", caller="dev:bb", devices=dv)
+        self.assertEqual(ids.actor(self.tmp, "atlas", caller="dev:bb", devices=dv)["id"], b["id"])
+
+    def test_acting_as_another_machines_id_is_refused(self):
+        ids = self.ids
+        dv = {"aa", "bb"}
+        a = self.live("s1", "atlas", host="laptop", caller="dev:aa", devices=dv)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, a["id"], caller="dev:bb", devices=dv)
+        self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
+
+    def test_an_old_name_still_finds_the_session_after_a_rename(self):
+        ids = self.ids
+        a = self.live("s1", "alpha")
+        ids.ensure(self.tmp, "s1", name="beta")
+        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], a["id"])
+        other = self.live("s2", "alpha")
+        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], other["id"])
+
+    def test_a_named_session_is_folded_into_the_host_session_that_proves_the_name(self):
+        ids = self.ids
+        n = ids.actor(self.tmp, "coordinator")
+        h = self.live("s1", "hiroba")
+        self.assertEqual(ids.actor(self.tmp, "coordinator", sid="s1")["id"], h["id"])
+        self.assertEqual(ids.get(self.tmp, n["id"])["id"], h["id"])
+        self.assertEqual(ids.ids_of(self.tmp, h), {h["id"], n["id"]})
+        self.assertEqual(ids.actor(self.tmp, "coordinator")["id"], h["id"])
+
+    def test_reserved_and_empty_actor_names_are_refused(self):
+        ids = self.ids
+        for raw in ("user", "hub", "", "日本語"):
+            with self.assertRaises(ids.IdError) as cm:
+                ids.actor(self.tmp, raw)
+            self.assertEqual((cm.exception.code, cm.exception.error), (400, "bad"), raw)
+
+    # ---- task 5 ----
+    def test_a_recipient_is_an_id_or_the_one_live_session_with_that_name(self):
+        ids = self.ids
+        a = self.live("s1", "alpha")
+        self.assertEqual(ids.recipient(self.tmp, a["id"])[0]["id"], a["id"])
+        self.assertEqual(ids.recipient(self.tmp, "ALPHA")[1], "name")
+        self.assertEqual(ids.recipient(self.tmp, "*")[0]["id"], "*")
+        self.assertEqual(ids.recipient(self.tmp, "user")[0]["id"], "user")
+
+    def test_a_message_to_an_ended_session_bounces_and_says_when(self):
+        ids = self.ids
+        a = self.live("s1", "alpha")
+        self.beat("s1", "ended")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, a["id"])
+        e = cm.exception
+        self.assertEqual((e.code, e.error), (410, "ended"))
+        self.assertIn(ids.label(a), e.message)
+        self.assertIn("nothing was sent", e.message)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "alpha")
+        self.assertEqual(cm.exception.code, 404)
+
+    def test_an_ambiguous_recipient_lists_the_candidate_ids(self):
+        ids = self.ids
+        a, b = self.live("s1", "atlas"), self.live("s2", "atlas")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "atlas")
+        e = cm.exception
+        self.assertEqual(e.code, 409)
+        self.assertEqual({c["id"] for c in e.candidates}, {a["id"], b["id"]})
+        self.assertIn(a["id"], e.message)
+        self.assertIn(b["id"], e.message)
+        self.assertIn("Send to the id", e.message)
+
+    def test_an_unknown_recipient_suggests_close_matches(self):
+        ids = self.ids
+        self.live("s1", "atlas")
+        self.live("s2", "hiroba-dev")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "atla")
+        e = cm.exception
+        self.assertEqual(e.code, 404)
+        self.assertEqual([c["name"] for c in e.candidates], ["atlas"])
+        self.assertIn("Close: atlas", e.message)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "zzzz")
+        self.assertEqual((cm.exception.code, cm.exception.candidates), (404, []))
+
+    def test_a_recipient_found_by_an_old_name_says_so(self):
+        ids = self.ids
+        self.live("s1", "alpha")
+        ids.ensure(self.tmp, "s1", name="beta")
+        self.assertEqual(ids.recipient(self.tmp, "alpha")[1], "was")
+
+    def test_a_recipient_is_never_minted(self):
+        ids = self.ids
+        with self.assertRaises(ids.IdError):
+            ids.recipient(self.tmp, "nobody")
+        self.assertEqual(ids.load(self.tmp)["sessions"], {})
+        self.assertFalse((self.tmp / ".review" / "ids.json").exists())
+
+    def test_leave_ends_a_hand_registered_session(self):
+        ids = self.ids
+        rec, _ = ids.ensure(self.tmp, "cli-1", kind="cli")
+        ids.end(self.tmp, rec["id"])
+        self.assertFalse(ids.is_live(self.tmp, ids.get(self.tmp, rec["id"])))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, rec["id"])
+        self.assertEqual(cm.exception.code, 410)
+
+    def test_a_purged_session_drops_its_names_and_id_and_the_id_is_never_reissued(self):
+        ids = self.ids
+        now = int(time.time())
+        rec, _ = ids.ensure(self.tmp, "c1", kind="cli", name="alpha", now=now - 4 * 86400)
+        self.assertEqual(ids.sweep(self.tmp, now), 1)
+        self.assertEqual(ids.load(self.tmp)["sessions"], {})
+        self.assertIsNone(ids.get(self.tmp, rec["id"]))
+        for who in (rec["id"], "alpha"):
+            with self.assertRaises(ids.IdError) as cm:
+                ids.recipient(self.tmp, who)
+            self.assertEqual(cm.exception.code, 404)
+        rows = [json.loads(l) for l in (self.tmp / ".review" / "ids-retired.jsonl").read_text().split("\n") if l]
+        self.assertEqual(rows, [{"id": rec["id"]}])  # ids only, no names
+        orig = ids.new_id
+        chars = iter(list(rec["id"]) + list("p4m8"))
+        ids.new_id = lambda taken, names: orig(taken, names, pick=lambda _s: next(chars))
+        try:
+            new, _ = ids.ensure(self.tmp, "c2", kind="cli")
+        finally:
+            ids.new_id = orig
+        self.assertEqual(new["id"], "p4m8")
+
+    def test_the_forget_window_is_a_parameter_clamped_to_one_to_365_days(self):
+        ids = self.ids
+        self.assertEqual(ids.window(None), 3 * 86400)
+        self.assertEqual(ids.window(0), 86400)
+        self.assertEqual(ids.window(9999), 365 * 86400)
+        self.assertEqual(ids.window("x"), 3 * 86400)
+        now = int(time.time())
+        rec, _ = ids.ensure(self.tmp, "c1", kind="cli", now=now - 5 * 86400)
+        self.assertFalse(ids.is_live(self.tmp, rec, now))
+        self.assertTrue(ids.is_live(self.tmp, rec, now, forget_days=7))
+        self.assertEqual(ids.sweep(self.tmp, now, forget_days=7), 0)
+        self.assertEqual(ids.sweep(self.tmp, now, forget_days=4), 1)
+
+    def test_an_old_name_still_resolves_days_later_while_the_session_is_active(self):
+        ids = self.ids
+        now = int(time.time())
+        t0 = now - 20 * 86400
+        self.beat("s1", ts=now)
+        a, _ = ids.ensure(self.tmp, "s1", name="alpha", now=t0)
+        ids.ensure(self.tmp, "s1", name="beta", now=t0 + 10)
+        ids.ensure(self.tmp, "s1", name="gamma", now=t0 + 20, forget_days=30)
+        rec, via = ids.recipient(self.tmp, "alpha", now, forget_days=30)
+        self.assertEqual((rec["id"], via), (a["id"], "was"))
+        self.assertEqual(ids.actor(self.tmp, "beta", now=now, forget_days=30)["id"], a["id"])
+        self.assertEqual(ids.was(ids.get(self.tmp, a["id"]), now), "")  # display only; resolution stays
+
+    def test_the_current_name_of_one_session_beats_a_past_name_of_another(self):
+        ids = self.ids
+        old = self.live("s1", "alpha")
+        ids.ensure(self.tmp, "s1", name="beta")
+        new = self.live("s2", "alpha")
+        self.assertEqual(ids.recipient(self.tmp, "alpha")[0]["id"], new["id"])
+        self.assertEqual(ids.recipient(self.tmp, old["id"])[0]["id"], old["id"])
+
+    def test_two_sessions_with_the_same_past_name_are_ambiguous(self):
+        ids = self.ids
+        a, b = self.live("s1", "alpha"), self.live("s2", "alpha")
+        ids.ensure(self.tmp, "s1", name="beta")
+        ids.ensure(self.tmp, "s2", name="gamma")
+        for call in (lambda: ids.recipient(self.tmp, "alpha"), lambda: ids.actor(self.tmp, "alpha")):
+            with self.assertRaises(ids.IdError) as cm:
+                call()
+            e = cm.exception
+            self.assertEqual(e.code, 409)
+            self.assertEqual({c["id"] for c in e.candidates}, {a["id"], b["id"]})
+            self.assertTrue(all("alpha" in c["names"] for c in e.candidates))
+            self.assertIn("beta", e.message)
+
+    def test_close_matches_search_past_names_too(self):
+        ids = self.ids
+        a = self.live("s1", "atlas")
+        ids.ensure(self.tmp, "s1", name="beta")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "atla")
+        self.assertEqual([c["id"] for c in cm.exception.candidates], [a["id"]])
+
+    def test_name_history_is_kept_in_full(self):
+        ids = self.ids
+        rec = None
+        for n in range(12):
+            rec, _ = ids.ensure(self.tmp, "s1", name=f"name-{n}", now=1000 + n)
+        self.assertEqual(len(ids.names_of(rec)), 12)
+
+    # ---- review findings ----
+
+    def test_a_polling_tab_stays_live_though_its_heartbeat_is_old(self):
+        ids = self.ids
+        now = int(time.time())
+        self.beat("s1", ts=now - 5 * 86400)
+        rec, _ = ids.ensure(self.tmp, "s1", name="idle", now=now - 5 * 86400)
+        self.assertFalse(ids.is_live(self.tmp, rec, now))
+        ids.touch(self.tmp, rec["id"], now - 60)   # a wait poll stamps `seen`
+        rec = ids.get(self.tmp, rec["id"])
+        self.assertTrue(ids.is_live(self.tmp, rec, now))
+        self.assertEqual(ids.recipient(self.tmp, rec["id"], now)[0]["id"], rec["id"])
+        self.beat("s1", state="ended", ts=now - 60)
+        self.assertFalse(ids.is_live(self.tmp, rec, now))
+
+    def test_a_session_that_went_quiet_is_not_reported_as_ended_at_its_last_poll(self):
+        ids = self.ids
+        now = int(time.time())
+        self.beat("s1", ts=now - 6 * 86400)
+        rec, _ = ids.ensure(self.tmp, "s1", name="quiet", now=now - 6 * 86400)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, rec["id"], now)
+        self.assertEqual(cm.exception.code, 410)
+        self.assertNotIn("ended at", cm.exception.message)
+        self.assertIn("quiet", cm.exception.message)
+        ids.end(self.tmp, rec["id"], now - 3600)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, rec["id"], now)
+        self.assertIn("ended at", cm.exception.message)
+
+    def test_a_purged_or_id_shaped_token_never_comes_back_as_a_name(self):
+        ids = self.ids
+        now = int(time.time())
+        rec, _ = ids.ensure(self.tmp, "s1", name="gone", now=now - 9 * 86400)
+        ids.sweep(self.tmp, now)
+        self.assertIsNone(ids.get(self.tmp, rec["id"]))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, rec["id"], now=now)
+        self.assertEqual(cm.exception.code, 410)
+        for mint in (True, False):
+            with self.assertRaises(ids.IdError) as cm:
+                ids.actor(self.tmp, "k7q2", mint=mint)    # id-shaped, never issued
+            self.assertEqual(cm.exception.code, 404, mint)
+        self.assertEqual(ids.actor(self.tmp, "beta2")["kind"], "name")   # a name, not an id
+        self.assertEqual(ids.actor(self.tmp, "coordinator")["name"], "coordinator")
+        self.assertFalse(ids.is_id("k7q2\n"))
+        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 2)
+
+    def test_concurrent_first_use_of_a_name_mints_one_session(self):
+        ids = self.ids
+        got, errs = [], []
+        gate = threading.Barrier(8)
+
+        def go():
+            gate.wait()
+            try:
+                got.append(ids.actor(self.tmp, "coordinator")["id"])
+            except Exception as e:  # pragma: no cover
+                errs.append(e)
+        ts = [threading.Thread(target=go) for _ in range(8)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(errs, [])
+        self.assertEqual(len(set(got)), 1)
+        self.assertEqual(len([r for r in ids.load(self.tmp)["sessions"].values() if r["kind"] == "name"]), 1)
+
+    def test_the_named_check_is_repeated_inside_the_transaction(self):
+        ids = self.ids
+        real, calls, other = ids._named, [], []
+
+        def racy(root, data, *a, **kw):
+            if not calls:  # the unlocked look finds nothing; then another process mints the name
+                calls.append(1)
+                out = real(root, data, *a, **kw)
+                with ids._txn(root) as d:
+                    other.append(ids._mint(root, d, None, int(time.time()), sid="coordinator", host="", kind="name",
+                                           name="coordinator", owner="local")["id"])
+                return out
+            return real(root, data, *a, **kw)
+        with unittest.mock.patch.object(ids, "_named", racy):
+            got = ids.actor(self.tmp, "coordinator")
+        self.assertEqual(got["id"], other[0])
+        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
+
+    def test_reading_never_writes_an_alias_or_folds_a_named_session(self):
+        ids = self.ids
+        host = self.live("s1", "alpha")
+        named = ids.actor(self.tmp, "coordinator")
+        before = (self.tmp / ".review" / "ids.json").read_text()
+        got = ids.actor(self.tmp, "coordinator", sid="s1", mint=False, touch=False)
+        self.assertEqual(got["id"], host["id"])  # the sid wins, but nothing is recorded
+        self.assertEqual((self.tmp / ".review" / "ids.json").read_text(), before)
+        self.assertNotIn("coordinator", ids.names_of(ids.get(self.tmp, host["id"])))
+        self.assertFalse(ids.get(self.tmp, named["id"]).get("merged"))
+        ids.actor(self.tmp, "coordinator", sid="s1")   # a keyed, writing call may
+        self.assertIn("coordinator", ids.names_of(ids.get(self.tmp, host["id"])))
+        self.assertEqual(ids.load(self.tmp)["sessions"][named["id"]]["merged"], host["id"])
+
+    def test_a_folded_record_is_not_purged_while_its_survivor_is_live(self):
+        ids = self.ids
+        now = int(time.time())
+        host = self.live("s1", "alpha")
+        named = ids.actor(self.tmp, "coordinator")
+        ids.actor(self.tmp, "coordinator", sid="s1")
+        self.assertEqual(ids.get(self.tmp, named["id"])["id"], host["id"])
+        self.beat("s1", ts=now + 3 * 86400 + 80000)    # the host session is still beating
+        ids.sweep(self.tmp, now + 4 * 86400)
+        self.assertIn(named["id"], ids.load(self.tmp)["sessions"])
+        self.assertEqual(ids.get(self.tmp, named["id"])["id"], host["id"])
+        ids.sweep(self.tmp, now + 9 * 86400)    # the survivor goes quiet: both go
+        self.assertNotIn(named["id"], ids.load(self.tmp)["sessions"])
+        self.assertNotIn(host["id"], ids.load(self.tmp)["sessions"])
+
+    def test_a_non_string_owner_matches_nobody(self):
+        ids = self.ids
+        for owner in (None, 5, ["local"], {"a": 1}):
+            self.assertFalse(ids.may_act({"owner": owner}, "local"), owner)
+            self.assertFalse(ids.may_act({"owner": owner}, "shared"), owner)
+
+    def test_sids_are_ascii_only_and_must_match_whole(self):
+        ids = self.ids
+        for bad in ("abc\n", "caf\u00e9", "\u0663\u0662", "a b", ""):
+            with self.assertRaises(ids.IdError) as cm:
+                ids.ensure(self.tmp, bad)
+            self.assertEqual(cm.exception.code, 400, repr(bad))
+
+    def test_the_lock_file_is_private_and_a_stale_lock_taken_by_a_third_process_is_left_alone(self):
+        ids = self.ids
+        lock = self.tmp / ".review" / "ids.lock"
+        seen = []
+        real = ids.os.open
+
+        def spy(path, flags, mode=0o777, **kw):
+            seen.append(mode)
+            return real(path, flags, mode, **kw)
+        with unittest.mock.patch.object(ids.os, "open", spy):
+            ids.ensure(self.tmp, "s1")
+        self.assertIn(0o600, seen)
+        lock.write_text("")
+        old = time.time() - 60
+        os.utime(lock, (old, old))
+        real_stat = ids.os.stat
+        n = []
+
+        def swap(path, *a, **kw):
+            out = real_stat(path, *a, **kw)
+            if str(path) == str(lock) and not n:
+                n.append(1)                 # between the two looks, a third process takes the lock
+                lock.unlink()
+                lock.write_text("")
+            return out
+        with unittest.mock.patch.object(ids.os, "stat", swap):
+            self.assertFalse(ids._break_stale(lock))
+        self.assertTrue(lock.exists())
+
+    def test_the_forget_window_falls_back_to_the_hubs_setting_on_disk(self):
+        ids = self.ids
+        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": 30}))
+        self.assertEqual(ids.window(None, self.tmp), 30 * 86400)
+        self.assertEqual(ids.window(7, self.tmp), 7 * 86400)
+        now = int(time.time())
+        self.beat("s1", ts=now - 10 * 86400)
+        rec, _ = ids.ensure(self.tmp, "s1", now=now - 10 * 86400)
+        self.assertTrue(ids.is_live(self.tmp, rec, now))   # local callers pass no forget_days
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": "x"}))
+        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
+
+    def test_the_self_update_gate_runs_these_tests_too(self):
+        text = (SERVER / "updater" / "updater.py").read_text()
+        self.assertRegex(text, r'(?m)^TESTS = \[[^\]]*"tests/test_hiroba_ids\.py"')
+
+    def test_the_migration_stamp(self):
+        ids = self.ids
+        rec, _ = ids.ensure(self.tmp, "s1")
+        self.assertFalse(ids.migrated(self.tmp))
+        ids.stamp_migrated(self.tmp)
+        self.assertTrue(ids.migrated(self.tmp))
+        self.assertIn(rec["id"], ids.load(self.tmp)["sessions"])
+
+
+if __name__ == "__main__":
+    unittest.main()

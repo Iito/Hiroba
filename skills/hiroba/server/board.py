@@ -32,6 +32,8 @@ import threading
 import time
 from pathlib import Path
 
+import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
+
 
 def _config() -> dict:
     try:
@@ -85,12 +87,13 @@ def write(p: Path, d: dict) -> None:
     tmp.replace(p)
 
 
-def set_status(root: Path, name: str, task: str | None = None, card: str | None = None, points=(),
+def set_status(root: Path, who: str, task: str | None = None, card: str | None = None, points=(),
                blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True,
-               sid: str | None = None) -> dict:
-    d_ = root / ".sessions" / "by-name"
+               sid: str | None = None, label: str | None = None) -> dict:
+    """Save a session's status. `who` is its hub id: the file is .sessions/by-id/<who>.json."""
+    d_ = root / ".sessions" / "by-id"
     d_.mkdir(parents=True, exist_ok=True)
-    f = d_ / (re.sub(r"[^\w.-]", "_", name) + ".json")
+    f = d_ / (re.sub(r"[^\w.-]", "_", who) + ".json")
     d = read(f)
     now = int(time.time())
     if task and task != d.get("task"):
@@ -108,20 +111,23 @@ def set_status(root: Path, name: str, task: str | None = None, card: str | None 
     if clear_blocker:
         d.pop("blocker", None)
         d.pop("blocker_since", None)
-    if sid:  # ties the status to the session's heartbeat when the two use different names
+    if sid:  # ties the status to the session's heartbeat
         d["sid"] = sid
-    d.update(name=name, ts=now)
+    d.update(id=who, name=label or who, ts=now)
     write(f, d)
     return d
 
 
-def claim(root: Path, card: str, name: str, ttl: int = 7200, note: str = "", from_cwd: bool = True) -> tuple:
-    """(True, claim) if `name` holds the card now; (False, current claim) if someone else does."""
+def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from_cwd: bool = True,
+          label: str | None = None, aka=()) -> tuple:
+    """(True, claim) if the session `who` (its hub id) holds the card now; (False, current claim) if
+    someone else does. A claim is mine when its owner_id is `who`, or, for one written before ids
+    (no owner_id), when its owner is a name in `aka`."""
     (root / ".claims").mkdir(parents=True, exist_ok=True)
     rel = card_id(root, card, from_cwd)
     f = claim_file(root, rel)
     now = int(time.time())
-    new = {"card": rel, "owner": name, "since": now, "expires": now + ttl, "note": note or ""}
+    new = {"card": rel, "owner": label or who, "owner_id": who, "since": now, "expires": now + ttl, "note": note or ""}
     try:
         fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         with os.fdopen(fd, "w") as h:
@@ -130,51 +136,91 @@ def claim(root: Path, card: str, name: str, ttl: int = 7200, note: str = "", fro
     except FileExistsError:
         pass
     cur = read(f)
-    if cur.get("owner") == name or cur.get("expires", 0) < now:
-        if cur.get("owner") == name:
+    mine = cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka
+    if mine or cur.get("expires", 0) < now:
+        if mine:
             new["since"] = cur.get("since", now)
         write(f, new)
         return True, new
     return False, cur
 
 
-def release(root: Path, card: str, name: str, from_cwd: bool = True) -> tuple:
+def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> tuple:
     """("released" | "not_claimed" | "held", claim)."""
     rel = card_id(root, card, from_cwd)
     f = claim_file(root, rel)
     cur = read(f)
     if not cur:
         return "not_claimed", {}
-    if cur.get("owner") != name:
+    if not (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka):
         return "held", cur
     f.unlink()
     return "released", cur
 
 
 def snapshot(root: Path) -> dict:
-    """Raw board data: heartbeats, statuses and live claims, the shape /api/board returns."""
+    """Raw board data, the shape /api/board returns: `sessions` (a flat list with ids), `beats` and
+    `stats` keyed by name (the id when there is none), and live claims. Built from the files; it
+    registers nothing and moves nothing, so a heartbeat or a name-keyed status the hub has not synced
+    yet shows up under its name, with no id."""
     now = time.time()
-    beats = {}
-    for f in (root / ".sessions").glob("*.json"):
+    beats, stats, flat = {}, {}, []
+    seen_sids = set()
+    for rec in ids.load(root)["sessions"].values():
+        if rec.get("merged"):
+            continue
+        b, s = ids.beat_of(root, rec), read(root / ".sessions" / "by-id" / f"{rec['id']}.json")
+        if not b and not s:
+            continue
+        key = rec.get("name") or rec["id"]
+        if b:
+            seen_sids.add(b.get("sid"))
+            if b.get("ts", 0) >= beats.get(key, {}).get("ts", 0):
+                beats[key] = {**b, "id": rec["id"]}
+        if s and s.get("ts", 0) >= stats.get(key, {}).get("ts", 0):
+            stats[key] = {**s, "id": rec["id"]}
+        pub = ids.public(root, rec, now)
+        flat.append({"id": rec["id"], "name": rec.get("name", ""), "names": pub["names"], "host": rec.get("host", ""),
+                     "kind": rec.get("kind", ""), "state": pub["state"], "was": pub["was"], "aka": pub["aka"],
+                     "listening": None, "task": s.get("task", ""), "card": s.get("card", ""),
+                     "blocker": s.get("blocker", ""), "ts": b.get("ts") or s.get("ts") or 0, "beat_ts": b.get("ts") or 0})
+    for f in (root / ".sessions").glob("*.json"):  # a heartbeat the hub has not given an id yet
         d = read(f)
         key = d.get("name") or d.get("sid", "")[:8]
-        if key and d.get("ts", 0) > beats.get(key, {}).get("ts", 0):
+        if key and d.get("ts", 0) > beats.get(key, {}).get("ts", 0) and d.get("sid") not in seen_sids:
             beats[key] = d
-    stats = {}
-    for f in (root / ".sessions" / "by-name").glob("*.json"):
+    for f in (root / ".sessions" / "by-name").glob("*.json"):  # a status an old board.py wrote by name
         d = read(f)
-        if d.get("name"):
+        if d.get("name") and d["name"] not in stats:
             stats[d["name"]] = d
     claims = [c for c in (read(f) for f in (root / ".claims").glob("*.json")) if c.get("expires", 0) > now]
-    return {"beats": beats, "stats": stats, "claims": claims, "now": now}
+    return {"sessions": flat, "beats": beats, "stats": stats, "claims": claims, "now": now}
 
 
 def format_list(data: dict) -> str:
+    """One line per session, then the claims. An answer with `sessions` (a hub with ids) lists them by
+    id; an answer without (a 0.13 hub) prints as 0.13 did."""
     now = time.time()
+    lines = []
+    if "sessions" in data:
+        for x in sorted(data["sessions"], key=lambda x: (x.get("name") or x["id"], x["id"])):
+            ts = x.get("ts") or 0
+            if x.get("state") == "ended" or now - ts >= 86400:
+                continue
+            who = f"{x['id']} {x['name']}" if x.get("name") else x["id"]
+            # No heartbeat (a session registered by hand or by name): its state is unknown, as in 0.13.
+            beating = x.get("beat_ts") or ("beat_ts" not in x and x.get("state"))
+            state = f"{x.get('state') or '?'} {int((now - ts) / 60)}m" if beating else "?"
+            lines.append(f"{who}: {state} | {x.get('task') or '-'}"
+                         + (f" | card {x['card']}" if x.get("card") else "")
+                         + (f" | BLOCKED: {x['blocker']}" if x.get("blocker") else "")
+                         + (f" | was {x['was']}" if x.get("was") else ""))
+        # whatever the hub holds with no id yet prints as it always did
+        data = {**data, "beats": {n: b for n, b in data.get("beats", {}).items() if not b.get("id")},
+                "stats": {n: s for n, s in data.get("stats", {}).items() if not s.get("id")}}
     beats = {n: b for n, b in data.get("beats", {}).items()
              if b.get("state") != "ended" and now - b.get("ts", 0) < 86400}
     stats = data.get("stats", {})
-    lines = []
     for n in sorted(set(beats) | set(stats)):
         b, s = beats.get(n, {}), stats.get(n, {})
         age = int((now - b["ts"]) / 60) if b else None
@@ -182,7 +228,8 @@ def format_list(data: dict) -> str:
                      + (f" | card {s['card']}" if s.get("card") else "") + (f" | BLOCKED: {s['blocker']}" if s.get("blocker") else ""))
     for c in data.get("claims", []):
         if c.get("expires", 0) > now:
-            lines.append(f"claim: {c['card']} -> {c['owner']} until {_hhmm(c['expires'])}")
+            lines.append(f"claim: {c['card']} -> {c['owner']}" + (f" ({c['owner_id']})" if c.get("owner_id") else "")
+                         + f" until {_hhmm(c['expires'])}")
     return "\n".join(lines)
 
 
@@ -191,7 +238,8 @@ def _hhmm(ts) -> str:
 
 
 def held_msg(cur: dict) -> str:
-    return (f"held by {cur.get('owner')} until {_hhmm(cur.get('expires', 0))}"
+    return (f"held by {cur.get('owner')}" + (f" ({cur['owner_id']})" if cur.get("owner_id") else "")
+            + f" until {_hhmm(cur.get('expires', 0))}"
             + (f" ({cur['note']})" if cur.get("note") else "") + ". Team up with them instead.")
 
 
@@ -260,6 +308,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
 
 
 def _fail(code: int, data) -> None:
+    # The hub explains a refusal ({"error", "message", "candidates"}): say that, and only that.
+    if 400 <= code < 500 and isinstance(data, dict) and "error" in data and isinstance(data.get("message"), str):
+        sys.exit(data["message"])
     sys.exit(f"inbox error {code}: {data}")
 
 
@@ -269,19 +320,141 @@ def session_id() -> str | None:
     """The Claude Code session running this command: the same id its heartbeat hook reports,
     which lets the board put a status and a heartbeat under other names on one card."""
     sid = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-    return sid if re.fullmatch(r"[\w-]{1,64}", sid) else None
+    return sid if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid) else None
+
+
+def local_actor(root: Path, name: str) -> dict:
+    """The session record `--as` names, found or registered on the files (no hub involved)."""
+    try:
+        return ids.actor(root, name, sid=session_id(), caller="local")
+    except ids.IdError as e:
+        sys.exit(e.message)
+
+
+NO_WHO = "pass --as <your session id> (board.py list shows them, board.py join makes one)"
+
+
+def _hint(a) -> str | None:
+    """Who the command says it is without asking anyone: --as, else HIROBA_SESSION when it is an id."""
+    raw = getattr(a, "name", None)
+    if raw:
+        return raw
+    env = os.environ.get("HIROBA_SESSION", "").strip()
+    return env if ids.is_id(env) else None
+
+
+def _is_bounce(d) -> bool:
+    return isinstance(d, dict) and isinstance(d.get("message"), str) and "candidates" in d
+
+
+def me(a, root: Path, files: bool = False) -> dict:
+    """The caller as {"id", "name", ...}: asked of the hub once per command (POST /api/session), or of
+    the files when there is no hub (or `files` is set: the command writes files itself). A 0.13 hub
+    has no /api/session: the answer is {"id": --as, "name": --as, "legacy": True} and everything goes by name."""
+    raw, sid = _hint(a), session_id()
+    if not raw and not sid:
+        sys.exit(NO_WHO)
+    if not files:
+        if raw:
+            code, d = http("POST", "/api/session", {k: v for k, v in (("as", raw), ("sid", sid)) if v}, timeout=5, fatal=False)
+        else:  # only the host's session id: look it up, never register a stranger
+            import urllib.parse
+            code, d = http("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5, fatal=False)
+        if code == 200 and isinstance(d, dict) and d.get("id"):
+            return d
+        if code is not None and _is_bounce(d):
+            sys.exit(d["message"])
+    if files or (code is None and not remote()[0]):
+        try:
+            rec = ids.actor(root, raw, sid=sid, caller="local") if raw else ids.by_sid(root, sid)
+        except ids.IdError as e:
+            sys.exit(e.message)
+        if rec is None:
+            sys.exit("this Claude Code session has no id yet: " + NO_WHO)
+        return ids.public(root, rec)
+    if not raw:
+        sys.exit("pass --as <name>: this hub has no session ids")
+    return {"id": raw, "name": raw, "legacy": True}
+
+
+def _label(who: dict) -> str:
+    """`alpha (k7q2)`, or the bare name when the hub has no ids."""
+    if who.get("legacy") or not who.get("name") or who["name"] == who["id"]:
+        return who["name"] or who["id"]
+    return f"{who['name']} ({who['id']})"
+
+
+def _short_host() -> str:
+    import socket
+    return re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
+
+
+def cmd_whoami(a, root: Path) -> None:
+    who = me(a, root)
+    if who.get("legacy"):
+        sys.exit("this hub has no session ids (it runs an older version); use your name")
+    if a.json:
+        return print(json.dumps(who, ensure_ascii=False))
+    print(f"{who['id']} {who['name']}".rstrip())
+
+
+def cmd_join(a, root: Path) -> None:
+    import secrets
+    body = {"sid": "cli-" + secrets.token_hex(6), "kind": "cli", "host": _short_host()}
+    if a.name:
+        body["name"] = a.name
+    code, d = http("POST", "/api/session", body, timeout=5, fatal=False)
+    if code == 200 and isinstance(d, dict) and d.get("id"):
+        who = d
+    elif code is None and not remote()[0]:
+        try:
+            rec, _ = ids.ensure(root, body["sid"], host=body["host"], kind="cli", name=a.name or "", caller="local")
+        except ids.IdError as e:
+            sys.exit(e.message)
+        who = ids.public(root, rec)
+    elif code is None:
+        sys.exit(f"can't reach the inbox: {d}")
+    elif isinstance(d, dict) and "error" in d:
+        _fail(code, d)
+    else:
+        sys.exit("this hub has no session ids (it runs an older version); pass --as NAME to the other commands")
+    if a.json:
+        return print(json.dumps(who, ensure_ascii=False))
+    print(f"You are {who['id']}" + (f" ({who['name']})" if who.get("name") else "") + f". Use --as {who['id']}.")
+
+
+def cmd_leave(a, root: Path) -> None:
+    code, d = http("POST", "/api/session", {"as": a.name, "end": True}, timeout=5, fatal=False)
+    if code == 200 and isinstance(d, dict) and d.get("id"):
+        return print(f"left {d['id']}")
+    if code is None and not remote()[0]:
+        try:
+            rec = ids.actor(root, a.name, caller="local", mint=False)
+            if rec.get("kind") not in ("cli", "name"):
+                sys.exit(f"{ids.label(rec)} is a {rec.get('kind')} session: it ends with its last heartbeat")
+            ids.end(root, rec["id"])
+        except ids.IdError as e:
+            sys.exit(e.message)
+        return print(f"left {rec['id']}")
+    if code is None:
+        sys.exit(f"can't reach the inbox: {d}")
+    if isinstance(d, dict) and "error" in d:
+        _fail(code, d)
+    sys.exit("this hub has no session ids (it runs an older version): nothing to leave")
 
 
 def cmd_status(a, root: Path) -> None:
+    who = me(a, root, files=not remote()[0])
     if remote()[0]:
-        code, d = http("POST", "/api/status", {"as": a.name, "task": a.task, "card": a.card, "points": a.point or [],
+        code, d = http("POST", "/api/status", {"as": who["id"], "task": a.task, "card": a.card, "points": a.point or [],
                                                "blocker": a.blocker, "clear_blocker": a.clear_blocker,
                                                "sid": session_id()})
         if code != 200:
             _fail(code, d)
     else:
-        set_status(root, a.name, a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id())
-    print(f"status saved for {a.name}")
+        set_status(root, who["id"], a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id(),
+                   label=who["name"] or who["id"])
+    print(f"status saved for {_label(who)}")
 
 
 def cmd_claim(a, root: Path) -> None:
@@ -289,13 +462,16 @@ def cmd_claim(a, root: Path) -> None:
         ttl = ttl_seconds(a.ttl)
     except ValueError as e:
         sys.exit(str(e))
+    who = me(a, root, files=not remote()[0])
     if remote()[0]:
-        code, d = http("POST", "/api/claim", {"as": a.name, "card": a.card, "ttl": a.ttl, "note": a.note or ""})
+        code, d = http("POST", "/api/claim", {"as": who["id"], "sid": session_id(), "card": a.card, "ttl": a.ttl,
+                                              "note": a.note or ""})
         if code not in (200, 409):
             _fail(code, d)
         ok, c = code == 200, d["claim"]
     else:
-        ok, c = claim(root, a.card, a.name, ttl, a.note or "")
+        ok, c = claim(root, a.card, who["id"], ttl, a.note or "", label=who["name"] or who["id"],
+                      aka=tuple(who.get("names") or ()))
     if ok:
         print(f"claimed {c['card']} until {_hhmm(c['expires'])}")
         return
@@ -304,17 +480,19 @@ def cmd_claim(a, root: Path) -> None:
 
 
 def cmd_release(a, root: Path) -> None:
+    who = me(a, root, files=not remote()[0])
     if remote()[0]:
-        code, d = http("POST", "/api/release", {"as": a.name, "card": a.card})
+        code, d = http("POST", "/api/release", {"as": who["id"], "sid": session_id(), "card": a.card})
         if code not in (200, 409):
             _fail(code, d)
         res, c = d["result"], d["claim"]
     else:
-        res, c = release(root, a.card, a.name)
+        res, c = release(root, a.card, who["id"], aka=tuple(who.get("names") or ()))
     if res == "not_claimed":
         print("not claimed")
     elif res == "held":
-        sys.exit(f"held by {c.get('owner')}, not {a.name}")
+        sys.exit(f"held by {c.get('owner')}" + (f" ({c['owner_id']})" if c.get("owner_id") else "")
+                 + f", not {_label(who)}")
     else:
         print(f"released {c['card']}")
 
@@ -340,9 +518,34 @@ def _cursor_file(name: str, kind: str = "inbox") -> Path:
     return state / (f"{kind}-" + re.sub(r"[^\w.-]", "_", name) + ".cursor")
 
 
+def _cursors(who: dict, raw: str | None = None) -> tuple:
+    """(clicks file, inbox file) for a session: keyed by its id (by the name on a hub without ids).
+    The first time an id's file is missing, the place kept under the name is adopted: the file for
+    --as as given, then the session's current name, then its other names."""
+    out = []
+    for kind in ("clicks", "inbox"):
+        f = _cursor_file(who["id"], kind)
+        if not who.get("legacy") and not f.exists():
+            for old in [raw, who.get("name"), *(who.get("names") or [])]:
+                src = _cursor_file(old, kind) if old and old != who["id"] else None
+                if src is not None and src.exists():
+                    try:
+                        _save_int(f, int(src.read_text().strip()))
+                    except (OSError, ValueError):
+                        continue
+                    break
+        out.append(f)
+    return tuple(out)
+
+
 def cmd_send(a, root: Path) -> None:
+    if not a.to and not a.re:
+        sys.exit("pass --to or --re: --to is a session id, a name or *; --re is the message you answer")
+    who = me(a, root)
     text = sys.stdin.read() if a.text == "-" else a.text
-    body = {"from": a.name, "to": a.to, "body": text}
+    body = {"from": who["id"], "sid": session_id(), "body": text}
+    if a.to:
+        body["to"] = a.to
     if a.re:
         body["re"] = a.re
     if a.urgent:
@@ -350,11 +553,22 @@ def cmd_send(a, root: Path) -> None:
     code, d = http("POST", "/api/message", body)
     if code != 201:
         _fail(code, d)
-    print(f"sent #{d['id']} to {a.to}")
+    to = d.get("to")
+    if isinstance(to, dict) and to.get("id"):
+        line = f"sent #{d['id']} to " + (f"{to['name']} ({to['id']})" if to.get("name") else to["id"])
+        if d.get("note"):
+            line += f", {d['note']}"
+        if to.get("listening") is False:
+            line += ", not listening"
+        print(line)
+    else:
+        print(f"sent #{d['id']} to {to if isinstance(to, str) else a.to}")
 
 
 def _msg_text(m: dict) -> str:
     who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
+    if m["from"] != "user" and ids.is_id(m.get("from_id")):  # an id shaped value only: nothing else can pose as a mark
+        who += f" ({m['from_id']})"
     head = f"#{m['id']} from {who}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
     head += f" (re #{m['re']})" if m.get("re") else ""
     head += " [urgent]" if m.get("urgent") is True else ""
@@ -371,8 +585,10 @@ def _msg_text(m: dict) -> str:
 def cmd_signal(a, root: Path) -> None:
     """Counts only, from this machine's own cursors: what `wait` or `inbox` would deliver next."""
     import urllib.parse
-    after, mafter = _read_int(_cursor_file(a.name, "clicks"), -1), _read_int(_cursor_file(a.name), 0)
-    code, d = http("GET", f"/api/signal?as={urllib.parse.quote(a.name)}&after={after}&mafter={mafter}", timeout=5)
+    who = me(a, root)
+    cfile, mfile = _cursors(who, a.name)
+    after, mafter = _read_int(cfile, -1), _read_int(mfile, 0)
+    code, d = http("GET", f"/api/signal?as={urllib.parse.quote(who['id'])}&after={after}&mafter={mafter}", timeout=5)
     if code != 200:
         _fail(code, d)
     print(json.dumps(d))
@@ -380,7 +596,8 @@ def cmd_signal(a, root: Path) -> None:
 
 def cmd_inbox(a, root: Path) -> None:
     import urllib.parse
-    cf = _cursor_file(a.name)
+    who = me(a, root)
+    cf = _cursors(who, a.name)[1]
     try:
         after = int(cf.read_text())
     except (OSError, ValueError):
@@ -389,7 +606,7 @@ def cmd_inbox(a, root: Path) -> None:
     end = None if a.wait is None else (float("inf") if a.wait < 0 else time.time() + a.wait)
     while True:
         left = 0 if end is None else max(0.0, min(end - time.time(), 1500))
-        code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(a.name)}&after={after}&timeout={left:.0f}",
+        code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(who['id'])}&after={after}&timeout={left:.0f}",
                        timeout=left + 30, fatal=end is None)
         if code is None:  # inbox unreachable while waiting: retry, as watch.sh does, until the deadline
             if time.time() >= end:
@@ -441,11 +658,12 @@ def _save_int(p: Path, n: int) -> None:
     p.write_text(str(n))
 
 
-def local_clicks(root: Path, name: str | None, after: int) -> tuple:
+def local_clicks(root: Path, name: str | None, after: int, ident: str | None = None, names=()) -> tuple:
     """(line count, click lines past `after`) read straight from decisions.jsonl: what `wait` falls
     back to while the inbox server on this machine is down. The server's rules: lines split on
     "\\n" only (a note can hold U+2028), a click on a card another session owns is skipped, and a
-    cursor below 0 or past the end means "from now". name None means every click."""
+    cursor below 0 or past the end means "from now". name None means every click. A click carrying an
+    owner_id is mine when it is `ident`; one without is mine when its owner is `name` or in `names`."""
     try:
         lines = (root / ".review" / "decisions.jsonl").read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
     except OSError:
@@ -458,7 +676,15 @@ def local_clicks(root: Path, name: str | None, after: int) -> tuple:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("action") in SIGNAL and (name is None or e.get("owner") in (None, "", name)):
+        if e.get("action") not in SIGNAL:
+            continue
+        if name is None:
+            mine = True
+        elif e.get("owner_id") and ident:
+            mine = e["owner_id"] == ident
+        else:
+            mine = e.get("owner") in (None, "", name, *names)
+        if mine:
             out.append(line)
     return len(lines), out
 
@@ -467,12 +693,20 @@ def cmd_wait(a, root: Path) -> None:
     """Block until the user clicks one of your cards or a message lands for you; print it and exit.
     Run it in the background and start it again each time it returns."""
     import urllib.parse
-    name, is_remote = a.name, bool(remote()[0])
-    who = os.environ.get("HIROBA_WATCHER") or "agent"
+    is_remote = bool(remote()[0])
+    watcher = os.environ.get("HIROBA_WATCHER") or "agent"
+    me_ = None
+    if _hint(a) or session_id():
+        try:
+            me_ = me(a, root)
+        except SystemExit:
+            if a.name:
+                raise  # a name that can't be resolved is an error; no name at all falls back to every click
+    name = me_["id"] if me_ else None
     if name:
-        cfile, mfile = _cursor_file(name, "clicks"), _cursor_file(name)
+        cfile, mfile = _cursors(me_, a.name)
     else:  # no name is what watch.sh was: every click, no messages, one shared cursor
-        cfile, mfile = (_cursor_file(who, "clicks") if is_remote else root / ".review" / ".watch_cursor"), None
+        cfile, mfile = (_cursor_file(watcher, "clicks") if is_remote else root / ".review" / ".watch_cursor"), None
     want_msgs = bool(name) and not a.clicks_only
     after, mafter = _read_int(cfile, -1), (_read_int(mfile, 0) if mfile else 0)
     end = float("inf") if a.timeout is None else time.time() + a.timeout
@@ -483,7 +717,7 @@ def cmd_wait(a, root: Path) -> None:
             path = (f"/api/wait?as={urllib.parse.quote(name)}&after={after}&mafter={mafter}"
                     f"&timeout={left:.0f}&msgs={1 if want_msgs else 0}")
         else:
-            path = f"/api/wait?who={urllib.parse.quote(who)}&after={after}&timeout={left:.0f}"
+            path = f"/api/wait?who={urllib.parse.quote(watcher)}&after={after}&timeout={left:.0f}"
         code, d = http("GET", path, timeout=left + 30, fatal=False)
         clicks, msgs = [], []
         if code == 200:
@@ -496,7 +730,8 @@ def cmd_wait(a, root: Path) -> None:
                     warned = True
         elif code is None and not is_remote:
             # The server on this machine is down: read the log directly, as watch.sh did.
-            after, clicks = local_clicks(root, _norm(name) if name else None, after)
+            after, clicks = local_clicks(root, _norm(me_["name"] or name) if name else None, after, name,
+                                     [_norm(n) for n in [a.name, *(me_.get("names") or [])] if n] if name else ())
         elif code is not None:
             _fail(code, d)
         for line in clicks:
@@ -625,7 +860,7 @@ def cmd_ref(a, root: Path) -> None:
             else:
                 fields.pop(k, None)
         body = _text(a.body)
-        d_body = {"as": a.name, "title": a.title or (cur or {}).get("title") or "",
+        d_body = {"as": me(a, root)["id"], "sid": session_id(), "title": a.title or (cur or {}).get("title") or "",
                   "body": body if body is not None else (cur or {}).get("body", ""), "fields": fields,
                   "state": "retired" if a.retire else "active", "version": a.version}
         code, d = http("POST", _ref_url(a.ref), d_body)
@@ -633,17 +868,17 @@ def cmd_ref(a, root: Path) -> None:
             _fail(code, d)
         return print(f"saved {d['kind']}/{d['id']} (v{d['version']})")
     if op == "verify":
-        code, d = http("POST", _ref_url(a.ref) + "/verify", {"as": a.name})
+        code, d = http("POST", _ref_url(a.ref) + "/verify", {"as": me(a, root)["id"], "sid": session_id()})
         if code != 200:
             _fail(code, d)
         return print(f"verified {d['kind']}/{d['id']}")
     if op in ("link", "unlink"):
-        code, d = http("POST", f"/api/ref/{op}", {"as": a.name, "from": a.src, "rel": a.rel, "to": a.dst})
+        code, d = http("POST", f"/api/ref/{op}", {"as": me(a, root)["id"], "sid": session_id(), "from": a.src, "rel": a.rel, "to": a.dst})
         if code not in (200, 201):
             _fail(code, d)
         return print(f"{op}ed {a.src} {a.rel} {a.dst}" if op == "link" else ("removed" if d.get("removed") else "no such link"))
     if op == "propose":
-        code, d = http("POST", "/api/ref/propose", {"as": a.name, "ref": a.ref, "title": a.title,
+        code, d = http("POST", "/api/ref/propose", {"as": me(a, root)["id"], "sid": session_id(), "ref": a.ref, "title": a.title,
                                                    "body": _text(a.body) or "", "from": a.src or ""})
         if code != 201:
             _fail(code, d)
@@ -654,7 +889,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(prog="board.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status")
-    s.add_argument("--as", dest="name", required=True)
+    s.add_argument("--as", dest="name")
     s.add_argument("--task")
     s.add_argument("--card")
     s.add_argument("--point", action="append")
@@ -662,32 +897,40 @@ def main() -> None:
     s.add_argument("--clear-blocker", action="store_true")
     c = sub.add_parser("claim")
     c.add_argument("card")
-    c.add_argument("--as", dest="name", required=True)
+    c.add_argument("--as", dest="name")
     c.add_argument("--ttl", default="2h")
     c.add_argument("--note")
     r = sub.add_parser("release")
     r.add_argument("card")
-    r.add_argument("--as", dest="name", required=True)
+    r.add_argument("--as", dest="name")
     sub.add_parser("list")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
-    m.add_argument("--as", dest="name", required=True)
-    m.add_argument("--to", required=True)
+    m.add_argument("--as", dest="name")
+    m.add_argument("--to", help="a session id, a name or *; optional with --re, which answers its sender")
     m.add_argument("--re", type=int, help="the id of the message this answers")
     m.add_argument("--urgent", action="store_true",
                    help="reach the recipient's running turn after its current tool call, not at the turn's end")
     m.add_argument("text", help='the message, or "-" to read it from stdin')
     g = sub.add_parser("signal", help="counts only: how many clicks and messages wait for you")
-    g.add_argument("--as", dest="name", required=True)
+    g.add_argument("--as", dest="name")
     i = sub.add_parser("inbox", help="print messages for you since the last check")
-    i.add_argument("--as", dest="name", required=True)
+    i.add_argument("--as", dest="name")
     i.add_argument("--wait", nargs="?", type=float, const=-1, default=None, metavar="SECONDS",
                    help="block until one arrives (no value: wait for good)")
     i.add_argument("--json", action="store_true", help="one JSON object per line")
     w = sub.add_parser("wait", help="block until the user clicks one of your cards or a message lands for you")
-    w.add_argument("--as", dest="name", help="your session name; without it: every click and no messages, as watch.sh did")
+    w.add_argument("--as", dest="name", help="your session id or name; without it: every click and no messages, as watch.sh did")
     w.add_argument("--timeout", type=float, metavar="SECONDS", help="give up after this long (default: wait for good)")
     w.add_argument("--clicks-only", action="store_true", help="leave messages for board.py inbox")
     w.add_argument("--json", action="store_true", help="messages as one JSON object per line (clicks always are)")
+    q = sub.add_parser("whoami", help="your session id and name")
+    q.add_argument("--as", dest="name")
+    q.add_argument("--json", action="store_true")
+    j = sub.add_parser("join", help="register this shell as a session by hand and get its id")
+    j.add_argument("--name")
+    j.add_argument("--json", action="store_true")
+    lv = sub.add_parser("leave", help="end a session you registered with join (or by name)")
+    lv.add_argument("--as", dest="name", required=True)
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
@@ -705,7 +948,7 @@ def main() -> None:
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("set", help="create or update a machine, project, term or fact")
     x.add_argument("ref")
-    x.add_argument("--as", dest="name", required=True)
+    x.add_argument("--as", dest="name")
     x.add_argument("--title")
     x.add_argument("--body", help='the details in Markdown, or "-" for stdin')
     x.add_argument("--field", action="append", help="key=value (key= removes it)")
@@ -713,21 +956,22 @@ def main() -> None:
     x.add_argument("--retire", action="store_true", help="keep it for history but drop it from search")
     x = rs.add_parser("verify", help="confirm an entry still holds")
     x.add_argument("ref")
-    x.add_argument("--as", dest="name", required=True)
+    x.add_argument("--as", dest="name")
     for op in ("link", "unlink"):
         x = rs.add_parser(op, help="e.g. project/web-app runs-on machine/build-box")
         x.add_argument("src")
         x.add_argument("rel")
         x.add_argument("dst")
-        x.add_argument("--as", dest="name", required=True)
+        x.add_argument("--as", dest="name")
     x = rs.add_parser("propose", help="propose a rule or decision: it becomes an inbox card for the user")
     x.add_argument("ref", help="rule/<id> or decision/<id>")
-    x.add_argument("--as", dest="name", required=True)
+    x.add_argument("--as", dest="name")
     x.add_argument("--title", required=True)
     x.add_argument("--body", required=True, help='the exact text, or "-" for stdin')
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
+     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave,
      "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 

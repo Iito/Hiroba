@@ -35,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for the reviewer sign-in
 import board  # board.py next to this file: the session-board core, shared with the CLI
+import ids  # ids.py next to this file: session ids, shared with the CLI and the heartbeat hook
 from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
@@ -89,7 +90,7 @@ def agent_name(raw) -> str:
 
 # The reviewer. Only the signed-in reviewer's compose box sends as "user" (POST /api/say), so a
 # message from "user" marked verified is the user's own words; no agent may take the name.
-RESERVED_NAMES = {"user"}
+RESERVED_NAMES = {"user", "hub"}
 
 
 def sender_name(raw) -> str:
@@ -99,7 +100,7 @@ def sender_name(raw) -> str:
     return "" if n in RESERVED_NAMES else n
 
 
-SID_RE = re.compile(r"^[\w-]{1,64}$")
+SID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # ASCII only; always used with fullmatch
 BEAT_STATES = ("working", "idle", "waiting", "ended")
 BOARD_LOCK = threading.Lock()
 # Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.
@@ -135,7 +136,7 @@ CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
 SIGNAL = CLICKS + ("asked", "reopened")
 # Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
 CLICK = threading.Condition()
-LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}
+LISTENERS: dict = {}  # session id (or an anonymous waiter's label) -> {"active": n, "ts": last seen}
 # Notified on every click and every message: /api/wait?as= sleeps on it, so one long-poll wakes for either.
 WAKE = threading.Condition()
 # The shared cursor of a nameless `board.py wait` (watch.sh): a line count of decisions.jsonl. Named waits are in polls.json.
@@ -282,7 +283,7 @@ def status_of(state: dict, rel: str, data: bytes) -> str:
 # Kept beside the cards, never in them: writing the owner into a card would change its sha, and
 # a click is only valid for the exact text the reviewer saw.
 
-OWNERS = REVIEW / "owners.json"  # {rel: {"owner": name, "sid": session id or "", "ts": iso}}
+OWNERS = REVIEW / "owners.json"  # {rel: {"owner": name, "owner_id": hub id or "", "sid": session id or "", "ts": iso}}
 OWNERS_LOCK = threading.Lock()
 
 
@@ -294,34 +295,45 @@ def load_owners() -> dict:
         return {}
 
 
-def set_owner(rel: str, name: str, sid: str = "") -> None:
-    """Record `name` as the session that posted the card, and drop entries whose card is gone."""
+def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "") -> None:
+    """Record `name` (and its hub id) as the session that posted the card, and drop entries whose card is gone."""
     with OWNERS_LOCK:
         REVIEW.mkdir(exist_ok=True)
         d = {k: v for k, v in load_owners().items() if (ROOT / k).is_file()}
-        d[rel] = {"owner": name, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds")}
+        d[rel] = {"owner": name, "owner_id": owner_id, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds")}
         tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
         os.replace(tmp, OWNERS)
 
 
-def card_owners(claims: list | None = None, stats: dict | None = None) -> dict:
-    """{rel: (name, how)} for every card with a known owner. how is "posted" (the session that
+def stats_of(bd: dict) -> list:
+    """The status dicts of a board_data() answer."""
+    return [s["stat"] for s in bd["sessions"].values() if s.get("stat")]
+
+
+def card_owners(claims: list | None = None, stats=None) -> dict:
+    """{rel: (label, how, id)} for every card with a known owner. how is "posted" (the session that
     posted it over /api/draft), else "claimed" (a live claim), else "working" (the newest status
-    whose --card is this card). Pass a board_data()'s claims and stats to skip reading them again."""
+    whose --card is this card). id is the owner's hub id, "" when the entry never resolved to a
+    session. The label is the session's current name when its id is still known. Pass a
+    board_data()'s claims and stats_of() to skip reading them again."""
     if claims is None or stats is None:
         bd = board_data()
-        claims, stats = bd["claims"], bd["stats"]
+        claims, stats = bd["claims"], stats_of(bd)
     out = {}
-    for s in sorted(stats.values(), key=lambda s: s.get("ts", 0)):
+    for s in sorted(stats.values() if isinstance(stats, dict) else stats, key=lambda s: s.get("ts", 0)):
         if s.get("card") and s.get("name"):
-            out[s["card"]] = (s["name"], "working")
+            out[s["card"]] = (s["name"], "working", str(s.get("id") or ""))
     for c in claims:
         if c.get("card") and c.get("owner"):
-            out[c["card"]] = (c["owner"], "claimed")
+            out[c["card"]] = (c["owner"], "claimed", str(c.get("owner_id") or ""))
     for rel, o in load_owners().items():
         if isinstance(o, dict) and o.get("owner"):
-            out[rel] = (str(o["owner"]), "posted")
+            out[rel] = (str(o["owner"]), "posted", str(o.get("owner_id") or ""))
+    for rel, (label, how, oid) in list(out.items()):
+        rec = ids.get(ROOT, oid) if oid else None
+        if rec is not None:
+            out[rel] = (rec.get("name") or rec["id"], how, rec["id"])
     return out
 
 
@@ -409,13 +421,19 @@ def history(rel: str) -> list:
 
 def record(rel: str, action: str, note: str, data: bytes) -> None:
     snapshot(rel, data)
-    owner = card_owners().get(rel, ("", ""))[0]  # read before taking LOCK: it only reads other files
+    label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
+    owner_rec = ids.get(ROOT, oid) if oid else None
+    owner_live = owner_rec is not None and ids.is_live(ROOT, owner_rec, forget_days=forget_days())
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
-        if owner:  # the session the click is for; absent when nobody owns the card
-            entry["owner"] = owner
+        if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
+            entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
+        elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
+            entry["owner_was"] = label
+        elif label:  # an owner that never resolved to a session (written before ids): by name, as before
+            entry["owner"] = label
         if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
             state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
@@ -468,25 +486,54 @@ def _from_end(after: int) -> int:
     return n if after < 0 or after > n else after
 
 
-def clicks_for(name: str, after: int) -> tuple:
-    """(log line count, click lines past line `after` that are for `name`): clicks on a card `name`
-    owns, and clicks on a card nobody owns, which go to every listener as they always did."""
+def _rec(who) -> dict:
+    """A session record. Given an id, the registry's record for it; given anything else, a stand-in
+    for a bare name (the id is the name itself), which matches a line from before ids by name."""
+    if isinstance(who, dict):
+        return who
+    return ids.get(ROOT, str(who)) or {"id": str(who), "name": str(who)}
+
+
+def _scope(who) -> tuple:
+    """(record, ids it answers to, names it answers to, first message line, first click line)."""
+    rec = _rec(who)
+    mine = ids.ids_of(ROOT, rec)
+    sessions = ids.load(ROOT)["sessions"]
+    pool = [sessions[i] for i in mine if i in sessions] or [rec]  # a folded-in session may have seen more of the logs
+    return (rec, mine, ids.names_of(rec),
+            min(r.get("m0", 0) for r in pool), min(r.get("c0", 0) for r in pool))
+
+
+def click_is_for(e: dict, mine: set, names: set) -> bool:
+    """A click is for a session when it names the session as the owner (by id, else by name for a
+    line from before ids), or names no owner: those go to every listener, as they always did."""
+    if e.get("owner_id"):
+        return e["owner_id"] in mine
+    return not e.get("owner") or e["owner"] in names
+
+
+def clicks_for(who, after: int) -> tuple:
+    """(log line count, click lines past line `after` that are for the session): clicks on a card it
+    owns, and clicks on a card nobody owns. A session never gets a click from before it existed."""
     try:
         lines = jsonl_lines(DECISIONS)
     except OSError:
         return 0, []
+    _rec_, mine, names, _m0, c0 = _scope(who)
+    if c0 > len(lines):  # the click log was cleared: this session's start is "from the top" again
+        c0 = 0
     out = []
-    for line in lines[after:]:
+    for line in lines[max(after, c0):]:
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("action") in SIGNAL and e.get("owner") in (None, "", name):
+        if e.get("action") in SIGNAL and click_is_for(e, mine, names):
             out.append(line)
     return len(lines), out
 
 
-def wait_clicks(who: str, after: int, timeout: float) -> dict:
+def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an anonymous waiter's label, not a session
     """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks."""
     after = _from_end(after)
     end = time.time() + timeout
@@ -509,30 +556,49 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:
 
 # ---------- agent messages ----------
 # One append-only log; a message's id is its line number (counted by jsonl_lines, like the click log).
+# A line carries both the names and the ids of its two ends: routing uses the ids, and a line from
+# before ids (no to_id) is matched by name against every name a session has had.
 
 MSGLOG = ROOT / ".messages" / "log.jsonl"
 MSG = threading.Condition()  # held while appending; wakes agents blocked in /api/inbox
-MSG_LISTENERS: dict = {}  # name -> {"active": n, "ts": last seen}: sessions polling for their messages
+MSG_LISTENERS: dict = {}  # session id -> {"active": n, "ts": last seen}: sessions polling for their messages
 LISTEN_LOCK = threading.Lock()
 
 
-def _listen(name: str, delta: int) -> None:
-    """Count `name` into (+1) or out of (-1) a message poll, or just mark it seen now (0)."""
+def _listen(key: str, delta: int) -> None:
+    """Count the session `key` (its id) into (+1) or out of (-1) a message poll, or mark it seen now (0)."""
     with LISTEN_LOCK:
-        l = MSG_LISTENERS.setdefault(name, {"active": 0, "ts": 0})
+        l = MSG_LISTENERS.setdefault(key, {"active": 0, "ts": 0})
         l["active"] += delta
         l["ts"] = time.time()
 
 
-def post_message(frm: str, to: str, body: str, re_: int | None = None, verified: bool = False,
+def _end(who) -> dict:
+    """One end of a message as {"id", "name"}; a bare string is a session id when the registry knows
+    it, else a name with no id (a line like 0.13's)."""
+    if isinstance(who, dict):
+        return who
+    rec = ids.get(ROOT, str(who))
+    return {"id": rec["id"], "name": rec.get("name", "")} if rec else {"id": "", "name": str(who)}
+
+
+def post_message(frm, to, body: str, re_: int | None = None, verified: bool = False,
                  urgent: bool = False) -> int:
+    """Append a message. `frm` and `to` are {"id", "name"} ({"id": "user", ...} for the reviewer,
+    {"id": "*", ...} for everyone). A bare name is stored as a line with no id, as before 0.14."""
+    frm, to = _end(frm), _end(to)
     with MSG:
         MSGLOG.parent.mkdir(parents=True, exist_ok=True)
         try:
             n = len(jsonl_lines(MSGLOG))
         except OSError:
             n = 0
-        m = {"id": n + 1, "ts": datetime.now().isoformat(timespec="seconds"), "from": frm, "to": to, "body": body}
+        m = {"id": n + 1, "ts": datetime.now().isoformat(timespec="seconds"),
+             "from": frm["name"] or frm["id"], "to": to["name"] or to["id"], "body": body}
+        if frm["id"]:
+            m["from_id"] = frm["id"]
+        if to["id"]:
+            m["to_id"] = to["id"]
         if re_:
             m["re"] = re_
         if verified:  # set only by POST /api/say, behind the reviewer sign-in
@@ -540,7 +606,7 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None, verified:
         # Urgent asks for a running turn to be interrupted, so an agent may only ask it of one named
         # session: an agent's urgent broadcast would wake and interrupt every session at once. The
         # verified reviewer may still mark a message to everyone urgent.
-        if urgent and (to != "*" or verified):
+        if urgent and (m["to"] != "*" or verified):
             m["urgent"] = True
         with MSGLOG.open("a") as f:
             f.write(json.dumps(m, ensure_ascii=False) + "\n")
@@ -550,21 +616,41 @@ def post_message(frm: str, to: str, body: str, re_: int | None = None, verified:
     return n + 1
 
 
-def messages_for(name: str, after: int) -> tuple:
-    """(log line count, messages for `name` past line `after`): direct ones, and broadcasts from others."""
+def msg_to(m: dict, mine: set, names: set) -> bool:
+    """Whether a message is addressed to this session itself: by id, or by name for a line with no id."""
+    if m.get("to_id"):
+        return m["to_id"] in mine
+    return m.get("to") in names
+
+
+def msg_from(m: dict, mine: set, names: set) -> bool:
+    if m.get("from_id"):
+        return m["from_id"] in mine
+    return m.get("from") in names
+
+
+def messages_for(who, after: int) -> tuple:
+    """(log line count, messages for the session past line `after`): direct ones, and broadcasts from
+    others. A session never gets a message from before it existed."""
     try:
         lines = jsonl_lines(MSGLOG)
     except OSError:
         return 0, []
     if after > len(lines):  # the log was cleared or rotated: everything in it is new
         after = 0
+    _rec_, mine, names, m0, _c0 = _scope(who)
+    if m0 > len(lines):  # the log was cleared: this session's start is "from the top" again
+        m0 = 0
     out = []
-    for raw in lines[after:]:
+    for raw in lines[max(after, m0):]:
         try:
             m = json.loads(raw)
         except ValueError:
             continue
-        if m.get("to") == name or (m.get("to") == "*" and m.get("from") != name):
+        if m.get("to") == "*":
+            if not msg_from(m, mine, names):
+                out.append(m)
+        elif msg_to(m, mine, names):
             out.append(m)
     return len(lines), out
 
@@ -584,22 +670,37 @@ def recent_messages(n: int = 30) -> list:
     return out
 
 
-def wait_messages(name: str, after: int, timeout: float) -> dict:
+def heal_starts(who) -> None:
+    """Persist the reset of a session's start lines after log.jsonl or decisions.jsonl was cleared, so a
+    log that grows past the old start does not hide its first lines again. Only keyed long polls call
+    this: reading counts (/api/signal) writes nothing."""
+    try:
+        rec = _rec(who)
+        if ids.get(ROOT, rec["id"]) is not None:
+            ids.reset_starts(ROOT, ids.ids_of(ROOT, rec), len(jsonl_lines(MSGLOG)) if MSGLOG.exists() else 0,
+                             len(jsonl_lines(DECISIONS)) if DECISIONS.exists() else 0)
+    except (OSError, ids.IdError):
+        pass
+
+
+def wait_messages(who, after: int, timeout: float) -> dict:
+    rec = _rec(who)
+    heal_starts(rec)
     end = time.time() + timeout
-    note_poll(name, "msg", after)  # the cursor it sends is how far it has read
-    _listen(name, 1)
+    note_poll(rec["id"], "msg", after)  # the cursor it sends is how far it has read
+    _listen(rec["id"], 1)
     try:
         # Check and wait under the lock post_message holds, so a message can't land in between.
         with MSG:
             while True:
-                _listen(name, 0)
-                n, out = messages_for(name, after)
+                _listen(rec["id"], 0)
+                n, out = messages_for(rec, after)
                 left = end - time.time()
                 if out or left <= 0 or STOPPING.is_set():
                     return {"lines": n, "messages": out}
                 MSG.wait(min(left, 20))
     finally:
-        _listen(name, -1)
+        _listen(rec["id"], -1)
 
 
 def _iso_ts(s) -> float:
@@ -609,15 +710,17 @@ def _iso_ts(s) -> float:
         return 0.0
 
 
-def msg_state(name: str) -> dict:
-    """How `name` stands with its messages. listening: blocked in a poll now, or polled within the
+def msg_state(who) -> dict:
+    """How a session stands with its messages. listening: blocked in a poll now, or polled within the
     last minute (a waiter re-arms between polls). last: when it last polled, 0 for never. unread:
     messages past the cursor it last sent. waiting_since: when the oldest unread message addressed
-    to it by name was sent, 0 for none; broadcasts don't count, or one "*" would flag every session."""
-    p = polls().get(name, {})
-    l = MSG_LISTENERS.get(name)
-    unread = messages_for(name, p.get("msg", 0))[1]
-    direct = [_iso_ts(m.get("ts")) for m in unread if m.get("to") == name]
+    to it was sent, 0 for none; broadcasts don't count, or one "*" would flag every session."""
+    rec = _rec(who)
+    _r, mine, names, _m0, _c0 = _scope(rec)
+    p = polls().get(rec["id"], {})
+    l = MSG_LISTENERS.get(rec["id"])
+    unread = messages_for(rec, p.get("msg", 0))[1]
+    direct = [_iso_ts(m.get("ts")) for m in unread if m.get("to") != "*" and msg_to(m, mine, names)]
     return {"listening": bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60)),
             "last": max(l["ts"] if l else 0, p.get("msg_ts", 0)),
             "unread": len(unread), "waiting_since": min(direct) if direct else 0}
@@ -627,7 +730,7 @@ def msg_state(name: str) -> dict:
 # The cursor a session sends with a poll is the last line it has safely handled. Remembering it
 # lets the pages say whether a click or a message has been picked up, per session.
 
-POLLS = REVIEW / "polls.json"  # {name: {"click": line, "click_ts": ts, "msg": line, "msg_ts": ts}}
+POLLS = REVIEW / "polls.json"  # {session id: {"click": line, "click_ts": ts, "msg": line, "msg_ts": ts}}
 POLLS_LOCK = threading.Lock()
 
 
@@ -639,88 +742,140 @@ def polls() -> dict:
     return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
 
 
-def note_poll(name: str, kind: str, after: int) -> None:
-    """Remember that `name` has read its clicks (kind "click") or messages ("msg") up to line `after`."""
+def _save_polls(d: dict) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = POLLS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False))
+    os.replace(tmp, POLLS)
+
+
+def note_poll(key: str, kind: str, after: int) -> None:
+    """Remember that session `key` (its id) has read its clicks (kind "click") or messages ("msg") up to line `after`."""
     if after < 0:
         return
     with POLLS_LOCK:
         d = polls()
-        d.setdefault(name, {}).update({kind: after, kind + "_ts": int(time.time())})
-        REVIEW.mkdir(exist_ok=True)
-        tmp = POLLS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False))
-        os.replace(tmp, POLLS)
+        d.setdefault(key, {}).update({kind: after, kind + "_ts": int(time.time())})
+        _save_polls(d)
 
 
-def msg_wakes(m: dict, name: str) -> bool:
-    """Whether a message is worth starting a turn for: one addressed to `name` itself, or the
+def _higher(a: dict, b: dict) -> dict:
+    """Two poll entries for one session: the further cursor of each kind, with its time."""
+    out = dict(a)
+    for kind in ("click", "msg"):
+        if kind in b and b[kind] >= out.get(kind, -1):
+            out[kind] = b[kind]
+            ts = max(b.get(kind + "_ts", 0), out.get(kind + "_ts", 0))
+            if ts:
+                out[kind + "_ts"] = ts
+    return out
+
+
+def merge_cursors(into_id: str, from_id: str) -> None:
+    """A named session was folded into a host session: it keeps the higher read cursors of the two."""
+    with POLLS_LOCK:
+        d = polls()
+        if from_id not in d:
+            return
+        gone = d.pop(from_id)
+        d[into_id] = _higher(d.get(into_id, {}), gone)
+        _save_polls(d)
+
+
+_FOLDED: set = set()  # merged ids whose cursors are already carried over (per process; merging is idempotent)
+
+
+def fold_merged() -> None:
+    """Carry the read cursors of every session folded into another over to the survivor."""
+    pending = [(i, r["merged"]) for i, r in ids.load(ROOT)["sessions"].items()
+               if r.get("merged") and i not in _FOLDED]
+    for i, into in pending:
+        rec = ids.get(ROOT, into)
+        if rec is not None and rec["id"] != i:
+            merge_cursors(rec["id"], i)
+        _FOLDED.add(i)
+
+
+def msg_wakes(m: dict, who) -> bool:
+    """Whether a message is worth starting a turn for: one addressed to the session itself, or the
     reviewer's own words. A broadcast from another agent waits for the session's next notice, even
     if an older log marked it urgent (post_message no longer lets an agent do that)."""
-    return m.get("to") == name or (m.get("from") == "user" and m.get("verified") is True)
+    _r, mine, names, _m0, _c0 = _scope(who)
+    return (m.get("to") != "*" and msg_to(m, mine, names)) or (m.get("from") == "user" and m.get("verified") is True)
 
 
-def click_wakes(line: str, name: str) -> bool:
-    """Whether a click is worth starting a turn for: one on a card `name` owns. A click on a card
-    nobody owns reaches every listener, so it waits for the session's next notice."""
+def click_wakes(line: str, who) -> bool:
+    """Whether a click is worth starting a turn for: one on a card the session owns. A click on a
+    card nobody owns reaches every listener, so it waits for the session's next notice."""
+    _r, mine, names, _m0, _c0 = _scope(who)
     try:
-        return json.loads(line).get("owner") == name
+        e = json.loads(line)
     except ValueError:
         return False
+    if e.get("owner_id"):
+        return e["owner_id"] in mine
+    return bool(e.get("owner")) and e["owner"] in names
 
 
-def wake_counts(name: str, clicks: list, got: list) -> tuple:
-    """(waking, urgent) among these clicks and messages for `name`."""
-    return (sum(1 for c in clicks if click_wakes(c, name)) + sum(1 for m in got if msg_wakes(m, name)),
-            sum(1 for m in got if m.get("urgent") is True and msg_wakes(m, name)))
+def wake_counts(who, clicks: list, got: list) -> tuple:
+    """(waking, urgent) among these clicks and messages for the session."""
+    rec = _rec(who)
+    return (sum(1 for c in clicks if click_wakes(c, rec)) + sum(1 for m in got if msg_wakes(m, rec)),
+            sum(1 for m in got if m.get("urgent") is True and msg_wakes(m, rec)))
 
 
-def signal_counts(name: str, after: int | None = None, mafter: int | None = None) -> dict:
-    """Counts only, never content, and nothing is written: what waits for `name` past its cursors
+def signal_counts(who, after: int | None = None, mafter: int | None = None) -> dict:
+    """Counts only, never content, and nothing is written: what waits for the session past its cursors
     (the ones given, else the ones its last poll sent). Cheap enough for a hook to ask on every tool call."""
-    p = polls().get(name, {})
+    rec = _rec(who)
+    p = polls().get(rec["id"], {})
     after = _from_end(p.get("click", -1) if after is None else after)
     mafter = max(0, p.get("msg", 0) if mafter is None else mafter)
-    n, clicks = clicks_for(name, after)
-    m, got = messages_for(name, mafter)
-    waking, urgent = wake_counts(name, clicks, got)
+    n, clicks = clicks_for(rec, after)
+    m, got = messages_for(rec, mafter)
+    waking, urgent = wake_counts(rec, clicks, got)
     return {"pending": len(clicks) + len(got), "urgent": urgent, "waking": waking,
             "cursor": {"click": n, "msg": m}}
 
 
-def wait_both(name: str, after: int, mafter: int, timeout: float, msgs: bool, wake: bool = False) -> dict:
-    """Block until a click for `name` or (with msgs) a message for `name` lands, or timeout. With
+def wait_both(who, after: int, mafter: int, timeout: float, msgs: bool, wake: bool = False) -> dict:
+    """Block until a click for the session or (with msgs) a message for it lands, or timeout. With
     `wake`, only something worth a turn (msg_wakes, click_wakes) ends the wait early; whatever else
     has landed by then comes back with it, or at the timeout."""
+    rec = _rec(who)
+    key = rec["id"]
+    if msgs:
+        heal_starts(rec)
     end = time.time() + timeout
     after = _from_end(after)
-    note_poll(name, "click", after)
+    note_poll(key, "click", after)
     if msgs:
-        note_poll(name, "msg", mafter)
-        _listen(name, 1)
+        note_poll(key, "msg", mafter)
+        _listen(key, 1)
     with CLICK:
-        LISTENERS.setdefault(name, {"active": 0, "ts": 0})["active"] += 1
+        LISTENERS.setdefault(key, {"active": 0, "ts": 0})["active"] += 1
     try:
         # Checked and slept on under WAKE, which every click and message takes to notify,
         # so neither can land between the check and the sleep.
         with WAKE:
             while True:
-                LISTENERS[name]["ts"] = time.time()
+                LISTENERS[key]["ts"] = time.time()
                 if msgs:
-                    _listen(name, 0)
-                n, clicks = clicks_for(name, after)
-                m, got = messages_for(name, mafter) if msgs else (mafter, [])
+                    _listen(key, 0)
+                n, clicks = clicks_for(rec, after)
+                m, got = messages_for(rec, mafter) if msgs else (mafter, [])
                 left = end - time.time()
-                waking, urgent = wake_counts(name, clicks, got)
+                waking, urgent = wake_counts(rec, clicks, got)
                 if (waking if wake else (clicks or got)) or left <= 0 or STOPPING.is_set():
                     return {"lines": n, "clicks": clicks, "msg_lines": m, "messages": got, "msgs": msgs,
                             "waking": waking, "urgent": urgent}
                 WAKE.wait(min(left, 20))
     finally:
         with CLICK:
-            LISTENERS[name]["active"] -= 1
-            LISTENERS[name]["ts"] = time.time()
+            LISTENERS[key]["active"] -= 1
+            LISTENERS[key]["ts"] = time.time()
         if msgs:
-            _listen(name, -1)
+            _listen(key, -1)
 
 
 # ---------- pairing: a key per machine, approved with a PIN on /settings ----------
@@ -737,7 +892,7 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
-               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal"}
+               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session"}
 _dev_cache: tuple = (None, [])
 
 
@@ -883,6 +1038,11 @@ def revoke_device(dev_id: str) -> bool:
             return False
         save_devices(keep)
         return True
+
+
+def single_machine() -> bool:
+    """A hub with no shared token and no paired machine: one computer, nothing to tell apart."""
+    return not TOKEN and not load_devices()
 
 
 def listening(who: str | None = None) -> bool:
@@ -2359,8 +2519,37 @@ TONES = {
 }
 
 
+FORGET_RANGE = (1, 365)
+
+
+def _forget_days_of(v) -> int | None:
+    """session_forget_days as a whole number of days in range, else None. A bool is not a number here."""
+    if isinstance(v, bool) or not isinstance(v, int) or not FORGET_RANGE[0] <= v <= FORGET_RANGE[1]:
+        return None
+    return v
+
+
+_FORGET: list = [None, ids.FORGET_DAYS]  # [file signature, days]: read the settings file only when it changed
+
+
+def forget_days() -> int:
+    """session_forget_days: a session counts as live until it ended or was silent this many days, and
+    its id, name history and binding are purged after as many days with no sign of life."""
+    try:
+        st = SETTINGS.stat()
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = None
+    if _FORGET[0] != sig or sig is None:
+        _FORGET[0] = sig
+        got = _forget_days_of(_read_json(SETTINGS).get("session_forget_days")) if sig else None
+        _FORGET[1] = got or ids.FORGET_DAYS
+    return _FORGET[1]
+
+
 def default_settings() -> dict:
     return {
+        "session_forget_days": ids.FORGET_DAYS,
         "features": {k: v[2] for k, v in FEATURES.items()},
         "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
         "platforms": {k: {"label": v[0], "color": v[1], "format": v[2], "enabled": v[3], "connection": "", "notes": "", "custom": False}
@@ -2371,6 +2560,7 @@ def default_settings() -> dict:
 def load_settings() -> dict:
     out = default_settings()
     saved = _read_json(SETTINGS)
+    out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
     for k in out["features"]:
         if isinstance(saved.get("features", {}).get(k), bool):
             out["features"][k] = saved["features"][k]
@@ -2447,6 +2637,11 @@ def clean_settings(body) -> dict:
         raise ValueError("settings must be an object")
     cur = load_settings()
     removed = {k for k in PLATFORM_DEFS if k not in cur["platforms"]}
+    if "session_forget_days" in body:
+        days = _forget_days_of(body["session_forget_days"])
+        if days is None:
+            raise ValueError(f"session_forget_days must be a whole number of days from {FORGET_RANGE[0]} to {FORGET_RANGE[1]}")
+        cur["session_forget_days"] = days
     for k, v in (body.get("features") or {}).items():
         if k not in FEATURES or not isinstance(v, bool):
             raise ValueError(f"unknown feature {k}")
@@ -2523,7 +2718,7 @@ SET_CSS = """
 .set .inl #pair-pin{max-width:150px;letter-spacing:.06em;font-variant-numeric:tabular-nums}
 .set .grp{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:34px 0 -12px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
 .set .grp span{font-weight:500;letter-spacing:0;text-transform:none}
-.set input[type=text],.set input[type=password],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
+.set input[type=text],.set input[type=password],.set input[type=number],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
 .set label.f{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
 .set .sw2{position:relative;width:40px;height:22px;flex:none}.set .sw2 input{opacity:0;width:0;height:0}
 .set .sw2 span{position:absolute;inset:0;background:var(--line);border-radius:999px;cursor:pointer;transition:.15s}
@@ -2691,6 +2886,11 @@ def settings_page() -> bytes:
         "<div class='row2'><div class='t'><b>Prod go confirmation</b><span>A [go] card needs Go, then Confirm prod go. "
         "Always on: agents treat only a confirmed go as authorization.</span></div>"
         + _switch("locked", True, True) + "</div>"
+        + "<div class='row2'><div class='t'><b>Forget a session after N days without activity</b>"
+        "<span>A session counts as live until it ends or stays silent this long. Then its id, name history and "
+        "machine binding are dropped; the id is never reissued. 1 to 365 days.</span></div>"
+        f"<input type='number' min='{FORGET_RANGE[0]}' max='{FORGET_RANGE[1]}' step='1' style='width:90px' "
+        f"data-k='session_forget_days' value='{st['session_forget_days']}' aria-label='Days without activity'></div>"
     )
     v = st["voice"]
     tones = "".join(f"<option value='{k}'{' selected' if v['tone'] == k else ''}>{esc(t)}</option>" for k, t in TONES.items())
@@ -2758,8 +2958,8 @@ def settings_page() -> bytes:
         "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}markTabs();"
         "function collect(){const out={features:{},voice:{},platforms:{}};"
         "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
-        "const v=e.type==='checkbox'?e.checked:e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
-        "else if(out[k[0]])out[k[0]][k[1]]=v});return out}"
+        "const v=e.type==='checkbox'?e.checked:e.type==='number'?parseInt(e.value,10):e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
+        "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});return out}"
         "async function post(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
         "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
         "function saveSettings(){post(collect())}"
@@ -2815,6 +3015,8 @@ BOARD_CSS = """
 .sc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);border-left:4px solid var(--muted)}
 .sc.working{border-left-color:var(--ok)}.sc.waiting{border-left-color:var(--warn)}.sc.blocked{border-left-color:var(--no)}.sc.stale{opacity:.65}
 .sc h3{margin:0;font-size:15px;display:flex;gap:8px;align-items:center}.sc h3 span.st{margin-left:auto;font-size:12px;font-weight:600}
+.sc h3 .sid{font-size:12px;font-weight:400;color:var(--muted)}.sc h3 .sid::before{content:"· "}
+.msg .sid,.cl .sid{font-size:11px;font-weight:400;color:var(--muted)}.msg .sid::before{content:"· "}
 .st.working{color:var(--ok)}.st.waiting{color:var(--warn)}.st.idle,.st.stale{color:var(--muted)}
 .sc .meta{color:var(--muted);font-size:12px;word-break:break-all}.sc .task{margin:6px 0 2px;font-weight:600}
 .sc ul{margin:4px 0 0;padding-left:18px;font-size:13px}.sc .blk{color:var(--no);font-size:13px;margin-top:4px}
@@ -2840,42 +3042,275 @@ def _read_json(p: Path) -> dict:
         return {}
 
 
+BORN = None  # how a new session counts the logs it starts after: None = their length now; migrate_ids uses (0, 0)
+_SWEEP_AT = [0.0]
+
+
+def _status_file(id_: str) -> Path:
+    return SESSIONS / "by-id" / f"{id_}.json"
+
+
+def purge_sessions() -> int:
+    """Drop every session with no sign of life for session_forget_days: its record, names, status and
+    read cursors. Its id stays in ids-retired.jsonl, so it is never issued again."""
+    before = set(ids.load(ROOT)["sessions"])
+    n = ids.sweep(ROOT, forget_days=forget_days())
+    if not n:
+        return 0
+    gone = before - set(ids.load(ROOT)["sessions"])
+    with POLLS_LOCK:
+        d = polls()
+        if any(i in d for i in gone):
+            _save_polls({k: v for k, v in d.items() if k not in gone})
+    for i in gone:
+        try:
+            _status_file(i).unlink()
+        except OSError:
+            pass
+        LISTENERS.pop(i, None)
+        MSG_LISTENERS.pop(i, None)
+    return n
+
+
+def _status_owner(n: str, ts: float, beat_sid: dict, ended_at: dict, now: float, win: float, fd: int):
+    """The session an old name-keyed status belongs to: the one live session called that, else the
+    session of the newest heartbeat with that name, else (for a status inside the window) a new named
+    session. A name whose heartbeat ended after the status was written is that ended session's: it is
+    never turned into a named session of its own."""
+    try:
+        return ids.actor(ROOT, n, caller="local", mint=False, forget_days=fd)
+    except ids.IdError as e:
+        if e.error == "ambiguous" or e.code == 503:
+            raise
+    hn = ids.norm(n)
+    rec = ids.by_sid(ROOT, beat_sid[hn][1]) if hn in beat_sid else None
+    if rec is not None:
+        return rec
+    if now - ts > win or ended_at.get(hn, 0) >= ts:
+        return None
+    return ids.actor(ROOT, n, caller="local", mint=True, born=BORN, forget_days=fd)
+
+
+def sync_sessions() -> dict:
+    """Bring the files into line with the registry; cheap when there is nothing to do. It gives an id
+    to every live heartbeat file that has none (a session that started before ids, or under an old
+    local hook), follows a rename the heartbeat shows, moves name-keyed statuses (an old local
+    board.py still writes them) to by-id/, and adds owner_id to live claims. It is both the one-time
+    migration and the compatibility path. Returns how much it did."""
+    out = {"sessions": 0, "statuses": 0, "claims": 0, "unresolved": 0}
+    now, fd = time.time(), forget_days()
+    win = fd * 86400
+    with BOARD_LOCK:
+        beat_sid, ended_at = {}, {}  # heartbeat name -> its newest sid; name -> when its newest heartbeat ended
+        for f in SESSIONS.glob("*.json"):
+            d = _read_json(f)
+            sid, ts = d.get("sid"), d.get("ts")
+            if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+                continue
+            hn = ids.norm(d.get("name"))
+            if hn and ts >= beat_sid.get(hn, (0, ""))[0]:
+                beat_sid[hn] = (ts, sid)
+                ended_at[hn] = ts if d.get("state") == "ended" else 0
+            # A session that ended over an hour ago is off the board, so it gets no id; one that ended
+            # within the hour still shows (greyed) and does.
+            if now - ts > win or (d.get("state") == "ended" and now - ts > 3600):
+                continue
+            host, name = str(d.get("host") or ""), sender_name(d.get("name"))
+            rec = ids.by_sid(ROOT, sid, host)
+            if rec is not None and (not name or name == rec.get("name")):
+                continue
+            try:
+                ids.ensure(ROOT, sid, host=host, kind="claude", name=name,
+                           caller="shared" if host else "local", born=BORN, forget_days=fd)
+            except ids.IdError as e:
+                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
+                    raise
+                continue
+            out["sessions"] += rec is None
+        for f in sorted((SESSIONS / "by-name").glob("*.json")):
+            d = _read_json(f)
+            n, sid = d.get("name"), d.get("sid")
+            if not isinstance(n, str) or not n:
+                continue
+            ts = d.get("ts") if isinstance(d.get("ts"), (int, float)) else 0
+            try:
+                rec = ids.by_sid(ROOT, sid) if isinstance(sid, str) and sid else None
+                if rec is not None:  # the status says which session it belongs to: the name is an alias of it
+                    ids.ensure(ROOT, rec["sid"], host=rec.get("host", ""), kind=rec["kind"], alias=n,
+                               caller="local", forget_days=fd)
+                    rec = ids.get(ROOT, rec["id"])
+                else:
+                    rec = _status_owner(n, ts, beat_sid, ended_at, now, win, fd)
+            except ids.IdError as e:
+                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
+                    raise
+                rec = None
+            if rec is None:
+                out["unresolved"] += 1
+                continue
+            dest = _status_file(rec["id"])
+            cur = board.read(dest)
+            new = dict(cur if cur.get("ts", 0) > ts else d)
+            new["id"], new["name"] = rec["id"], rec.get("name") or rec["id"]
+            if rec["kind"] == "name":
+                new.pop("sid", None)  # a named session has no host session id
+            if new != cur:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                board.write(dest, new)
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            out["statuses"] += 1
+        for f in CLAIMS.glob("*.json"):
+            c = _read_json(f)
+            if c.get("owner_id") or not c.get("owner") or c.get("expires", 0) <= now:
+                continue
+            try:
+                rec = ids.actor(ROOT, str(c["owner"]), caller="local", mint=False, forget_days=fd)
+            except ids.IdError as e:
+                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
+                    raise
+                continue
+            c["owner_id"] = rec["id"]
+            board.write(f, c)
+            out["claims"] += 1
+        if now - _SWEEP_AT[0] > 60:
+            _SWEEP_AT[0] = now
+            try:
+                purge_sessions()
+            except ids.IdError as e:  # a busy lock or a registry it will not touch: try again next minute
+                print(f"Session purge skipped: {e.message}", flush=True)
+    fold_merged()
+    return out
+
+
+def migrate_ids() -> None:
+    """The one-time upgrade to session ids (the first start of a hub that has them), under BORN = (0, 0):
+    these sessions predate the stamp, so they keep the mail and clicks addressed to their names."""
+    global BORN
+    if ids.migrated(ROOT):
+        return
+    BORN = lambda: (0, 0)
+    try:
+        done = sync_sessions()
+        moved = 0
+        with OWNERS_LOCK:  # card owners: the id of whoever posted each card, found by session id, then by name
+            owners = load_owners()
+            for rel, o in owners.items():
+                if not isinstance(o, dict) or o.get("owner_id") or not o.get("owner"):
+                    continue
+                rec = ids.by_sid(ROOT, o["sid"]) if o.get("sid") else None
+                try:
+                    rec = rec or ids.actor(ROOT, str(o["owner"]), caller="local", mint=False, forget_days=forget_days())
+                except ids.IdError as e:
+                    if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
+                        raise
+                    continue
+                o["owner_id"] = rec["id"]
+            if owners:
+                tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+                tmp.write_text(json.dumps(owners, indent=1, ensure_ascii=False))
+                os.replace(tmp, OWNERS)
+        lost = done["unresolved"]
+        with POLLS_LOCK:  # read cursors: rekeyed from names to ids; a name with no live session is dropped
+            old = polls()
+            if old:
+                backup = POLLS.with_name("polls.pre-ids.json")
+                if not backup.exists():  # the first copy is the one worth keeping
+                    backup.write_text(POLLS.read_text())
+                fresh: dict = {}
+                for key, v in old.items():
+                    try:
+                        rec = ids.actor(ROOT, key, caller="local", mint=False, forget_days=forget_days())
+                    except ids.IdError as e:
+                        if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
+                            raise
+                        # A 0.13 listener known only from polls.json (no status, no heartbeat): it still
+                        # has mail waiting past its cursors, so it becomes a named session that starts
+                        # at those cursors and gets that mail once.
+                        cur = lambda k: v[k] if isinstance(v.get(k), int) and not isinstance(v.get(k), bool) and v[k] >= 0 else 0
+                        try:
+                            rec = ids.actor(ROOT, key, caller="shared", mint=True, born=lambda: (cur("msg"), cur("click")),
+                                            forget_days=forget_days())
+                        except ids.IdError as e2:
+                            if e2.code == 503:
+                                raise
+                            lost += 1
+                            continue
+                    fresh[rec["id"]] = _higher(fresh.get(rec["id"], {}), v)
+                    moved += 1
+                _save_polls(fresh)
+        ids.stamp_migrated(ROOT)
+    finally:
+        BORN = None
+    print(f"Session ids: migrated {done['sessions']} sessions, {done['statuses']} statuses, "
+          f"{moved} read cursors ({lost} names had no live session)", flush=True)
+
+
+def start_migration(tries: int = 5, wait: float = 0.5) -> None:
+    """migrate_ids() at hub start. A busy registry lock (503) is retried briefly; if it stays busy, or the
+    registry file is unusable, the hub logs it and starts anyway (it answers 503 until it is fixed)."""
+    for k in range(tries):
+        try:
+            migrate_ids()
+            return
+        except ids.IdError as e:
+            if e.error != "busy" or k == tries - 1:
+                print(f"Session ids: migration skipped ({e.message})", flush=True)
+                return
+            time.sleep(wait)
+
+
 def board_data() -> dict:
-    now = time.time()
-    latest = {}  # newest heartbeat per session, before any filtering
-    for f in SESSIONS.glob("*.json"):
-        d = _read_json(f)
-        if not d.get("ts"):
+    """The sessions on the board, keyed by id: {"sessions": {id: public() + beat + stat}, "claims", "now"}.
+    A session is on it with a heartbeat from the last session_forget_days that did not end over an hour
+    ago, or a status in the same window whose session did not end over an hour after the status."""
+    sync_sessions()
+    now, fd = time.time(), forget_days()
+    win = fd * 86400
+    sessions = {}
+    for rec in list(ids.load(ROOT)["sessions"].values()):
+        if rec.get("merged"):
             continue
-        key = d.get("name") or d.get("sid", "")[:8]
-        if d["ts"] > latest.get(key, {}).get("ts", 0):
-            latest[key] = d
-    ended = lambda b: b.get("state") == "ended" and now - b["ts"] > 3600
-    beats = {k: b for k, b in latest.items() if now - b["ts"] <= 3 * 86400 and not ended(b)}
-    by_sid = {b.get("sid"): k for k, b in latest.items() if b.get("sid")}
-    stats = {}
-    for f in (SESSIONS / "by-name").glob("*.json"):
-        d = _read_json(f)
-        n = d.get("name")
-        if not n:
-            continue
+        b, s = ids.beat_of(ROOT, rec), _read_json(_status_file(rec["id"]))
+        if not b.get("ts"):
+            b = {}
+        # A heartbeat says it ended itself; a session with no heartbeat (cli, named) is ended by its record.
+        ended_at = b["ts"] if b.get("state") == "ended" else (rec.get("ended") or 0)
+        gone = bool(ended_at) and now - ended_at > 3600
+        beat = b if b and now - b["ts"] <= win and not gone else {}
         # A task status lives as long as its session: it goes once the session ended (an hour on)
-        # or nothing came from it for 3 days. Otherwise every session that ever reported a task
+        # or nothing came from it for the window. Otherwise every session that ever reported a task
         # would stay on the board as a stale card for good.
-        b = latest.get(n) or latest.get(by_sid.get(d.get("sid")))
-        if now - max(d.get("ts", 0), b["ts"] if b else 0) > 3 * 86400:
-            continue
-        if b and ended(b) and b["ts"] >= d.get("ts", 0):
-            continue
-        stats[n] = d
-    # One card per session: a status reported under another name than the session's title
-    # (board.py --as vs the heartbeat's title) takes over that session's heartbeat.
-    for n, d in stats.items():
-        k = by_sid.get(d.get("sid"))
-        if n not in beats and k in beats and k not in stats and k != n:
-            beats[n] = {**beats.pop(k), "alias": k}
+        if s and (now - max(s.get("ts", 0), b.get("ts", 0)) > win or (gone and ended_at >= s.get("ts", 0))):
+            s = {}
+        if beat or s:
+            sessions[rec["id"]] = {**ids.public(ROOT, rec, now, fd), "beat": beat, "stat": s}
     claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
-    return {"beats": beats, "stats": stats, "claims": claims, "now": now}
+    return {"sessions": sessions, "claims": claims, "now": now}
+
+
+def board_api() -> dict:
+    """What /api/board answers: `beats` and `stats` still keyed by session name (its id when it has
+    none) for older clients, each entry with its `id`, plus `sessions`, a flat list with the ids."""
+    d = board_data()
+    beats, stats, flat = {}, {}, []
+    for id_, s in d["sessions"].items():
+        key, b, st = s["name"] or id_, s["beat"], s["stat"]
+        if b and b.get("ts", 0) >= beats.get(key, {}).get("ts", 0):
+            beats[key] = {**b, "id": id_}
+        if st and st.get("ts", 0) >= stats.get(key, {}).get("ts", 0):
+            stats[key] = {**st, "id": id_}
+        flat.append({"id": id_, "name": s["name"], "names": s["names"], "host": s["host"], "kind": s["kind"],
+                     "state": s["state"], "was": s["was"], "aka": s["aka"],
+                     "listening": msg_state(ids.get(ROOT, id_))["listening"],
+                     "task": st.get("task", ""), "card": st.get("card", ""), "blocker": st.get("blocker", ""),
+                     "ts": b.get("ts") or st.get("ts") or 0, "beat_ts": b.get("ts") or 0})
+    if not feature("prompts"):
+        for b in beats.values():
+            b.pop("last_prompt", None)
+    return {"beats": beats, "stats": stats, "claims": d["claims"], "sessions": flat, "now": d["now"]}
 
 
 QUIET_AFTER = 6 * 3600  # idle or stale this long, a session folds into the Quiet group
@@ -2916,9 +3351,9 @@ def linkify(text: str, short: bool = True) -> str:
     return "".join(out)
 
 
-def listen_html(name: str) -> str:
+def listen_html(rec) -> str:
     """One line on a session's board card: is it listening for messages, and how many wait for it."""
-    s = msg_state(name)
+    s = msg_state(rec)
     if s["listening"]:
         txt, cls = "listening", "on"
     elif s["last"]:
@@ -2930,28 +3365,35 @@ def listen_html(name: str) -> str:
     return f"<div class='meta ls {cls}'>messages: {txt}{unread}</div>"
 
 
+def end_html(name: str, id_) -> str:
+    """One end of a message: the name it had when sent, and its id beside it (when it had one)."""
+    code = f"<code class='sid'>{esc(str(id_))}</code>" if id_ and id_ not in ("*", "user") and id_ != name else ""
+    return f"<b>{esc(name)}</b>{code}"
+
+
 def message_html(m: dict, seen: dict | None = None) -> str:
     try:
         ts = datetime.fromisoformat(m["ts"]).timestamp()
         when = f"<span title='{esc(m['ts'])}'>{esc(ago(ts))}</span>"
     except (KeyError, ValueError):
         when = ""
-    to = "<i>everyone</i>" if m.get("to") == "*" else "<b>" + esc(str(m.get("to", ""))) + "</b>"
+    to = "<i>everyone</i>" if m.get("to") == "*" else end_html(str(m.get("to", "")), m.get("to_id"))
     re_ = m.get("re")
     reply = f" · re <a href='#m{re_}'>#{re_}</a>" if isinstance(re_, int) else ""
     mid = int(m.get("id", 0))
     tick, to_name = "", str(m.get("to", ""))
     if seen is not None and to_name not in ("*", "user"):  # one named reader: has its cursor passed this message?
-        tick = (f"<span class='tk ok' title='read by {esc(to_name)}'>✓</span>" if mid <= seen.get(to_name, 0)
+        reader = m.get("to_id") or to_name  # cursors are kept by id; a line from before ids has only the name
+        tick = (f"<span class='tk ok' title='read by {esc(to_name)}'>✓</span>" if mid <= seen.get(reader, 0)
                 else f"<span class='tk' title='not read by {esc(to_name)} yet'>…</span>")
     vf = ("<span class='vf' title='sent by the signed-in reviewer'>verified</span>"
           if m.get("verified") is True and m.get("from") == "user" else "")
-    return (f"<div class='msg' id='m{mid}'><div class='mh'><b>{esc(str(m.get('from', '')))}</b>{vf} → {to}{reply}"
+    return (f"<div class='msg' id='m{mid}'><div class='mh'>{end_html(str(m.get('from', '')), m.get('from_id'))}{vf} → {to}{reply}"
             f"<span class='mt'>{tick}#{mid} · {when}</span></div>"
             f"<div class='mb'>{linkify(str(m.get('body', '')))}</div></div>")
 
 
-def say_html(names: list) -> str:
+def say_html(sessions: list) -> str:
     """The reviewer's compose box on the Sessions page. Only a signed-in reviewer gets it: what it
     sends is stamped from "user" and verified, so it must never be open to every allowed device."""
     if not getattr(_req, "required", False):
@@ -2959,7 +3401,8 @@ def say_html(names: list) -> str:
                 "(<code>serve.py set-passcode</code>) and sign in.</div>")
     if not getattr(_req, "signed_in", False):
         return "<div class='meta'><a href='/login'>Sign in</a> to message sessions from here.</div>"
-    opts = "<option value='*'>everyone</option>" + "".join(f"<option value='{esc(n)}'>{esc(n)}</option>" for n in names)
+    opts = "<option value='*'>everyone</option>" + "".join(
+        f"<option value='{esc(i)}'>{esc(n + ' · ' + i if n else i)}</option>" for i, n in sessions)
     return ("<form id='say' class='say'><select id='say-to' aria-label='To'>" + opts + "</select>"
             "<textarea id='say-body' rows='2' maxlength='8000' placeholder='Message a session as yourself'></textarea>"
             "<label class='meta' title='Reaches a running turn after its current tool call, instead of waiting for the turn to end'>"
@@ -2967,24 +3410,28 @@ def say_html(names: list) -> str:
             "<button type='submit'>Send</button><span id='say-st' class='meta'></span></form>")
 
 
+def owner_cell(label: str, oid: str = "", extra: str = "") -> str:
+    """A table cell naming a card's owner: the session's current name, its id in the tooltip."""
+    rec = ids.get(ROOT, oid) if oid else None
+    if rec is not None:
+        label, oid = rec.get("name") or rec["id"], rec["id"]
+    return f"<td title='{esc(oid)}'{extra}>{esc(label)}</td>" if oid else f"<td{extra}>{esc(label)}</td>"
+
+
 def board_page() -> bytes:
     d = board_data()
-    now, beats, stats, claims = d["now"], d["beats"], d["stats"], d["claims"]
-    names = sorted(set(beats) | set(stats))
+    now, sessions, claims = d["now"], d["sessions"], d["claims"]
     f = load_settings()["features"]
-    by_owner = {}
-    for c in claims:
-        by_owner.setdefault(c["owner"], []).append(c)
     order = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "quiet": 4, "ended": 5}
     rows = []
-    for n in names:
-        b, s = beats.get(n, {}), stats.get(n, {})
+    for id_, sx in sessions.items():
+        b, s = sx["beat"], sx["stat"]
         st = session_state(b, s, now)
-        rows.append((order.get(st, 5), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
+        rows.append((order.get(st, 5), -(b.get("ts") or s.get("ts") or 0), id_, sx, b, s, st))
     rows.sort()
     counts = {}
     cards, quiet = [], []
-    for _, _, n, b, s, st in rows:
+    for _, _, id_, sx, b, s, st in rows:
         q = is_quiet(st, b, s, now)
         counts["quiet" if q else st] = counts.get("quiet" if q else st, 0) + 1
         cls = st + (" blocked" if s.get("blocker") else "")
@@ -2995,40 +3442,51 @@ def board_page() -> bytes:
             where = esc(b["cwd"].replace(str(Path.home()), "~")) + (f" @ <code>{esc(b['branch'])}</code>" if b.get("branch") else "")
         if b.get("host"):  # a session on another machine, reported over /api/beat
             where = f"<b>{esc(b['host'])}</b>" + (f": {where}" if where else "")
-        if b.get("alias"):  # its heartbeat came in under the session's title
-            where += f" · tab: {esc(b['alias'])}"
+        name = sx["name"]
+        title = (f"{esc(name)}<code class='sid' title='board.py send --to {esc(id_)}'>{esc(id_)}</code>" if name else esc(id_))
+        names_line = " · ".join(x for x in (f"was {esc(sx['was'])}" if sx["was"] else "",
+                                            f"aka {esc(', '.join(sx['aka']))}" if sx["aka"] else "") if x)
+        names_line = (f"<div class='meta' title='{esc('names: ' + ', '.join(sx['names']))}'>{names_line}</div>"
+                      if names_line else "")
         task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
         card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
-        held = "" if not f["claims"] else "".join(f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>" for c in by_owner.get(n, []))
+        mine = {id_, *ids.names_of(ids.get(ROOT, id_) or {})}
+        held = "" if not f["claims"] else "".join(
+            f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>"
+            for c in claims if (c.get("owner_id") or c.get("owner")) in mine)
         # linkify, not autolink: these are plain <li>s, which the page doesn't run Markdown on.
         pts = "".join(f"<li>{linkify(p['text'])}</li>" for p in reversed(s.get("points", [])[-3:]))
         pts = f"<ul>{pts}</ul>" if pts else ""
         blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
         wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
         ask = f"<div class='ask' title='{esc(b['last_prompt'])}'>last ask: {esc(b['last_prompt'])}</div>" if f["prompts"] and b.get("last_prompt") else ""
-        lis = listen_html(n) if f["messages"] else ""
+        lis = listen_html(ids.get(ROOT, id_)) if f["messages"] else ""
         (quiet if q else cards).append(
-            f"<div class='sc {cls}'><h3>{esc(n)}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
-            f"<div class='meta'>{where}</div>{task}{card}{held}{pts}{blk}{wait}{lis}{ask}</div>"
+            f"<div class='sc {cls}'><h3>{title}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
+            f"<div class='meta'>{where}</div>{names_line}{task}{card}{held}{pts}{blk}{wait}{lis}{ask}</div>"
         )
     summary = "".join(f"<span>{k}: <b>{v}</b></span>" for k, v in sorted(counts.items(), key=lambda kv: order.get(kv[0], 9)))
     items = drafts()
     pending = [x for x in items if x["status"] == "pending"]
-    owner_of = {rel: o[0] for rel, o in card_owners(claims, stats).items()}
+    owner_of = card_owners(claims, stats_of(d))
     inbox = "".join(
-        f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td><td>{esc(owner_of.get(x['rel'], ''))}</td><td>{ago(x['mtime'])}</td></tr>"
+        f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
+        f"{owner_cell(*owner_of.get(x['rel'], ('', '', ''))[::2])}<td>{ago(x['mtime'])}</td></tr>"
         for x in pending
     ) or "<tr><td colspan=4>Nothing pending.</td></tr>"
     backlog = [x for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating")]
     bl = "".join(
-        f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td><td>{esc(owner_of.get(x['rel'], 'open'))}</td><td>{ago(x['mtime'])}</td></tr>"
+        f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
+        f"{owner_cell(*(owner_of[x['rel']][::2] if x['rel'] in owner_of else ('open', '')))}<td>{ago(x['mtime'])}</td></tr>"
         for x in backlog
     ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
     other = [c for c in claims if c["card"] not in {x["rel"] for x in items}]
-    oc = "".join(f"<tr><td>{esc(c['card'])}</td><td>{esc(c['owner'])}</td><td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
+    oc = "".join(f"<tr><td>{esc(c['card'])}</td>{owner_cell(c['owner'], c.get('owner_id', ''))}<td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
     seen = {k: v.get("msg", 0) for k, v in polls().items()}  # how far each session has read
     msgs = "".join(message_html(m, seen) for m in recent_messages()) if f["messages"] else ""
     msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
+    people = sorted(((i, sx["name"]) for i, sx in sessions.items() if sx["state"] not in ("ended", "stale")),
+                    key=lambda t: (t[1] or t[0], t[0]))
     body = (
         f"<style>{BOARD_CSS}</style><h1>Sessions</h1>"
         + "<nav class='stab' role='tablist'>"
@@ -3046,7 +3504,7 @@ def board_page() -> bytes:
         + (f"<details class='quiet'><summary><h2>Quiet ({len(quiet)})</h2><span class='meta'>idle or silent for over {QUIET_AFTER // 3600}h</span></summary>"
            f"<div class='grid'>{''.join(quiet)}</div></details>" if quiet else "")
         + "</div>"
-        + (f"<div class='tp' data-t='messages' hidden>{say_html(names)}<div class='msgs'>{msgs}</div></div>" if f["messages"] else "")
+        + (f"<div class='tp' data-t='messages' hidden>{say_html(people)}<div class='msgs'>{msgs}</div></div>" if f["messages"] else "")
         + f"<div class='tp' data-t='inbox' hidden><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table></div>"
         + (f"<div class='tp' data-t='backlog' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table></div>" if f["backlog"] else "")
         + (f"<div class='tp' data-t='claims' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table></div>" if oc and f["claims"] else "")
@@ -3058,7 +3516,7 @@ def board_page() -> bytes:
           "const r=await fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},"
           "body:JSON.stringify({to:document.getElementById('say-to').value,body:b.value,"
           "urgent:document.getElementById('say-urgent').checked})});"
-          "if(r.ok){b.value='';location.reload()}else{st.textContent=await r.text()}});</script>"
+          "if(r.ok){b.value='';location.reload()}else{const t=await r.text();let m=t;try{m=JSON.parse(t).message||t}catch(_){}st.textContent=m}});</script>"
     )
     return page("Sessions", body, "board", "", items)
 
@@ -3415,9 +3873,9 @@ def _card(d: dict, owner: tuple | None = None) -> str:
         attrs += f" style='--pc:{pinfo(d['platform'])[1]}'"
     ctx = context_chip(d.get("dest", "")) if k in ("go", "decision", "resolved", "rec") else ""
     own = ""
-    if owner:  # (name, how) from card_owners()
+    if owner:  # (label, how, id) from card_owners()
         how = {"posted": "posted by", "claimed": "claimed by", "working": "status card of"}.get(owner[1], "owner")
-        own = f"<span class='own' title='{how} {esc(owner[0])}'>{esc(owner[0])}</span>"
+        own = f"<span class='own' title='{how} {esc(owner[0])}{' · ' + esc(owner[2]) if owner[2] else ''}'>{esc(owner[0])}</span>"
     head = (
         f"<div class='hd'><span class='kind'>{esc(label)}</span>{ctx}{own}<span class='t'><a href='{href(d['rel'])}'>{esc(title)}</a></span>"
         f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div>"
@@ -3495,7 +3953,8 @@ def _feed() -> str:
             continue
         owner = e.get("owner") or ""
         # Picked up: watch.sh's shared cursor passed it, or its owner did (anyone, when nobody owns it).
-        ok = n <= cursor or n <= (seen.get(owner, 0) if owner else anyone)
+        # Cursors are kept by id; a click logged before ids names its owner only.
+        ok = n <= cursor or n <= (seen.get(e.get("owner_id") or owner, 0) if owner else anyone)
         what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
         name = re.sub(r"^\[(go|done|decision)\]\s*", "", Path(e["path"]).stem, flags=re.I)
         out.append(
@@ -3508,17 +3967,18 @@ def _feed() -> str:
 STUCK_AFTER = 15 * 60  # blocked, or holding an unread message, for this long: Today says so
 
 
-def stuck(names: list, stats: dict, now: float) -> list:
+def stuck(sessions: list, now: float) -> list:
     """(name, kind, text, since) for each session blocked for over 15 minutes ("BLOCKED"), or with a
-    message addressed to it that it hasn't read for that long ("UNREAD")."""
+    message addressed to it that it hasn't read for that long ("UNREAD"). `sessions` are
+    (id, name, status) triples; a session with no name is shown by its id."""
     out = []
     msgs = feature("messages")
-    for n in names:
-        s = stats.get(n, {})
+    for id_, name, s in sessions:
+        n = name or id_
         since = s.get("blocker_since") or s.get("ts") or now
         if s.get("blocker") and now - since > STUCK_AFTER:
             out.append((n, "BLOCKED", s["blocker"], since))
-        m = msg_state(n) if msgs else {"waiting_since": 0}
+        m = msg_state(ids.get(ROOT, id_) or id_) if msgs else {"waiting_since": 0}
         if m["waiting_since"] and now - m["waiting_since"] > STUCK_AFTER:
             k = m["unread"]
             out.append((n, "UNREAD", f"{k} message{'' if k == 1 else 's'} waiting, not picked up", m["waiting_since"]))
@@ -3531,28 +3991,28 @@ def today_page() -> bytes:
     rank = {"go": 0, "decision": 1, "draft": 2, "rec": 3, "resolved": 4}
     pend.sort(key=lambda d: (rank[_kind(d)], -d["mtime"]))
     bd = board_data()
-    who = card_owners(bd["claims"], bd["stats"]) if feature("claims") else {}
-    now, beats, stats = bd["now"], bd["beats"], bd["stats"]
-    names = sorted(set(beats) | set(stats))
+    who = card_owners(bd["claims"], stats_of(bd)) if feature("claims") else {}
+    now = bd["now"]
     sess = []
-    for n in names:
-        b, s = beats.get(n, {}), stats.get(n, {})
+    for id_, sx in bd["sessions"].items():
+        b, s = sx["beat"], sx["stat"]
         st = session_state(b, s, now)
         if st == "ended" or is_quiet(st, b, s, now):
             continue
-        sess.append(({"waiting": 0, "working": 1, "idle": 2, "stale": 3}.get(st, 4), -(b.get("ts") or s.get("ts") or 0), n, b, s, st))
+        n = sx["name"] or id_
+        sess.append(({"waiting": 0, "working": 1, "idle": 2, "stale": 3}.get(st, 4), -(b.get("ts") or s.get("ts") or 0), id_, n, b, s, st))
     sess.sort()
-    waiting = [x for x in sess if x[5] == "waiting"]
-    working = sum(1 for x in sess if x[5] == "working")
-    idle = sum(1 for x in sess if x[5] == "idle")
+    waiting = [x for x in sess if x[6] == "waiting"]
+    working = sum(1 for x in sess if x[6] == "working")
+    idle = sum(1 for x in sess if x[6] == "idle")
     lane = ""
     if waiting:
         lane += "<h2>Waiting on you in a tab</h2>" + "".join(
             f"<article class='c go' tabindex='0'><div class='hd'><span class='kind'>TAB</span><span class='t'>{esc(n)}</span><span class='age'>{ago(b['ts'])}</span></div>"
             f"<div class='dest'>{esc(b.get('detail') or 'needs your input in its terminal')}</div></article>"
-            for _, _, n, b, s, st in waiting
+            for _, _, _, n, b, s, st in waiting
         )
-    stk = stuck([x[2] for x in sess], stats, now)
+    stk = stuck([(x[2], bd["sessions"][x[2]]["name"], x[5]) for x in sess], now)
     if stk:
         lane += f"<h2>Blocked or unanswered over 15 min ({len(stk)})</h2>" + "".join(
             f"<article class='c go' tabindex='0'><div class='hd'><span class='kind'>{k}</span><span class='t'>{esc(n)}</span>"
@@ -3581,14 +4041,14 @@ def today_page() -> bytes:
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     rail = "".join(
-        f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm'>{esc(n)}</div>"
+        f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm' title='{esc(id_)}'>{esc(n)}</div>"
         f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
         + (f" · <code>{esc(b['branch'])}</code>" if b.get("branch") and b["branch"] != "main" else "") + "</div>"
         + (f"<div class='p'>{esc(s['task'])}</div>" if s.get("task") else "")
         + (f"<div class='x'>{linkify(s['points'][-1]['text'])}</div>" if s.get("points") else "")
         + (f"<div class='x' style='color:var(--no)'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else "")
         + "</div></div>"
-        for _, _, n, b, s, st in sess
+        for _, _, id_, n, b, s, st in sess
     ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
     def kpi(n: int, label: str, hot: bool = False) -> str:
         return f"<span class='kpi{' hot' if hot else ''}{' zero' if not n else ''}'><b>{n}</b> <span>{label}</span></span>"
@@ -3736,6 +4196,12 @@ class Handler(BaseHTTPRequestHandler):
         return rel, target
 
     def do_GET(self):
+        try:
+            self._get()
+        except ids.IdError as e:  # e.g. a registry file that is empty or garbled: 503, never a silent reset
+            self.id_error(e)
+
+    def _get(self):
         url = urllib.parse.urlparse(self.path)
         # DNS-rebinding: a page on an attacker's domain that re-points at this inbox's address would be
         # same-origin and could read these responses. The POST side checks the Host in same_site(); do
@@ -3774,11 +4240,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/board":
             if not feature("board"):
                 return self.send(404, b"board is off", "text/plain")
-            d = board_data()
-            if not feature("prompts"):
-                for b in d["beats"].values():
-                    b.pop("last_prompt", None)
-            return self.send(200, json.dumps(d, default=str).encode(), "application/json")
+            return self.send(200, json.dumps(board_api(), default=str).encode(), "application/json")
+        if url.path == "/api/session":
+            return self.session_get(url.query)
         if url.path == "/api/inbox":
             return self.inbox(url.query)
         if url.path == "/api/ref" or url.path.startswith("/api/ref/"):
@@ -3798,19 +4262,21 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self.send(400, b"bad request", "text/plain")
             if "as" in q:
-                # One session's wait: clicks on its cards, and, with a key, its messages too.
-                name = sender_name(q["as"][0])
-                if not name:
-                    return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
-                msgs = q.get("msgs", ["1"])[0] != "0" and self.has_key()
-                return self.send_json(200, wait_both(name, after, mafter, max(0.0, timeout), msgs,
-                                                     wake=q.get("wake", ["0"])[0] == "1"))
+                # One session's wait: clicks on its cards, and, with a key, its messages too. Only a
+                # caller with a key may register a session by naming it.
+                keyed = self.has_key()
+                rec = self.actor(q["as"][0], q.get("sid", [""])[0], q.get("host", [""])[0], mint=keyed, standin=not keyed, touch=keyed)
+                if rec is None:
+                    return
+                msgs = q.get("msgs", ["1"])[0] != "0" and keyed
+                d = wait_both(rec, after, mafter, max(0.0, timeout), msgs, wake=q.get("wake", ["0"])[0] == "1")
+                return self.send_json(200, {**d, "me": self.me(rec)})
             d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
             return self.send(200, json.dumps(d).encode(), "application/json")
         if url.path == "/api/signal":
             return self.signal_req(url.query)
         if url.path == "/api/listening":
-            return self.send(200, json.dumps({k: listening(k) for k in LISTENERS}).encode(), "application/json")
+            return self.send(200, json.dumps({k: listening(k) for k in list(LISTENERS)}).encode(), "application/json")
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
@@ -3849,6 +4315,12 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def do_POST(self):
+        try:
+            self._post()
+        except ids.IdError as e:
+            self.id_error(e)
+
+    def _post(self):
         path = urllib.parse.urlparse(self.path).path
         if not self.same_site():
             return
@@ -3941,10 +4413,12 @@ class Handler(BaseHTTPRequestHandler):
             if not reviewer_required():
                 return self.send(409, b"Set a reviewer passcode first: only the signed-in reviewer can message sessions as the user.", "text/plain")
             to, text = str(body.get("to") or "").strip(), body.get("body")
-            to = to if to == "*" else agent_name(to)
-            if not to or to in RESERVED_NAMES or not isinstance(text, str) or not text.strip() or len(text) > 8000:
-                return self.send(400, b"bad request: needs to (a session name or *) and body (1-8000 chars)", "text/plain")
-            return self.send_json(201, {"id": post_message("user", to, text, verified=True,
+            if not to or agent_name(to) in RESERVED_NAMES or not isinstance(text, str) or not text.strip() or len(text) > 8000:
+                return self.send(400, b"bad request: needs to (a session id, name or *) and body (1-8000 chars)", "text/plain")
+            got = self.recipient(to)
+            if got is None:
+                return
+            return self.send_json(201, {"id": post_message({"id": "user", "name": "user"}, got[0], text, verified=True,
                                                            urgent=body.get("urgent") is True)})
         if path == "/api/draft":
             return self.create_draft(body)
@@ -3956,6 +4430,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.presence(path, body)
         if path == "/api/message":
             return self.post_msg(body)
+        if path == "/api/session":
+            return self.session_post(body)
         try:
             rel, target = self.resolve(body["path"])
         except KeyError:
@@ -4000,7 +4476,27 @@ class Handler(BaseHTTPRequestHandler):
         if dev:
             touch_device(dev, self.client_ip())
             return True
-        return False
+        # One machine, no token, no pairing: a direct connection from this machine's own address is
+        # keyed. It could write <root> itself, so there is nothing it can do that it couldn't already.
+        return single_machine() and self.is_local()
+
+    def is_local(self) -> bool:
+        """A direct connection from one of this machine's own addresses: not through a trusted proxy and
+        with no forwarding header (a proxy on this host that isn't in trusted_proxies adds one)."""
+        if self.via_proxy() or self.client_ip() not in own_addresses():
+            return False
+        return not any(self.headers.get(h) is not None for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+
+    def caller(self) -> str:
+        """Who is asking, for the binding of a session id to a machine: "dev:<id>" for a paired
+        machine's key, "local" for this machine, else "shared" (the shared token, or a bare address)."""
+        dev = device_for_token(self.bearer())
+        if dev:
+            return "dev:" + dev["id"]
+        return "local" if self.is_local() else "shared"
+
+    def devices(self) -> set:
+        return {d["id"] for d in load_devices()}
 
     def token_ok(self) -> bool:
         # The agent API (drafts, presence, claims, messages) needs a key. Fail closed: without one, 401.
@@ -4107,9 +4603,10 @@ class Handler(BaseHTTPRequestHandler):
         st = self.ref_ready()
         if st is None:
             return
-        who = agent_name(body.get("as"))
-        if not who:
-            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        rec = self.actor(body.get("as"), body.get("sid"))
+        if rec is None:
+            return
+        who = rec.get("name") or rec["id"]
         ip = self.client_ip()
         src = {"by": who, "via": "agent", "ip": ip}
         if path in ("/api/ref/link", "/api/ref/unlink"):
@@ -4186,45 +4683,195 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, code: int, d) -> None:
         self.send(code, json.dumps(d, ensure_ascii=False).encode(), "application/json")
 
-    def post_msg(self, body: dict) -> None:
-        # Names aren't authenticated: any token holder can send as anyone, as with board.py --as.
+    # ---- sessions: who is asking, and who is meant ----
+
+    def id_error(self, e) -> None:
+        self.send_json(e.code, e.body())
+
+    def actor(self, raw, sid=None, host=None, mint: bool = True, standin: bool = False, touch: bool = True):
+        """The session record that `as` / `from` names (an id or a name), or None after answering with
+        the JSON error. `sid` (the host's session id) wins over a name when it is registered. With
+        `standin`, a name no session answers to gets a stand-in record instead of a 404: a caller with
+        no key may still read its clicks as before, but never registers anything."""
+        sid = sid if isinstance(sid, str) and SID_RE.fullmatch(sid) else None
+        try:
+            rec = ids.actor(ROOT, raw, sid=sid, host=host or None, caller=self.caller(), devices=self.devices(),
+                            mint=mint, born=BORN, forget_days=forget_days(), touch=touch)
+        except ids.IdError as e:
+            if standin and e.error == "unknown":
+                return {"id": ids.norm(raw), "name": ids.norm(raw)}
+            self.id_error(e)
+            return None
+        fold_merged()
+        return rec
+
+    def recipient(self, raw):
+        """(record, via) for `to`, or None after answering 404, 409 or 410. Never mints or writes."""
+        try:
+            return ids.recipient(ROOT, raw, forget_days=forget_days())
+        except ids.IdError as e:
+            self.id_error(e)
+            return None
+
+    @staticmethod
+    def me(rec) -> dict:
+        return {"id": rec["id"], "name": rec.get("name", "")}
+
+    def session_get(self, query: str) -> None:
+        """Who is this session? By the host's session id (?sid=...) or by id or name (?as=...). Never
+        mints and never writes: it only answers, so a client can ask until the heartbeat has registered."""
         if not self.token_ok():
             return
-        to = str(body.get("to") or "").strip()
-        frm, to, text, re_ = sender_name(body.get("from")), to if to == "*" else agent_name(to), body.get("body"), body.get("re")
-        if not frm or not to \
-                or not isinstance(text, str) or not text.strip() or len(text) > 8000 \
-                or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)):
-            return self.send(400, b"bad request: needs from, to (a session name or *), body (1-8000 chars)", "text/plain")
-        self.send_json(201, {"id": post_message(frm, to, text, re_, urgent=body.get("urgent") is True)})
+        q = urllib.parse.parse_qs(query)
+        rec, err = None, None
+        if q.get("sid"):
+            rec = ids.by_sid(ROOT, q["sid"][0])  # the sid alone: a host is only a label
+            if rec is not None and not ids.may_act(rec, self.caller(), self.devices()):
+                return self.id_error(ids.IdError(403, "not-yours", f"{ids.label(rec)} belongs to another machine"))
+        elif q.get("as"):
+            raw = q["as"][0]
+            rec = ids.get(ROOT, raw)  # reading who an id is stays open to every keyed caller
+            if rec is None:
+                try:
+                    rec = self.peek(raw)
+                except ids.IdError as e:
+                    err = e
+        else:
+            return self.send(400, b"bad request: ask with ?sid=... or ?as=...", "text/plain")
+        if err is not None:
+            return self.id_error(err)
+        if rec is None:
+            return self.send_json(404, {"error": "unknown", "message": "no session is known by that id or name", "candidates": []})
+        self.send_json(200, ids.public(ROOT, rec, forget_days=forget_days()))
+
+    def peek(self, raw):
+        """actor() for a name, read only: the one live session this caller may act as that is called
+        that (now, then in its name history), or None. Raises ids.IdError for a bad or ambiguous name."""
+        n = ids.norm(raw)
+        if not n or n in ids.RESERVED:
+            raise ids.IdError(400, "bad", "'as' must be a session id or name")
+        caller, devs, fd = self.caller(), self.devices(), forget_days()
+        mine = [r for r in ids.load(ROOT)["sessions"].values()
+                if not r.get("merged") and ids.is_live(ROOT, r, forget_days=fd) and ids.may_act(r, caller, devs)]
+        for hits in ([r for r in mine if r.get("kind") != "name" and r.get("name") == n],
+                     [r for r in mine if r.get("kind") != "name" and n in ids.names_of(r)],
+                     [r for r in mine if r.get("kind") == "name" and r.get("sid") == n]):
+            if len(hits) == 1:
+                return hits[0]
+            if len(hits) > 1:
+                who = ", ".join(f"{r['id']} ({r.get('name') or 'no name'})" for r in hits)
+                raise ids.IdError(409, "ambiguous", f"{len(hits)} live sessions are named {n}: {who}. Use the id.",
+                                  [ids.public(ROOT, r, forget_days=fd) for r in hits])
+        return None
+
+    def session_post(self, body: dict) -> None:
+        """Register a session (sid, kind, host?, name?, alias?), resolve an actor (as, sid?, host?), or
+        end a hand-registered one (as, end)."""
+        if not self.token_ok():
+            return
+        fd = forget_days()
+        if body.get("as") is not None and body.get("end") is True:
+            rec = self.actor(body.get("as"), mint=False)
+            if rec is None:
+                return
+            if rec.get("kind") not in ("cli", "name"):
+                return self.send_json(400, {"error": "bad", "candidates": [],
+                                            "message": f"{ids.label(rec)} is a {rec.get('kind')} session: it ends with its last heartbeat"})
+            try:
+                ids.end(ROOT, rec["id"])
+            except ids.IdError as e:
+                return self.id_error(e)
+            return self.send_json(200, ids.public(ROOT, ids.get(ROOT, rec["id"]) or rec, forget_days=fd))
+        if body.get("as") is not None:
+            rec = self.actor(body.get("as"), str(body.get("sid") or ""), str(body.get("host") or "")[:200] or None)
+            if rec is None:
+                return
+            return self.send_json(200, ids.public(ROOT, rec, forget_days=fd))
+        try:
+            rec, events = ids.ensure(ROOT, str(body.get("sid") or ""), host=str(body.get("host") or "")[:200],
+                                     kind=str(body.get("kind") or "cli"), name=sender_name(body.get("name")),
+                                     caller=self.caller(), devices=self.devices(), alias=sender_name(body.get("alias")),
+                                     born=BORN, forget_days=fd)
+        except ids.IdError as e:
+            return self.id_error(e)
+        fold_merged()
+        self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events})
+
+    def post_msg(self, body: dict) -> None:
+        if not self.token_ok():
+            return
+        to, text, re_ = str(body.get("to") or "").strip(), body.get("body"), body.get("re")
+        if not isinstance(text, str) or not text.strip() or len(text) > 8000 \
+                or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)) \
+                or (not to and re_ is None) or (to and to != "*" and not ids.norm(to)):
+            return self.send(400, b"bad request: needs from, to (a session id, name or *), body (1-8000 chars)", "text/plain")
+        if not to:  # a reply with no `to` goes to whoever sent the message it answers
+            try:
+                answered = json.loads(jsonl_lines(MSGLOG)[re_ - 1])  # a message's id is its line number
+            except (OSError, IndexError, ValueError):
+                answered = None
+            if not isinstance(answered, dict):
+                return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
+            if answered.get("from_id") == "user" or (not answered.get("from_id") and answered.get("from") == "user"):
+                return self.send(400, f"bad request: #{re_} came from the reviewer; reply in the inbox".encode(), "text/plain")
+            if answered.get("from_id") and answered["from_id"] != "*":
+                to = answered["from_id"]
+            elif not answered.get("from_id") and isinstance(answered.get("from"), str) and answered["from"] not in ("", "*", "hub"):
+                to = answered["from"]  # a line from before ids: its sender's name, resolved like any recipient
+            else:
+                return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
+        got = self.recipient(to)  # first, and read only: a refused message registers nobody
+        if got is None:
+            return
+        rec = self.actor(body.get("from"), body.get("sid"), body.get("host"))
+        if rec is None:
+            return
+        target, via = got
+        mid = post_message({"id": rec["id"], "name": rec.get("name", "")}, target, text, re_,
+                           urgent=body.get("urgent") is True)
+        out = {"id": mid, "to": "*"}
+        if target["id"] != "*":
+            direct = ids.get(ROOT, target["id"])
+            out["to"] = {"id": target["id"], "name": target.get("name", ""),
+                         "state": ids.state_of(ROOT, direct, forget_days=forget_days()) if direct else "idle",
+                         "listening": msg_state(direct)["listening"] if direct else False}
+            if via == "was":
+                out["note"] = f"was {ids.norm(to)}"
+        self.send_json(201, out)
 
     def signal_req(self, query: str) -> None:
         if not self.token_ok():
             return
         q = urllib.parse.parse_qs(query)
-        name = sender_name(q.get("as", [""])[0])
         try:
             after = int(q["after"][0]) if "after" in q else None
             mafter = int(q["mafter"][0]) if "mafter" in q else None
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        if not name:
-            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
-        self.send_json(200, signal_counts(name, after, mafter))
+        try:  # asking writes nothing: a name nobody answers to is not registered
+            rec = ids.actor(ROOT, q.get("as", [""])[0], sid=q.get("sid", [""])[0] or None, caller=self.caller(),
+                            devices=self.devices(), mint=False, forget_days=forget_days())
+        except ids.IdError as e:
+            if e.error != "unknown":
+                return self.id_error(e)
+            n = len(jsonl_lines(DECISIONS)) if DECISIONS.exists() else 0
+            m = len(jsonl_lines(MSGLOG)) if MSGLOG.exists() else 0
+            return self.send_json(200, {"pending": 0, "urgent": 0, "waking": 0, "cursor": {"click": n, "msg": m}, "me": None})
+        self.send_json(200, {**signal_counts(rec, after, mafter), "me": self.me(rec)})
 
     def inbox(self, query: str) -> None:
         if not self.token_ok():
             return
         q = urllib.parse.parse_qs(query)
-        name = sender_name(q.get("as", [""])[0])
         try:
             after = max(0, int(q.get("after", ["0"])[0]))
             timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 3000)
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        if not name:
-            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
-        self.send_json(200, wait_messages(name, after, timeout))
+        rec = self.actor(q.get("as", [""])[0], q.get("sid", [""])[0], q.get("host", [""])[0])
+        if rec is None:
+            return
+        self.send_json(200, {**wait_messages(rec, after, timeout), "me": self.me(rec)})
 
     def presence(self, path: str, body: dict) -> None:
         """Remote agents' side of board.py: status, claims and heartbeats, written to the same
@@ -4233,42 +4880,53 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/beat":
             sid, state, name = str(body.get("sid") or ""), body.get("state"), sender_name(body.get("name"))
-            if not SID_RE.match(sid) or state not in BEAT_STATES:
+            if not SID_RE.fullmatch(sid) or state not in BEAT_STATES:
                 return self.send(400, b"bad request", "text/plain")
             beat = {k: str(body.get(k) or "")[:200] for k in ("event", "cwd", "branch", "detail", "host")}
             beat.update(sid=sid, name=name, state=state, ts=int(time.time()))
             # Same rule as the local hook: the prompt is kept only when Settings allows it.
             if feature("prompts") and body.get("last_prompt"):
                 beat["last_prompt"] = str(body["last_prompt"])[:200]
+            # Registered before anything is written: a heartbeat for an id that belongs to another
+            # machine is refused, and leaves nothing behind.
+            try:
+                rec, _events = ids.ensure(ROOT, sid, host=beat["host"], kind="claude", name=name, caller=self.caller(),
+                                          devices=self.devices(), born=BORN, forget_days=forget_days())
+            except ids.IdError as e:
+                return self.id_error(e)
             SESSIONS.mkdir(parents=True, exist_ok=True)
             board.write(SESSIONS / f"{sid}.json", beat)
-            return self.send_json(200, {"ok": True})
-        name = sender_name(body.get("as"))
-        if not name:
-            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+            fold_merged()
+            return self.send_json(200, {"ok": True, "id": rec["id"], "name": rec.get("name", "")})
         if path == "/api/status":
             pts = body.get("points") or []
             if not isinstance(pts, list) or not all(isinstance(p, str) for p in pts):
                 return self.send(400, b"bad request: points must be a list of strings", "text/plain")
-            opt = lambda k: str(body[k]) if body.get(k) is not None else None
-            sid = str(body.get("sid") or "")
-            d = board.set_status(ROOT, name, opt("task"), opt("card"), pts[:5], opt("blocker"),
-                                 bool(body.get("clear_blocker")), from_cwd=False,
-                                 sid=sid if SID_RE.match(sid) else None)
-            return self.send_json(200, d)
+        elif path == "/api/claim":
+            try:
+                ttl = board.ttl_seconds(body.get("ttl") or "2h")
+            except ValueError as e:
+                return self.send(400, str(e).encode(), "text/plain")
         card = str(body.get("card") or "").strip()
-        if not card or len(card) > 300:
+        if path != "/api/status" and (not card or len(card) > 300):
             return self.send(400, b"bad request: card", "text/plain")
+        rec = self.actor(body.get("as"), body.get("sid"), body.get("host"))
+        if rec is None:
+            return
+        label = rec.get("name") or rec["id"]
+        if path == "/api/status":
+            opt = lambda k: str(body[k]) if body.get(k) is not None else None
+            d = board.set_status(ROOT, rec["id"], opt("task"), opt("card"), pts[:5], opt("blocker"),
+                                 bool(body.get("clear_blocker")), from_cwd=False,
+                                 sid=rec["sid"] if rec["kind"] != "name" else None, label=label)
+            return self.send_json(200, d)
         # Serialized: taking over an expired claim is read-then-write, not atomic on its own.
         with BOARD_LOCK:
             if path == "/api/claim":
-                try:
-                    ttl = board.ttl_seconds(body.get("ttl") or "2h")
-                except ValueError as e:
-                    return self.send(400, str(e).encode(), "text/plain")
-                ok, c = board.claim(ROOT, card, name, ttl, str(body.get("note") or "")[:300], from_cwd=False)
+                ok, c = board.claim(ROOT, card, rec["id"], ttl, str(body.get("note") or "")[:300], from_cwd=False,
+                                    label=label, aka=tuple(ids.names_of(rec)))
                 return self.send_json(200 if ok else 409, {"claimed": ok, "claim": c})
-            res, c = board.release(ROOT, card, name, from_cwd=False)
+            res, c = board.release(ROOT, card, rec["id"], from_cwd=False, aka=tuple(ids.names_of(rec)))
             return self.send_json(409 if res == "held" else 200, {"result": res, "claim": c})
 
     def create_draft(self, body: dict) -> None:
@@ -4287,9 +4945,13 @@ class Handler(BaseHTTPRequestHandler):
                 or not SAFE_SEG.match(platform) or not SAFE_SEG.match(title):
             return self.send(400, b"bad request", "text/plain")
         # Who the card belongs to: optional, so older clients keep working. Kept in owners.json.
-        owner, sid = sender_name(body.get("as")), str(body.get("sid") or "")
-        if body.get("as") is not None and not owner:
-            return self.send(400, b"bad request: 'as' must be a session name", "text/plain")
+        sid = str(body.get("sid") or "")
+        rec = None
+        if body.get("as") is not None:
+            rec = self.actor(body.get("as"), sid)
+            if rec is None:
+                return
+        owner = (rec.get("name") or rec["id"]) if rec else ""
         rel = Path(platform) / f"{title}.md"
         target = (ROOT / rel).resolve()
         # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
@@ -4302,18 +4964,19 @@ class Handler(BaseHTTPRequestHandler):
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
-        if owner:
+        if rec:
             # Don't let a re-post hand another session's card to a new owner (clicks route to the
             # owner): if a different session already holds it by a live claim or an earlier post,
             # keep that owner. A weak "working" link (just a status --card mention) doesn't block a
             # real post. Names aren't authenticated, so this is integrity for distinct names, not
             # proof of identity.
             held = card_owners().get(rel.as_posix())
-            if held and held[0] != owner and held[1] in ("posted", "claimed"):
-                reply["owner"] = held[0]
+            mine = ids.ids_of(ROOT, rec)
+            if held and (held[2] not in mine if held[2] else held[0] not in ids.names_of(rec)) and held[1] in ("posted", "claimed"):
+                reply["owner"], reply["owner_id"] = held[0], held[2]
             else:
-                set_owner(rel.as_posix(), owner, sid if SID_RE.match(sid) else "")
-                reply["owner"] = owner
+                set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
+                reply["owner"], reply["owner_id"] = owner, rec["id"]
         self.send(201, json.dumps(reply).encode(), "application/json")
 
     def draft(self, target: Path, rel: Path) -> bytes:
@@ -4588,6 +5251,7 @@ def handed_socket():
 
 def main() -> None:
     _load_versions()
+    start_migration()
     sock = handed_socket()
     if sock and wider_than_host(sock.getsockname()[0], HOST):
         # Never serve on a wider address than configured: a host of 127.0.0.1 behind a socket unit
