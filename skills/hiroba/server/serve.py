@@ -1069,7 +1069,10 @@ def listening(who: str | None = None) -> bool:
 # an agent POST its own Accept, or save a rule on the Reference page. Once a passcode is set
 # (`serve.py set-passcode`, typed on the server), every reviewer action needs a session cookie
 # that only a browser that typed the passcode holds: HttpOnly, so no page script reads it, and
-# SameSite=Strict. Reading stays open to allowed devices. With no passcode, nothing changes.
+# SameSite=Lax. Not Strict: Strict holds the cookie back when the inbox is opened from a link in
+# another app (a notification, Slack), so the page said "sign in" to a signed-in reviewer. Lax still
+# keeps it off cross-site POSTs, and same_site() refuses those anyway; no GET changes anything.
+# Reading stays open to allowed devices. With no passcode, nothing changes.
 
 REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{id, sha, label, ip, ts, seen}]}
 REVIEWER_COOKIE = "di_review"
@@ -4165,7 +4168,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def session_cookie(self, tok: str) -> str:
         # Secure when the browser reached us over HTTPS (through the proxy): then it's never sent in clear.
-        return (f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Strict"
+        return (f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Lax"
                 + ("; Secure" if self.via_https() else ""))
 
     def passkey_unusable(self) -> str:
@@ -4270,6 +4273,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         _req.required = reviewer_required()
         _req.signed_in = not _req.required or reviewer_session(self.headers.get("Cookie", "")) is not None
+        # Re-issue a valid cookie on pages, so ones set before 0.14.5 (SameSite=Strict) turn Lax.
+        _req.refresh = _cookie_token(self.headers.get("Cookie", "")) if _req.required and _req.signed_in else ""
         _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
         if url.path in ("/login", "/login/"):
             return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
@@ -4379,6 +4384,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _post(self):
         path = urllib.parse.urlparse(self.path).path
+        _req.refresh = ""  # set per GET; a kept-alive thread mustn't carry it into a POST's reply
         if not self.same_site():
             return
         if path == "/api/pair/start":  # the asking machine isn't allowlisted yet; see pairing above
@@ -4423,7 +4429,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/reviewer/logout":
                 reviewer_drop(sess["id"])
                 return self.send(200, b"signed out", "text/plain",
-                                 headers={"Set-Cookie": f"{REVIEWER_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"})
+                                 headers={"Set-Cookie": f"{REVIEWER_COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"})
             if path == "/api/reviewer/revoke":
                 return self.send_json(200 if reviewer_drop(str(body.get("id") or "")) else 404, {})
             if path == "/api/passkey/register/options":
@@ -5270,6 +5276,8 @@ class Handler(BaseHTTPRequestHandler):
         # Clickjacking + injection defence on the inbox's own HTML. Agent-written files under the
         # drafts folder pass their own stricter sandbox CSP, which setdefault leaves in place.
         if ctype.startswith("text/html"):
+            if getattr(_req, "refresh", ""):
+                headers.setdefault("Set-Cookie", self.session_cookie(_req.refresh))
             headers.setdefault("Content-Security-Policy", HTML_CSP)
             headers.setdefault("X-Frame-Options", "DENY")
         self.send_response(code)
