@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { messageLine } from "./wake.ts";
+import { compactOf, messageLine, noticeOf } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -375,4 +375,16 @@ test("/inbox-follow takes an id or a name through the hub", async ($, on) => {
   expect(JSON.stringify(reply)).toMatch(/Listening as p4m8 \(beta\)/);
   await clock.advance(30_000);
   expect(rig.urls.at(-1)).toContain("as=p4m8");
+});
+
+test("a notice row draws as one line naming who wrote; other rows are left alone", async () => {
+  const text = noticeOf("k7q2 (alpha)", [
+    { kind: "msg", msg: message(3, "ping") },
+    { kind: "msg", msg: { ...message(4, "pong"), from: "gamma" } },
+    { kind: "msg", msg: message(5, "again") },
+    { kind: "click", line: '{"path":"a.md","action":"accepted"}' },
+  ], false);
+  expect(compactOf(text)).toBe("hiroba · 3 messages from beta, gamma · 1 click  (ctrl+o to read)");
+  expect(compactOf(noticeOf("k7q2", [{ kind: "click", line: "{}" }], true))).toBe("hiroba · 1 click  (ctrl+o to read)");
+  expect(compactOf("please fix the build")).toBe(null);
 });
