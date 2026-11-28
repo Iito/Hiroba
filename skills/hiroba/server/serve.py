@@ -43,7 +43,12 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 # Served at /_static/<name>. preview.js renders each platform's text as that app shows it (tests run it under node).
 STATIC = {"marked.min.js": "vendor/marked.min.js", "mermaid.min.js": "vendor/mermaid.min.js",
-          "preview.js": "static/preview.js"}
+          "preview.js": "static/preview.js", "logo.svg": "static/logo.svg", "favicon.svg": "static/favicon.svg",
+          "apple-touch-icon.png": "static/apple-touch-icon.png"}
+STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
+# The mark: a musubi-bumi (結び文), a letter folded into a strip and tied. Every page links the icons.
+ICON_LINKS = ("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>"
+              "<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'>")
 # Headers on the inbox's own HTML pages. frame-ancestors + X-Frame-Options stop clickjacking; the
 # rest keeps a page (or a snippet injected into one, e.g. through a diagram) from reaching off-origin.
 # script-src keeps 'unsafe-inline': the pages carry inline <script> blocks and ~70 inline event
@@ -1974,7 +1979,7 @@ table{border-collapse:collapse;display:block;overflow-x:auto}th,td{border:1px so
 
 .side{position:fixed;inset:0 auto 0 0;width:250px;overflow-y:auto;background:var(--card);border-right:1px solid var(--line);padding:18px 12px;font-size:14px}
 .brand{display:flex;align-items:center;gap:8px;font-weight:700;font-size:15px;padding:0 8px 14px;color:var(--fg)}
-.brand .logo{width:22px;height:22px;border-radius:6px;background:var(--acc);color:#fff;display:grid;place-items:center;font-size:12px}
+.brand .logo{width:24px;height:24px;flex:none;display:block}
 .side a.it{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:7px;color:var(--fg)}
 .side a.it:hover{background:var(--code);text-decoration:none}.side a.it.on{background:var(--code);font-weight:600}
 .side .lbl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2363,14 +2368,14 @@ def sidebar(active: str, items: list) -> str:
     pend = sum(1 for d in items if d["status"] == "pending")
     out = [
         "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
-        "<a class='brand' href='/'><span class='logo'>広</span><span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
+        "<a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
         "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
         "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
         "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
         "document.addEventListener('click',e=>{if(e.target.closest('#hb,#ho'))t();else if(e.target.id==='scrim')b.classList.remove('nav-open')});"
         "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
         "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
-        + "<aside class='side'><div class='shead'><a class='brand' href='/'><span class='logo'>広</span><span class='txt'>Hiroba</span></a>"
+        + "<aside class='side'><div class='shead'><a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a>"
         "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
         f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
         f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
@@ -2413,7 +2418,7 @@ def sidebar(active: str, items: list) -> str:
 def page(title: str, body: str, active: str = "", attrs: str = "", items: list | None = None, banner: bool = True) -> bytes:
     items = drafts() if items is None else items
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
         f"<title>{esc(title)} · Hiroba</title><style>{CSS}</style></head>"
         f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
         f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script><script>{JS}</script></body></html>"
@@ -4068,7 +4073,7 @@ def today_page() -> bytes:
         + side + "</div></div>"
     )
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
         f"<title>Today ({len(pend)}) · Hiroba</title><style>{CSS}{T_CSS}</style></head>"
         f"<body>{sidebar('today', items)}{body}<div id='toast2'></div><script>{T_JS}</script></body></html>"
     ).encode()
@@ -4220,11 +4225,12 @@ class Handler(BaseHTTPRequestHandler):
                                              self.via_https()))
         if url.path.startswith("/_static/") and url.path[9:] in STATIC:
             try:
-                return self.send(200, (HERE / STATIC[url.path[9:]]).read_bytes(), "text/javascript; charset=utf-8")
+                name = url.path[9:]
+                return self.send(200, (HERE / STATIC[name]).read_bytes(), STATIC_TYPES[Path(name).suffix])
             except OSError:
                 return self.send(404, b"static file missing; reinstall", "text/plain")
-        if url.path == "/favicon.ico":
-            return self.send(204, b"", "image/x-icon")
+        if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
+            return self.send(200, (HERE / STATIC["favicon.svg"]).read_bytes(), "image/svg+xml")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
             return self.send(200, today_page())
         if url.path in ("/settings", "/settings/"):

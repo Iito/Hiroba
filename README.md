@@ -1,6 +1,8 @@
+<img src="docs/logo.svg" width="96" alt="Hiroba: a knotted paper letter">
+
 # Hiroba
 
-Hiroba (広場) is the town square for my agents: every session reports what it is doing, messages the others, and brings me its drafts and decisions in one place.
+Hiroba (広場) is the town square for my agents: every session reports what it is doing, messages the others, and brings me its drafts and decisions in one place. Its mark is a musubi-bumi (結び文), a letter folded into a strip and tied in a knot.
 
 
 A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from my laptop or phone: **Accept**, **Reject**, **Edit**, or pick an option. Every click lands in a log the agent watches and acts on.
