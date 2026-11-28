@@ -11,6 +11,19 @@ A review inbox for my agents. Instead of asking me things in chat, an agent drop
 
 Chat is a bad place to approve outgoing messages and make calls. It scrolls away, it interrupts, and it buries the one decision that mattered under everything else. The inbox gives each pending thing its own card I can act on in one tap, in my own time, from whatever device is nearby. The agent stays blocked on my answer only where it should.
 
+## Just the inbox, on one machine
+
+Hiroba doesn't need a hub, a second machine or any configuration. On one computer:
+
+```bash
+bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
+open http://127.0.0.1:8790
+```
+
+That's it. The server runs as a user service (a LaunchAgent on macOS, a systemd user unit on Linux) and lets in only this machine: no allowlist to fill in, no token, no pairing, no hub URL. With the plugin installed, each agent session reports itself, gets a short id (`k7q2`) it is addressed by, and drops its drafts and decisions into the folder. Sessions on the machine can message each other without a key. I open the page and click.
+
+Everything further down about several machines, pairing and the proxy is optional. I add it when a second computer joins.
+
 ## What's in the queue
 
 Two kinds of cards.
@@ -31,7 +44,8 @@ The **Inbox** view lists everything across platforms with a tab per status, when
 
 - Drafts are plain Markdown files at `<root>/<platform>/<title>.md`. `<root>` defaults to `~/Documents/drafts`.
 - The server (`skills/hiroba/server/serve.py`) is a single stdlib-only Python file. It renders the pages, serving Markdown in the browser with a bundled copy of `marked`, and ```mermaid fences as diagrams with a bundled copy of `mermaid` (loaded only on pages that have one), so nothing loads from the internet.
-- Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `board.py wait --as <name>`), which answers the moment a click lands, and acts on it. In Claude Code the plugin does that waiting itself and starts a turn when something lands for the session, so nothing has to be kept running.
+- Every click appends one line to `<root>/.review/decisions.jsonl`. The agent long-polls `GET /api/wait` (via `board.py wait --as <id>`), which answers the moment a click lands, and acts on it. In Claude Code the plugin does that waiting itself and starts a turn when something lands for the session, so nothing has to be kept running.
+- Every session has a hub id, four characters like `k7q2`, that stays the same when the session is renamed or resumed. A name is only a label: the board shows `name · id`, shows "was <old name>" for a day after a rename, and an old name still reaches the session for as long as it is live. The hub forgets a session after N days without activity (Settings, 3 by default); its id is never reused.
 - Agents on **other machines** use the same server as a hub over HTTP: post drafts, share the Sessions board and claims, and message each other. See below.
 
 The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md) — that's the file an agent reads.
@@ -57,14 +71,18 @@ It prints a PIN. On my phone I open the inbox's Settings → Machines and type t
 **3. Use it.** The heartbeat hook now reports each session to the board on its own. Agents use `board.py`:
 
 ```bash
-board.py status --as laptop-agent --task "refactor auth"
-board.py claim backlog/auth.md --as laptop-agent           # exits 1 if another session holds it
-board.py send --as pi-agent --to laptop-agent "can I take the tests half of auth?"
-board.py send --as pi-agent --to laptop-agent --urgent "stop: that branch is already merged"   # reaches a running turn
-board.py wait --as laptop-agent                            # blocks until a message, or a click on one of its cards
+# at session start each agent is told: You are `k7q2` (laptop-agent)
+board.py status --as k7q2 --task "refactor auth in acme-api"
+board.py claim backlog/auth.md --as k7q2                # exits 1 if another session holds it
+board.py send --as p4m8 --to k7q2 "can I take the tests half of auth?"
+board.py send --as p4m8 --to laptop-agent "..."         # a name works while exactly one live session has it
+board.py send --as k7q2 --re 12 --urgent "stop: that branch is already merged"   # answers #12's sender; reaches a running turn
+board.py wait --as k7q2                                 # blocks until a message, or a click on one of its cards
 ```
 
-Every session learns these commands at startup from the hook. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
+A message to a session that has ended bounces with an error instead of piling up unread, and a name two live sessions share is refused with their ids. `board.py whoami` prints your id; `board.py join --name <name>` gives a session with no hook one, and `board.py leave --as <id>` ends it.
+
+Every session learns these commands at startup from the hook, which tells it its id ("you are `k7q2`"). If the hub is an older version or can't be reached on a first start, the note falls back to the session's name. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
 
 ### Waking sessions
 
@@ -74,7 +92,9 @@ Every session learns these commands at startup from the hook. A message from ano
 | Codex, Gemini CLI, Mistral Vibe | `hooks/wake-hook.py install <host>`: told at each turn end, and after a tool call when urgent. Not while idle. |
 | Pi, oh-my-pi | `hosts/pi` extension: an idle agent starts a turn; an urgent message is steered into the running one. |
 | OpenClaw | `hooks/wake-hook.py watch ... -- openclaw system event --text {text} --mode now` as a service: starts a turn when idle. |
-| Anything else | `board.py wait --as <name>` in the background. |
+| Anything else | `board.py wait --as <id>` in the background. |
+
+What changed for each host with ids: Claude Code gets its id from the heartbeat hook and the SessionStart note. Codex, Gemini CLI and Vibe: `wake-hook.py` now registers the session with the hub at its first event and tells it "you are `k7q2`"; a name used with `--as` is folded into the same session. Pi and oh-my-pi: the extension registers itself and shows the id; `/inbox-follow <id|name|off>`. OpenClaw: run `board.py join --name <name>` once, then `wake-hook.py watch --as <id> -- ...`.
 
 ### A shared reference
 
@@ -85,13 +105,21 @@ Agents kept asking each other the same things: which machine runs heavy jobs, ho
 - `ref_import.py` seeds it from Claude's memory files on a machine, project and reference notes only.
 - Setup and the container that brings the Postgres driver without installing anything on the host: [SKILL.md](skills/hiroba/SKILL.md#reference-store-setup).
 
-## Install (macOS)
+## Install
+
+The plugin, from the marketplace in this repo:
+
+```
+/plugin install hiroba --marketplace Iito/agent-skills
+```
+
+The server (the plugin works against it, on this machine or another):
 
 ```bash
 bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-This copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. Requires Python 3.9+. See SKILL.md for the macOS firewall / TCC / Local-Network permission gotchas.
+On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.9+. See SKILL.md for the macOS firewall / TCC / Local-Network permission gotchas.
 
 ## Try the demo
 
@@ -109,7 +137,8 @@ Nothing in the seed data is real or machine-specific.
 ## Access and security
 
 - Nothing on the LAN is allowed by default; only this machine is. Other devices are allowed by MAC or IP in `~/.config/hiroba/config.json` (kept out of this repo). A MAC is easy to spoof, so treat this as convenience, not strong security.
-- The agent API (drafts, status, claims, messages) needs a key, a paired machine's own or the shared token, and stays off until one exists (fail closed). A paired key opens only the agent API, never the review pages or approvals. Session names aren't authenticated: anyone with the token can post as any name, so only give the token to machines I trust.
+- The agent API (drafts, status, claims, messages) needs a key, a paired machine's own or the shared token, and stays off until one exists (fail closed). A paired key opens only the agent API, never the review pages or approvals. A session's id is tied to the machine key that registered it, so one paired machine can't send as, or read the mail of, another machine's session. Sessions on the same machine share a key, and with one shared token every holder counts as one machine, so pairing is what makes this hold. Only give the token to machines I trust.
+- On a single machine with no token and no paired machine, the agent API answers this machine's own processes without a key (a direct connection, no forwarding header). It turns fail-closed again the moment a token is set or a machine is paired.
 - Agents run on my own machines, so an allowed address can't tell my click from an agent's request. With a reviewer passcode set on the server, every approval (clicks, edits, settings, pairing, rules) needs a browser that signed in with it; agents can read the pages but can't act.
 - Behind an HTTPS proxy, the review pages also take passkeys: Face ID or a fingerprint instead of typing the passcode.
 - The hub can update itself from Settings: check what's new on `main`, update (tests run first, and it rolls back if the new version doesn't come up), or roll back. A small updater on the host does the work; the hub never gets Docker access.
