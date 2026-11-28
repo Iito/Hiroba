@@ -2240,8 +2240,20 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 200)
         line = next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))
         self.assertIn("HttpOnly", line)
-        self.assertIn("SameSite=Strict", line)
+        self.assertIn("SameSite=Lax", line)  # Strict dropped it on links from other apps
         return {"Cookie": line[len("Set-Cookie: "):].split(";")[0]}
+
+    def test_pages_reissue_the_cookie_so_old_strict_ones_turn_lax(self):
+        ck = self.signed_in()
+        out = self.call("GET", "/", headers=ck)[1]
+        line = next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))
+        self.assertEqual(line[12:].split(";")[0], ck["Cookie"])
+        self.assertIn("SameSite=Lax", line)
+        self.assertNotIn("id='signin'", out)
+        # Signed out: no cookie handed out, and the banner shows.
+        out = self.call("GET", "/")[1]
+        self.assertNotIn("Set-Cookie: ", out)
+        self.assertIn("id='signin'", out)
 
     def test_without_a_passcode_approvals_work_as_before(self):
         rel = "decisions/[decision] pr 7.md"
