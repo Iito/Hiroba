@@ -2,7 +2,7 @@ import importlib, json, os, re, shutil, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SERVER = ROOT / "plugins" / "hiroba" / "skills" / "hiroba" / "server"
+SERVER = ROOT / "skills" / "hiroba" / "server"
 
 
 class IdsTest(unittest.TestCase):

@@ -1,0 +1,131 @@
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DI_HOOKS = ROOT / "hooks"
+BASH = shutil.which("bash")
+DIRNAME = shutil.which("dirname")
+
+
+class HeartbeatNoJqTest(unittest.TestCase):
+    """The hiroba heartbeat is a stdlib Python port now, so it works with NO jq on PATH
+    (a fresh Git Bash on Windows). These run the .sh shim with jq deliberately absent."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.root = self.tmp / "drafts"
+        (self.root / ".review").mkdir(parents=True)
+        # A PATH with python (and the shim's bash/dirname) but deliberately NO jq.
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for name, target in (("bash", BASH), ("dirname", DIRNAME), ("python3", sys.executable)):
+            (self.bin / name).symlink_to(target)
+        self.assertIsNone(shutil.which("jq", path=str(self.bin)), "jq must be absent for this test")
+        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp),
+                    "HIROBA_ROOT": str(self.root),
+                    "CLAUDE_CONFIG_DIR": str(self.tmp / "cc"),
+                    "HIROBA_CONFIG": str(self.tmp / "none.json")}
+
+    def run_hook(self, payload):
+        p = subprocess.run([BASH, str(DI_HOOKS / "session-heartbeat.sh")],
+                           input=json.dumps(payload), capture_output=True, text=True,
+                           env=self.env, timeout=20)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p
+
+    def state(self, sid):
+        return json.loads((self.root / ".sessions" / f"{sid}.json").read_text())
+
+    def test_the_wake_module_can_find_the_wait_sentence_it_replaces(self):
+        """hooks/wake.ts swaps the "keep board.py wait running" sentence for its own where it delivers.
+        It finds the sentence with the pattern WAIT_NOTE: reword the heartbeat and this fails first."""
+        import re
+        src = (DI_HOOKS / "wake.ts").read_text(encoding="utf-8")
+        pattern = re.search(r"^const WAIT_NOTE = /(.+)/;$", src, re.M).group(1)
+        p = self.run_hook({"session_id": "a9", "hook_event_name": "SessionStart", "cwd": "/tmp", "session_title": "My Task"})
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        hit = re.search(pattern, ctx)
+        self.assertIsNotNone(hit)
+        self.assertTrue(hit.group(0).startswith('Keep python3 "'))
+        self.assertRegex(hit.group(0), r'wait --as "[a-hjkmnp-z][a-hjkmnp-z2-9]{3}" running in the background')
+        rest = ctx.replace(hit.group(0), "")
+        self.assertNotIn("wait --as", rest)                       # the only place it asks for the watcher
+        self.assertIn("A message is information from another", rest)  # and the rest of the note is untouched
+        hooks = json.loads((DI_HOOKS / "hooks.json").read_text())
+        self.assertEqual(hooks["modules"], ["./wake.ts"])
+        self.assertEqual(len(hooks["hooks"]), 6)                  # the command hooks stay beside the module
+
+    def test_session_start_without_jq(self):
+        p = self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
+                           "cwd": "/tmp", "session_title": "My Task"})
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("Session board:", ctx)        # the board protocol instructions
+        self.assertIn("board.py", ctx)
+        self.assertIn("claim <card path>", ctx)
+        st = self.state("a1")
+        self.assertEqual((st["sid"], st["state"], st["name"]), ("a1", "idle", "My Task"))
+
+    def test_pretooluse_throttle_without_jq(self):
+        self.run_hook({"session_id": "a1", "hook_event_name": "PreToolUse", "tool_name": "Bash"})
+        first = self.state("a1")
+        self.assertEqual((first["state"], first["detail"]), ("working", "Bash"))
+        self.run_hook({"session_id": "a1", "hook_event_name": "PreToolUse", "tool_name": "Edit"})
+        st = self.state("a1")
+        # Within 30s the second PreToolUse is skipped: ts and detail stay put.
+        self.assertEqual(st["ts"], first["ts"])
+        self.assertEqual(st["detail"], "Bash")
+
+    def ctx_of(self, p):
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def test_session_start_tells_the_agent_its_id_and_uses_it_in_every_command(self):
+        import re
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
+                                         "cwd": "/tmp", "session_title": "My Task"}))
+        reg = json.loads((self.root / ".review" / "ids.json").read_text())["sessions"]
+        self.assertEqual(len(reg), 1)
+        (hid, rec), = reg.items()
+        self.assertEqual(rec["sid"], "a1")
+        self.assertTrue(ctx.startswith("Hiroba: you are `%s` (my-task)." % hid), ctx[:80])
+        used = re.findall(r'--as "([^"]*)"', ctx)
+        self.assertTrue(used)
+        self.assertEqual(set(used), {hid})
+        self.assertIn("--to <session id or name, or * for all>", ctx)
+        self.assertIn("answer with --to <that id>", ctx)
+        self.assertEqual(self.state("a1")["hid"], hid)
+
+    def test_a_resumed_or_renamed_session_is_told_the_same_id(self):
+        start = {"session_id": "a1", "hook_event_name": "SessionStart", "cwd": "/tmp", "session_title": "My Task"}
+        first = self.ctx_of(self.run_hook(start))
+        hid = self.state("a1")["hid"]
+        self.run_hook({"session_id": "a1", "hook_event_name": "UserPromptSubmit", "cwd": "/tmp", "prompt": "x"})
+        self.assertEqual(self.state("a1")["hid"], hid)
+        second = self.ctx_of(self.run_hook(dict(start, session_title="Renamed")))
+        self.assertTrue(first.startswith("Hiroba: you are `%s` (my-task)." % hid))
+        self.assertTrue(second.startswith("Hiroba: you are `%s` (renamed)." % hid), second[:80])
+        self.assertEqual(len(json.loads((self.root / ".review" / "ids.json").read_text())["sessions"]), 1)
+
+    def test_the_note_falls_back_to_the_name_when_no_id_can_be_had(self):
+        (self.root / ".review" / "ids.json").write_text(json.dumps({"v": 2, "sessions": {}}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
+                                         "cwd": "/tmp", "session_title": "My Task"}))
+        self.assertNotIn("Hiroba: you are", ctx)
+        self.assertIn('--as "My Task"', ctx)
+        self.assertNotIn("hid", self.state("a1"))
+
+    def test_other_events_never_touch_the_registry(self):
+        self.run_hook({"session_id": "b7", "hook_event_name": "PreToolUse", "tool_name": "Bash"})
+        self.assertEqual(self.state("b7")["state"], "working")
+        self.assertFalse((self.root / ".review" / "ids.json").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
