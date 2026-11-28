@@ -3243,6 +3243,18 @@ class HirobaTest(unittest.TestCase):
         code, _ = self.via_proxy("POST", "/api/message", body, real="127.0.0.1")
         self.assertNotEqual(code, 201)
 
+    def test_a_browser_on_this_machine_is_never_a_local_caller(self):
+        # Any page the browser visits can fire requests at 127.0.0.1; browsers always mark them.
+        self.s.TOKEN = ""
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"},
+                        {"Sec-Fetch-Mode": "no-cors"}):
+            self.assertIn(self.jcall("POST", "/api/message", body, headers=headers)[0], (401, 403), headers)
+        # A browser's GET is answered as an unkeyed reader: it registers nothing.
+        self.call("GET", "/api/wait?as=alpha&sid=s-web&timeout=0", headers={"Sec-Fetch-Site": "cross-site"})
+        self.assertEqual(self.jcall("GET", "/api/session?as=alpha")[0], 404)
+        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # board.py and curl send none of them
+
     # ---------- session ids: the heartbeat and /api/session ----------
 
     def test_the_first_heartbeat_gets_an_id_and_later_ones_keep_it(self):

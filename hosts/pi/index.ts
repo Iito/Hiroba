@@ -78,7 +78,8 @@ export default function hirobaWake(pi: any): void {
 
   const ident = () => (mode === "id" ? id : mode === "legacy" ? name : "");
   const who = () => (mode === "legacy" ? `"${name}"` : label === "" ? id : `${id} (${label})`);
-  const file = (of: string = ident()) => join(stateDir(), `pi-${of}.json`);
+  // The name part comes from the hub or a title: keep it to a plain file name.
+  const file = (of: string = ident()) => join(stateDir(), `pi-${of.replace(/[^\w.-]/g, "_").replace(/^\.+/, "_")}.json`);
   const save = async () => {
     await mkdir(stateDir(), { recursive: true, mode: 0o700 });
     const tmp = `${file()}.${process.pid}.tmp`;
@@ -128,7 +129,7 @@ export default function hirobaWake(pi: any): void {
       } catch {
         body = null;
       }
-      if (answer.ok && typeof body?.id === "string" && body.id !== "") {
+      if (answer.ok && typeof body?.id === "string" && ID_RE.test(body.id)) {
         mode = "id";
         id = body.id;
         label = typeof body.name === "string" ? body.name : "";
@@ -247,7 +248,7 @@ export default function hirobaWake(pi: any): void {
               signal: AbortSignal.timeout(5_000),
             });
             const body: any = answer.ok ? await answer.json() : null;
-            if (typeof body?.id === "string" && body.id !== "") {
+            if (typeof body?.id === "string" && ID_RE.test(body.id)) {
               id = body.id;
               label = typeof body.name === "string" ? body.name : "";
             } else {
