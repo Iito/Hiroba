@@ -4485,7 +4485,13 @@ class Handler(BaseHTTPRequestHandler):
         with no forwarding header (a proxy on this host that isn't in trusted_proxies adds one)."""
         if self.via_proxy() or self.client_ip() not in own_addresses():
             return False
-        return not any(self.headers.get(h) is not None for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded"))
+        if any(self.headers.get(h) is not None for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded")):
+            return False
+        # A browser on this machine is local too, and any page it visits can fire requests here. Browsers
+        # always send Origin or Sec-Fetch-* headers; board.py, curl and the hooks never do. So a request
+        # carrying them is never this machine's agent, whatever its address.
+        return not (self.headers.get("Origin") is not None
+                    or any(k.lower().startswith("sec-fetch-") for k in self.headers.keys()))
 
     def caller(self) -> str:
         """Who is asking, for the binding of a session id to a machine: "dev:<id>" for a paired
