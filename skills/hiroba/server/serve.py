@@ -1991,6 +1991,17 @@ code,pre,textarea{font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
 code{background:var(--code);border-radius:5px;padding:1px 5px}
 pre{background:var(--code);border-radius:8px;padding:12px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}pre code{padding:0;background:none}
 blockquote{border-left:3px solid var(--line);color:var(--muted);margin:0;padding:0 12px}
+/* GitHub's look for what githubize() adds (static/preview.js): alerts, suggested changes, footnotes, mentions */
+blockquote.gh-alert{color:var(--fg);border-left:4px solid var(--c)}
+.gh-alert-t{font-weight:600;color:var(--c);margin:0 0 4px}
+.gh-note{--c:#0969da}.gh-tip{--c:#1a7f37}.gh-important{--c:#8250df}.gh-warning{--c:#9a6700}.gh-caution{--c:#cf222e}
+@media (prefers-color-scheme:dark){.gh-note{--c:#4493f8}.gh-tip{--c:#3fb950}.gh-important{--c:#ab7df8}.gh-warning{--c:#d29922}.gh-caution{--c:#f85149}}
+.gh-sugg-t{font-size:12px;font-weight:600;color:var(--muted);border:1px solid var(--line);border-bottom:0;border-radius:6px 6px 0 0;padding:4px 10px;margin-top:12px}
+pre.gh-sugg{margin-top:0;border-radius:0 0 6px 6px;border:1px solid var(--line);background:var(--okbg)}
+.gh-mention,.gh-ref{font-weight:600;color:var(--link)}
+.gh-fn{font-size:13px;color:var(--muted)}.gh-fn-hr{border:0;border-top:1px solid var(--line);margin:16px 0 8px}
+kbd{font:12px ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 5px;border:1px solid var(--line);border-bottom-width:2px;border-radius:5px;background:var(--code)}
+details{margin:8px 0}summary{cursor:pointer;font-weight:600}
 table{border-collapse:collapse;display:block;overflow-x:auto}th,td{border:1px solid var(--line);padding:6px 10px}
 
 .side{position:fixed;inset:0 auto 0 0;width:250px;overflow-y:auto;background:var(--card);border-right:1px solid var(--line);padding:18px 12px;font-size:14px}
@@ -2252,7 +2263,7 @@ function esc(s){return s.replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 // static/preview.js renders the text as the destination app shows it (format from Settings).
 function platHtml(t){
   const names = Object.fromEntries(Object.entries(JSON.parse(B.mentions||'{}')).map(([n,i])=>[i,n]));
-  return window.platformRender ? platformRender(B.fmt||'text',t,{names,sender:B.sender||'You'}) : '<pre>'+esc(t)+'</pre>';
+  return window.platformRender ? platformRender(B.fmt||'text',t,{names,sender:B.sender||'You',platform:B.kind}) : '<pre>'+esc(t)+'</pre>';
 }
 function preview(){
   const src = $('ed-plat') ? $('ed-plat').value : null;
@@ -2263,14 +2274,13 @@ function preview(){
 const SAFE_URL=/^(https?:|mailto:)/i;
 function renderMd(){
   if(!window.marked) return;
-  marked.use({renderer:{html(t){return esc(t.text)}}});
   document.querySelectorAll('.md').forEach(e=>{
     const src=e.querySelector('.md-src'); if(!src) return;
     // parsed into an inert template and cleaned there (static/preview.js cleanMd): set straight on the
     // page, an <img onerror> would run before any filter saw it
-    if(!window.cleanMd){e.textContent=src.textContent;return}
-    const t=document.createElement('template'); t.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
-    e.replaceChildren(cleanMd(t.content));
+    const frag=window.renderGfm?renderGfm(src.textContent):null;
+    if(!frag){e.textContent=src.textContent;return}
+    e.replaceChildren(frag);
     // a GitHub PR or issue link reads as its number; web links open in a new tab
     e.querySelectorAll('a[href]').forEach(a=>{
       const h=a.getAttribute('href');
