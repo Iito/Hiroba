@@ -149,6 +149,7 @@ const isSaved = (value: unknown): value is Saved =>
 
 /** One message as board.py prints it; the body is indented so nothing in it can pose as a header. */
 const ID_RE = /^(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}$/;
+const cleanName = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
 
 export const messageLine = (m: Msg): string => {
   const sender = typeof m.from_id === "string" && m.from !== "user" && ID_RE.test(m.from_id) ? ` (${m.from_id})` : "";
@@ -329,8 +330,10 @@ const lookup = async ($: EngineInterface, live: Live, config: Config, query: str
   const obj = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : null;
   if (got.ok) {
     live.hasAnswered = true;
-    if (obj !== null && typeof obj["id"] === "string" && obj["id"] !== "")
-      return { kind: "id", id: obj["id"], name: typeof obj["name"] === "string" ? obj["name"] : "" };
+    // The id and name reach the agent's context and the commands it is told to run: only an id the
+    // hub could issue, and a name cut to agent_name's alphabet.
+    if (obj !== null && typeof obj["id"] === "string" && ID_RE.test(obj["id"]))
+      return { kind: "id", id: obj["id"], name: typeof obj["name"] === "string" ? cleanName(obj["name"]) : "" };
     return { kind: "legacy" };
   }
   if (got.status === 404 && obj !== null && "error" in obj) return { kind: "unknown" };

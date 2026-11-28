@@ -17,6 +17,8 @@ import sys
 import time
 from pathlib import Path
 
+ID_RE = re.compile(r"(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}")  # ids.py's _ID_RE: what the hub issues
+
 
 def _exit0(*_a):
     sys.exit(0)
@@ -172,8 +174,10 @@ def main():
                 cmd[cmd.index("--max-time") + 1] = "2"
                 r = subprocess.run(cmd, input=hdr, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
                 reply = json.loads(r.stdout) if r.stdout.strip() else {}
-                if isinstance(reply, dict) and isinstance(reply.get("id"), str) and reply["id"]:
-                    hid, hname = reply["id"], str(reply.get("name") or "")
+                # into the session's context and its board.py commands: only an id the hub could issue
+                if isinstance(reply, dict) and isinstance(reply.get("id"), str) and ID_RE.fullmatch(reply["id"]):
+                    hid = reply["id"]
+                    hname = re.sub(r"[^a-z0-9]+", "-", str(reply.get("name") or "").lower()).strip("-")[:63]
             except Exception:
                 pass
     elif event == "SessionStart":

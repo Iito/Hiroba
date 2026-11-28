@@ -202,9 +202,9 @@ bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/dr
 
 **macOS:** it copies `serve.py`, `board.py`, `static/` and `vendor/` to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`. It prints the URL. Requires Python 3.9+, standard library only: pages render Markdown in the browser with the bundled `vendor/marked.min.js` (marked 15.0.12, MIT) and ```mermaid fences with `vendor/mermaid.min.js` (mermaid 11.10.1, MIT, securityLevel strict, loaded only when a page has a diagram), so nothing loads from the internet.
 
-**On one machine nothing else is needed.** No token, no pairing, no hub URL: sessions get their ids from the files in the drafts folder (the heartbeat hook mints them even with the server stopped), and `board.py send` and `inbox` work from this machine without a key as long as the hub has no token and no machine is paired. A request counts only if it comes straight from one of this machine's own addresses with no `X-Forwarded-For`, `X-Real-IP` or `Forwarded` header. The moment a token is set or a machine is paired, the agent API is fail-closed again.
+**On one machine nothing else is needed.** No token, no pairing, no hub URL: sessions get their ids from the files in the drafts folder (the heartbeat hook mints them even with the server stopped), and `board.py send` and `inbox` work from this machine without a key as long as the hub has no token and no machine is paired. A request counts only if it comes straight from one of this machine's own addresses, names the server by an IP address or `localhost`, carries no forwarding header (`X-Forwarded-*`, `X-Real-IP`, `Forwarded`, `Via`, `Cf-Connecting-Ip`) and no browser header (`Origin`, `Sec-Fetch-Site`). The moment a token is set or a machine is paired, the agent API is fail-closed again.
 
-**Access control.** Nothing on the LAN is allowed by default; only this machine is. Allow devices in `~/.config/hiroba/config.json`, kept out of any repo:
+**Access control.** Nothing on the LAN is allowed by default; only this machine is. Until something lets other machines in (an allowlist, a token, a paired machine, a trusted proxy), the server listens on `127.0.0.1` only; then on every address. To pair a first machine, set `"host": "0.0.0.0"` in the config and restart (on Linux, run `install.sh` again so the socket unit follows). Allow devices in `~/.config/hiroba/config.json`, kept out of any repo:
 
 ```json
 { "allowed_macs": ["aa:bb:cc:dd:ee:ff"], "allowed_ips": [], "arp_dumps": [] }
@@ -234,6 +234,7 @@ docker exec -it hiroba python3 /app/serve.py set-passcode       # when the hub r
 - Only a hash is stored, in `<root>/.review/reviewer.json` (mode 600). The agent token and paired keys never count as the reviewer.
 - **Agents: never set the passcode, never sign in, and never ask the user for the passcode.** The user types it themselves.
 - Without a passcode, everything works as before, and Settings warns that approvals aren't protected.
+- **What the passcode can't stop.** It separates the reviewer from agents on other machines and in containers. A process on the hub's own machine that can write the drafts folder can write the files behind it (the message log, the click log, `reviewer.json`) and so forge a `(verified)` message or a click. Run agents you don't trust on another machine, or as another user.
 
 ### Behind an HTTPS proxy, and passkeys
 
@@ -244,13 +245,14 @@ The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS n
 "trusted_proxies": ["172.17.0.2"]
 ```
 
+- A proxy or tunnel on the hub's own machine (nginx, Caddy, cloudflared, `tailscale serve`, `ssh -R`) must be in `trusted_proxies` too. Its requests come from `127.0.0.1`, and the hub tells them apart from this machine's own only by their forwarding headers and the name they ask for, so leave neither out.
 - `trusted_proxies` lists the proxy's exact address. Only from there does the hub believe `X-Real-IP` (the client's address, so the allowlist, pairing and wrong-try waits see the real device) and `X-Forwarded-Proto`. Anyone else sending those headers is ignored. Don't add the proxy to `allowed_ips`: that would let every device the proxy forwards through. If the proxy's address changes, its requests get 403 until the setting is updated.
 - Over HTTPS through the proxy, the sign-in cookie is also `Secure`.
 - **Passkeys** work only there (browsers refuse them on plain http or a bare IP). In Settings → Passkeys on the HTTPS name, a signed-in browser adds one with the passcode plus Face ID, a fingerprint or the device PIN; `/login` then offers "Sign in with a passkey". Passkeys must verify the user every time. A failed passkey sign-in counts as a wrong try. A new passcode signs browsers out but keeps the passkeys; the passcode stays as the way back in. Needs the `cryptography` package (the container has it).
 
 ### Self-update
 
-When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows what's newer on `main`, **Update to …** installs it, **Roll back to …** goes back one version. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set.
+When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows what's newer on `main`, **Update to …** installs it, **Roll back to …** goes back one version. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs whatever `main` of the clone's remote holds, after its tests pass: point the clone only at a repo you trust.
 
 The hub itself never touches Docker. It writes `<root>/.review/update/request.json`; `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page:
 

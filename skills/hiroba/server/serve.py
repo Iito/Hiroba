@@ -55,7 +55,7 @@ ICON_LINKS = ("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'
 # handlers (onclick=, onsubmit=, ...), which a nonce does not cover, so a nonce would mean rewriting
 # the whole UI to addEventListener. The mermaid bundle loads from 'self' (/_static/), no external origin.
 HTML_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: https:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
             "object-src 'none'; form-action 'self'")
 
 CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
@@ -75,7 +75,6 @@ def _set(value) -> set:
 
 
 ROOT = Path(_setting("root", "~/Documents/drafts")).expanduser().resolve()
-HOST = _setting("host", "0.0.0.0")
 PORT = int(_setting("port", 8790))
 # Other LAN devices allowed, by MAC (ARP lookup per client IP) or by IP. Empty = this machine only.
 ALLOWED_MACS = _set(_setting("allowed_macs", []))
@@ -83,6 +82,11 @@ ALLOWED_IPS = _set(_setting("allowed_ips", []))
 # Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
 # so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
 TOKEN = _setting("token", "")
+# The address to listen on. Unset, a fresh install listens on 127.0.0.1 only; once anything lets
+# other machines in (an allowlist, a token, a paired device, a proxy) it listens on every address.
+# Set "host": "0.0.0.0" to pair a first device.
+HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _setting("trusted_proxies", [])
+                                      or (ROOT / ".review" / "devices.json").exists()) else "127.0.0.1")
 # Agent API inputs. A session name is what board.py and the heartbeat use as --as / name.
 
 
@@ -263,6 +267,8 @@ def sanitize_seg(s: str) -> str:
 # A clean segment after sanitizing: starts alphanumeric, no "..". Anything else is rejected (400)
 # rather than mangled into a junk folder like "-..-etc".
 SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
+# A card title may also start with the kind tag SKILL.md names cards by: [go], [done] or [decision].
+TITLE_SEG = re.compile(r"^(?:\[(?:go|done|decision)\] ?)?[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$", re.I)
 
 
 def visible(p: Path) -> bool:
@@ -1086,14 +1092,24 @@ def is_reviewer_path(path: str) -> bool:
 
 def _hash_pass(pw: str, salt: bytes | None = None) -> str:
     salt = salt or secrets.token_bytes(16)
+    # macOS's /usr/bin/python3 is built on LibreSSL without scrypt: PBKDF2-SHA256 there.
+    if not hasattr(hashlib, "scrypt"):
+        h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 600_000, 32)
+        return f"pbkdf2$600000${salt.hex()}${h.hex()}"
     h = hashlib.scrypt(pw.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
     return f"scrypt$16384$8$1${salt.hex()}${h.hex()}"
 
 
 def _check_pass(pw: str, stored: str) -> bool:
     try:
-        _, n, r, p, salt, want = stored.split("$")
-        got = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p), dklen=len(want) // 2)
+        if stored.startswith("pbkdf2$"):
+            _, it, salt, want = stored.split("$")
+            got = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), int(it), len(want) // 2)
+        else:
+            _, n, r, p, salt, want = stored.split("$")
+            if not hasattr(hashlib, "scrypt"):
+                return False  # set with a scrypt-capable Python; this one can't check it
+            got = hashlib.scrypt(pw.encode(), salt=bytes.fromhex(salt), n=int(n), r=int(r), p=int(p), dklen=len(want) // 2)
     except (ValueError, TypeError):
         return False
     return hmac.compare_digest(got.hex(), want)
@@ -2185,7 +2201,7 @@ let pendingGo=null;
 function armGo(action,note){pendingGo={action,note};const p=$('goconfirm');p.querySelector('.gl').textContent=B.goline||'the change on this card';p.style.display='flex';setTimeout(padBars,0);p.scrollIntoView({block:'center'})}
 function cancelGo(){pendingGo=null;$('goconfirm').style.display='none'}
 async function confirmGo(){if(!pendingGo)return;const g=pendingGo;pendingGo=null;$('goconfirm').style.display='none';
-  if(await post('/api/decision',{path:B.path,action:g.action,note:g.note,sha:B.sha})){toast('Prod go confirmed');setTimeout(()=>go(B.next||'/'),500)}}
+  if(await post('/api/decision',{path:B.path,action:g.action,note:g.note,sha:B.sha,confirmed:true})){toast('Prod go confirmed');setTimeout(()=>go(B.next||'/'),500)}}
 async function choose(letters){
   const l=(letters||[...picked]).slice().sort(); if(!l.length && B.hasopts==='1'){toast('Pick an option first');return}
   const miss=missingQ(l); if(miss){toast('Answer question '+miss+' too');return}
@@ -2243,15 +2259,18 @@ function preview(){
   if(src!==null && $('ed-prev')) $('ed-prev').innerHTML = platHtml(src);
 }
 // Drafts quote outside text (Slack, GitHub), so raw HTML in them is shown as text, never run,
-// and only http(s)/mailto links and http(s) images survive: a script here could press Accept.
+// only Markdown's own tags and attributes survive, and web images show as links: a script here could press Accept.
 const SAFE_URL=/^(https?:|mailto:)/i;
 function renderMd(){
   if(!window.marked) return;
   marked.use({renderer:{html(t){return esc(t.text)}}});
   document.querySelectorAll('.md').forEach(e=>{
     const src=e.querySelector('.md-src'); if(!src) return;
-    e.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
-    e.querySelectorAll('img').forEach(i=>{if(!/^https?:/i.test(i.getAttribute('src')||'')) i.remove()});
+    // parsed into an inert template and cleaned there (static/preview.js cleanMd): set straight on the
+    // page, an <img onerror> would run before any filter saw it
+    if(!window.cleanMd){e.textContent=src.textContent;return}
+    const t=document.createElement('template'); t.innerHTML=marked.parse(src.textContent,{gfm:true,breaks:true});
+    e.replaceChildren(cleanMd(t.content));
     // a GitHub PR or issue link reads as its number; web links open in a new tab
     e.querySelectorAll('a[href]').forEach(a=>{
       const h=a.getAttribute('href');
@@ -3743,10 +3762,10 @@ T_JS = r"""
 const $$=s=>[...document.querySelectorAll(s)];
 function toast(t){const e=document.getElementById('toast2');e.textContent=t;e.classList.add('show');setTimeout(()=>e.classList.remove('show'),2000)}
 let busy=false;
-async function send(card,action,note){
+async function send(card,action,note,confirmed){
   busy=true;
   const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action,note})});
+    body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action,note,confirmed:confirmed===true})});
   busy=false;
   if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
   card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
@@ -3786,7 +3805,7 @@ function goOrSend(card,action,value){
   const ok=document.createElement('button');ok.className='b pri';ok.textContent='Confirm prod go';
   const no=document.createElement('button');no.className='b';no.textContent='Cancel';
   bar.appendChild(lbl);bar.appendChild(ok);bar.appendChild(no);acts.after(bar);
-  ok.onclick=()=>send(card,action,value);
+  ok.onclick=()=>send(card,action,value,true);
   no.onclick=()=>{bar.remove();acts.style.display=''};
 }
 async function ask(card,q){busy=true;
@@ -4171,11 +4190,33 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
+    # Headers a reverse proxy or tunnel adds (nginx, Caddy, cloudflared, tailscale serve...). A request
+    # carrying one came from somewhere else, whatever the socket's address says.
+    FORWARD_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto",
+                       "Via", "Cf-Connecting-Ip", "Tailscale-User-Login")
+
+    def direct_from_here(self) -> bool:
+        """A connection from one of this machine's own addresses that no proxy or tunnel relayed: not
+        through a trusted proxy, no forwarding header, and a Host that is an IP address or localhost.
+        A proxy or tunnel on this host (nginx, cloudflared, ssh -R) that isn't in trusted_proxies
+        connects from 127.0.0.1 too, and passes on the public name it was reached by."""
+        if self.via_proxy() or self.client_ip() not in own_addresses():
+            return False
+        if any(self.headers.get(h) is not None for h in self.FORWARD_HEADERS):
+            return False
+        host = str(self.headers.get("Host", "")).strip().lower()
+        name = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
+        try:
+            ipaddress.ip_address(name)
+            return True
+        except ValueError:
+            return name == "localhost" or name.endswith(".localhost")
+
     def allowed(self) -> bool:
         ip = self.client_ip()
         # The "this machine" shortcut is only for a genuine direct connection from a loopback/own
         # address: a proxied request claiming X-Real-IP: 127.0.0.1 gets the normal allowlist/auth.
-        if not self.via_proxy() and ip in own_addresses():
+        if self.direct_from_here():
             return True
         mac = mac_of(ip)
         self.mac = mac
@@ -4449,6 +4490,11 @@ class Handler(BaseHTTPRequestHandler):
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
+            # A [go] card is a prod change: the page asks Go, then Confirm prod go, and the server holds
+            # it to that, so one stray POST can't authorize it.
+            if (rel.name.lower().startswith("[go]") and body["action"] in ("accepted", "chose")
+                    and body.get("confirmed") is not True):
+                return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
             record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
         elif path == "/api/save":
             if isinstance(body.get("content"), str):
@@ -4487,17 +4533,14 @@ class Handler(BaseHTTPRequestHandler):
         return single_machine() and self.is_local()
 
     def is_local(self) -> bool:
-        """A direct connection from one of this machine's own addresses: not through a trusted proxy and
-        with no forwarding header (a proxy on this host that isn't in trusted_proxies adds one)."""
-        if self.via_proxy() or self.client_ip() not in own_addresses():
-            return False
-        if any(self.headers.get(h) is not None for h in ("X-Forwarded-For", "X-Real-IP", "Forwarded")):
+        """This machine's own agent: a direct connection from here (direct_from_here) that no browser made."""
+        if not self.direct_from_here():
             return False
         # A browser on this machine is local too, and any page it visits can fire requests here. Browsers
-        # always send Origin or Sec-Fetch-* headers; board.py, curl and the hooks never do. So a request
-        # carrying them is never this machine's agent, whatever its address.
+        # send Origin or Sec-Fetch-Site/-Dest/-User; board.py, curl and the hooks never do. Node's fetch
+        # sends Sec-Fetch-Mode alone, so that one doesn't count (the Pi extension runs under Node).
         return not (self.headers.get("Origin") is not None
-                    or any(k.lower().startswith("sec-fetch-") for k in self.headers.keys()))
+                    or any(self.headers.get(h) is not None for h in ("Sec-Fetch-Site", "Sec-Fetch-Dest", "Sec-Fetch-User")))
 
     def caller(self) -> str:
         """Who is asking, for the binding of a session id to a machine: "dev:<id>" for a paired
@@ -4954,7 +4997,7 @@ class Handler(BaseHTTPRequestHandler):
         # segment is a caller mistake, not something to silently coerce into a junk folder.
         if not isinstance(content, str) or raw_platform.startswith(".") or raw_title.startswith(".") \
                 or ".." in platform or ".." in title \
-                or not SAFE_SEG.match(platform) or not SAFE_SEG.match(title):
+                or not SAFE_SEG.match(platform) or not TITLE_SEG.match(title):
             return self.send(400, b"bad request", "text/plain")
         # Who the card belongs to: optional, so older clients keep working. Kept in owners.json.
         sid = str(body.get("sid") or "")
@@ -5153,7 +5196,7 @@ class Handler(BaseHTTPRequestHandler):
                 prop = is_proposal(rel.as_posix())
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>"
-                    f"<button class='ok' onclick='choose([])'>{'✓ Save' if prop else '✓ Authorize' if rel.name.startswith('[go]') else '✓ Go ahead'}</button>"
+                    f"<button class='ok' onclick='choose([])'>{'✓ Save' if prop else '✓ Authorize' if rel.name.lower().startswith('[go]') else '✓ Go ahead'}</button>"
                     + ("<button onclick=\"decide('rejected')\">Drop</button>" if prop else "<button onclick=\"decide('dismissed')\">Not now</button>")
                     + "<button onclick='edit(true)'>Edit</button>"
                     "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
@@ -5182,7 +5225,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         attrs = (
             f"data-path='{esc(relp)}' data-sha='{sha(data)}' data-kind='{esc(platform)}' "
-            f"data-isgo='{'1' if rel.name.startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
+            f"data-isgo='{'1' if rel.name.lower().startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
             f"data-mentions='{esc(json.dumps(mentions))}' data-fmt='{esc(platform_table().get(platform, {}).get('format', 'text'))}' "
             f"data-sender='{esc(load_settings()['voice']['sender'] or 'You')}' "

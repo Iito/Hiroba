@@ -132,11 +132,14 @@ export default function hirobaWake(pi: any): void {
       if (answer.ok && typeof body?.id === "string" && ID_RE.test(body.id)) {
         mode = "id";
         id = body.id;
-        label = typeof body.name === "string" ? body.name : "";
+        label = typeof body.name === "string" ? norm(body.name) : "";
         if (!announced) {
           announced = true;
           ctx?.ui?.notify?.(`hiroba: this session is ${id}`, "info");
         }
+      } else if (answer.status === 401 || answer.status === 403) {
+        // a refusal, not an old hub: stay unknown so the status line says so and it asks again
+        say("hiroba: the inbox refused this machine's key");
       } else if (answer.status >= 400 && answer.status < 500 && !(body !== null && typeof body === "object" && "error" in body)) {
         mode = "legacy";
       }
@@ -250,7 +253,7 @@ export default function hirobaWake(pi: any): void {
             const body: any = answer.ok ? await answer.json() : null;
             if (typeof body?.id === "string" && ID_RE.test(body.id)) {
               id = body.id;
-              label = typeof body.name === "string" ? body.name : "";
+              label = typeof body.name === "string" ? norm(body.name) : "";
             } else {
               context?.ui?.notify?.(`hiroba: the hub knows no session "${norm(arg)}", so nothing changed.`, "info");
               return;
