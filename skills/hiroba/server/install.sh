@@ -29,12 +29,13 @@ if [ -z "$python" ]; then
 fi
 [ -n "$python" ] || { echo "no python3 found; pass --python" >&2; exit 1; }
 # The address to listen on: --host, else HIROBA_HOST, else "host" in the config file (as serve.py
-# reads it), else every address. The Linux socket unit must use it, or a server limited to
-# 127.0.0.1 would end up exposed on the LAN.
-[ -n "$host" ] || host=$("$python" -c 'import json,os
+# reads it), else 127.0.0.1 until something lets other machines in (serve.py's HOST). The Linux
+# socket unit must use it, or a server limited to 127.0.0.1 would end up exposed on the LAN.
+[ -n "$host" ] || host=$("$python" -c 'import json,os,sys
 try: c=json.load(open(os.path.expanduser(os.environ.get("HIROBA_CONFIG","~/.config/hiroba/config.json"))))
 except Exception: c={}
-print(c.get("host") or "0.0.0.0")')
+open_=c.get("allowed_macs") or c.get("allowed_ips") or c.get("token") or c.get("trusted_proxies") or os.path.exists(os.path.join(sys.argv[1],".review","devices.json"))
+print(c.get("host") or ("0.0.0.0" if open_ else "127.0.0.1"))' "$root")
 
 app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
@@ -44,6 +45,29 @@ mkdir -p "$app/static" && cp "$here/static/preview.js" "$here/static/logo.svg" "
 cp "$here/board.py" "$here/ref.py" "$here/passkey.py" "$here/ids.py" "$app/"
 # the standard library is all it needs; earlier versions built a venv for the markdown package
 rm -rf "$app/.venv"
+
+# The hooks and board.py read root and port from the config file, not the service's environment:
+# a root or port other than the defaults goes there too, or they would look in the wrong place.
+"$python" - "$root" "$port" <<'PY'
+import json, os, sys
+root, port = sys.argv[1], int(sys.argv[2])
+path = os.path.expanduser(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json"))
+try:
+    c = json.load(open(path))
+except Exception:
+    c = {}
+want = dict(c)
+if os.path.realpath(root) != os.path.realpath(os.path.expanduser("~/Documents/drafts")) or "root" in c:
+    want["root"] = root
+if port != 8790 or "port" in c:
+    want["port"] = port
+if want != c:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(want, f, indent=2)
+    os.replace(path + ".tmp", path)
+PY
 
 install_linux() {
   # Two systemd user units. hiroba.socket holds the port; hiroba.service is the process

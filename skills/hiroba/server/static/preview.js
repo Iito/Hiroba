@@ -252,8 +252,37 @@
     return out.filter((x) => x.text.trim());
   }
 
-  // Drafts quote outside text, so raw HTML shows as text and only http(s)/mailto links and http(s)
-  // images survive, as in the page's renderMd(): a script run here could press Accept.
+  // Drafts quote outside text, so what marked emits is parsed into an inert <template> and only the
+  // tags and attributes Markdown needs survive: no event handlers, no styles. A script run here could
+  // press Accept. Images from the internet become links, so opening a draft fetches nothing off the hub.
+  const TAGS = new Set(("a b blockquote br code del div em h1 h2 h3 h4 h5 h6 hr i img input li ol p pre s span " +
+                        "strong sub sup table tbody td th thead tr ul").split(" "));
+  const ATTRS = { a: ["href", "title"], img: ["src", "alt", "title"], code: ["class"], ol: ["start"],
+                  input: ["type", "checked", "disabled"], td: ["align"], th: ["align"] };
+  function cleanMd(frag) {
+    frag.querySelectorAll("*").forEach((el) => {
+      if (!el.isConnected && !frag.contains(el)) return;
+      const tag = el.tagName.toLowerCase();
+      if (!TAGS.has(tag)) { el.replaceWith(document.createTextNode(el.textContent)); return; }
+      const keep = ATTRS[tag] || [];
+      [...el.attributes].forEach((a) => { if (!keep.includes(a.name)) el.removeAttribute(a.name); });
+      if (tag === "input" && el.getAttribute("type") !== "checkbox") el.remove();
+    });
+    frag.querySelectorAll("img").forEach((i) => {
+      const src = i.getAttribute("src") || "";
+      if (/^data:image\/(png|jpe?g|gif|webp);/i.test(src)) return;
+      if (!/^https?:/i.test(src)) { i.remove(); return; }
+      const a = document.createElement("a");
+      a.href = src; a.textContent = "\u{1F5BC} " + (i.getAttribute("alt") || src);
+      i.replaceWith(a);
+    });
+    frag.querySelectorAll("a[href]").forEach((a) => {
+      if (!safeUrl(a.getAttribute("href"))) a.removeAttribute("href");
+      else { a.target = "_blank"; a.rel = "noopener"; }
+    });
+    return frag;
+  }
+
   function safeMarkdown(src) {
     const M = root.marked;
     const html = M.Marked ? new M.Marked({ renderer: { html: (t) => esc(t.text) } }).parse(src, { gfm: true, breaks: true })
@@ -261,11 +290,7 @@
     if (typeof document === "undefined") return html;
     const tpl = document.createElement("template");
     tpl.innerHTML = html;
-    tpl.content.querySelectorAll("img").forEach((i) => { if (!/^https?:/i.test(i.getAttribute("src") || "")) i.remove(); });
-    tpl.content.querySelectorAll("a[href]").forEach((a) => {
-      if (!safeUrl(a.getAttribute("href"))) a.removeAttribute("href");
-      else { a.target = "_blank"; a.rel = "noopener"; }
-    });
+    cleanMd(tpl.content);
     return tpl.innerHTML;
   }
 
@@ -284,6 +309,7 @@
   root.slackRender = slackRender;
   root.whatsappRender = whatsappRender;
   root.platformRender = platformRender;
+  root.cleanMd = cleanMd;
   root.splitMessages = splitMessages;
   if (typeof module !== "undefined") module.exports = { slackRender, whatsappRender, platformRender, splitMessages };
 })(typeof window !== "undefined" ? window : globalThis);

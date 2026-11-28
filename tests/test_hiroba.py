@@ -843,9 +843,31 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-isgo='1'", draft)
         self.assertIn("✓ Authorize", draft)
         self.assertIn("id='goconfirm'", draft)
-        # the server still records only what the confirm step posts, with the exact sha
-        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)})[0], 200)
+        # the server holds it to the confirm step: a go without it is refused, whatever posts it
+        go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)}
+        for action in ("chose", "accepted"):
+            self.assertEqual(self.call("POST", "/api/decision", {**go, "action": action})[0], 409)
+        self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": "true"})[0], 409)
+        self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True})[0], 200)
         self.assertEqual(self.log()[-1]["path"], rel)
+        self.assertIn("send(card,action,value,true)", page)  # Today's Confirm prod go
+        self.assertIn("confirmed:true", draft)
+        # the tag is matched whatever its case, on the card page as on Today
+        upper = "decisions/[GO] restart db.md"
+        (self.tmp / upper).write_text("Go line: \"restart db\".\n\n## Decision\n\nRestart it.\n")
+        self.assertIn("data-isgo='1'", self.call("GET", "/" + urllib.parse.quote(upper))[1])
+        self.assertEqual(self.call("POST", "/api/decision", {"path": upper, "action": "accepted", "note": "",
+                                                             "sha": self.sha(upper)})[0], 409)
+
+    def test_an_agent_can_post_a_tagged_card_over_http(self):
+        self.s.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        for title in ("[go] restart api", "[done] cleanup", "[decision] pick a db"):
+            code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
+            self.assertEqual(code, 201, title)
+        for title in ("[evil] x", "[go]", "[go] ../up"):
+            code, _ = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
+            self.assertEqual(code, 400, title)
 
     def test_go_line_ignores_kubectl_type_flags(self):
         rel = "decisions/[go] mesh mode.md"
@@ -2696,8 +2718,10 @@ class HirobaTest(unittest.TestCase):
                                 "--python", sys.executable, *extra], env={**base, **env}, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             return [l for l in sock.read_text().splitlines() if l.startswith("ListenStream=")][0]
-        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # nothing configured: every address, as before
-        cfg.write_text(json.dumps({"host": "127.0.0.1"}))
+        self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # nothing lets others in: this machine only
+        cfg.write_text(json.dumps({"allowed_ips": ["192.0.2.9"]}))
+        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # an allowlist opens it to the LAN
+        cfg.write_text(json.dumps({"host": "127.0.0.1", "token": "t"}))
         self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # from the config file
         self.assertEqual(install(HIROBA_HOST="192.0.2.20"), "ListenStream=192.0.2.20:8790")
         self.assertEqual(install("--host", "198.51.100.1"), "ListenStream=198.51.100.1:8790")
@@ -2810,7 +2834,7 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse((home / "Library" / "LaunchAgents").exists())  # no macOS LaunchAgent on Linux
         # The socket unit holds the port; the service sits behind it.
         units = home / ".config" / "systemd" / "user"
-        self.assertIn("ListenStream=0.0.0.0:8790", (units / "hiroba.socket").read_text())
+        self.assertIn("ListenStream=127.0.0.1:8790", (units / "hiroba.socket").read_text())
         self.assertIn("Requires=hiroba.socket", unit)
         # First install: the old process may hold the port itself, so it stops once before the socket takes over.
         self.assertLess(calls.index("systemctl --user stop hiroba.service"), calls.index("systemctl --user restart hiroba.socket"))
@@ -3234,11 +3258,23 @@ class HirobaTest(unittest.TestCase):
         self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
 
+    def test_a_proxy_or_tunnel_on_this_host_is_not_this_machine(self):
+        # nginx, cloudflared or ssh -R on the hub's host connect from 127.0.0.1 with the public name
+        self.s.TOKEN = ""
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        self.s.HOST_NAMES = {"inbox.example.com"}
+        for host in ("inbox.example.com", "inbox.example.com:443", "mac.local:8790"):
+            self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 403, host)
+            self.assertIn(self.jcall("POST", "/api/message", body, headers={"Host": host})[0], (401, 403), host)
+        self.assertEqual(self.call("GET", "/", headers={"Host": "inbox.example.com", "X-Forwarded-For": "203.0.113.7"})[0], 403)
+        for host in ("127.0.0.1:8790", "localhost:8790", "[::1]:8790", "hiroba.localhost"):
+            self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 200, host)
+
     def test_a_forwarded_request_is_never_a_local_caller(self):
         self.s.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        for header in ("X-Forwarded-For", "X-Real-IP", "Forwarded"):
-            self.assertEqual(self.jcall("POST", "/api/message", body, headers={header: "10.0.0.7"})[0], 401, header)
+        for header in ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "Via", "Cf-Connecting-Ip"):
+            self.assertIn(self.jcall("POST", "/api/message", body, headers={header: "10.0.0.7"})[0], (401, 403), header)
         self.proxied()
         code, _ = self.via_proxy("POST", "/api/message", body, real="127.0.0.1")
         self.assertNotEqual(code, 201)
@@ -3261,12 +3297,14 @@ class HirobaTest(unittest.TestCase):
         self.s.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
         for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"},
-                        {"Sec-Fetch-Mode": "no-cors"}):
+                        {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"}, {"Sec-Fetch-User": "?1"}):
             self.assertIn(self.jcall("POST", "/api/message", body, headers=headers)[0], (401, 403), headers)
         # A browser's GET is answered as an unkeyed reader: it registers nothing.
         self.call("GET", "/api/wait?as=alpha&sid=s-web&timeout=0", headers={"Sec-Fetch-Site": "cross-site"})
         self.assertEqual(self.jcall("GET", "/api/session?as=alpha")[0], 404)
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # board.py and curl send none of them
+        # Node's fetch (the Pi extension) sends Sec-Fetch-Mode: cors and nothing else a browser would
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Sec-Fetch-Mode": "cors"})[0], 201)
 
     # ---------- session ids: the heartbeat and /api/session ----------
 
@@ -4080,6 +4118,37 @@ class BoardMsgTextTest(unittest.TestCase):
         self.assertTrue(self.board._msg_text({**base, "from": "alpha", "from_id": "k7q2"}).startswith("#3 from alpha (k7q2) at"))
         forged = self.board._msg_text({**base, "from": "alpha", "from_id": "k7q2) (verified"})
         self.assertTrue(forged.startswith("#3 from alpha at 10:00:"), forged)
+
+
+class PublicReleaseFixesTest(unittest.TestCase):
+    """Fixes from the pre-publication review: claims under contention, passcodes on a Python without scrypt."""
+
+    def test_only_one_of_several_processes_claiming_at_once_gets_the_card(self):
+        script = ("import sys, time; sys.path.insert(0, sys.argv[1]); import board; from pathlib import Path\n"
+                  "time.sleep(max(0, float(sys.argv[4]) - time.time()))\n"
+                  "print(board.claim(Path(sys.argv[2]), 'slack/x.md', sys.argv[3], from_cwd=False)[0])")
+        for _ in range(8):
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "slack").mkdir()
+                (Path(d) / "slack" / "x.md").write_text("x")
+                at = str(time.time() + 0.6)
+                procs = [subprocess.Popen([sys.executable, "-c", script, str(SERVER), d, "ab%d2" % i, at],
+                                          stdout=subprocess.PIPE, text=True) for i in range(4)]
+                won = [p.communicate(timeout=20)[0].strip() for p in procs]
+                self.assertEqual(won.count("True"), 1, won)
+
+    def test_a_passcode_works_on_a_python_without_scrypt(self):
+        sys.path.insert(0, str(SERVER))
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HIROBA_ROOT": d, "HIROBA_CONFIG": d + "/c.json"}):
+            s = importlib.import_module("serve")
+            no_scrypt = type("H", (), {"pbkdf2_hmac": staticmethod(hashlib.pbkdf2_hmac), "sha256": hashlib.sha256})
+            with mock.patch.object(s, "hashlib", no_scrypt):
+                stored = s._hash_pass("open sesame")
+                self.assertTrue(stored.startswith("pbkdf2$"))
+                self.assertTrue(s._check_pass("open sesame", stored))
+                self.assertFalse(s._check_pass("wrong", stored))
+                self.assertFalse(s._check_pass("x", "scrypt$16384$8$1$00$00"))  # can't check scrypt: refuse, don't crash
+            self.assertTrue(s._check_pass("open sesame", stored))  # a later Python with scrypt still reads it
 
 
 if __name__ == "__main__":

@@ -128,34 +128,33 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
     f = claim_file(root, rel)
     now = int(time.time())
     new = {"card": rel, "owner": label or who, "owner_id": who, "since": now, "expires": now + ttl, "note": note or ""}
-    try:
-        fd = os.open(f, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-        with os.fdopen(fd, "w") as h:
-            json.dump(new, h, ensure_ascii=False)
-        return True, new
-    except FileExistsError:
-        pass
-    cur = read(f)
-    mine = cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka
-    if mine or cur.get("expires", 0) < now:
+    # Read, decide and write under the registry's file lock (shared by the hub and every CLI on this
+    # machine), and write by rename: two sessions claiming at once can't both be told they hold it.
+    with ids._lock(root):
+        cur = read(f) if f.exists() else {}
+        if f.exists() and not cur:
+            return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
+        mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
+        if cur and not mine and cur.get("expires", 0) >= now:
+            return False, cur
         if mine:
             new["since"] = cur.get("since", now)
         write(f, new)
         return True, new
-    return False, cur
 
 
 def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> tuple:
     """("released" | "not_claimed" | "held", claim)."""
     rel = card_id(root, card, from_cwd)
     f = claim_file(root, rel)
-    cur = read(f)
-    if not cur:
-        return "not_claimed", {}
-    if not (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka):
-        return "held", cur
-    f.unlink()
-    return "released", cur
+    with ids._lock(root):
+        cur = read(f)
+        if not cur:
+            return "not_claimed", {}
+        if not (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka):
+            return "held", cur
+        f.unlink()
+        return "released", cur
 
 
 def snapshot(root: Path) -> dict:

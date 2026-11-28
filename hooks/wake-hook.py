@@ -115,6 +115,7 @@ def norm(name) -> str:
     return re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:63].rstrip("-")
 
 
+ID_RE = re.compile(r"(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}")  # ids.py's _ID_RE: what the hub issues
 AS_RE = re.compile(r"""board\.py["']?\s+(?:status|claim|release|send|inbox|wait|signal|ref\s+\w+)\b.*?--as[= ]\s*(?:"([^"]+)"|'([^']+)'|([^\s"';|&]+))""", re.S)
 
 
@@ -162,7 +163,11 @@ def _post_session(body: dict, timeout: float = 3.0):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             d = json.loads(r.read())
-        return d if isinstance(d, dict) and isinstance(d.get("id"), str) and d["id"] else None
+        # The id and name go into the agent's prompt and into commands it is told to run, so only
+        # what the hub could have issued is taken: an id of ids.py's shape, a name as agent_name makes it.
+        if not (isinstance(d, dict) and isinstance(d.get("id"), str) and ID_RE.fullmatch(d["id"])):
+            return None
+        return {**d, "name": norm(d.get("name"))}
     except (OSError, ValueError):
         return None
 
