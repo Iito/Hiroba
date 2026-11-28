@@ -151,9 +151,16 @@ const isSaved = (value: unknown): value is Saved =>
 const ID_RE = /^(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}$/;
 const cleanName = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
 
+/**
+ * A sender's name as notices show it: on one line, so it can't fake a "#n from ..." line of its own,
+ * and without parentheses, so only this module adds "(verified)". The hub already normalizes names to
+ * [a-z0-9-]; this holds even if one doesn't.
+ */
+const oneLine = (x: string): string => x.replace(BREAKS, " ").replace(/[\x00-\x08\x1b\x7f-\x9f()]/g, "");
+
 export const messageLine = (m: Msg): string => {
   const sender = typeof m.from_id === "string" && m.from !== "user" && ID_RE.test(m.from_id) ? ` (${m.from_id})` : "";
-  const who = m.from + sender + (m.verified === true && m.from === "user" ? " (verified)" : "");
+  const who = oneLine(m.from) + sender + (m.verified === true && m.from === "user" ? " (verified)" : "");
   const head =
     `#${m.id} from ${who}` +
     (m.to === "*" ? " to everyone" : "") +
@@ -169,7 +176,7 @@ export const messageLine = (m: Msg): string => {
 export const noticeOf = (who: string, items: readonly Item[], isUrgent: boolean): string => {
   const clicks = items.filter((i) => i.kind === "click").length;
   const msgs = items.length - clicks;
-  const lines = items.map((i) => (i.kind === "click" ? `click ${i.line}` : messageLine(i.msg)));
+  const lines = items.map((i) => (i.kind === "click" ? `click ${i.line.replace(BREAKS, " ")}` : messageLine(i.msg)));
   return [
     `hiroba for ${who}${isUrgent ? " (urgent, delivered into your running turn)" : ""}: ` +
       `${msgs} message(s), ${clicks} click(s) on inbox cards.`,
@@ -182,20 +189,37 @@ export const noticeOf = (who: string, items: readonly Item[], isUrgent: boolean)
 };
 
 /**
- * The one-line form of a notice row: "hiroba · 2 messages from beta, gamma · 1 click", or null for a
- * row that is not one of this module's notices. Only the drawing uses it; the model reads the whole text.
+ * The one-line form of a notice row: "hiroba · 2 messages from beta, gamma · 1 click". Built from the
+ * items, never parsed back out of the text, so a name can't pose as another sender (or as the verified
+ * user). Only the drawing uses it; the model reads the whole text.
  */
-export const compactOf = (text: string): string | null => {
-  const head = /^hiroba for .+?: (\d+) message\(s\), (\d+) click\(s\) on inbox cards\./.exec(text);
-  if (head === null) return null;
-  const msgs = Number(head[1]);
-  const clicks = Number(head[2]);
-  const senders = [...new Set([...text.matchAll(/^#\d+ from (\S+)/gm)].map((m) => m[1]))];
+export const compactOf = (items: readonly Item[]): string => {
+  const clicks = items.filter((i) => i.kind === "click").length;
+  const msgs = items.length - clicks;
+  const senders = [...new Set(items.flatMap((i) =>
+    i.kind === "msg" ? [oneLine(i.msg.from) + (i.msg.verified === true && i.msg.from === "user" ? " (verified)" : "")] : []))];
   const parts = [
     msgs > 0 ? `${msgs} message${msgs === 1 ? "" : "s"}${senders.length > 0 ? ` from ${senders.join(", ")}` : ""}` : "",
     clicks > 0 ? `${clicks} click${clicks === 1 ? "" : "s"}` : "",
   ].filter((x) => x !== "");
   return ["hiroba", ...parts].join(" · ") + "  (ctrl+o to read)";
+};
+
+/** Compact rows of the notices this load submitted, by their text; after a reload a row falls back to its head. */
+const compacts = new Map<string, string>();
+const remember = (text: string, items: readonly Item[]): void => {
+  compacts.set(text, compactOf(items));
+  if (compacts.size > 100) compacts.delete(compacts.keys().next().value as string);
+};
+/** The row to draw for a plugin prompt's text, or null for one that is not this module's notice. */
+export const compactRow = (text: string): string | null => {
+  const known = compacts.get(text);
+  if (known !== undefined) return known;
+  // The first line is this module's own; no body or name reaches the start of the text.
+  const head = /^hiroba for .+?: (\d+) message\(s\), (\d+) click\(s\) on inbox cards\./.exec(text);
+  if (head === null) return null;
+  const n = (x: string, w: string) => (x === "0" ? "" : `${x} ${w}${x === "1" ? "" : "s"}`);
+  return ["hiroba", n(head[1] ?? "0", "message"), n(head[2] ?? "0", "click")].filter((x) => x !== "").join(" · ") + "  (ctrl+o to read)";
 };
 
 /** Who the module listens as: the hub id, or (legacy) the normalized title. */
@@ -252,7 +276,9 @@ const deliver = async ($: EngineInterface, live: Live): Promise<void> => {
   }
   if (live.delivery === "next-prompt" || live.starts >= MAX_STARTS) return;
   const batch = live.saved.queue;
-  const sent = await $.prompt.submit({ text: noticeOf(whoStr(live), batch, false) });
+  const notice = noticeOf(whoStr(live), batch, false);
+  remember(notice, batch);
+  const sent = await $.prompt.submit({ text: notice });
   if ("drop" in sent && sent.drop !== undefined) return;
   live.starts += 1;
   live.saved.queue = live.saved.queue.filter((i) => !batch.includes(i));
@@ -543,7 +569,7 @@ export const register: Register = (on, options) => {
   on("ui.render", { component: "UserMessage" }, ($, e, next) => {
     const p = e.props;
     if (p.isExpanded || p.origin.kind !== "plugin" || p.origin.name !== "hiroba") return next(e);
-    const short = compactOf(p.text);
+    const short = compactRow(p.text);
     return next(short === null ? e : { ...e, props: { ...p, text: short } });
   });
 
