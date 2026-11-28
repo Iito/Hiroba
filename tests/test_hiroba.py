@@ -3243,6 +3243,19 @@ class HirobaTest(unittest.TestCase):
         code, _ = self.via_proxy("POST", "/api/message", body, real="127.0.0.1")
         self.assertNotEqual(code, 201)
 
+    def test_every_page_links_the_icons_and_they_are_served_with_their_types(self):
+        for path in ("/", "/settings", "/board", "/login"):
+            page = self.call("GET", path)[1]
+            self.assertIn("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>", page, path)
+            self.assertIn("<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'>", page, path)
+        self.assertIn("<img class='logo' src='/_static/logo.svg' alt=''>", self.call("GET", "/")[1])
+        for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"),
+                            ("apple-touch-icon.png", "image/png"), ("preview.js", "text/javascript")):
+            raw = self.call("GET", "/_static/" + name)[1]
+            self.assertIn("200", raw.split("\r\n", 1)[0], name)
+            self.assertIn("Content-Type: " + ctype, raw, name)
+        self.assertIn("Content-Type: image/svg+xml", self.call("GET", "/favicon.ico")[1])
+
     def test_a_browser_on_this_machine_is_never_a_local_caller(self):
         # Any page the browser visits can fire requests at 127.0.0.1; browsers always mark them.
         self.s.TOKEN = ""
