@@ -181,6 +181,23 @@ export const noticeOf = (who: string, items: readonly Item[], isUrgent: boolean)
   ].join("\n");
 };
 
+/**
+ * The one-line form of a notice row: "hiroba · 2 messages from beta, gamma · 1 click", or null for a
+ * row that is not one of this module's notices. Only the drawing uses it; the model reads the whole text.
+ */
+export const compactOf = (text: string): string | null => {
+  const head = /^hiroba for .+?: (\d+) message\(s\), (\d+) click\(s\) on inbox cards\./.exec(text);
+  if (head === null) return null;
+  const msgs = Number(head[1]);
+  const clicks = Number(head[2]);
+  const senders = [...new Set([...text.matchAll(/^#\d+ from (\S+)/gm)].map((m) => m[1]))];
+  const parts = [
+    msgs > 0 ? `${msgs} message${msgs === 1 ? "" : "s"}${senders.length > 0 ? ` from ${senders.join(", ")}` : ""}` : "",
+    clicks > 0 ? `${clicks} click${clicks === 1 ? "" : "s"}` : "",
+  ].filter((x) => x !== "");
+  return ["hiroba", ...parts].join(" · ") + "  (ctrl+o to read)";
+};
+
 /** Who the module listens as: the hub id, or (legacy) the normalized title. */
 const identOf = (live: Live): string => (live.mode === "id" ? live.id : live.mode === "legacy" ? live.name : "");
 /** How notices name this session: k7q2 (hiroba-dev), or the 0.13 "name" form in legacy mode. */
@@ -519,6 +536,15 @@ export const register: Register = (on, options) => {
     $.clock.after(0, () => loop($, live, live.generation));
     $.clock.every(15_000, () => void watchdog($, live).catch(() => undefined));
     return started;
+  });
+
+  // A notice starts a turn as a plugin prompt, which the transcript would draw in full like typed
+  // text. Draw it as one dim line instead, the way peer messages look; ctrl+o still shows it all.
+  on("ui.render", { component: "UserMessage" }, ($, e, next) => {
+    const p = e.props;
+    if (p.isExpanded || p.origin.kind !== "plugin" || p.origin.name !== "hiroba") return next(e);
+    const short = compactOf(p.text);
+    return next(short === null ? e : { ...e, props: { ...p, text: short } });
   });
 
   // The heartbeat hook tells every host to keep `board.py wait` running. Here this module waits instead.
