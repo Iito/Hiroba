@@ -43,16 +43,14 @@ jobs:
         run: python -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater
 
   stdlib-only:
-    # The single-machine install runs on whatever python3 the machine has (3.9 on macOS), with nothing from pip.
-    runs-on: ubuntu-latest
+    # The single-machine install runs on whatever python3 the machine has, with nothing from pip:
+    # on a Mac that's the system /usr/bin/python3 (3.9, LibreSSL without scrypt).
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.9"
       - name: tests
         working-directory: tests
-        run: python -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater
+        run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater
 
   wake-module:
     runs-on: ubuntu-latest

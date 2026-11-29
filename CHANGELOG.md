@@ -11,7 +11,7 @@ and `hosts/pi/package.json`.
 - Settings → Hub version says "Newer release", "Up to date with the latest release", or "Ahead of
   the latest release" for a hub deployed by hand past it.
 - CI on every push and pull request: the hub's tests on Python 3.12 and 3.13 with a throwaway
-  Postgres, the stdlib-only install on Python 3.9 (macOS's `/usr/bin/python3`), and the wake
+  Postgres, the stdlib-only install on macOS's own `/usr/bin/python3` (3.9), and the wake
   module under `claude plugin test`.
 - Passkey tests skip, instead of failing, when the `cryptography` package isn't installed.
 
