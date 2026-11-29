@@ -1,0 +1,17 @@
+
+async function refPost(path, body){
+  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+  const t = await r.text();
+  if(!r.ok){ alertBox(t || r.status); return null }
+  try{ return JSON.parse(t) }catch(e){ return {} }
+}
+function alertBox(msg){ const el=document.getElementById('rf-err'); if(el){ el.textContent=msg; el.style.display='block' } }
+function refForm(id){ const f=document.getElementById(id); const o={}; for(const el of f.querySelectorAll('[name]')) o[el.name]=el.value; return o }
+async function refSave(formId, extra){
+  const o = Object.assign(refForm(formId), extra||{});
+  if(o.version!==undefined) o.version = o.version===''? null : Number(o.version);
+  const res = await refPost('/api/refui/save', o);
+  if(res) location.href = '/ref/' + res.kind + '/' + res.id;
+}
+async function refRestore(ref, v){ if(await refPost('/api/refui/restore', {ref:ref, version:v})) location.reload() }
+async function refUnlink(f, rel, t){ if(await refPost('/api/refui/unlink', {ref:f, from:f, rel:rel, to:t})) location.reload() }

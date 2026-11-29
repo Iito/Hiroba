@@ -1,0 +1,56 @@
+
+.set h2{margin:28px 0 8px;font-size:17px;scroll-margin-top:68px}.set #machines{scroll-margin-top:68px}.set .card{padding:6px 16px}
+.set p.meta{display:block;margin:0 0 10px}.set code{overflow-wrap:anywhere}
+.set .savebar[hidden]{display:none}
+.set .tp>h2:first-child,.set #machines>h2{display:none}
+.set .row2{display:flex;gap:12px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--line)}
+.set .row2:last-child{border:0}.set .row2 .t{flex:1;min-width:0}.set .row2 .t b{display:block}
+.set .row2 .t span{color:var(--muted);font-size:13px}
+.set .row2 .t{overflow-wrap:anywhere}.set .row2>button{flex:none;align-self:center}
+.set .row2 .t>.meta{display:block;margin:6px 0 0}.set .row2 .t>.meta:empty{display:none}
+.set .row2 .t>.hint{display:block;margin-top:8px}
+.set .row2.none .t,.set .row2.none .t span{color:var(--muted)}
+.set .sub{font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);padding:10px 0 0}
+.set .card.attn{border-left:3px solid var(--warn)}.set .card.bad{border-left:3px solid var(--no)}
+.set button.sm{padding:5px 12px;font-size:13px}
+.set button.danger{color:var(--no);border-color:color-mix(in srgb,var(--no) 45%,var(--line))}
+.set button.danger:hover{background:var(--nobg);border-color:var(--no)}
+.set .inl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px}
+.set .inl input[type=text],.set .inl input[type=password]{flex:1;min-width:0;width:auto}
+.set .inl #pair-pin{max-width:150px;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+.set .grp{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;margin:34px 0 -12px;padding-top:16px;border-top:1px solid var(--line);font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.set .grp span{font-weight:500;letter-spacing:0;text-transform:none}
+.set input[type=text],.set input[type=password],.set input[type=number],.set select,.set textarea{width:100%;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit;font-size:14px}
+.set label.f{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+.set .sw2{position:relative;width:40px;height:22px;flex:none}.set .sw2 input{opacity:0;width:0;height:0}
+.set .sw2 span{position:absolute;inset:0;background:var(--line);border-radius:999px;cursor:pointer;transition:.15s}
+.set .sw2 span:before{content:'';position:absolute;width:16px;height:16px;left:3px;top:3px;background:#fff;border-radius:50%;transition:.15s}
+.set .sw2 input:checked+span{background:var(--ok)}.set .sw2 input:checked+span:before{transform:translateX(18px)}
+.set .sw2 input:disabled+span{opacity:.6;cursor:default}
+.set .pc{width:36px;height:36px;padding:3px;border:1px solid var(--line);border-radius:8px;background:var(--bg);cursor:pointer;flex:none}
+.set .pc::-webkit-color-swatch-wrapper{padding:0}.set .pc::-webkit-color-swatch{border:0;border-radius:5px}.set .pc::-moz-color-swatch{border:0;border-radius:5px}
+.set .plat{padding:14px 0;border-bottom:1px solid var(--line)}.set .plat:last-child{border:0}
+.set .plat.off .pg,.set .plat.off .pf{opacity:.55}
+.set .ph{display:flex;gap:10px;align-items:center}.set .ph .pn{flex:1;min-width:0;font-weight:600}
+.set .ph .pf{flex:none;min-width:78px;text-align:center;box-sizing:border-box;font-size:12px;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:0 8px;line-height:26px}
+.set .ph .pk{width:130px;flex:none}.set .ph select{width:auto;flex:none}.set .ph button{flex:none;height:36px;padding:0 16px}
+.set .pg{display:grid;grid-template-columns:minmax(130px,170px) 1fr;gap:10px 12px;margin:12px 0 0 46px}
+.set .pg label{display:flex;flex-direction:column;gap:4px;min-width:0}.set .pg label.wide{grid-column:1/-1}
+.set .pg label span{font-size:12px;font-weight:600;color:var(--muted)}
+.set .pdel,.set .ph button.pdel{width:32px;height:32px;flex:none;padding:0;display:flex;align-items:center;justify-content:center;border:1px solid transparent;border-radius:8px;background:none;color:var(--muted);cursor:pointer}
+.set button.pdel:hover{color:var(--no);background:var(--nobg);border-color:transparent}
+.set .plat.add .sub{padding:0 0 8px}
+.set .plat input[type=text],.set .plat select{height:36px;padding-top:0;padding-bottom:0;line-height:normal}
+.set select{appearance:none;-webkit-appearance:none;padding-right:34px;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23888' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center;background-size:12px 8px}
+.set .lock{font-size:12px;color:var(--muted)}
+.set .savebar{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--line);margin-top:6px;padding:12px 0;display:flex;gap:10px;align-items:center}
+.set .savebar .meta{margin:0}
+@media (max-width:600px){
+ .set input[type=text],.set input[type=password],.set select,.set textarea,.set .ovl-box input[type=password]{font-size:16px}
+ .set button.sm{min-height:38px;padding:6px 14px}
+ .set .pg{grid-template-columns:1fr;margin-left:0}
+ .set .plat.add .ph{flex-wrap:wrap}.set .plat.add .pn{flex:1 1 100%;order:-1}
+ .set .plat.add .pk{flex:1;width:auto}
+ .set .plat input[type=text],.set .plat select,.set .ph button{height:42px}
+ .set .savebar .ok{min-width:120px;min-height:42px}
+}
