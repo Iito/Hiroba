@@ -58,7 +58,7 @@ class UpdaterTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_LOG": str(self.t / "docker.log"),
                     "FAKE_DIR": str(self.fake), "HIROBA_SRC": str(self.t / "src"), "HIROBA_DEPLOY": str(deploy),
                     "HIROBA_DATA": str(self.t / "drafts"), "HIROBA_HEALTH": self.health,
-                    "HIROBA_HEALTH_WAIT": "2", "HIROBA_UPDATER_STATE": str(self.t / "state")}
+                    "HIROBA_HEALTH_WAIT": "2", "HIROBA_UPDATER_STATE": str(self.t / "state"), "HIROBA_TRACK": "main"}
         self.dir = self.t / "drafts" / ".review" / "update"
 
     def g(self, *a):
@@ -75,6 +75,10 @@ class UpdaterTest(unittest.TestCase):
         sha = self.commit(label)
         self.g("push", "-q", "origin", "main")
         return sha
+
+    def tag(self, name, sha=None):
+        self.g("tag", name, *([sha] if sha else []))
+        self.g("push", "-q", "origin", name)
 
     def serve_health(self):
         fake = self.fake
@@ -202,3 +206,52 @@ class UpdaterTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseTrackTest(UpdaterTest):
+    """The default: only the newest vX.Y.Z tag on main is offered and deployed, not every push."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.pop("HIROBA_TRACK")
+
+    def test_untagged_pushes_are_not_offered(self):
+        self.push("v2")
+        st = self.ask("check")
+        self.assertEqual((st["latest"]["sha"], st["latest"]["commits"], st["message"]),
+                         (self.first, [], "no release tagged on main yet"))
+
+    def test_the_newest_release_is_offered_and_deployed(self):
+        two = self.push("v2")
+        self.tag("v0.9.0", self.first)
+        self.tag("v0.10.0", two)  # sorts by version, not as text
+        self.push("v3")           # untagged work after the release stays out
+        st = self.ask("check")
+        self.assertEqual((st["latest"]["sha"], st["latest"]["tag"]), (two, "v0.10.0"))
+        self.assertEqual([c["subject"] for c in st["latest"]["commits"]], ["hub v2"])
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+
+    def test_a_tag_off_main_is_ignored(self):
+        self.g("checkout", "-q", "-b", "side")
+        side = self.commit("side")
+        self.g("push", "-q", "origin", "side")
+        self.tag("v9.0.0", side)
+        self.g("checkout", "-q", "main")
+        st = self.ask("apply", side)
+        self.assertEqual(st["state"], "failed")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+
+    def test_running_ahead_of_the_latest_release_offers_nothing(self):
+        self.tag("v1.0.0", self.first)
+        two = self.push("v2")
+        (self.deploy / ".deployed").write_text(two + "\n")  # deployed from main by hand
+        st = self.ask("check")
+        self.assertTrue(st["latest"]["ahead"])
+        self.assertEqual(st["latest"]["sha"], two)
+        self.assertIn("ahead of the latest release v1.0.0", st["message"])
+
+    # The inherited tests drive main-tracking; here they would only re-run the same flows.
+    for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
+        locals()[_n] = None

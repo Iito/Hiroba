@@ -252,11 +252,11 @@ The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS n
 
 ### Self-update
 
-When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows what's newer on `main`, **Update to …** installs it, **Roll back to …** goes back one version. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs whatever `main` of the clone's remote holds, after its tests pass: point the clone only at a repo you trust.
+When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows the newest release, **Update to …** installs it, **Roll back to …** goes back one version. A release is a `vX.Y.Z` tag on `main`; untagged pushes are never offered. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs what the clone's remote tagged, after its tests pass: point the clone only at a repo you trust.
 
 The hub itself never touches Docker. It writes `<root>/.review/update/request.json`; `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page:
 
-1. Fetch `main` into its own clone. Only the tip it fetched is deployed, and only as a fast-forward of what runs (a rewritten `main` needs a hand deploy).
+1. Fetch `main` and its tags into its own clone. Only the highest `vX.Y.Z` tag that `main` contains is deployed, and only as a fast-forward of what runs (a rewritten `main` needs a hand deploy). A hub running ahead of the newest release is offered nothing until a release passes it. To follow every push to `main` instead, set `HIROBA_TRACK=main` in the drop-in below.
 2. Run `tests/test_hiroba.py`, `tests/test_hiroba_ids.py` and `tests/test_reference_store.py` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
 3. Copy the running server folder to `<server>.prev`, copy the new version in (keeping `container/.env`), `docker compose up -d --build`.
 4. Wait up to 90 s for `/login` to answer; if it doesn't, put `<server>.prev` back.
@@ -265,7 +265,7 @@ One-time setup on the server (as the user that runs the container, with linger o
 
 ```bash
 git clone https://github.com/Iito/hiroba.git ~/hiroba-src                   # or your fork; no key needed
-git -C ~/hiroba-src rev-parse origin/main > ~/hiroba-server/.deployed     # only if the running copy is exactly origin/main
+git -C ~/hiroba-src rev-parse v0.15.0^{commit} > ~/hiroba-server/.deployed   # the release the running copy is exactly
 mkdir -p ~/.config/systemd/user && cp ~/hiroba-server/updater/hiroba-updater.{path,service} ~/.config/systemd/user/
 systemctl --user daemon-reload && systemctl --user enable --now hiroba-updater.path
 python3 ~/hiroba-server/updater/updater.py --init                               # first status for the page

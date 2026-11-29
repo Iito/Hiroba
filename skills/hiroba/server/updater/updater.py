@@ -4,8 +4,9 @@
 The hub's Settings page writes <drafts>/.review/update/request.json; a systemd path unit
 (hiroba-updater.path) starts this script, which handles every waiting request:
 
-  check     fetch main and list what's newer than the running commit
-  apply     fetch main again; only its tip, as a fast-forward of what runs, is ever deployed:
+  check     fetch main and its release tags, and list what's newer than the running commit
+  apply     fetch again; only the newest release (a vX.Y.Z tag on main), as a fast-forward of
+            what runs, is ever deployed:
             run the tests in a throwaway container, keep a copy of the running server folder,
             switch, wait for the hub to answer, and put the copy back if it doesn't
   rollback  swap the running server folder with the kept copy
@@ -14,7 +15,8 @@ It writes <drafts>/.review/update/status.json for the page. Stdlib only, like th
 
 Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
 needs no key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
-folder the container mounts).
+folder the container mounts), HIROBA_TRACK ("releases", the default: the newest vX.Y.Z tag on
+main; "main": the tip of main, every push).
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ DIR = DATA / ".review" / "update"
 SUB = os.environ.get("HIROBA_SUB", "skills/hiroba/server")  # the server folder inside the repo
 TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py"]
 BRANCH = os.environ.get("HIROBA_BRANCH", "main")
+# Releases by default: main takes several pushes a day, and a tag is a version someone meant to ship.
+TRACK = "main" if os.environ.get("HIROBA_TRACK", "releases") == "main" else "releases"
 HEALTH = os.environ.get("HIROBA_HEALTH", "http://127.0.0.1:8790/login")
 HEALTH_WAIT = int(os.environ.get("HIROBA_HEALTH_WAIT", "90"))
 KEEP = ["container/.env"]  # host-only files that stay put across versions
@@ -136,21 +140,49 @@ def commit(sha: str) -> dict:
     return {"sha": sha, "subject": subject}
 
 
+def newest_release() -> tuple:
+    """(tag, sha) of the highest vX.Y.Z tag that main contains, or ("", "") when none does. Only tags
+    on main count, so a tag pushed on a side branch is never deployed."""
+    for tag in git("tag", "-l", "v[0-9]*", "--sort=-v:refname", "--merged", f"origin/{BRANCH}", check=False).splitlines():
+        parts = tag[1:].split(".")
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            return tag, git("rev-parse", f"{tag}^{{commit}}")
+    return "", ""
+
+
+def ancestor(a: str, b: str) -> bool:
+    return bool(a) and bool(b) and subprocess.run(["git", "-C", str(SRC), "merge-base", "--is-ancestor", a, b]).returncode == 0
+
+
 def check() -> str:
-    step("checking", f"fetching {BRANCH}")
-    git("fetch", "--quiet", "origin", BRANCH, timeout=120)
-    tip = git("rev-parse", f"origin/{BRANCH}")
+    step("checking", f"fetching {BRANCH}" + (" and its releases" if TRACK == "releases" else ""))
+    git("fetch", "--quiet", "--tags", "--force", "origin", BRANCH, timeout=120)
     run_sha = deployed(DEPLOY)
-    ff = bool(run_sha) and subprocess.run(["git", "-C", str(SRC), "merge-base", "--is-ancestor", run_sha, tip]).returncode == 0
-    rng = f"{run_sha}..{tip}" if ff else tip
-    lines = git("log", "--format=%H%x09%s", "-n", "30", rng, check=False).splitlines()
+    tag = ""
+    if TRACK == "main":
+        tip = git("rev-parse", f"origin/{BRANCH}")
+    else:
+        tag, tip = newest_release()
+    status["track"] = TRACK
     status["running"] = commit(run_sha)
     status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
+    # Running something newer than the latest release (deployed by hand, or from main before): nothing
+    # to offer until a release passes it.
+    ahead = bool(tag) and tip != run_sha and ancestor(tip, run_sha)
+    if not tip or ahead:
+        status["latest"] = {"sha": run_sha, "subject": commit(run_sha).get("subject", ""), "checked": int(time.time()),
+                            "fast_forward": True, "commits": [], "tag": tag, "ahead": ahead}
+        step("idle", f"running ahead of the latest release {tag}" if ahead else "no release tagged on main yet")
+        return run_sha
+    ff = ancestor(run_sha, tip)
+    rng = f"{run_sha}..{tip}" if ff else tip
+    lines = git("log", "--format=%H%x09%s", "-n", "30", rng, check=False).splitlines()
     status["latest"] = {"sha": tip, "subject": commit(tip).get("subject", ""), "checked": int(time.time()),
-                        "fast_forward": ff or not run_sha,
+                        "fast_forward": ff or not run_sha, "tag": tag,
                         "commits": [{"sha": l.split("\t", 1)[0], "subject": l.split("\t", 1)[-1]} for l in lines if l]}
     n = len(status["latest"]["commits"]) if ff else 0
-    step("idle", "up to date" if tip == run_sha else (f"{n} newer commit(s) on {BRANCH}" if ff else f"{BRANCH} is at {tip[:7]}"))
+    where = f"release {tag}" if tag else BRANCH
+    step("idle", "up to date" if tip == run_sha else (f"{n} newer commit(s) in {where}" if ff else f"{where} is at {tip[:7]}"))
     return tip
 
 
@@ -199,10 +231,11 @@ def test(tip: str) -> None:
 
 def apply(want: str) -> None:
     tip = check()
+    where = f"the latest release ({status['latest'].get('tag')})" if TRACK == "releases" else BRANCH
     if not want or not tip.startswith(want):
-        raise RuntimeError(f"{BRANCH} is at {tip[:7]}, not {want[:7]}: check again and pick the new version")
+        raise RuntimeError(f"{where} is at {tip[:7]}, not {want[:7]}: check again and pick the new version")
     if not status["latest"]["fast_forward"]:
-        raise RuntimeError("main isn't a fast-forward of what runs (history was rewritten?): deploy by hand")
+        raise RuntimeError(f"{where} isn't a fast-forward of what runs (history was rewritten?): deploy by hand")
     if tip == deployed(DEPLOY):
         step("idle", "already running that version")
         return

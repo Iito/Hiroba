@@ -1,0 +1,66 @@
+# Every push and pull request: the hub's Python tests (with a throwaway Postgres for the
+# reference store), the preview renderer under node, and the wake module under Claude Code's
+# own plugin test runner. A release tag is only pushed on a commit this passed on.
+name: tests
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  hub:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      # The same pins as the hub's container (container/Dockerfile).
+      - run: pip install "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
+      - name: tests
+        working-directory: tests
+        env:
+          HIROBA_TEST_DATABASE_URL: postgresql://postgres:ci@localhost:5432/postgres
+        run: python -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater
+
+  stdlib-only:
+    # The single-machine install runs on whatever python3 the machine has (3.9 on macOS), with nothing from pip.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.9"
+      - name: tests
+        working-directory: tests
+        run: python -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater
+
+  wake-module:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+      - run: npm install -g @anthropic-ai/claude-code@2.1.332
+      - run: claude plugin validate .
+      - run: claude plugin test .

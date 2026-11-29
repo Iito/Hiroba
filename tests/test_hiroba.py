@@ -18,6 +18,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "skills" / "hiroba" / "server"
+try:
+    import cryptography  # noqa: F401  (passkeys need it; the hub's container has it, a bare python3 may not)
+    HAS_CRYPTO = True
+except ImportError:
+    HAS_CRYPTO = False
+needs_crypto = unittest.skipUnless(HAS_CRYPTO, "passkeys need the cryptography package")
 
 DRAFT = """Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42
 
@@ -1979,6 +1985,7 @@ class HirobaTest(unittest.TestCase):
         out = self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="10.0.0.5")[1]
         self.assertNotIn("Secure", next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: ")))
 
+    @needs_crypto
     def test_passkeys_only_on_the_https_name(self):
         self.proxied()
         self.s.set_passcode("correct horse")
@@ -2007,6 +2014,7 @@ class HirobaTest(unittest.TestCase):
         opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
         return self.via_proxy("POST", "/api/passkey/login", dev.get(opts, **kw)), opts
 
+    @needs_crypto
     def test_add_a_passkey_then_sign_in_with_it(self):
         dev, cookie = self.add_passkey()
         keys = self.s.passkeys()
@@ -2023,6 +2031,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(self.s.passkeys()), 1)
         self.assertEqual(self.login_with(dev)[0][0], 200)
 
+    @needs_crypto
     def test_bad_passkey_sign_ins_are_refused_and_counted(self):
         dev, cookie = self.add_passkey()
         self.assertEqual(self.login_with(dev, tamper=True)[0][0], 401)  # signature no longer matches
@@ -2038,6 +2047,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(self.via_proxy("POST", "/api/passkey/login", dev.get(opts))[0], 401)
 
+    @needs_crypto
     def test_adding_a_passkey_needs_a_signed_in_browser_and_removing_one_works(self):
         dev, cookie = self.add_passkey()
         self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"})[0], 401)
@@ -2045,6 +2055,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)[0], 200)
         self.assertEqual(self.login_with(dev)[0][0], 401)
 
+    @needs_crypto
     def test_a_passkey_made_for_another_site_is_refused(self):
         self.proxied()
         self.s.set_passcode("correct horse")
@@ -2057,6 +2068,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("another site", out)
         self.assertEqual(self.s.passkeys(), [])
 
+    @needs_crypto
     def test_without_a_passcode_passkeys_cant_be_added(self):
         self.proxied()
         self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "x"})[0], 409)
@@ -2155,6 +2167,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(code, (400, 401, 404), path)  # refused, never queued
         self.assertFalse((d / "request.json").exists())
 
+    @needs_crypto
     def test_a_passkey_can_confirm_an_update(self):
         dev, cookie = self.add_passkey()
         d = self.updater_ready()
