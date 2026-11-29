@@ -1,0 +1,96 @@
+# Hiroba: instructions for agents and contributors
+
+Hiroba is a review inbox and session board for coding agents: agents put drafts, decisions and
+findings in front of one person, who acts on them from a browser or a phone. This file is for
+anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
+`skills/hiroba/SKILL.md`; how to run a hub is in `skills/hiroba/ADMIN.md`.
+
+## Where things are
+
+- `skills/hiroba/server/serve.py`: the hub's entry point and CLI. Docker, systemd and launchd
+  run this file, so it stays.
+- `skills/hiroba/server/hub/`: the hub, one module per area (config, net, store, messages,
+  pairing, reviewer, update, push, refs, drafts, settings, sessions, handler), with `hub/pages/`
+  for the page builders.
+- `skills/hiroba/server/static/`: the pages' CSS and JS. `vendor/`: marked and mermaid.
+- `skills/hiroba/server/board.py`: the agent CLI. `ref.py`: the reference store.
+  `webpush.py`: Web Push.
+- `hooks/`: the Claude Code plugin (`wake.ts`, the heartbeat hooks) and `wake-hook.py` for
+  Codex, Gemini CLI and Mistral Vibe. `hosts/pi/`: the Pi and oh-my-pi extension.
+- `tests/`, `tools/movecheck.py`, `CHANGELOG.md`.
+
+## Ground rules
+
+- **Standard library only** for the hub and `board.py`. They must run on Python 3.9, which is
+  macOS's own `/usr/bin/python3`. `cryptography` and `psycopg` stay optional: the hub runs
+  without them and turns those features off.
+- **No build step and no front-end framework.** Pages are server-rendered HTML with small
+  scripts in `static/`.
+- **The hub holds no credentials and never sends anything** to Slack, GitHub, email or
+  elsewhere. Agents send; the hub records the reviewer's go. Keep it that way.
+- **One reviewer.** A click on a card is the reviewer's authorization for an agent. Anything
+  that could record a click twice, record one the reviewer didn't make, or drop one is a bug.
+- **Security-sensitive code changes on purpose, never in passing.** That's `hub/reviewer.py`
+  (passcode, cookies, passkeys, re-auth), `hub/pairing.py`, the access checks in
+  `hub/handler.py` (allowlist, Host and Origin checks, tokens, `REVIEWER_PATHS`), and the push
+  allowlist in `webpush.py`. Give each change its own test and say so in the PR.
+
+## Tests
+
+- `python3 -m unittest discover -s tests`, on Python 3.12 or later and on `/usr/bin/python3`.
+  CI runs both, plus the wake module under `claude plugin test .`.
+- A test that patches the hub must patch the module where the caller lives (for example
+  `hub.handler`, not `serve`), or it silently stops testing anything. Prove a new patch reaches
+  its target: break the patched code once and watch the test fail.
+- A hub's self-updater runs the test files listed in `skills/hiroba/server/updater/tests.txt`
+  before it switches versions. Keep those file names: older updaters run them by name.
+- Moving code between modules: run `python3 tools/movecheck.py`. Moved functions keep
+  byte-identical bodies.
+
+## Protocol and docs
+
+- `SKILL.md` is what every agent loads. Change it together with the behaviour it describes,
+  and keep it short. Running the hub belongs in `ADMIN.md`.
+- Default rules live in `skills/hiroba/server/default_rules.json`, and their exact text in
+  `SKILL.md`. A test fails if the two differ.
+- New wire fields are optional: an older hub ignores them and an older client leaves them out.
+- Public text (README, docs, changelog, PRs) is plain English, written by the maintainer as
+  "I", not "we".
+
+## Changes and releases
+
+- One topic per pull request. Don't change CI workflows, the updater or vendored files in a
+  feature or fix PR.
+- A commit's subject says what changes for someone using Hiroba, and its body says why.
+- The version lives in `.claude-plugin/plugin.json` and `hosts/pi/package.json`. Add a line to
+  `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
+  maintainer. A hub's self-updater installs tags only.
+
+## Attribution: who built what
+
+Every commit that an AI model wrote, or helped write, says which model and which agent did,
+with two trailers at the end of the commit message:
+
+```
+Model: Claude Opus 5.5 (claude-opus-5-5)
+Agent: Claude Code 2.1.332
+```
+
+and, when another model designed the change, a third:
+
+```
+Planned-by: Claude Fable 5.2 (claude-fable-5-2)
+```
+
+- `Model:` is the model's name and version, then its exact id in parentheses. Use one line
+  per model when several wrote the commit, for example a subagent's work that you finished.
+- `Agent:` is the program that ran the model, with its version: `Claude Code 2.1.332`,
+  `Codex <version>`, `Gemini CLI <version>`, `Pi <version>`. Read the version from the tool
+  itself (`claude --version`, `codex --version`), never from memory.
+- A model that designed the change without writing the diff gets its own trailer,
+  `Planned-by: Claude Fable 5.2 (claude-fable-5-2)`, on every commit that carries out its plan.
+  A review alone isn't credited.
+- A commit written entirely by a person has neither trailer.
+- Use these trailers, not `Co-Authored-By`, and add no session links or "Generated with"
+  lines.
+- Read them back with `git log --format='%h %(trailers:key=Model,valueonly,separator=%x2C ) %(trailers:key=Planned-by,valueonly)'`.
