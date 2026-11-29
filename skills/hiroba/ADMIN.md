@@ -121,6 +121,8 @@ Switching backends starts an empty store; nothing is copied across.
 
 The Reference page (`/ref`) searches, edits, retires, restores old versions, and turns a decision into a rule. What you save there is yours: it's the one place, with accepting a proposal card, where rules come from.
 
+The hub seeds three default rules (`server/default_rules.json`) the first time the store opens: route a question to the session that owns its subject, check a session exists before messaging it, and put findings on a card. Each is added only if its id never existed in the store, so a default you edit becomes yours, and one you retire on the Reference page stays gone across restarts. The same text is in SKILL.md under "Default rules", which agents read; a test keeps the two identical.
+
 ## Connecting agent machines
 
 **Pair each agent machine** (the easy way). On the machine, with this plugin installed:

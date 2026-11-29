@@ -46,11 +46,23 @@ def ref_store():
             _ref["tried"] = time.time()
             try:
                 import ref as refmod
-                _ref["store"], _ref["err"] = refmod.open_store(config.DATABASE_URL, ROOT), ""
+                st = refmod.open_store(config.DATABASE_URL, ROOT)
+                _seed_default_rules(st, refmod)
+                _ref["store"], _ref["err"] = st, ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
                 _ref["err"] = f"{type(e).__name__}: {e}"[:300]
                 print(f"reference store unavailable: {_ref['err']}", flush=True)
         return _ref["store"]
+
+
+def _seed_default_rules(st, refmod) -> None:
+    """Hiroba's default rules (default_rules.json, the same text as SKILL.md's "Default rules"), added once
+    per id. A failure here must not take the whole store down, so it only logs."""
+    try:
+        rules = json.loads((Path(__file__).resolve().parents[1] / "default_rules.json").read_text(encoding="utf-8"))
+        refmod.seed_defaults(st, rules)
+    except Exception as e:
+        print(f"reference store: couldn't seed the default rules: {e}", flush=True)
 
 
 def ref_parse(raw: str) -> tuple:

@@ -2622,13 +2622,41 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(self.agent("GET", "/api/ref/machine/m4-pro")[1]["links"]), 1)
         self.assertEqual(self.agent("POST", "/api/ref/fact/m4-pro-claims/verify", {"as": "pi-agent"})[0], 200)
         ix = self.agent("GET", "/api/ref/index")[1]
-        self.assertEqual(ix["counts"], {"fact": 1, "machine": 1})
-        self.assertIn("Reference store: 1 fact, 1 machine.", ix["text"])
+        self.assertEqual(ix["counts"], {"fact": 1, "machine": 1, "rule": 3})  # rule: the three seeded defaults
+        self.assertIn("Reference store: 1 fact, 1 machine, 3 rules.", ix["text"])
         # Retired entries leave search but stay readable
         put("fact/m4-pro-claims", title="Claim it first", version=2, state="retired")
         self.assertEqual(self.agent("GET", "/api/ref?q=claim")[1], [])
         self.assertEqual(len(self.agent("GET", "/api/ref?q=claim&retired=1")[1]), 1)
         self.assertEqual(self.agent("GET", "/api/ref?q=x", token="wrong")[0], 401)
+
+    def test_default_rules_are_seeded_shown_as_hiroba_defaults_and_not_agent_writable(self):
+        st = self.ref_on()
+        hits = self.agent("GET", "/api/ref?kind=rule")[1]
+        self.assertEqual(sorted(h["ref"] for h in hits), ["rule/check-recipient-session-exists", "rule/findings-go-on-a-card",
+                                                          "rule/route-questions-to-the-owning-session"])
+        rid = "check-recipient-session-exists"
+        self.assertEqual(self.agent("GET", f"/api/ref/rule/{rid}")[1]["source"], {"by": "hiroba", "default": True})
+        self.assertEqual(self.agent("POST", f"/api/ref/rule/{rid}", {"as": "a", "title": "t", "version": 1})[0], 403)
+        self.assertIn("Hiroba default", self.call("GET", f"/ref?kind=rule")[1])
+        # Editing on the Reference page makes it the user's own.
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": f"rule/{rid}", "title": "Mine", "body": "My wording.", "version": 1})[0], 200)
+        e = st.get("rule", rid)
+        self.assertEqual((e["version"], e["source"]["by"], e["body"]), (2, "user", "My wording."))
+        page = self.call("GET", f"/ref/rule/{rid}")[1]
+        self.assertIn("from you</span>", page)  # now; the history row still says where v1 came from
+        self.assertEqual(page.count("Hiroba default"), 1)
+
+    def test_a_retired_default_rule_stays_gone_after_a_restart(self):
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s._ref.update(store=None, err="", tried=0.0)
+        st = self.s.ref_store()
+        e = st.get("rule", "findings-go-on-a-card")
+        st.put("rule", e["id"], e["title"], e["body"], source={"by": "user", "via": "reference page"}, version=e["version"], state="retired")
+        self.s._ref.update(store=None, err="", tried=0.0)  # the hub restarts
+        again = self.s.ref_store()
+        self.assertIsNot(again, st)
+        self.assertEqual((again.get("rule", "findings-go-on-a-card")["state"], again.get("rule", "findings-go-on-a-card")["version"]), ("retired", 2))
 
     def test_an_accepted_decision_card_is_recorded_as_a_decision(self):
         st = self.ref_on()
@@ -2643,7 +2671,7 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/decision", {"path": rel7, "action": "asked", "note": "why?", "sha": self.sha(rel7)})
         self.call("POST", "/api/decision", {"path": rel7, "action": "rejected", "sha": self.sha(rel7)})
         self.call("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")})
-        self.assertEqual(st.index()["counts"], {"decision": 1})
+        self.assertEqual(st.index()["counts"], {"decision": 1, "rule": 3})
 
     def test_non_ascii_decision_titles_do_not_collide(self):
         # agent_name() drops a non-ASCII title to "", so two Japanese-titled cards once overwrote each
@@ -2669,12 +2697,12 @@ class HirobaTest(unittest.TestCase):
             (self.tmp / "decisions" / name).write_text(text)
             rel = "decisions/" + name
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-        self.assertEqual(st.index()["counts"], {})
+        self.assertEqual(st.index()["counts"], {"rule": 3})  # just the seeded defaults
         # A title that merely contains the word is still a decision.
         (self.tmp / "decisions" / "Fyodor migration.md").write_text("Pick a date.\n")
         rel = "decisions/Fyodor migration.md"
         self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
-        self.assertEqual(st.index()["counts"], {"decision": 1})
+        self.assertEqual(st.index()["counts"], {"decision": 1, "rule": 3})
 
     def test_a_proposed_rule_lands_only_when_you_accept_its_card_unchanged(self):
         st = self.ref_on()
@@ -2772,14 +2800,14 @@ class HirobaTest(unittest.TestCase):
         run = lambda *a: subprocess.run([sys.executable, str(SERVER / "ref_import.py"), *a], env=env, capture_output=True, text=True, timeout=20)
         dry = run("--dry-run").stdout
         self.assertIn("3 memories from 2 projects: pi, webapp", dry)
-        self.assertEqual(st.index()["counts"], {})  # a dry run writes nothing
+        self.assertEqual(st.index()["counts"], {"rule": 3})  # just the seeded defaults  # a dry run writes nothing
         out = run("--as", "claude-memory-mac").stdout
         self.assertIn("recorded 2, unchanged 0, refused 1", out)
         f = st.get("fact", "webapp-release-pinning")
         self.assertEqual((f["title"], f["fields"]["memory_type"], f["source"]["by"]), ("about release-pinning", "project", "claude-memory-mac"))
         self.assertEqual(f["links"][0]["to"], "project/webapp")
         self.assertIsNotNone(st.get("fact", "pi-printer"))
-        self.assertEqual(st.index()["counts"], {"fact": 2, "project": 2})  # no feedback, user, personal or secret
+        self.assertEqual(st.index()["counts"], {"fact": 2, "project": 2, "rule": 3})  # no feedback, user, personal or secret
         self.assertIn("recorded 0, unchanged 2", run("--as", "claude-memory-mac").stdout)
 
     def test_session_start_lists_the_reference_index(self):
@@ -2794,7 +2822,7 @@ class HirobaTest(unittest.TestCase):
         out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
         ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("ref search", ctx)
-        self.assertIn("Recently updated: fact/m4-pro-claims.", ctx)
+        self.assertIn("Recently updated: fact/m4-pro-claims, ", ctx)
         self.assertNotIn("Claim the M4 Pro first", ctx)  # titles are free text: never in the session's context
         self.s.config.DATABASE_URL = "off"  # no store: the hint stays as it was
         self.s._ref.update(store=None)

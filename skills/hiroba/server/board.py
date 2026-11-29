@@ -939,7 +939,10 @@ def cmd_ref(a, root: Path) -> None:
         src = d.get("source") or {}
         print(f"{d['kind']}/{d['id']}  v{d['version']}  {d['title']}" + ("  [unverified]" if d.get("unverified") else "")
               + ("  [retired]" if d.get("state") != "active" else ""))
-        print(f"source: {src.get('by', '?')} via {src.get('via', '?')}" + (f" ({src['card']})" if src.get("card") else ""))
+        if src.get("by") == "hiroba" and src.get("default"):
+            print("source: Hiroba default")  # seeded from default_rules.json; binds like the user's own rules
+        else:
+            print(f"source: {src.get('by', '?')} via {src.get('via', '?')}" + (f" ({src['card']})" if src.get("card") else ""))
         if d.get("body"):
             print("\n" + d["body"])
         for k, v in (d.get("fields") or {}).items():
