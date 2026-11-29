@@ -1,0 +1,5 @@
+# The tests the updater runs against this tree before switching to it, one per line.
+tests/test_hiroba.py
+tests/test_hiroba_ids.py
+tests/test_reference_store.py
+tests/test_webpush.py

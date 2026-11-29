@@ -38,6 +38,7 @@ PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
 DATA = Path(os.environ.get("HIROBA_DATA", HOME / "drafts"))
 DIR = DATA / ".review" / "update"
 SUB = os.environ.get("HIROBA_SUB", "skills/hiroba/server")  # the server folder inside the repo
+# Built-in fallback; a tree that carries updater/tests.txt names its own tests (see tests_for).
 TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py", "tests/test_webpush.py"]
 BRANCH = os.environ.get("HIROBA_BRANCH", "main")
 # Releases by default: main takes several pushes a day, and a tag is a version someone meant to ship.
@@ -210,6 +211,17 @@ def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
     run(["rsync", "-a", "--checksum", "--delete", "--exclude", "__pycache__", *excl, f"{src}/", f"{dst}/"])
 
 
+def tests_for(tree: Path) -> list:
+    """The tests to run for the tree about to be deployed: its updater/tests.txt (one path per line, # for
+    comments), else the built-in list. This script is the deployed (old) copy, so the new version names its own."""
+    try:
+        lines = (tree / SUB / "updater" / "tests.txt").read_text().splitlines()
+    except OSError:
+        return TESTS
+    found = [l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    return found or TESTS
+
+
 def test(tip: str) -> None:
     step("testing", f"running the tests for {tip[:7]} in a throwaway container")
     with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
@@ -220,7 +232,7 @@ def test(tip: str) -> None:
         run(["docker", "build", "-q", "-t", "hiroba-test", "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
             timeout=1200)
         cmd = ["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
-               "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in TESTS]]
+               "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in tests_for(tree)]]
         try:
             run(cmd, timeout=1800)
         except RuntimeError:
