@@ -4094,6 +4094,33 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("can't reach the hub", r.stdout)
 
+    def test_doctor_tells_a_default_config_from_a_broken_one(self):
+        # "{}" was reported as invalid JSON, and "[]" crashed every command.
+        port = urllib.parse.urlsplit(self.live()).port
+        cfg = self.tmp / "doc" / "config.json"
+        cfg.parent.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update(HIROBA_CONFIG=str(cfg), HIROBA_PORT=str(port), HIROBA_ROOT=str(self.tmp))
+        for content, code, says in ((None, 0, "no config file"), ("", 0, "all good"), ("{}", 0, "all good"),
+                                    ('{"token": "secret-abc"', 1, "isn't valid JSON"),
+                                    ("[]", 1, "isn't a JSON object"), ("null", 1, "isn't a JSON object")):
+            with self.subTest(content=content):
+                if content is not None:
+                    cfg.write_text(content)
+                r = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env=env,
+                                   capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+                self.assertIn(says, r.stdout)
+                self.assertEqual(r.stderr, "")  # no traceback
+                self.assertNotIn("secret-abc", r.stdout)
+                if code == 0:
+                    self.assertIn("hub answers (200)", r.stdout)
+                else:
+                    self.assertNotIn("hub answers", r.stdout)  # a broken config stops before the probes
+        cfg.write_text("[]")  # any other command reads it as no config instead of crashing
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "whoami"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotIn("Traceback", r.stderr)
+
     # ---------- notifications ----------
 
     PUSH_SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/dev-1",

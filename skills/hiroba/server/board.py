@@ -36,11 +36,18 @@ import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
 
 
+def _config_path() -> Path:
+    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+
+
 def _config() -> dict:
+    """The config file, or {} when it is missing, unreadable, not JSON or not a JSON object
+    (`board.py doctor` tells those apart)."""
     try:
-        return json.loads(Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser().read_text())
+        cfg = json.loads(_config_path().read_text())
     except (OSError, ValueError):
         return {}
+    return cfg if isinstance(cfg, dict) else {}
 
 
 def _root() -> Path:
@@ -374,14 +381,31 @@ def cmd_doctor(a, root: Path) -> None:
 
     v = sys.version_info
     say("ok" if v >= (3, 9) else "fail", f"python {v.major}.{v.minor}", "" if v >= (3, 9) else "Hiroba needs Python 3.9 or newer")
-    cfg_path = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
-    cfg = _config()
-    if not cfg_path.exists():
+    cfg_path = _config_path()
+    bad = ""
+    try:
+        with cfg_path.open() as f:
+            text = f.read()
+            mode = os.fstat(f.fileno()).st_mode & 0o777
+        cfg = json.loads(text) if text.strip() else {}  # an empty file means defaults, as it does for every command
+    except FileNotFoundError:
+        cfg = None
         say("ok", f"no config file at {cfg_path}: defaults (this machine only)")
-    elif not cfg and cfg_path.read_text().strip():
-        say("fail", f"{cfg_path} isn't valid JSON", "fix the file; until then every setting is ignored")
+    except ValueError:
+        bad = f"{cfg_path} isn't valid JSON"
+    except OSError as e:
+        bad = f"can't read {cfg_path}: {e.strerror or e}"
     else:
-        mode = cfg_path.stat().st_mode & 0o777
+        if not isinstance(cfg, dict):
+            bad = f"{cfg_path} isn't a JSON object"
+    if bad:
+        # Every command reads a broken config as no config: the probes below would test the defaults, not this setup.
+        say("fail", bad, "fix the file ({} means defaults); until then every setting is ignored")
+        print(f"\n{fails} problem(s)")
+        sys.exit(1)
+    if cfg is None:
+        cfg = {}
+    else:
         secret = any(cfg.get(k) for k in ("token", "key", "database_url"))
         if secret and mode & 0o077:
             say("warn", f"{cfg_path} holds a key and is mode {mode:o}", f"chmod 600 {cfg_path}")
@@ -888,10 +912,6 @@ def cmd_wait(a, root: Path) -> None:
             return
         if code is None:  # unreachable: look again in 15 s, like watch.sh
             time.sleep(max(0.0, min(15, end - time.time())))
-
-
-def _config_path() -> Path:
-    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
 
 
 def cmd_pair(a, root: Path) -> None:
