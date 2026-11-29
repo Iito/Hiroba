@@ -34,6 +34,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for the reviewer sign-in
+import webpush  # webpush.py next to this file: notifications to the reviewer's devices
 import board  # board.py next to this file: the session-board core, shared with the CLI
 import ids  # ids.py next to this file: session ids, shared with the CLI and the heartbeat hook
 from pathlib import Path
@@ -48,7 +49,11 @@ STATIC = {"marked.min.js": "vendor/marked.min.js", "mermaid.min.js": "vendor/mer
 STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png"}
 # The mark: a musubi-bumi (結び文), a letter folded into a strip and tied. Every page links the icons.
 ICON_LINKS = ("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>"
-              "<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'>")
+              "<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'><link rel='manifest' href='/manifest.webmanifest'>")
+MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope": "/", "display": "standalone",
+            "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
+            "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+                      {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
 # Headers on the inbox's own HTML pages. frame-ancestors + X-Frame-Options stop clickjacking; the
 # rest keeps a page (or a snippet injected into one, e.g. through a diagram) from reaching off-origin.
 # script-src keeps 'unsafe-inline': the pages carry inline <script> blocks and ~70 inline event
@@ -1080,7 +1085,8 @@ REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke",
                   "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
-                  "/api/update/check", "/api/update/apply", "/api/update/rollback"}
+                  "/api/update/check", "/api/update/apply", "/api/update/rollback",
+                  "/api/push/subscribe", "/api/push/remove", "/api/push/test"}
 _rev_lock = threading.Lock()
 _login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
 _login_seen = {"n": 0, "ts": 0, "ip": ""}  # every wrong try since start, for Settings: noticed, not just slowed
@@ -1649,6 +1655,154 @@ function upStart(label){var acts=document.getElementById('upacts');if(acts)acts.
 function upFinal(st,bad){var d=document.getElementById('updone');d.textContent='';if(bad){var s=document.createElement('span');s.style.color='var(--no)';s.textContent=(st&&st.message)||'Update failed.';d.appendChild(s);d.appendChild(document.createTextNode(' '));}var b=document.createElement('button');b.className='sm';b.textContent='Reload';b.onclick=function(){location.reload();};d.appendChild(b);}
 async function upPoll(){try{var r=await fetch('/api/update',{headers:{'Accept':'application/json'}});if(r.ok){var st=await r.json();upSet(st);var s=st.state||'';if(s==='done'||s==='idle'){setTimeout(function(){location.reload();},1500);return;}if(s==='failed'||s==='rolled-back'){upFinal(st,true);return;}}}catch(e){}if(Date.now()-upT0<90000){setTimeout(upPoll,1500);}else{upFinal(null,false);}}
 """
+
+
+# ---------- notifications: tell the reviewer's phone a card is waiting ----------
+# Web Push (webpush.py): a browser that signed in turns it on in Settings -> Notifications, which
+# registers /sw.js and hands the hub a push subscription. A watcher notices new cards and sends one
+# encrypted message per batch; the push service sees only ciphertext. Needs `cryptography` and a
+# secure origin (the HTTPS name, or localhost): what passkeys need too.
+
+PUSH = REVIEW / "push.json"  # {"subs": [{id, endpoint, p256dh, auth, label, ts, sent, fails}], "seen": [rel, ...]}
+VAPID = REVIEW / "vapid.json"  # the hub's own push key pair, made on first use, mode 600
+PUSH_HOSTS = tuple(_set(_setting("push_hosts", [])))  # push services beyond webpush.PUSH_HOSTS
+PUSH_SUBJECT = _setting("push_subject", "https://github.com/Iito/Hiroba")  # who to contact about our pushes
+PUSH_EVERY = 5.0
+PUSH_SKIP = ("backlog/",)  # task notes, not something waiting on the reviewer
+_push_lock = threading.Lock()
+
+
+def _json_load(path: Path, default):
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _json_save_private(path: Path, d) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(d, indent=1))
+    os.replace(tmp, path)
+
+
+def push_keys() -> dict:
+    with _push_lock:
+        k = _json_load(VAPID, {})
+        if not (k.get("private") and k.get("public")):
+            k = webpush.new_keys()
+            _json_save_private(VAPID, k)
+        return k
+
+
+def push_subs() -> list:
+    return _json_load(PUSH, {}).get("subs", [])
+
+
+def push_subscribe(sub: dict, label: str) -> dict:
+    clean = webpush.check_subscription(sub, PUSH_HOSTS)
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        subs = [x for x in d.get("subs", []) if x.get("endpoint") != clean["endpoint"]][-19:]  # at most 20 devices
+        rec = {"id": secrets.token_hex(4), **clean, "label": label[:80], "ts": int(time.time()), "sent": 0, "fails": 0}
+        d["subs"] = subs + [rec]
+        if "seen" not in d:  # the first device: what's waiting now isn't news
+            d["seen"] = sorted(_card_paths())
+        _json_save_private(PUSH, d)
+        return rec
+
+
+def push_remove(sub_id: str) -> bool:
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        keep = [x for x in d.get("subs", []) if x.get("id") != sub_id]
+        if len(keep) == len(d.get("subs", [])):
+            return False
+        d["subs"] = keep
+        _json_save_private(PUSH, d)
+        return True
+
+
+def push_send(message: dict, only: str = "") -> dict:
+    """Send to every subscribed device (or one): {"sent": n, "gone": n, "failed": n}. A device the push
+    service says is gone (404/410) is dropped; one that fails 10 times in a row too."""
+    keys, out = push_keys(), {"sent": 0, "gone": 0, "failed": 0}
+    results = {}
+    for sub in push_subs():
+        if only and sub.get("id") != only:
+            continue
+        try:
+            results[sub["id"]] = webpush.send(sub, message, keys, PUSH_SUBJECT, extra_hosts=PUSH_HOSTS)
+        except (webpush.PushError, KeyError, ValueError) as e:
+            print(f"push: not sent to {sub.get('label')}: {e}", flush=True)
+            results[sub.get("id")] = -1
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        keep = []
+        for sub in d.get("subs", []):
+            code = results.get(sub.get("id"))
+            if code is None:
+                keep.append(sub)
+            elif 200 <= code < 300:
+                sub.update(sent=int(time.time()), fails=0)
+                out["sent"] += 1
+                keep.append(sub)
+            elif code in (404, 410):
+                out["gone"] += 1
+                print(f"push: {sub.get('label')} unsubscribed (push service said {code}); dropped", flush=True)
+            else:
+                sub["fails"] = sub.get("fails", 0) + 1
+                out["failed"] += 1
+                print(f"push: {sub.get('label')} failed ({code or 'unreachable'})", flush=True)
+                if sub["fails"] < 10:
+                    keep.append(sub)
+        d["subs"] = keep
+        _json_save_private(PUSH, d)
+    return out
+
+
+def _card_paths() -> set:
+    return {f.relative_to(ROOT).as_posix() for f in ROOT.rglob("*.md")
+            if visible(f) and not f.relative_to(ROOT).as_posix().startswith(PUSH_SKIP)}
+
+
+def card_notice(new: list) -> dict:
+    """What the notification says: the card's title for one, a count and the first few for several."""
+    names = [Path(r).stem for r in sorted(new)]
+    if len(new) == 1:
+        plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
+        label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
+        return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
+    return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
+            "url": "/", "tag": "hiroba-card"}
+
+
+def push_watch_once() -> list:
+    """One pass of the watcher: the new cards it announced (and now counts as seen)."""
+    if not push_subs():
+        return []
+    now = _card_paths()
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        seen = set(d.get("seen", []))
+        new = sorted(now - seen)
+        d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
+        _json_save_private(PUSH, d)
+    if new:
+        push_send(card_notice(new))
+    return new
+
+
+def push_watcher() -> None:
+    while not STOPPING.is_set():
+        try:
+            push_watch_once()
+        except Exception as e:  # a full disk or an odd file must not stop the watcher
+            print(f"push watcher: {type(e).__name__}: {e}", flush=True)
+        STOPPING.wait(PUSH_EVERY)
 
 
 # ---------- reference store: facts agents look up before asking ----------
@@ -2873,6 +3027,50 @@ def passkeys_html() -> str:
             f"instead of typing the passcode.</p><div class='card'>{rows}{add}</div>")
 
 
+def notify_html() -> str:
+    """Settings -> Notifications: the devices that get a push when a card lands, and turning it on here."""
+    head = ("<h2 id='sec-notify'>Notifications</h2><p class='meta'>A notification on your phone or computer when an agent "
+            "puts a new card in the inbox. The message is encrypted for your device: the push service (Apple, Google, "
+            "Mozilla) only carries it.</p>")
+    if not webpush.available():
+        return head + ("<div class='card'><div class='row2 none'><div class='t'><span>Notifications need the "
+                       "<code>cryptography</code> package on the server (the container has it).</span></div></div></div>")
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a device')}</b><span>on since {esc(ago(x.get('ts') or 0))} · "
+        f"{'last sent ' + esc(ago(x['sent'])) if x.get('sent') else 'nothing sent yet'}"
+        f"{' · ' + str(x['fails']) + ' failed' if x.get('fails') else ''}</span></div>"
+        f"<button class='sm' onclick=\"pushAct('test','{esc(x.get('id') or '')}')\">Test</button>"
+        f"<button class='sm danger' onclick=\"pushAct('remove','{esc(x.get('id') or '')}')\">Remove</button></div>"
+        for x in push_subs()
+    ) or "<div class='row2 none'><div class='t'><span>No device gets notifications yet.</span></div></div>"
+    https = ", ".join(f"<a href='https://{esc(h)}/settings#sec-notify'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
+    where = (f"Open Settings at {https} to turn them on." if https else
+             "They need this inbox on an HTTPS name (a proxy; ADMIN.md, \"Behind an HTTPS proxy\") or opened as localhost.")
+    add = ("<div class='row2'><div class='t'><b>This device</b><span id='pushm'>Checking…</span></div>"
+           "<button class='sm pri' id='pushon' hidden onclick='pushOn()'>Turn on here</button></div>")
+    js = ("<script>const PJ={method:'POST',headers:{'Content-Type':'application/json'}};"
+          "async function pushAct(a,id){if(a==='remove'&&!confirm('Stop notifications on this device?'))return;"
+          "const r=await fetch('/api/push/'+a,{...PJ,body:JSON.stringify({id})});"
+          "if(a==='test'){const o=r.ok?await r.json():{};document.getElementById('pushm').textContent=r.ok?(o.sent?'Test sent':'Not sent: the push service refused it'):await r.text()}else if(r.ok)location.reload()}"
+          "function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');s+='='.repeat((4-s.length%4)%4);return Uint8Array.from(atob(s),c=>c.charCodeAt(0))}"
+          "async function pushOn(){const m=document.getElementById('pushm');try{"
+          "const kr=await fetch('/api/push/key');if(!kr.ok){m.textContent=await kr.text();return}const key=(await kr.json()).key;"
+          "const reg=await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;"
+          "if(await Notification.requestPermission()!=='granted'){m.textContent='Notifications are blocked for this site: allow them in the browser or system settings.';return}"
+          "let sub=await reg.pushManager.getSubscription();if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(key)});"
+          "const r=await fetch('/api/push/subscribe',{...PJ,body:JSON.stringify({subscription:sub.toJSON()})});"
+          "m.textContent=r.ok?'On for this device':await r.text();if(r.ok)setTimeout(()=>location.reload(),700)}catch(e){m.textContent='Could not turn them on: '+e.message}}"
+          "(async function(){const m=document.getElementById('pushm'),b=document.getElementById('pushon');"
+          "const ios=/iPhone|iPad/.test(navigator.userAgent),app=matchMedia('(display-mode: standalone)').matches||navigator.standalone;"
+          f"if(!window.isSecureContext){{m.innerHTML={json.dumps(where)};return}}"
+          "if(!('serviceWorker' in navigator)||!('PushManager' in window)){m.textContent=ios&&!app?"
+          "'On iPhone and iPad: Share, then Add to Home Screen, open Hiroba from there and turn them on.':'This browser has no Web Push.';return}"
+          "const reg=await navigator.serviceWorker.getRegistration('/');const sub=reg&&await reg.pushManager.getSubscription();"
+          "if(sub&&Notification.permission==='granted'){m.textContent='On for this device.';return}"
+          "m.textContent='Off on this device.';b.hidden=false})()</script>")
+    return head + f"<div class='card'>{rows}{add}</div>" + js
+
+
 def machines_html() -> str:
     """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
     reqs = "".join(
@@ -2924,7 +3122,7 @@ def tabs_js(first: str, aliases: str = "{}", after: str = "") -> str:
             "addEventListener('hashchange',()=>show(location.hash.slice(1)));show(location.hash.slice(1))})()</script>")
 
 
-SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"),
+SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-notify", "Notifications"),
             ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
 
 
@@ -2994,6 +3192,7 @@ def settings_page() -> bytes:
         + "<div class='tp' data-t='machines'>" + machines_html() + "</div>"
         + "<div class='tp' data-t='sec-update' hidden>" + update_html() + "</div>"
         + "<div class='tp' data-t='sec-reviewer' hidden>" + reviewer_html() + "</div>"
+        + "<div class='tp' data-t='sec-notify' hidden>" + notify_html() + "</div>"
         + f"<div class='tp' data-t='sec-features' hidden><h2 id='sec-features'>Features</h2><div class='card'>{feats}</div></div>"
         + f"<div class='tp' data-t='sec-voice' hidden><h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div></div>"
         + "<div class='tp' data-t='sec-platforms' hidden><h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
@@ -4180,6 +4379,22 @@ class Handler(BaseHTTPRequestHandler):
         print(f"update requested: {action} {sha_[:12]} from {ip}", flush=True)
         return self.send_json(202, req)
 
+    def push_post(self, path: str, body: dict) -> None:
+        if not webpush.available():
+            return self.send(503, b"notifications need the cryptography package on the server (the container has it)", "text/plain")
+        if path == "/api/push/subscribe":
+            try:
+                rec = push_subscribe(body.get("subscription"), device_label(self.headers.get("User-Agent", "")))
+            except webpush.PushError as e:
+                return self.send(400, f"Notifications not turned on: {e}.".encode(), "text/plain")
+            print(f"push: notifications on for {rec['label']}", flush=True)
+            return self.send_json(200, {"id": rec["id"], "label": rec["label"]})
+        if path == "/api/push/remove":
+            return self.send_json(200 if push_remove(str(body.get("id") or "")) else 404, {})
+        out = push_send({"title": "Hiroba", "body": "Notifications work on this device.", "url": "/settings#sec-notify",
+                         "tag": "hiroba-test"}, only=str(body.get("id") or ""))
+        return self.send_json(200, out)
+
     def session_cookie(self, tok: str) -> str:
         # Secure when the browser reached us over HTTPS (through the proxy): then it's never sent in clear.
         return (f"{REVIEWER_COOKIE}={tok}; Path=/; Max-Age={REVIEWER_TTL}; HttpOnly; SameSite=Lax"
@@ -4299,6 +4514,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (HERE / STATIC[name]).read_bytes(), STATIC_TYPES[Path(name).suffix])
             except OSError:
                 return self.send(404, b"static file missing; reinstall", "text/plain")
+        if url.path == "/sw.js":  # at the root, so the worker's scope is the whole inbox
+            return self.send(200, (HERE / "static" / "sw.js").read_bytes(), "text/javascript; charset=utf-8")
+        if url.path == "/manifest.webmanifest":  # lets a phone add the inbox to its Home Screen (iOS push needs that)
+            return self.send(200, json.dumps(MANIFEST).encode(), "application/manifest+json")
+        if url.path == "/api/push/key":
+            if not webpush.available():
+                return self.send(503, b"notifications need the cryptography package on the server (the container has it)", "text/plain")
+            return self.send_json(200, {"key": push_keys()["public"]})
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
             return self.send(200, (HERE / STATIC["favicon.svg"]).read_bytes(), "image/svg+xml")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
@@ -4469,6 +4692,8 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
             return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")
         # Pairing approvals: the review pages only, never an agent key (allowed() keeps those to AGENT_PATHS).
+        if path in ("/api/push/subscribe", "/api/push/remove", "/api/push/test"):
+            return self.push_post(path, body)
         if path == "/api/pair/approve":
             dev = pair_approve(str(body.get("pin") or ""))
             return self.send_json(200, {"name": dev["name"], "ip": dev["ip"]}) if dev else \
@@ -5365,6 +5590,8 @@ def main() -> None:
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    if webpush.available():
+        threading.Thread(target=push_watcher, daemon=True).start()
     srv.serve_forever()
     end = time.time() + 3
     while ACTIVE[0] and time.time() < end:

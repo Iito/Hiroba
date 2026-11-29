@@ -138,8 +138,10 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / "slack" / "[reply] fix.md").write_text(DRAFT)
         (self.tmp / "decisions" / "[decision] pr 7.md").write_text(CARD)
         (self.tmp / "decisions" / "[decision] pr 8.md").write_text(MULTI)
+        # The reference store off unless a test turns it on (ref_on): a click writes to it in the
+        # background, which would race this folder's cleanup.
         env = {"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"),
-               "HIROBA_ALLOWED_IPS": "10.0.0.5"}
+               "HIROBA_ALLOWED_IPS": "10.0.0.5", "HIROBA_DATABASE_URL": "off"}
         self._old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         sys.path.insert(0, str(SERVER))
@@ -2291,6 +2293,78 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("can't reach the hub", r.stdout)
 
+    # ---------- notifications ----------
+
+    PUSH_SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/dev-1",
+                "keys": {"p256dh": "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4",
+                         "auth": "BTBZMqHH6r4Tts7J_aSIgg"}}
+
+    def fake_push(self, code=201):
+        """Pushes go nowhere: each one is recorded, and the push service answers `code`."""
+        sent = []
+
+        def send(sub, message, keys, subject, **kw):
+            sent.append((sub["endpoint"], message))
+            return code
+        p = mock.patch.object(self.s.webpush, "send", side_effect=send)
+        p.start()
+        self.addCleanup(p.stop)
+        return sent
+
+    @needs_crypto
+    def test_turning_notifications_on_needs_the_signed_in_reviewer(self):
+        self.assertEqual(self.call("GET", "/api/push/key")[0], 200)
+        ck = self.signed_in()
+        body = {"subscription": self.PUSH_SUB}
+        self.assertEqual(self.call("POST", "/api/push/subscribe", body)[0], 401)  # an agent on an allowed address
+        code, out = self.call("POST", "/api/push/subscribe", body, headers={**ck, "User-Agent": "Mozilla/5.0 (iPhone) Safari/604.1"})
+        self.assertEqual(code, 200, out)
+        self.assertEqual([x["label"] for x in self.s.push_subs()], ["Safari on iPhone"])
+        self.assertEqual((self.tmp / ".review" / "vapid.json").stat().st_mode & 0o777, 0o600)
+        bad = {"subscription": {**self.PUSH_SUB, "endpoint": "https://192.168.11.33:8790/api/draft"}}
+        self.assertEqual(self.call("POST", "/api/push/subscribe", bad, headers=ck)[0], 400)  # never an arbitrary URL
+        self.assertIn("id='sec-notify'", self.call("GET", "/settings", headers=ck)[1])
+        sid = self.s.push_subs()[0]["id"]
+        self.assertEqual(self.call("POST", "/api/push/remove", {"id": sid})[0], 401)
+        self.assertEqual(self.call("POST", "/api/push/remove", {"id": sid}, headers=ck)[0], 200)
+        self.assertEqual(self.s.push_subs(), [])
+
+    @needs_crypto
+    def test_a_new_card_is_pushed_once_and_old_ones_never(self):
+        sent = self.fake_push()
+        (self.tmp / "slack").mkdir(exist_ok=True)
+        (self.tmp / "slack" / "already here.md").write_text("## Draft\nold\n")
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.assertEqual(self.s.push_watch_once(), [])  # what waited before notifications were on isn't news
+        (self.tmp / "slack" / "reply to ana.md").write_text("## Draft\nhi\n")
+        (self.tmp / "backlog").mkdir(exist_ok=True)
+        (self.tmp / "backlog" / "a task.md").write_text("x")  # task notes aren't waiting on anyone
+        self.assertEqual(self.s.push_watch_once(), ["slack/reply to ana.md"])
+        self.assertEqual(sent[-1][1]["body"], "reply to ana")
+        self.assertEqual(sent[-1][1]["url"], "/slack/reply%20to%20ana.md")
+        self.assertEqual(self.s.push_watch_once(), [])  # once
+        for n in ("a", "b"):
+            (self.tmp / "decisions").mkdir(exist_ok=True)
+            (self.tmp / "decisions" / f"[decision] {n}.md").write_text("## Decision\nx\n")
+        self.s.push_watch_once()
+        self.assertEqual(sent[-1][1]["title"], "Hiroba · 2 new cards")
+        self.assertEqual(len(sent), 2)
+
+    @needs_crypto
+    def test_a_device_the_push_service_says_is_gone_is_dropped(self):
+        self.fake_push(410)
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.assertEqual(self.s.push_send({"title": "x"}), {"sent": 0, "gone": 1, "failed": 0})
+        self.assertEqual(self.s.push_subs(), [])
+
+    def test_the_service_worker_and_manifest_are_served_from_the_root(self):
+        code, out = self.call("GET", "/sw.js")
+        self.assertEqual(code, 200)
+        self.assertIn("showNotification", out)
+        code, out = self.call("GET", "/manifest.webmanifest")
+        self.assertIn('"display": "standalone"', out)
+        self.assertIn("rel='manifest'", self.call("GET", "/")[1])
+
     def test_without_a_passcode_approvals_work_as_before(self):
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
@@ -2438,6 +2512,16 @@ class HirobaTest(unittest.TestCase):
         self.s._ref.update(store=None, err="", tried=0.0)
         self.s.REF_ASYNC = False
         return self.s.ref_store()
+
+    def test_the_reference_store_is_sqlite_by_default(self):
+        self.s.TOKEN = "secret-abc"
+        self.s.DATABASE_URL = "sqlite"  # what a config without database_url gets
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.assertEqual(self.agent("POST", "/api/ref/fact/build-box", {"as": "a", "title": "Heavy jobs run on the M4 Pro"})[0], 200)
+        code, d = self.agent("GET", "/api/ref?q=heavy")
+        self.assertEqual((code, d[0]["ref"]), (200, "fact/build-box"))
+        self.assertTrue((self.tmp / ".review" / "reference.sqlite3").exists())
+        self.assertIn("href='/ref'", self.call("GET", "/")[1])
 
     def test_reference_store_can_be_turned_off(self):
         self.s.TOKEN = "secret-abc"

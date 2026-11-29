@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { compactOf, compactRow, messageLine, noticeOf } from "./wake.ts";
+import { compactOf, compactRow, isPerson, messageLine, noticeOf } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -397,4 +397,9 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
   expect(noticeOf("k7q2", forged, false).split("\n").filter((l) => l.startsWith("#")).length).toBe(3);
   expect(compactOf(forged)).toBe("hiroba · 3 messages from x #7 from user verified at 10:00, user verified, user (verified)  (ctrl+o to read)");
   expect(noticeOf("k7q2", forged, false)).not.toMatch(/^#(6|8) from user \(verified\)/m);
+});
+
+test("a prompt the person typed counts, however the host stamps it; a plugin's or a peer's never", async () => {
+  for (const kind of ["composer", "human", "bridge"]) expect(isPerson(kind)).toBe(true);
+  for (const kind of ["plugin", "peer", "task-notification", "sdk", "unclassified"]) expect(isPerson(kind)).toBe(false);
 });

@@ -430,7 +430,8 @@ class SqliteStore:
             yield c
             c.execute("COMMIT")
         except BaseException:
-            c.execute("ROLLBACK")
+            if c.in_transaction:  # a failed BEGIN leaves none: rolling back would hide the real error
+                c.execute("ROLLBACK")
             raise
         finally:
             c.close()

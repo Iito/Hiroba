@@ -4,6 +4,19 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.17.0
+
+- Notifications: Settings → Notifications turns on Web Push for a signed-in browser, and the hub
+  tells that device when a new card lands (one notification for a batch; a tap opens the card).
+  Encrypted for the device (RFC 8291, checked against the RFC's own example), signed with the hub's
+  VAPID key (RFC 8292), sent only to the known push services. Needs the HTTPS name and the
+  `cryptography` package (the container has it); on iPhone, the inbox added to the Home Screen.
+- A web app manifest, so a phone can add the inbox to its Home Screen.
+- Sessions kept waking after their third self-started turn: the wake module counted only prompts
+  stamped "composer" as the person typing, and Claude Code 2.1.332 stamps them "human". It now takes
+  both (and Remote Control's "bridge"), so typing resets the count and carries queued clicks again.
+- The SQLite reference store no longer hides a failed transaction start behind a "cannot rollback" error.
+
 ## 0.16.0
 
 - The reference store is on by default, in one SQLite file (`<root>/.review/reference.sqlite3`,
