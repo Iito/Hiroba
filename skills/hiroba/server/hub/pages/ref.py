@@ -1,0 +1,140 @@
+"""The reference store pages: search list and one entry."""
+from __future__ import annotations  # "list | None" hints on Python 3.9
+
+import json
+import urllib.parse
+
+from hub.refs import _ref, ref_on, ref_parse, ref_store
+from hub.pages.base import _asset, _css, _js, esc, href, linkify, page
+
+
+REF_CSS = _asset("ref.css")
+
+
+REF_JS = _asset("ref.js")
+
+
+def _ref_source(src: dict) -> str:
+    if not src:
+        return ""
+    if src.get("by") == "user":
+        how = "card" if src.get("via") == "card" else "you"
+        extra = f", proposed by {esc(src['proposed_by'])}" if src.get("proposed_by") else ""
+        card = f" · <a href='{href(src['card'])}'>card</a>" if src.get("card") else ""
+        return f"<span class='tag user'>from {how}{extra}</span>{card}"
+    return f"<span class='tag'>by {esc(str(src.get('by', '?')))}</span>"
+
+
+def _ref_unavailable() -> bytes:
+    msg = ("The reference store is off (<code>database_url</code> is <code>off</code> in the server's config)." if not ref_on()
+           else "The reference store can't be reached right now" + (f": <code>{esc(_ref['err'])}</code>" if _ref["err"] else "") + ".")
+    return page("Reference", f"<h1>Reference</h1><div class='empty'>{msg}</div>", active="ref")
+
+
+def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
+    import ref as refmod
+    st = ref_store()
+    if st is None:
+        return _ref_unavailable()
+    try:
+        ix = st.index()
+        hits = st.search(q, kind if kind in refmod.KINDS else None, 60, include_retired=retired)
+    except Exception as e:
+        print(f"reference store error: {e}", flush=True)
+        return _ref_unavailable()
+    counts = ix["counts"]
+    qs = lambda k: "/ref?" + urllib.parse.urlencode({k2: v for k2, v in (("q", q), ("kind", k)) if v})
+    tabs = f"<a class='{'on' if not kind else ''}' href='{qs('')}'>all {sum(counts.values())}</a>" + "".join(
+        f"<a class='{'on' if kind == k else ''}' href='{qs(k)}'>{k} {counts.get(k, 0)}</a>" for k in refmod.KINDS)
+    rows = "".join(
+        f"<div class='hit'><div><a href='/ref/{esc(h['ref'])}'><b>{esc(h['title'])}</b></a>"
+        + ("<span class='tag'>retired</span>" if h["state"] != "active" else "")
+        + ("<span class='tag warn'>unverified</span>" if h.get("unverified") else "")
+        + _ref_source(h.get("source") or {})
+        + f"</div><div class='r'>{esc(h['ref'])} · v{h['version']}</div>"
+        + (f"<div class='s'>{esc(h['snippet'])}</div>" if h["snippet"] else "") + "</div>"
+        for h in hits
+    ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
+    opts = "".join(f"<option>{k}</option>" for k in refmod.KINDS)
+    new = (
+        "<details><summary>New entry</summary><form id='rf-new' class='rf' onsubmit='refSave(\"rf-new\");return false'>"
+        f"<div class='row'><select name='kind' onchange='this.form.ref.value=this.value+\"/\"+this.form.slug.value'>{opts}</select>"
+        "<input name='slug' placeholder='id, e.g. build-box' oninput='this.form.ref.value=this.form.kind.value+\"/\"+this.value'>"
+        "<input type='hidden' name='ref'></div>"
+        "<div class='row'><input name='title' placeholder='One-line title' style='flex:1'></div>"
+        "<textarea name='body' placeholder='The details, in Markdown'></textarea>"
+        "<div class='row'><button>Save</button><span class='meta'>A rule you save here binds every session.</span></div></form></details>"
+    )
+    body = (
+        f"{_css('ref.css')}<div class='rf'><h1>Reference</h1>"
+        "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
+        "rules and decisions only from you.</div>"
+        f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
+        + (f"<input type='hidden' name='kind' value='{esc(kind)}'>" if kind else "")
+        + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
+        f"{rows}{new}</div>{_js('ref.js')}"
+    )
+    return page("Reference", body, active="ref")
+
+
+def ref_entry_page(raw: str) -> bytes:
+    import ref as refmod
+    st = ref_store()
+    if st is None:
+        return _ref_unavailable()
+    kind, id_ = ref_parse(raw)
+    try:
+        e = st.get(kind, id_) if kind else None
+        hist = st.versions(kind, id_) if e else []
+    except Exception as ex:
+        print(f"reference store error: {ex}", flush=True)
+        return _ref_unavailable()
+    if not e:
+        return page("Not found", f"<div class='empty'>No <code>{esc(raw)}</code> in the reference. <a href='/ref'>Search</a></div>", active="ref")
+    ref_ = f"{kind}/{id_}"
+    fields = "".join(f"<tr><td>{esc(k)}</td><td>{linkify(json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v)}</td></tr>"
+                     for k, v in (e.get("fields") or {}).items())
+    links = "".join(
+        f"<tr><td><a href='/ref/{esc(l['from'])}'>{esc(l['from'])}</a></td><td>{esc(l['rel'])}</td>"
+        f"<td><a href='/ref/{esc(l['to'])}'>{esc(l['to'])}</a></td>"
+        f"<td><button class='sm' onclick=\"refUnlink('{esc(l['from'])}','{esc(l['rel'])}','{esc(l['to'])}')\">Remove</button></td></tr>"
+        for l in e.get("links", []))
+    hist_rows = "".join(
+        f"<tr><td>v{h.get('version')}</td><td>{esc(str(h.get('updated_at', ''))[:16].replace('T', ' '))}</td><td>{esc(h.get('title', ''))}</td>"
+        f"<td>{_ref_source(h.get('source') or {})}</td><td><button class='sm' onclick='refRestore(\"{esc(ref_)}\",{int(h.get('version', 0))})'>Restore</button></td></tr>"
+        for h in hist)
+    states = "".join(f"<option{' selected' if s_ == e['state'] else ''}>{s_}</option>" for s_ in refmod.STATES)
+    edit = (
+        f"<details><summary>Edit</summary><form id='rf-edit' onsubmit='refSave(\"rf-edit\");return false'>"
+        f"<input type='hidden' name='ref' value='{esc(ref_)}'><input type='hidden' name='version' value='{e['version']}'>"
+        f"<div class='row'><input name='title' value='{esc(e['title'])}' style='flex:1'>"
+        f"<select name='state'>{states}</select></div>"
+        f"<textarea name='body'>{esc(e['body'])}</textarea><div class='row'><button>Save</button></div></form></details>"
+    )
+    promote = ""
+    if kind == "decision":
+        promote = (
+            "<details><summary>Make it a rule</summary><div class='meta'>A decision covers this one case; a rule binds every session. "
+            "Write the rule as narrowly as you mean it.</div>"
+            f"<form id='rf-rule' onsubmit='refSave(\"rf-rule\",{{from:\"{esc(ref_)}\"}});return false'>"
+            f"<div class='row'><label>rule/</label><input name='slug' value='{esc(id_)}' oninput='this.form.ref.value=\"rule/\"+this.value'>"
+            f"<input type='hidden' name='ref' value='rule/{esc(id_)}'></div>"
+            f"<div class='row'><input name='title' value='{esc(e['title'])}' style='flex:1'></div>"
+            "<textarea name='body' placeholder='The rule, as every session should read it'></textarea>"
+            "<div class='row'><button>Save rule</button></div></form></details>"
+        )
+    seen = str(e.get("verified_at") or "")[:16].replace("T", " ")
+    body = (
+        f"{_css('ref.css')}<div class='rf'><div class='meta'><a href='/ref'>Reference</a> · <a href='/ref?kind={kind}'>{kind}</a></div>"
+        f"<h1>{esc(e['title'])}</h1><div class='meta'><code>{esc(ref_)}</code> · v{e['version']} · checked {esc(seen)}"
+        + (" <span class='tag warn'>unverified</span>" if e.get("unverified") else "")
+        + (" <span class='tag'>retired</span>" if e["state"] != "active" else "")
+        + f" {_ref_source(e.get('source') or {})}</div><div id='rf-err' class='blk' style='display:none'></div>"
+        + (f"<div class='body'>{linkify(e['body'])}</div>" if e["body"] else "")
+        + (f"<h2>Fields</h2><table>{fields}</table>" if fields else "")
+        + (f"<h2>Links</h2><table>{links}</table>" if links else "")
+        + edit + promote
+        + (f"<details><summary>History ({len(hist)})</summary><table>{hist_rows}</table></details>" if hist else "")
+        + f"</div>{_js('ref.js')}"
+    )
+    return page(e["title"], body, active="ref")
