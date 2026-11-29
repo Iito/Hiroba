@@ -1,0 +1,329 @@
+"""Cards and clicks: where a card's text, owner, versions and decisions are kept, and the click log.
+Layer: config -> net -> store -> messages. Reads REF_ASYNC as config.REF_ASYNC.
+Names defined further up the stack (board_data, forget_days, ref_on, ref_on_click, _load_props, _save_props)
+are bound onto this module by serve.py until their own modules exist; see the end of serve.py."""
+from __future__ import annotations  # "int | None" hints on Python 3.9
+
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+import ids
+from hub import config
+from hub.config import CLICK, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sanitize_seg(s: str) -> str:
+    # Collapse one path segment to something safe: no separators or colons (the title convention),
+    # and no leading/trailing dot so it can't become a dotfile, "." or ".." traversal.
+    return re.sub(r"[/:\\]", "-", s).strip().strip(".").strip()
+
+
+# A clean segment after sanitizing: starts alphanumeric, no "..". Anything else is rejected (400)
+# rather than mangled into a junk folder like "-..-etc".
+SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
+# A card title may also start with the kind tag SKILL.md names cards by: [go], [done] or [decision].
+TITLE_SEG = re.compile(r"^(?:\[(?:go|done|decision)\] ?)?[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$", re.I)
+
+
+def visible(p: Path) -> bool:
+    return not any(part.startswith(".") for part in p.relative_to(ROOT).parts)
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def status_of(state: dict, rel: str, data: bytes) -> str:
+    # A decision only counts for the text it was made on; any edit makes it pending again.
+    s = state.get(rel)
+    if not s or s.get("sha") != sha(data):
+        return "pending"
+    return s["status"]
+
+
+# ---------- card owners: the session a card belongs to ----------
+# Kept beside the cards, never in them: writing the owner into a card would change its sha, and
+# a click is only valid for the exact text the reviewer saw.
+
+OWNERS = REVIEW / "owners.json"  # {rel: {"owner": name, "owner_id": hub id or "", "sid": session id or "", "ts": iso}}
+OWNERS_LOCK = threading.Lock()
+
+
+def load_owners() -> dict:
+    try:
+        d = json.loads(OWNERS.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "") -> None:
+    """Record `name` (and its hub id) as the session that posted the card, and drop entries whose card is gone."""
+    with OWNERS_LOCK:
+        REVIEW.mkdir(exist_ok=True)
+        d = {k: v for k, v in load_owners().items() if (ROOT / k).is_file()}
+        d[rel] = {"owner": name, "owner_id": owner_id, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds")}
+        tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
+        os.replace(tmp, OWNERS)
+
+
+def stats_of(bd: dict) -> list:
+    """The status dicts of a board_data() answer."""
+    return [s["stat"] for s in bd["sessions"].values() if s.get("stat")]
+
+
+def card_owners(claims: list | None = None, stats=None) -> dict:
+    """{rel: (label, how, id)} for every card with a known owner. how is "posted" (the session that
+    posted it over /api/draft), else "claimed" (a live claim), else "working" (the newest status
+    whose --card is this card). id is the owner's hub id, "" when the entry never resolved to a
+    session. The label is the session's current name when its id is still known. Pass a
+    board_data()'s claims and stats_of() to skip reading them again."""
+    if claims is None or stats is None:
+        bd = board_data()
+        claims, stats = bd["claims"], stats_of(bd)
+    out = {}
+    for s in sorted(stats.values() if isinstance(stats, dict) else stats, key=lambda s: s.get("ts", 0)):
+        if s.get("card") and s.get("name"):
+            out[s["card"]] = (s["name"], "working", str(s.get("id") or ""))
+    for c in claims:
+        if c.get("card") and c.get("owner"):
+            out[c["card"]] = (c["owner"], "claimed", str(c.get("owner_id") or ""))
+    for rel, o in load_owners().items():
+        if isinstance(o, dict) and o.get("owner"):
+            out[rel] = (str(o["owner"]), "posted", str(o.get("owner_id") or ""))
+    for rel, (label, how, oid) in list(out.items()):
+        rec = ids.get(ROOT, oid) if oid else None
+        if rec is not None:
+            out[rel] = (rec.get("name") or rec["id"], how, rec["id"])
+    return out
+
+
+VERSIONS = REVIEW / "versions"
+VERSION_LOG = REVIEW / "versions.jsonl"
+
+
+def jsonl_lines(p: Path) -> list:
+    """A JSONL log's complete lines, split on "\\n" only, so line numbers match wc -l and sed in
+    watch.sh. Not str.splitlines(): it also splits on U+2028, U+2029, U+0085 and others, which
+    json.dumps(ensure_ascii=False) leaves raw inside a note, cutting a record in two (both halves
+    invalid JSON, so the click was dropped) and shifting every line number after it. A last line
+    without its "\\n" is still being written; wc -l doesn't count it, and neither does this."""
+    return p.read_bytes().decode("utf-8", errors="replace").split("\n")[:-1]
+_last_version: dict = {}
+
+
+def _load_versions() -> None:
+    try:
+        for line in jsonl_lines(VERSION_LOG):
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            _last_version[e["path"]] = e["sha"]
+    except OSError:
+        pass
+
+
+def snapshot(rel: str, data: bytes) -> None:
+    """Keep every distinct version of a draft, so the page can show what changed between them."""
+    h = sha(data)
+    if _last_version.get(rel) == h:
+        return
+    with LOCK:
+        if _last_version.get(rel) == h:
+            return
+        VERSIONS.mkdir(parents=True, exist_ok=True)
+        snap = VERSIONS / f"{h}.md"
+        if not snap.exists():
+            snap.write_bytes(data)
+        with VERSION_LOG.open("a") as f:
+            f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "sha": h}) + "\n")
+        _last_version[rel] = h
+
+
+def versions(rel: str) -> list:
+    try:
+        lines = jsonl_lines(VERSION_LOG)
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("path") == rel and (not out or out[-1]["sha"] != e["sha"]):
+            out.append(e)
+    return out
+
+
+def version_text(h: str) -> str:
+    try:
+        return (VERSIONS / f"{h}.md").read_text()
+    except OSError:
+        return ""
+
+
+def history(rel: str) -> list:
+    try:
+        lines = jsonl_lines(DECISIONS)
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("path") == rel:
+            out.append(e)
+    return out
+
+
+def record(rel: str, action: str, note: str, data: bytes) -> None:
+    snapshot(rel, data)
+    label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
+    owner_rec = ids.get(ROOT, oid) if oid else None
+    owner_live = owner_rec is not None and ids.is_live(ROOT, owner_rec, forget_days=forget_days())
+    with LOCK:
+        REVIEW.mkdir(exist_ok=True)
+        state = load_state()
+        entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
+        if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
+            entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
+        elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
+            entry["owner_was"] = label
+        elif label:  # an owner that never resolved to a session (written before ids): by name, as before
+            entry["owner"] = label
+        if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
+            status = {"refresh": "updating", "chose": "decided"}.get(action, action)
+            state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+        elif action == "reopened":
+            state.pop(rel, None)
+        tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
+        os.replace(tmp, STATE)
+        with DECISIONS.open("a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    if action in SIGNAL:
+        with CLICK:
+            CLICK.notify_all()
+        with WAKE:
+            WAKE.notify_all()
+    if action == "rejected" and rel.startswith("decisions/"):
+        with LOCK:
+            props = _load_props()
+            if props.get(rel, {}).get("status") == "pending":
+                props[rel]["status"] = "dropped"
+                _save_props(props)
+    if ref_on() and action in ("accepted", "chose") and rel.startswith("decisions/"):
+        if config.REF_ASYNC:
+            threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
+        else:
+            ref_on_click(rel, action, note, data)
+
+
+def new_clicks(after: int) -> tuple:
+    try:
+        lines = jsonl_lines(DECISIONS)
+    except OSError:
+        return after, []
+    out = []
+    for line in lines[after:]:
+        try:
+            if json.loads(line).get("action") in SIGNAL:
+                out.append(line)
+        except ValueError:
+            pass
+    return len(lines), out
+
+
+def _from_end(after: int) -> int:
+    """A cursor below 0 (a first run) or past the end of the log (it was truncated) means "from now"."""
+    try:
+        n = len(jsonl_lines(DECISIONS))
+    except OSError:
+        n = 0
+    return n if after < 0 or after > n else after
+
+
+def _rec(who) -> dict:
+    """A session record. Given an id, the registry's record for it; given anything else, a stand-in
+    for a bare name (the id is the name itself), which matches a line from before ids by name."""
+    if isinstance(who, dict):
+        return who
+    return ids.get(ROOT, str(who)) or {"id": str(who), "name": str(who)}
+
+
+def _scope(who) -> tuple:
+    """(record, ids it answers to, names it answers to, first message line, first click line)."""
+    rec = _rec(who)
+    mine = ids.ids_of(ROOT, rec)
+    sessions = ids.load(ROOT)["sessions"]
+    pool = [sessions[i] for i in mine if i in sessions] or [rec]  # a folded-in session may have seen more of the logs
+    return (rec, mine, ids.names_of(rec),
+            min(r.get("m0", 0) for r in pool), min(r.get("c0", 0) for r in pool))
+
+
+def click_is_for(e: dict, mine: set, names: set) -> bool:
+    """A click is for a session when it names the session as the owner (by id, else by name for a
+    line from before ids), or names no owner: those go to every listener, as they always did."""
+    if e.get("owner_id"):
+        return e["owner_id"] in mine
+    return not e.get("owner") or e["owner"] in names
+
+
+def clicks_for(who, after: int) -> tuple:
+    """(log line count, click lines past line `after` that are for the session): clicks on a card it
+    owns, and clicks on a card nobody owns. A session never gets a click from before it existed."""
+    try:
+        lines = jsonl_lines(DECISIONS)
+    except OSError:
+        return 0, []
+    _rec_, mine, names, _m0, c0 = _scope(who)
+    if c0 > len(lines):  # the click log was cleared: this session's start is "from the top" again
+        c0 = 0
+    out = []
+    for line in lines[max(after, c0):]:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if e.get("action") in SIGNAL and click_is_for(e, mine, names):
+            out.append(line)
+    return len(lines), out
+
+
+def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an anonymous waiter's label, not a session
+    """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks."""
+    after = _from_end(after)
+    end = time.time() + timeout
+    with CLICK:
+        LISTENERS.setdefault(who, {"active": 0, "ts": 0})["active"] += 1
+    try:
+        while True:
+            LISTENERS[who]["ts"] = time.time()
+            n, out = new_clicks(after)
+            left = end - time.time()
+            if out or left <= 0 or STOPPING.is_set():
+                return {"lines": n, "clicks": out}
+            with CLICK:
+                CLICK.wait(min(left, 20))
+    finally:
+        with CLICK:
+            LISTENERS[who]["active"] -= 1
+            LISTENERS[who]["ts"] = time.time()
