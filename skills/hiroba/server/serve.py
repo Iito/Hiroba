@@ -1582,7 +1582,16 @@ def update_html() -> str:
             cver = _ver_of(c.get("subject") or "")
             head = f"<b>v{esc(cver)}</b> <span class='us'>({csha})</span>" if cver else f"<span class='us'>({csha})</span>"
             cs += f"<div class='uc'>{head} — {esc(c.get('subject') or '')}</div>"
-        rows += (f"<div class='row2'><div class='t'><div class='uhead'>{('Newer on main: ' + _ver_badge(lat)) if newer else 'Up to date with main'}</div>"
+        rel = st.get("track") == "releases"
+        if newer:
+            head = ("Newer release: " if rel else "Newer on main: ") + _ver_badge(lat)
+        elif lat.get("ahead"):
+            head = f"Ahead of the latest release ({esc(lat.get('tag') or '')})"
+        elif rel and not lat.get("tag"):
+            head = "No release tagged yet"
+        else:
+            head = "Up to date with the latest release" if rel else "Up to date with main"
+        rows += (f"<div class='row2'><div class='t'><div class='uhead'>{head}</div>"
                  f"<span>checked {esc(ago(lat.get('checked') or 0))}"
                  + ("" if lat.get("fast_forward", True) else " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
                  + "</span>" + (f"<div class='ucommits'>{cs}</div>" if newer and cs else "") + "</div></div>")

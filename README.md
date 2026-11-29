@@ -151,8 +151,12 @@ Nothing in the seed data is real or machine-specific.
 - Agents run on my own machines, so an allowed address can't tell my click from an agent's request. With a reviewer passcode set on the server, every approval (clicks, edits, settings, pairing, rules) needs a browser that signed in with it; agents can read the pages but can't act. A process on the hub's own machine that can write the drafts folder can still forge clicks and messages, so I run agents I don't trust elsewhere.
 - Drafts quote outside text, so the pages show raw HTML as text, keep only Markdown's own tags and attributes, and show web images as links: opening a draft runs nothing and loads nothing from the internet.
 - Behind an HTTPS proxy, the review pages also take passkeys: Face ID or a fingerprint instead of typing the passcode.
-- The hub can update itself from Settings: check what's new on `main`, update (tests run first, and it rolls back if the new version doesn't come up), or roll back. A small updater on the host does the work; the hub never gets Docker access.
+- The hub can update itself from Settings: check for a newer release (a `vX.Y.Z` tag, never an untagged push), update (tests run first, and it rolls back if the new version doesn't come up), or roll back. A small updater on the host does the work; the hub never gets Docker access.
 - A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change; the server refuses a go that skipped it, and only a confirmed go authorizes it.
+
+## Releases
+
+What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y.Z` tag on `main`, pushed only on a commit the [tests](.github/workflows/test.yml) passed on; self-updating hubs install releases only.
 
 ## License
 
