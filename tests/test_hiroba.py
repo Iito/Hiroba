@@ -3048,7 +3048,7 @@ class HirobaTest(unittest.TestCase):
         for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
             self.assertTrue((app / f).exists(), f)
         # Whole folders: whatever the source holds (a new module, a new asset) arrives with no edit to install.sh.
-        want = {p.relative_to(SERVER).as_posix() for pat in ("*.py", "hub/**/*", "static/**/*", "vendor/**/*")
+        want = {p.relative_to(SERVER).as_posix() for pat in ("*.py", "*.json", "hub/**/*", "static/**/*", "vendor/**/*")
                 for p in SERVER.glob(pat) if p.is_file() and "__pycache__" not in p.parts}
         have = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
         self.assertEqual(sorted(want - have), [])
