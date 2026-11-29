@@ -19,14 +19,16 @@ ROOT = Path(__file__).resolve().parent.parent
 BASE_REF = "fba98fd:skills/hiroba/server/serve.py"  # P1: the last serve.py before names moved to hub/
 # Assigned through the module by tests (TOKEN ... _own) or rebound with `global` (_own, _dev_cache, BORN).
 MUTABLE = {"TOKEN", "HOST_NAMES", "TRUSTED_PROXIES", "DATABASE_URL", "REF_ASYNC", "PROC_ARP", "_own", "_dev_cache", "BORN"}
-PREFIXES = {"config", "net"}
+PREFIXES = {"config", "net", "sessions"}
+ONLY = {"sessions": {"BORN"}}  # hub.sessions rebinds BORN; no other name is read through it
 
 
 class Unprefix(ast.NodeTransformer):
     def visit_Attribute(self, node):
         self.generic_visit(node)
         v = node.value
-        if isinstance(v, ast.Name) and v.id in PREFIXES and node.attr in MUTABLE:
+        if isinstance(v, ast.Name) and v.id in PREFIXES and node.attr in MUTABLE \
+                and node.attr in ONLY.get(v.id, MUTABLE):
             return ast.copy_location(ast.Name(id=node.attr, ctx=node.ctx), node)
         return node
 

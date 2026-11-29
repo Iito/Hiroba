@@ -1,0 +1,220 @@
+"""Reviewer settings as data: load, clean and save settings.json, the forget window, features, voice and
+platform tables. The pages stay in serve.py.
+Layer: config -> store -> settings."""
+from __future__ import annotations  # "list | None" hints on Python 3.9
+
+import hashlib
+import json
+import os
+import re
+
+import ids
+from hub.config import (AUTO_COLORS, COLOR, FALLBACK_PLATFORM, FORMATS, PLATFORM_DEFS, PLATFORM_KEY, REVIEW, ROOT,
+                        SYSTEM_FOLDERS)
+from hub.store import visible
+
+
+# Reviewer preferences, edited on /settings and read by agents from GET /api/settings. Network access
+# (allowed MACs/IPs, host, port) is deliberately NOT here: it stays in the config file on this machine.
+SETTINGS = REVIEW / "settings.json"
+FEATURES = {
+    "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
+    "today_sessions": ("Sessions on Today", "The column of sessions next to the Today lane.", True),
+    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the card's session picked them up.", True),
+    "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
+    "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
+    "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
+    "messages": ("Agent messages", "What sessions say to each other (board.py send), on the Sessions page. Every allowed device can read them.", True),
+    "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
+    "reference": ("Reference", "The Reference page: the facts, rules and decisions agents look up (needs database_url).", True),
+    "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
+}
+TONES = {
+    "persona": "Write as me, using my voice/persona skill if there is one",
+    "concise": "Short and direct, no filler",
+    "friendly": "Warm and casual",
+    "formal": "Polite and formal",
+    "custom": "Only the instructions below",
+}
+
+
+FORGET_RANGE = (1, 365)
+
+
+def _forget_days_of(v) -> int | None:
+    """session_forget_days as a whole number of days in range, else None. A bool is not a number here."""
+    if isinstance(v, bool) or not isinstance(v, int) or not FORGET_RANGE[0] <= v <= FORGET_RANGE[1]:
+        return None
+    return v
+
+
+_FORGET: list = [None, ids.FORGET_DAYS]  # [file signature, days]: read the settings file only when it changed
+
+
+def forget_days() -> int:
+    """session_forget_days: a session counts as live until it ended or was silent this many days, and
+    its id, name history and binding are purged after as many days with no sign of life."""
+    try:
+        st = SETTINGS.stat()
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        sig = None
+    if _FORGET[0] != sig or sig is None:
+        _FORGET[0] = sig
+        got = _forget_days_of(_read_json(SETTINGS).get("session_forget_days")) if sig else None
+        _FORGET[1] = got or ids.FORGET_DAYS
+    return _FORGET[1]
+
+
+def default_settings() -> dict:
+    return {
+        "session_forget_days": ids.FORGET_DAYS,
+        "features": {k: v[2] for k, v in FEATURES.items()},
+        "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
+        "platforms": {k: {"label": v[0], "color": v[1], "format": v[2], "enabled": v[3], "connection": "", "notes": "", "custom": False}
+                      for k, v in PLATFORM_DEFS.items()},
+    }
+
+
+def load_settings() -> dict:
+    out = default_settings()
+    saved = _read_json(SETTINGS)
+    out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
+    for k in out["features"]:
+        if isinstance(saved.get("features", {}).get(k), bool):
+            out["features"][k] = saved["features"][k]
+    for k in out["voice"]:
+        v = saved.get("voice", {}).get(k)
+        if isinstance(v, str):
+            out["voice"][k] = v
+    if out["voice"]["tone"] not in TONES:
+        out["voice"]["tone"] = "persona"
+    for k, got in (saved.get("platforms") or {}).items():
+        if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+            continue
+        if got.get("removed") is True:  # a built-in the reviewer removed; the defaults would bring it back
+            if k != FALLBACK_PLATFORM:
+                out["platforms"].pop(k, None)
+            continue
+        if k not in out["platforms"]:  # one the reviewer added
+            out["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
+                                   "connection": "", "notes": "", "custom": True}
+        _apply_platform(out["platforms"][k], got, strict=False)
+    return out
+
+
+def auto_color(key: str) -> str:
+    return AUTO_COLORS[int(hashlib.sha256(key.encode()).hexdigest(), 16) % len(AUTO_COLORS)]
+
+
+def _apply_platform(cur: dict, got: dict, strict: bool) -> None:
+    """Copy valid fields of `got` into a platform's settings; with strict, a bad field raises ValueError."""
+    for f, val in got.items():
+        ok = (
+            (f == "enabled" and isinstance(val, bool))
+            or (f in ("connection", "notes") and isinstance(val, str))
+            or (f == "label" and isinstance(val, str) and 0 < len(val.strip()) <= 40)
+            or (f == "color" and isinstance(val, str) and bool(COLOR.match(val)))
+            or (f == "format" and val in FORMATS)
+        )
+        if ok:
+            cur[f] = val.strip()[:500] if isinstance(val, str) else val
+        elif strict and f not in ("custom", "remove"):
+            raise ValueError(f"bad field {f}")
+
+
+def platform_table(st: dict | None = None) -> dict:
+    """Every folder the inbox knows: configured platforms (enabled or not), the system queues, and any
+    other folder on disk. key -> {label, color, format, enabled, system}."""
+    st = st or load_settings()
+    out = {k: {"label": v["label"], "color": v["color"], "format": v["format"], "enabled": v["enabled"], "system": False}
+           for k, v in st["platforms"].items()}
+    for k, (lbl, color) in SYSTEM_FOLDERS.items():
+        out[k] = {"label": lbl, "color": color, "format": "markdown", "enabled": True, "system": True}
+    try:
+        on_disk = [p.name for p in ROOT.iterdir() if p.is_dir() and visible(p)]
+    except OSError:
+        on_disk = []
+    for k in on_disk:
+        out.setdefault(k, {"label": k.replace("-", " ").title(), "color": auto_color(k), "format": "text", "enabled": True, "system": False})
+    return out
+
+
+def pinfo(key: str) -> tuple:
+    """(label, color) for a platform folder, for chips and tabs."""
+    t = platform_table().get(key)
+    return (t["label"], t["color"]) if t else ((key.title() or "Other"), auto_color(key or "other"))
+
+
+def feature(name: str) -> bool:
+    return load_settings()["features"].get(name, True)
+
+
+def clean_settings(body) -> dict:
+    """Validate a settings POST: known keys only, bounded strings. Raises ValueError."""
+    if not isinstance(body, dict):
+        raise ValueError("settings must be an object")
+    cur = load_settings()
+    removed = {k for k in PLATFORM_DEFS if k not in cur["platforms"]}
+    if "session_forget_days" in body:
+        days = _forget_days_of(body["session_forget_days"])
+        if days is None:
+            raise ValueError(f"session_forget_days must be a whole number of days from {FORGET_RANGE[0]} to {FORGET_RANGE[1]}")
+        cur["session_forget_days"] = days
+    for k, v in (body.get("features") or {}).items():
+        if k not in FEATURES or not isinstance(v, bool):
+            raise ValueError(f"unknown feature {k}")
+        cur["features"][k] = v
+    for k, v in (body.get("voice") or {}).items():
+        if k not in cur["voice"] or not isinstance(v, str):
+            raise ValueError(f"unknown voice field {k}")
+        cur["voice"][k] = v[:2000]
+    if cur["voice"]["tone"] not in TONES:
+        raise ValueError("unknown tone")
+    for k, v in (body.get("platforms") or {}).items():
+        if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+            raise ValueError(f"bad platform {k}")
+        if v.get("remove") is True:
+            if k == FALLBACK_PLATFORM:
+                raise ValueError(f"{k} catches drafts with no platform: switch it off instead")
+            cur["platforms"].pop(k, None)
+            if k in PLATFORM_DEFS:
+                removed.add(k)
+            continue
+        removed.discard(k)
+        if k not in cur["platforms"] and k in PLATFORM_DEFS:  # adding a removed built-in back: its defaults return
+            cur["platforms"][k] = dict(default_settings()["platforms"][k])
+        elif k not in cur["platforms"]:  # adding one
+            cur["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
+                                   "connection": "", "notes": "", "custom": True}
+        try:
+            _apply_platform(cur["platforms"][k], v, strict=True)
+        except ValueError as e:
+            raise ValueError(f"{k}: {e}") from None
+    for k in removed:
+        cur["platforms"][k] = {"removed": True}
+    return cur
+
+
+def save_settings(new: dict) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(SETTINGS)
+
+
+def settings_api() -> dict:
+    """What an agent reads before writing a draft: voice, enabled platforms and how to send there."""
+    st = load_settings()
+    return {
+        **st,
+        "tone_text": TONES[st["voice"]["tone"]],
+        "platform_info": {k: {"label": v["label"], "color": v["color"], "format": v["format"], "folder": k + "/"}
+                          for k, v in st["platforms"].items()},
+        "enabled_platforms": [k for k, v in st["platforms"].items() if v["enabled"]],
+    }
+
+
+# Upward name (settings is below sessions, which imports feature and forget_days from here): bound at the end so
+# the import cycle resolves; only called at run time, never at import.
+from hub.sessions import _read_json  # noqa: E402
