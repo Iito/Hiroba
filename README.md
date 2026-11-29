@@ -165,23 +165,9 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y
 
 ## Built with
 
-<!-- credits:start -->
+[![Models and agents that built Hiroba](https://raw.githubusercontent.com/Iito/Hiroba/credits/credits.svg)](https://github.com/Iito/Hiroba/blob/credits/credits.json)
 
-Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit (see [AGENTS.md](AGENTS.md#attribution-who-built-what)); `python3 tools/credits.py --write` updates it.
-
-| Model | Wrote | Planned |
-|---|--:|--:|
-| Claude Fable 5.2 |  | 15 |
-| Claude Sonnet 5.5 | 15 |  |
-| Claude Opus 5.5 | 5 |  |
-
-| Agent | Commits |
-|---|--:|
-| Claude Code | 19 |
-
-19 of 92 commits say who built them. The rest were made before these lines existed, or by hand.
-
-<!-- credits:end -->
+Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit (see [AGENTS.md](AGENTS.md#attribution-who-built-what)). CI redraws it on every push to `main`.
 
 ## License
 

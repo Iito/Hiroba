@@ -1,28 +1,33 @@
 #!/usr/bin/env python3
 """Counts the Model:, Planned-by: and Agent: trailers in the commit history (AGENTS.md,
-"Attribution") and writes them into README.md between the credits markers.
+"Attribution") and draws them as the "Built with" table the README shows.
 
-    python3 tools/credits.py            # print the section
-    python3 tools/credits.py --write    # update README.md
-    python3 tools/credits.py --check    # exit 1 if README.md is out of date
+    python3 tools/credits.py                          # print the counts
+    python3 tools/credits.py --svg out/credits.svg    # the table as an image
+    python3 tools/credits.py --json out/credits.json  # the same counts as data
+
+CI (.github/workflows/credits.yml) runs it on every push to main and publishes both files on
+the `credits` branch, so the README's table is always current without a commit to main.
 
 Agents are counted by name, without their version, so a Claude Code update doesn't split one
 row into many. Models keep their version: Opus 5.5 and Opus 5.6 are different models.
 """
+import json
 import re
 import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 ROOT = Path(__file__).resolve().parents[1]
-README = ROOT / "README.md"
-START, END = "<!-- credits:start -->", "<!-- credits:end -->"
 SEP = "\x1e"
 # "Claude Opus 5.5 (claude-opus-5-5)" -> "Claude Opus 5.5"; the id is for machines, not readers.
 ID = re.compile(r"\s*\([^)]*\)\s*$")
 # "Claude Code 2.1.332" -> "Claude Code": drop a trailing version number.
 VERSION = re.compile(r"\s+v?\d+(?:\.\d+)*(?:[-+][\w.]+)?\s*$")
+# Trailers are free text from whoever wrote the commit: keep a row's name short.
+NAME_MAX = 40
 
 
 def commits(rev="HEAD"):
@@ -34,7 +39,12 @@ def commits(rev="HEAD"):
     for rec in out.split(SEP)[:-1]:
         rec = rec.strip("\n")
         parts = (rec.split("\x1d") + ["", "", ""])[:3]
-        yield [[v.strip() for v in p.split("\x1f") if v.strip()] for p in parts]
+        yield [[v.strip()[:200] for v in p.split("\x1f") if v.strip()] for p in parts]
+
+
+def _name(s, pattern):
+    s = pattern.sub("", s).strip()
+    return s if len(s) <= NAME_MAX else s[:NAME_MAX - 1] + "…"
 
 
 def tally(rev="HEAD"):
@@ -44,54 +54,93 @@ def tally(rev="HEAD"):
         total += 1
         if models or planners or agent:
             tracked += 1
-        for m in set(ID.sub("", m) for m in models):
+        for m in {_name(m, ID) for m in models}:
             wrote[m] += 1
-        for m in set(ID.sub("", m) for m in planners):
+        for m in {_name(m, ID) for m in planners}:
             planned[m] += 1
-        for a in set(VERSION.sub("", a) for a in agent):
+        for a in {_name(a, VERSION) for a in agent}:
             agents[a] += 1
     return wrote, planned, agents, total, tracked
 
 
-def section(rev="HEAD"):
+def data(rev="HEAD"):
     wrote, planned, agents, total, tracked = tally(rev)
     models = sorted(set(wrote) | set(planned), key=lambda m: (-(wrote[m] + planned[m]), m))
-    lines = [START, "", "Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit "
-             "(see [AGENTS.md](AGENTS.md#attribution-who-built-what)); `python3 tools/credits.py --write` "
-             "updates it.", ""]
-    if models:
-        lines += ["| Model | Wrote | Planned |", "|---|--:|--:|"]
-        lines += [f"| {m} | {wrote[m] or ''} | {planned[m] or ''} |" for m in models]
-        lines.append("")
-    if agents:
-        lines += ["| Agent | Commits |", "|---|--:|"]
-        lines += [f"| {a} | {n} |" for a, n in sorted(agents.items(), key=lambda x: (-x[1], x[0]))]
-        lines.append("")
-    lines += [f"{tracked} of {total} commits say who built them. The rest were made before "
-              "these lines existed, or by hand.", "", END]
+    return {
+        "models": [{"name": m, "wrote": wrote[m], "planned": planned[m]} for m in models],
+        "agents": [{"name": a, "commits": n} for a, n in sorted(agents.items(), key=lambda x: (-x[1], x[0]))],
+        "commits": total,
+        "tracked": tracked,
+    }
+
+
+def text(d):
+    lines = [f"{m['name']}: wrote {m['wrote']}, planned {m['planned']}" for m in d["models"]]
+    lines += [f"{a['name']}: {a['commits']} commits" for a in d["agents"]]
+    lines.append(f"{d['tracked']} of {d['commits']} commits say who built them.")
     return "\n".join(lines)
 
 
-def updated(text, sec):
-    if START in text and END in text:
-        head, rest = text.split(START, 1)
-        return head + sec + rest.split(END, 1)[1]
-    return text.rstrip("\n") + "\n\n## Built with\n\n" + sec + "\n"
+def svg(d):
+    """The table as an SVG that follows the reader's light or dark theme. Everything from a
+    trailer is escaped: the image is plain text and shapes, with no script or link."""
+    w, row, pad = 520, 26, 16
+    c1, c2, c3 = pad, 380, 500  # name, then right-aligned numbers
+    out, y = [], pad + 14
+
+    def line(cells, cls=""):
+        nonlocal y
+        name, a, b = cells
+        out.append(f'<text x="{c1}" y="{y}" class="{cls}">{escape(name)}</text>')
+        if a != "":
+            out.append(f'<text x="{c2}" y="{y}" class="n {cls}">{escape(str(a))}</text>')
+        if b != "":
+            out.append(f'<text x="{c3}" y="{y}" class="n {cls}">{escape(str(b))}</text>')
+        y += row
+
+    def rule():
+        nonlocal y
+        out.append(f'<line x1="{pad}" x2="{w - pad}" y1="{y - row + 8}" y2="{y - row + 8}"/>')
+
+    if d["models"]:
+        line(("Model", "Wrote", "Planned"), "h")
+        rule()
+        for m in d["models"]:
+            line((m["name"], m["wrote"] or "", m["planned"] or ""))
+        y += 8
+    if d["agents"]:
+        line(("Agent", "", "Commits"), "h")
+        rule()
+        for a in d["agents"]:
+            line((a["name"], "", a["commits"]))
+        y += 8
+    line((f"{d['tracked']} of {d['commits']} commits say who built them.", "", ""), "f")
+    h = y - row + pad
+    style = (":root{--fg:#1f2328;--mute:#59636e;--rule:#d1d9e0}"
+             "@media (prefers-color-scheme:dark){:root{--fg:#f0f6fc;--mute:#9198a1;--rule:#3d444d}}"
+             "text{font:14px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:var(--fg)}"
+             ".n{text-anchor:end;font-variant-numeric:tabular-nums}.h{font-weight:600}.f{fill:var(--mute);font-size:12px}"
+             "line{stroke:var(--rule)}")
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
+            f'role="img" aria-label="Models and agents that built Hiroba"><style>{style}</style>'
+            + "".join(out) + "</svg>\n")
 
 
 def main(argv):
-    sec = section()
-    if "--write" in argv or "--check" in argv:
-        old = README.read_text()
-        new = updated(old, sec)
-        if "--check" in argv:
-            if new != old:
-                print("README.md's credits are out of date: run python3 tools/credits.py --write")
-                return 1
-            return 0
-        README.write_text(new)
-        return 0
-    print(sec)
+    d = data()
+    wrote = False
+    for flag, render in (("--svg", svg), ("--json", lambda x: json.dumps(x, indent=1) + "\n")):
+        if flag in argv:
+            i = argv.index(flag)
+            if i + 1 >= len(argv):
+                print(f"{flag} needs a file path", file=sys.stderr)
+                return 2
+            p = Path(argv[i + 1])
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(render(d))
+            wrote = True
+    if not wrote:
+        print(text(d))
     return 0
 
 
