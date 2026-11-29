@@ -80,44 +80,13 @@ from hub.sessions import (BEAT_STATES, CLAIMS, RESERVED_NAMES, SESSIONS, SID_RE,
         _status_owner, _SWEEP_AT, agent_name, board_api, board_data, migrate_ids, purge_sessions, sender_name,
         start_migration, sync_sessions)
 from pathlib import Path
+from hub.pages.base import (CSS, ICON_LINKS, JS, MANIFEST, MSG_LINK, STATIC, STATIC_TYPES, URL, _CODE, _asset,
+                            _asset_url, _css, _js, ago, autolink, chip, context_chip, deaf, dest_html, esc, href,
+                            linkify, page, row, short_url, sidebar, signed_out_banner, tabs_js)  # noqa: F401
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
 # needs only the standard library.
 HERE = Path(__file__).resolve().parent
-# Served at /_static/<name>: whatever sits in static/ and vendor/ (flat names, so a path can't climb out).
-# preview.js renders each platform's text as that app shows it (tests run it under node).
-STATIC = {p.name: f"{d}/{p.name}" for d in ("vendor", "static") for p in sorted((HERE / d).iterdir())
-          if p.is_file() and not p.name.startswith(".")}
-STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
-                ".png": "image/png"}
-
-
-def _asset(name: str) -> str:
-    """The text of a CSS/JS file in static/."""
-    return (HERE / "static" / name).read_text(encoding="utf-8")
-
-
-def _asset_url(name: str) -> str:
-    """/_static/<name>?v=<hash>: the page's link to a file. The hash changes with the bytes, so the browser can
-    keep the file for good (see Handler.send) and a new release is fetched by its new URL."""
-    return f"/_static/{name}?v={hashlib.sha256((HERE / 'static' / name).read_bytes()).hexdigest()[:10]}"
-
-
-def _css(*names: str) -> str:
-    return "".join(f"<link rel='stylesheet' href='{_asset_url(n)}'>" for n in names)
-
-
-def _js(name: str) -> str:
-    return f"<script src='{_asset_url(name)}'></script>"
-
-
-# The mark: a musubi-bumi (結び文), a letter folded into a strip and tied. Every page links the icons.
-ICON_LINKS = ("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>"
-              "<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'><link rel='manifest' href='/manifest.webmanifest'>")
-MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope": "/", "display": "standalone",
-            "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
-            "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
-                      {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
 
 
 # Browser side of the passkey ceremonies: base64url <-> bytes, then navigator.credentials.
@@ -273,158 +242,6 @@ _UPDATE_JS = _asset("update.js")
 
 # ---------- rendering ----------
 
-CSS = _asset("app.css")
-
-JS = _asset("app.js")
-
-
-def esc(s: str) -> str:
-    return html.escape(s, quote=True)
-
-
-def chip(platform: str) -> str:
-    name, color = pinfo(platform)
-    return f"<span class='chip' style='background:{color}'>{esc(name)}</span>"
-
-
-def href(rel: str) -> str:
-    return "/" + urllib.parse.quote(rel)
-
-
-def sidebar(active: str, items: list) -> str:
-    cur = active.split("/")[0] if active else ""
-    pend = sum(1 for d in items if d["status"] == "pending")
-    out = [
-        "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
-        "<a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
-        "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
-        "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
-        "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
-        "document.addEventListener('click',e=>{if(e.target.closest('#hb,#ho'))t();else if(e.target.id==='scrim')b.classList.remove('nav-open')});"
-        "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
-        "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
-        + "<aside class='side'><div class='shead'><a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a>"
-        "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
-        f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
-        f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
-        + (f"<span class='pill n'>{pend}</span>" if pend else "")
-        + "</a>",
-        (f"<a class='it{' on' if active == 'board' else ''}' href='/board'><span class='lbl'>Sessions</span></a>" if feature("board") else "")
-        + (f"<a class='it{' on' if active == 'ref' else ''}' href='/ref'><span class='lbl'>Reference</span></a>" if ref_on() and feature("reference") else "")
-        + f"<a class='it{' on' if active == 'settings' else ''}' href='/settings'><span class='lbl'>Settings</span></a><h6>Platforms</h6>",
-    ]
-    table = platform_table()
-    # Queues first, then every enabled platform, ready before its first draft; a switched-off one
-    # only while it still has something pending.
-    keys = [k for k in SYSTEM_FOLDERS] + sorted((k for k in table if k not in SYSTEM_FOLDERS), key=lambda k: table[k]["label"].lower())
-    for d in keys:
-        mine = [x for x in items if x["platform"] == d]
-        n = sum(1 for x in mine if x["status"] == "pending")
-        t = table[d]
-        if (t["system"] and not (ROOT / d).is_dir()) or (not t["enabled"] and not n):
-            continue
-        out.append(
-            f"<a class='it{' on' if d == cur and '/' not in active else ''}' href='{href(d)}'><span class='sw' style='background:{t['color']}'></span>"
-            f"<span class='lbl'>{esc(t['label'])}</span>" + (f"<span class='pill n'>{n}</span>" if n else "") + "</a>"
-        )
-        if d == cur and mine:
-            out.append("<div class='sub'>")
-            for x in mine:
-                on = " on" if x["rel"] == active else ""
-                out.append(f"<a class='it{on}' href='{href(x['rel'])}' title='{esc(x['name'])}'><span class='dot {x['status']}'></span><span class='lbl'>{esc(x['name'])}</span></a>")
-            out.append("</div>")
-    if active == "today":
-        out.append("</aside>")
-        return "".join(out)
-    out.append(
-        "<div class='keys'><kbd>a</kbd> accept <kbd>r</kbd> reject <kbd>e</kbd> edit<br><kbd>u</kbd> ask for an update<br>decisions: <kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>"
-        "<kbd>j</kbd>/<kbd>k</kbd> next/prev <kbd>c</kbd> copy<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div></aside>"
-    )
-    return "".join(out)
-
-
-def page(title: str, body: str, active: str = "", attrs: str = "", items: list | None = None, banner: bool = True) -> bytes:
-    items = drafts() if items is None else items
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
-        f"<title>{esc(title)} · Hiroba</title>{_css('app.css')}</head>"
-        f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
-        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('app.js')}</body></html>"
-    ).encode()
-
-
-def signed_out_banner() -> str:
-    if not getattr(_req, "required", False) or getattr(_req, "signed_in", True):
-        return ""
-    return "<div id='signin'>You can read, but approving needs the reviewer passcode in this browser: <a href='/login'>sign in</a>.</div>"
-
-
-def deaf() -> str:
-    if listening() or not feature("listening_banner"):
-        return ""
-    return "<div id='deaf'>No agent is listening right now. Your clicks are saved and get picked up when one is back.</div>"
-
-
-def ago(ts: float) -> str:
-    s = int(time.time() - ts)
-    return f"{s // 60}m ago" if s < 3600 else f"{s // 3600}h ago" if s < 86400 else datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
-
-
-URL = re.compile(r"https?://[^\s)>\]|]+")
-
-
-def short_url(u: str) -> str:
-    """github.com/.../pull/N -> '#N', linear issue -> 'ENG-123', slack -> 'Slack thread'."""
-    m = re.match(r"https://github\.com/[^/]+/([^/]+)/(?:pull|issues)/(\d+)", u)
-    if m:
-        return f"#{m.group(2)}"
-    m = re.match(r"https://linear\.app/[^/]+/issue/([A-Z]+-\d+)", u)
-    if m:
-        return m.group(1)
-    if "slack.com/archives/" in u:
-        return "Slack thread"
-    return re.sub(r"^https?://(www\.)?", "", u)[:48]
-
-
-def dest_html(line: str, links: bool = True) -> str:
-    out, last = [], 0
-    for m in URL.finditer(line):
-        out.append(esc(line[last:m.start()]))
-        u = m.group(0).rstrip(".,")
-        out.append(f"<a href='{esc(u)}' target='_blank' onclick='event.stopPropagation()'>{esc(short_url(u))}</a>" if links else esc(short_url(u)))
-        last = m.start() + len(u)
-    out.append(esc(line[last:]))
-    return "".join(out)
-
-
-_CODE = re.compile(r"(^(```|~~~).*?^\2[ \t]*$|`[^`\n]+`)", re.S | re.M)
-
-
-def autolink(text: str) -> str:
-    # Bare URLs -> <url> so markdown links them; leave [x](url), <url> and code alone.
-    # Fenced blocks and code spans are skipped whole: a link written into a ```mermaid
-    # or ```slack fence would change the code itself.
-    def link(part: str) -> str:
-        return re.sub(
-            r"(?<![(<`\]])(?<!\]\()(https?://[^\s)>\]`]+)",
-            lambda m: f"[{short_url(m.group(1).rstrip('.,'))}]({m.group(1).rstrip('.,')})" + m.group(1)[len(m.group(1).rstrip('.,')):],
-            part,
-        )
-    out, last = [], 0
-    for m in _CODE.finditer(text):
-        out += [link(text[last:m.start()]), m.group(0)]
-        last = m.end()
-    return "".join(out + [link(text[last:])])
-
-
-def row(d: dict) -> str:
-    return (
-        f"<a class='row' href='{href(d['rel'])}'><div class='top'>{chip(d['platform'])}<span class='ttl'>{esc(d['name'])}</span>"
-        f"<span class='status {d['status']}'>{d['status']}</span><span class='meta' style='margin:0'>{ago(d['mtime'])}</span></div>"
-        + (f"<div class='meta' style='margin:0 0 4px'>→ {dest_html(d['dest'], links=False)}</div>" if d["dest"] else "")
-        + f"<div class='pv'>{esc(d['preview'])}</div></a>"
-    )
-
 
 SET_CSS = _asset("settings.css")
 
@@ -578,19 +395,6 @@ def machines_html() -> str:
     )
 
 
-def tabs_js(first: str, aliases: str = "{}", after: str = "") -> str:
-    """Tabs driven by the URL hash, so a reload (Save, auto-refresh) and a shared link land on the same tab.
-    `after(t)` runs on every switch; `aliases` maps old anchors to their tab."""
-    return ("<script>(function(){const A=" + aliases + ";"
-            "function show(t){t=A[t]||t;let el=null;"
-            "if(!document.querySelector('.tp[data-t=\"'+t+'\"]')){el=t&&document.getElementById(t);const p=el&&el.closest('.tp');t=p?p.dataset.t:'" + first + "'}"
-            "document.querySelectorAll('.tp').forEach(p=>p.hidden=p.dataset.t!==t);"
-            "document.querySelectorAll('.stab a').forEach(a=>a.classList.toggle('on',a.getAttribute('href')==='#'+t));"
-            "if(el)el.scrollIntoView({block:'center'});else history.replaceState(null,'','#'+t);" + after + "}"
-            "document.querySelectorAll('.stab a').forEach(a=>a.onclick=e=>{e.preventDefault();show(a.getAttribute('href').slice(1))});"
-            "addEventListener('hashchange',()=>show(location.hash.slice(1)));show(location.hash.slice(1))})()</script>")
-
-
 SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-notify", "Notifications"),
             ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
 
@@ -708,22 +512,6 @@ def settings_page() -> bytes:
     return page("Settings", body, "settings", "", drafts())
 
 
-def context_chip(dest: str) -> str:
-    """For a decision card: what it is about, read from its Destination line (GitHub #N, Linear ABC-1...)."""
-    m = re.search(r"github\.com/[^/\s)]+/([^/\s)]+)/(?:pull|issues)/(\d+)", dest or "")
-    if m:
-        return f"<span class='chip' style='background:{pinfo('github')[1]}'>GitHub {esc(m.group(1))}#{m.group(2)}</span>"
-    m = re.search(r"linear\.app/[^\s)]*/issue/([A-Z][A-Z0-9]*-\d+)", dest or "")
-    if m:
-        return f"<span class='chip' style='background:{pinfo('linear')[1]}'>Linear {esc(m.group(1))}</span>"
-    m = re.search(r"atlassian\.net/browse/([A-Z][A-Z0-9]*-\d+)", dest or "")
-    if m:
-        return f"<span class='chip' style='background:{pinfo('jira')[1]}'>Jira {esc(m.group(1))}</span>"
-    if re.search(r"slack\.com/archives/|(?<![\w-])#[a-z][\w-]+ \(C[A-Z0-9]+\)", dest or ""):
-        return f"<span class='chip' style='background:{pinfo('slack')[1]}'>Slack</span>"
-    return ""
-
-
 # ---------- session board ----------
 
 BOARD_CSS = _asset("board.css")
@@ -746,25 +534,6 @@ def session_state(b: dict, s: dict, now: float) -> str:
     if st == "waiting" and "waiting for your input" in (b.get("detail") or ""):
         return "idle"
     return st
-
-
-# Stops at "|" so Slack's <url|label> keeps its label out of the link target.
-MSG_LINK = re.compile(r"https?://[^\s<>\"'`|]+")
-
-
-def linkify(text: str, short: bool = True) -> str:
-    """Escaped text with its http(s) URLs as real links, for plain HTML that never goes through
-    Markdown. Split first, then escape each piece: linking already-escaped text would let a URL
-    swallow entities like &#x27;. short=False shows each URL in full, for text the reviewer
-    accepts byte for byte."""
-    out, last = [], 0
-    for m in MSG_LINK.finditer(text):
-        url = m.group(0).rstrip(".,;:!?)")
-        out.append(esc(text[last:m.start()]))
-        out.append(f"<a href='{esc(url)}' target='_blank' rel='noopener'>{esc(short_url(url) if short else url)}</a>")
-        last = m.start() + len(url)
-    out.append(esc(text[last:]))
-    return "".join(out)
 
 
 def listen_html(rec) -> str:
