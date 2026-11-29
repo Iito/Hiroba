@@ -3,6 +3,7 @@
 MemoryStore and SqliteStore always run. PgStore runs when HIROBA_TEST_DATABASE_URL points at a throwaway
 database (its tables are dropped before every test) and psycopg is importable; otherwise it's skipped.
 """
+import json
 import os
 import shutil
 import sys
@@ -15,7 +16,21 @@ SERVER = Path(__file__).resolve().parents[1] / "skills" / "hiroba" / "server"
 sys.path.insert(0, str(SERVER))
 import ref  # noqa: E402
 
+DEFAULTS = SERVER / "default_rules.json"
 PG_URL = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
+
+
+class DefaultRulesTest(unittest.TestCase):
+    def test_skill_md_carries_each_default_rule_verbatim(self):
+        # The JSON is the one source; SKILL.md is the copy agents read. A reworded body in one place fails here.
+        skill = (SERVER.parent / "SKILL.md").read_text(encoding="utf-8")
+        rules = json.loads(DEFAULTS.read_text(encoding="utf-8"))
+        self.assertEqual(len(rules), 3)
+        for r in rules:
+            self.assertEqual(set(r), {"id", "title", "body"})
+            ref.check_entry("rule", r["title"], r["body"], {})
+            self.assertIn(r["body"], skill, r["id"])
+            self.assertIn(f"rule/{r['id']}", skill)
 
 
 class StoreContract:
@@ -97,6 +112,28 @@ class StoreContract:
         ix = self.st.index()
         self.assertEqual(ix["counts"], {"fact": 2, "rule": 1})
         self.assertEqual({e["ref"] for e in ix["entries"]}, {"fact/a", "fact/b", "rule/c"})
+
+
+    def test_default_rules_seed_once_and_never_overwrite(self):
+        rules = json.loads(DEFAULTS.read_text(encoding="utf-8"))
+        self.assertEqual(ref.seed_defaults(self.st, rules), 3)
+        r = self.st.get("rule", "check-recipient-session-exists")
+        self.assertEqual((r["source"], r["version"], r["state"]), ({"by": "hiroba", "default": True}, 1, "active"))
+        self.assertEqual(ref.seed_defaults(self.st, rules), 0)  # every start runs it: nothing changes the second time
+        self.assertEqual(self.st.get("rule", rules[0]["id"])["version"], 1)
+        # The user edits one and retires another: neither comes back or changes on the next start.
+        mine = self.st.put("rule", rules[0]["id"], "Mine", "My wording.", source={"by": "user", "via": "reference page"}, force=True)
+        self.st.put("rule", rules[1]["id"], rules[1]["title"], rules[1]["body"], source={"by": "user"}, state="retired", force=True)
+        self.assertEqual(ref.seed_defaults(self.st, rules), 0)
+        self.assertEqual((self.st.get("rule", rules[0]["id"])["body"], self.st.get("rule", rules[0]["id"])["version"]), ("My wording.", mine["version"]))
+        self.assertEqual(self.st.get("rule", rules[1]["id"])["state"], "retired")
+
+    def test_a_rule_the_user_already_has_is_untouched_by_seeding(self):
+        rules = json.loads(DEFAULTS.read_text(encoding="utf-8"))
+        self.st.put("rule", "check-recipient-session-exists", "Their title", "Their body.", source={"by": "user", "via": "card"})
+        self.assertEqual(ref.seed_defaults(self.st, rules), 2)
+        e = self.st.get("rule", "check-recipient-session-exists")
+        self.assertEqual((e["title"], e["body"], e["source"]["by"], e["version"]), ("Their title", "Their body.", "user", 1))
 
 
 class MemoryStoreTest(StoreContract, unittest.TestCase):

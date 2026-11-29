@@ -23,6 +23,8 @@ KINDS = ("machine", "project", "term", "fact", "rule", "decision")
 AGENT_KINDS = ("machine", "project", "term", "fact")
 USER_KINDS = ("rule", "decision")
 STATES = ("active", "retired")
+# What the hub writes as the source of a seeded default rule; SKILL.md says such a rule binds like the user's.
+DEFAULT_SOURCE = {"by": "hiroba", "default": True}
 MAX_BODY = 8000
 MAX_TITLE = 200
 UNVERIFIED_DAYS = 30
@@ -527,6 +529,23 @@ class SqliteStore:
             recent = c.execute("SELECT kind||'/'||id AS ref, title FROM ref_entries WHERE state='active' "
                                "ORDER BY updated_at DESC LIMIT 40").fetchall()
         return {"counts": counts, "entries": [dict(r) for r in recent]}
+
+
+def seed_defaults(st, rules: list) -> int:
+    """Create each default rule whose id has never been in the store. An entry is never deleted (retiring
+    only flips its state), so "get finds nothing" means it never existed: an id the user edited, retired
+    or wrote first is left alone, which is what keeps a retired default gone. Returns how many were created."""
+    n = 0
+    for r in rules:
+        if st.get("rule", r["id"]) is not None:
+            continue
+        try:
+            st.put("rule", r["id"], r["title"], r["body"], source=dict(DEFAULT_SOURCE))
+            n += 1
+        except RefError as e:
+            if e.code != 409:  # 409: another hub process created it between our get and put; fine
+                raise
+    return n
 
 
 def open_store(dsn: str | None, root=None):

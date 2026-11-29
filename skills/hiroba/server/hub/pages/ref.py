@@ -22,6 +22,8 @@ def _ref_source(src: dict) -> str:
         extra = f", proposed by {esc(src['proposed_by'])}" if src.get("proposed_by") else ""
         card = f" · <a href='{href(src['card'])}'>card</a>" if src.get("card") else ""
         return f"<span class='tag user'>from {how}{extra}</span>{card}"
+    if src.get("by") == "hiroba" and src.get("default"):
+        return "<span class='tag user'>Hiroba default</span>"
     return f"<span class='tag'>by {esc(str(src.get('by', '?')))}</span>"
 
 

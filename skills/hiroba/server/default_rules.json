@@ -1,0 +1,17 @@
+[
+  {
+    "id": "route-questions-to-the-owning-session",
+    "title": "Route a question to the session that owns its subject",
+    "body": "When the user asks something about a project, repo or system, first check the session board (board.py list) and the reference store. If a live session is working on that subject (its task, cwd or branch), ask that session with board.py send and relay its answer, instead of investigating yourself. Investigate yourself only when no live session owns the subject, or the owner doesn't answer. Say which session you asked. The same check applies before changing or deleting anything inside another session's project (builds, worktrees, caches)."
+  },
+  {
+    "id": "check-recipient-session-exists",
+    "title": "Check a session exists before messaging it",
+    "body": "When asked to leave a message for a session by name, first check that a session with that name exists (board.py list). If it doesn't, don't send: suggest the closest matching session names, or say that no session with that name exists, and let the user pick. Sending to * (all sessions) is exempt."
+  },
+  {
+    "id": "findings-go-on-a-card",
+    "title": "Put findings on a card, not only in chat",
+    "body": "When you find something the user may want to act on later (a bug, a regression, a gap in tests or docs, a risk), don't leave it only in the chat, where it scrolls away. Put it on an inbox card (decisions/) with what you found, where, how to reproduce or check it, and what you'd do about it, so it can be checked and decided later. Group small related findings on one card."
+  }
+]
