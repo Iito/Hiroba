@@ -2985,6 +2985,11 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Restart=always", unit)
         for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
             self.assertTrue((app / f).exists(), f)
+        # Whole folders: whatever the source holds (a new module, a new asset) arrives with no edit to install.sh.
+        want = {p.relative_to(SERVER).as_posix() for pat in ("*.py", "hub/**/*", "static/**/*", "vendor/**/*")
+                for p in SERVER.glob(pat) if p.is_file() and "__pycache__" not in p.parts}
+        have = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
+        self.assertEqual(sorted(want - have), [])
         calls = log.read_text()
         for c in ("systemctl --user daemon-reload", "systemctl --user enable hiroba.socket hiroba.service",
                   "systemctl --user restart hiroba.service", "loginctl enable-linger pi"):
@@ -3012,6 +3017,15 @@ class HirobaTest(unittest.TestCase):
         subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8791",
                         "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
         self.assertIn("systemctl --user restart hiroba.socket", log.read_text())
+
+    def test_dockerfile_copies_folders_not_a_list_of_py_files(self):
+        # A per-file list goes stale the moment serve.py is split: the image would build and then fail to start.
+        lines = [l.split() for l in (SERVER / "container" / "Dockerfile").read_text().splitlines() if l.startswith("COPY ")]
+        names = [n for l in lines for n in l[1:-1]]
+        self.assertIn("*.py", names)
+        self.assertIn("hub", names)
+        self.assertEqual([n for n in names if n.endswith(".py") and n != "*.py"], [])
+        self.assertTrue((SERVER / "hub" / "__init__.py").is_file())
 
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])
