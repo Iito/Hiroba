@@ -6,6 +6,7 @@ and `hosts/pi/package.json`.
 
 ## 0.18.0
 
+- Three default rules ship with Hiroba (route a question to the session that owns its subject, check a session exists before messaging it, put findings on a card). They live in `server/default_rules.json`, are listed in SKILL.md, and are seeded into the reference store once per id with the source "Hiroba default"; editing one makes it yours, retiring one keeps it gone. Agents still can't write rules.
 - `serve.py` is split up: it's now the entry point (about 180 lines), and the hub lives in
   `hub/`, one module per area (config, network, cards, messages, pairing, sign-in, update, push,
   reference store, drafts, settings, sessions, the request handler) plus `hub/pages/`. Every
