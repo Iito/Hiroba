@@ -9,6 +9,8 @@ and `hosts/pi/package.json`.
 - `AGENTS.md`: how to change Hiroba (ground rules, tests, protocol, releases) and how commits
   say who built them: `Model:` and `Agent:` trailers naming the model and the program that ran
   it, and `Planned-by:` for a model that designed the change.
+- The README's "Built with" table counts those lines per model and per agent
+  (`tools/credits.py --write`). Agents are listed without their version.
 - Three default rules ship with Hiroba (route a question to the session that owns its subject, check a session exists before messaging it, put findings on a card). They live in `server/default_rules.json`, are listed in SKILL.md, and are seeded into the reference store once per id with the source "Hiroba default"; editing one makes it yours, retiring one keeps it gone. Agents still can't write rules.
 - `serve.py` is split up: it's now the entry point (about 180 lines), and the hub lives in
   `hub/`, one module per area (config, network, cards, messages, pairing, sign-in, update, push,
