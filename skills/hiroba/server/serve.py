@@ -1639,7 +1639,7 @@ def update_html() -> str:
                f"{pk_opt}<div id='upovm' class='meta'></div>"
                "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
                "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
-    js = "<script>" + PK_JS + _UPDATE_JS + ("upT0=Date.now();upPoll();" if busy else "") + "</script>"
+    js = "<script>" + _UPDATE_JS + ("upT0=Date.now();upPoll();" if busy else "") + "</script>"  # PK_JS: once, by settings_page
     return f"<h2 id='sec-update'>Hub version</h2><div class='card{' attn' if newer else ''}'>{rows}{overlay}</div>{js}"
 
 
@@ -3015,7 +3015,7 @@ def passkeys_html() -> str:
                "Face ID, a fingerprint or the device PIN.</span><form id='pkf' class='inl'>"
                "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
                "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
-               f"<script>{PK_JS}document.getElementById('pkf').onsubmit=e=>{{e.preventDefault();"
+               "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
                "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
     elif HOST_NAMES:
         links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
@@ -3183,7 +3183,9 @@ def settings_page() -> bytes:
         "<button class='sm pri' onclick='addPlat()'>Add</button></div></div>"
     )
     body = (
-        f"<style>{SET_CSS}</style><div class='set'><h1>Settings</h1>"
+        # PK_JS once for the page: the update re-auth and the passkeys section both use it, and two
+        # copies of its top-level consts throw "already declared", killing the second script.
+        f"<style>{SET_CSS}</style><script>{PK_JS}</script><div class='set'><h1>Settings</h1>"
         + "<nav class='stab' role='tablist'>"
         + "".join(f"<a href='#{a}' role='tab'>{t}</a>" for a, t in SET_TABS)
         + "</nav>"

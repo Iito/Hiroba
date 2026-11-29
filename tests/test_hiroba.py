@@ -2002,8 +2002,10 @@ class HirobaTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
     def test_every_inline_script_parses_on_the_signed_in_https_pages(self):
         # The passkey block on /settings shipped with a stray "}" that only the signed-in HTTPS page
-        # renders: no Python test saw it, the browser threw a SyntaxError.
+        # renders: no Python test saw it, the browser threw a SyntaxError. With self-update set up the
+        # page also carried the passkey script twice, and the second copy threw "already declared".
         self.proxied()
+        self.updater_ready()
         self.s.set_passcode("correct horse")
         out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
         cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
@@ -2014,6 +2016,9 @@ class HirobaTest(unittest.TestCase):
             for js in scripts:
                 r = subprocess.run(["node", "--check", "-"], input=js, capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, f"{page}: {r.stderr[-400:]}")
+            # Classic scripts share one top-level scope: a const declared by two of them throws too.
+            r = subprocess.run(["node", "--check", "-"], input=";\n".join(scripts), capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{page}, scripts together: {r.stderr[-400:]}")
 
     def add_passkey(self):
         self.proxied()
