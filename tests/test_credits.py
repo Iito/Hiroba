@@ -1,10 +1,11 @@
-"""tools/credits.py: counts the attribution trailers per model and per agent, agents without
-their version, and replaces only what sits between the README's credits markers."""
+"""tools/credits.py: counts the attribution trailers per model and per agent (agents without
+their version), and draws them as an SVG with every trailer value escaped."""
 import importlib.util
 import shutil
 import subprocess
 import tempfile
 import unittest
+import xml.dom.minidom
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("credits", Path(__file__).resolve().parents[1] / "tools" / "credits.py")
@@ -35,22 +36,27 @@ class CreditsTest(unittest.TestCase):
         self.commit("two\n\nModel: Claude Sonnet 5.5 (claude-sonnet-5-5)\nModel: Claude Opus 5.5 (claude-opus-5-5)\n"
                     "Agent: Claude Code 2.1.400")
         self.commit("three\n\nModel: GPT-5.5 (gpt-5.5)\nAgent: Codex 0.169.0")
-        wrote, planned, agents, total, tracked = credits.tally()
-        self.assertEqual(dict(wrote), {"Claude Sonnet 5.5": 2, "Claude Opus 5.5": 1, "GPT-5.5": 1})
-        self.assertEqual(dict(planned), {"Claude Fable 5.2": 1})
+        d = credits.data()
+        self.assertEqual([(m["name"], m["wrote"], m["planned"]) for m in d["models"]],
+                         [("Claude Sonnet 5.5", 2, 0), ("Claude Fable 5.2", 0, 1),
+                          ("Claude Opus 5.5", 1, 0), ("GPT-5.5", 1, 0)])
         # Two Claude Code versions are one agent.
-        self.assertEqual(dict(agents), {"Claude Code": 2, "Codex": 1})
-        self.assertEqual((total, tracked), (4, 3))
+        self.assertEqual([(a["name"], a["commits"]) for a in d["agents"]], [("Claude Code", 2), ("Codex", 1)])
+        self.assertEqual((d["commits"], d["tracked"]), (4, 3))
 
-    def test_only_the_marked_section_is_replaced(self):
-        self.commit("one\n\nModel: Claude Opus 5.5 (claude-opus-5-5)\nAgent: Claude Code 2.1.332")
-        text = f"# Title\n\nintro\n\n{credits.START}\nold\n{credits.END}\n\n## License\n"
-        new = credits.updated(text, credits.section())
-        self.assertTrue(new.startswith("# Title\n\nintro\n\n"))
-        self.assertTrue(new.endswith("\n\n## License\n"))
-        self.assertNotIn("old", new)
-        self.assertIn("| Claude Opus 5.5 | 1 |  |", new)
-        self.assertIn("1 of 1 commits", new)
+    def test_the_svg_escapes_whatever_a_trailer_says(self):
+        self.commit('x\n\nModel: <script>alert(1)</script> & "q" (id)\nAgent: Evil <a href="x">1.0')
+        out = credits.svg(credits.data())
+        xml.dom.minidom.parseString(out)  # well-formed
+        self.assertNotIn("<script", out)
+        self.assertNotIn("<a ", out)
+        self.assertIn("&lt;script&gt;", out)
+
+    def test_a_long_name_is_cut(self):
+        self.commit("x\n\nModel: " + "M" * 300 + "\nAgent: Claude Code 2.1.332")
+        name = credits.data()["models"][0]["name"]
+        self.assertEqual(len(name), credits.NAME_MAX)
+        self.assertTrue(name.endswith("…"))
 
 
 if __name__ == "__main__":

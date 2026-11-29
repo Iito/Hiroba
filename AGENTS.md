@@ -65,8 +65,6 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - The version lives in `.claude-plugin/plugin.json` and `hosts/pi/package.json`. Add a line to
   `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
   maintainer. A hub's self-updater installs tags only.
-- Before tagging, run `python3 tools/credits.py --write` and commit the README's "Built with"
-  table with the release. It counts the trailers up to that point.
 
 ## Attribution: who built what
 
@@ -95,4 +93,6 @@ Planned-by: Claude Fable 5.2 (claude-fable-5-2)
 - A commit written entirely by a person has neither trailer.
 - Use these trailers, not `Co-Authored-By`, and add no session links or "Generated with"
   lines.
+- The README's "Built with" table counts these lines. CI redraws it on every push to `main`
+  and publishes it on the `credits` branch (`tools/credits.py`).
 - Read them back with `git log --format='%h %(trailers:key=Model,valueonly,separator=%x2C ) %(trailers:key=Planned-by,valueonly)'`.
