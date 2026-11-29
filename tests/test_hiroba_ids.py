@@ -57,8 +57,9 @@ class IdsTest(unittest.TestCase):
         old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         try:
+            for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
+                del sys.modules[m]
             import serve
-            serve = importlib.reload(serve)
         finally:
             for k, v in old.items():
                 if v is None:

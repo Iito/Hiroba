@@ -1,0 +1,103 @@
+"""Settings and shared constants of the hub: where the files are, what the config says, the locks.
+Imported first by everything else (config -> net -> ...), so it imports none of the hub's own code.
+TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL and REF_ASYNC are assigned through this module by
+tests, so every reader says config.TOKEN rather than importing the name."""
+import json
+import os
+import re
+import threading
+from pathlib import Path
+
+# Headers on the inbox's own HTML pages. frame-ancestors + X-Frame-Options stop clickjacking; the
+# rest keeps a page (or a snippet injected into one, e.g. through a diagram) from reaching off-origin.
+# script-src keeps 'unsafe-inline': the pages carry inline <script> blocks and ~70 inline event
+# handlers (onclick=, onsubmit=, ...), which a nonce does not cover, so a nonce would mean rewriting
+# the whole UI to addEventListener. The mermaid bundle loads from 'self' (/_static/), no external origin.
+HTML_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+            "object-src 'none'; form-action 'self'")
+
+CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+try:
+    _cfg = json.loads(CONFIG_FILE.read_text())
+except (OSError, ValueError):
+    _cfg = {}
+
+
+def _setting(name: str, default):
+    return os.environ.get("HIROBA_" + name.upper()) or _cfg.get(name, default)
+
+
+def _set(value) -> set:
+    items = value.split(",") if isinstance(value, str) else (value or [])
+    return {i.strip().lower() for i in items if i.strip()}
+
+
+ROOT = Path(_setting("root", "~/Documents/drafts")).expanduser().resolve()
+PORT = int(_setting("port", 8790))
+# Other LAN devices allowed, by MAC (ARP lookup per client IP) or by IP. Empty = this machine only.
+ALLOWED_MACS = _set(_setting("allowed_macs", []))
+ALLOWED_IPS = _set(_setting("allowed_ips", []))
+# Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
+# so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
+TOKEN = _setting("token", "")
+# The address to listen on. Unset, a fresh install listens on 127.0.0.1 only; once anything lets
+# other machines in (an allowlist, a token, a paired device, a proxy) it listens on every address.
+# Set "host": "0.0.0.0" to pair a first device.
+HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _setting("trusted_proxies", [])
+                                      or (ROOT / ".review" / "devices.json").exists()) else "127.0.0.1")
+
+BOARD_LOCK = threading.Lock()
+# Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.
+STOPPING = threading.Event()
+ACTIVE = [0]  # requests being handled, so a stop can let them finish
+ACTIVE_LOCK = threading.Lock()
+# Extra host names this inbox is reached by, beyond IP addresses, localhost and *.local (see local_host).
+HOST_NAMES = _set(_setting("hostnames", []))
+# Reverse proxies (by exact address) whose X-Real-IP and X-Forwarded-Proto headers are believed, e.g.
+# Nginx Proxy Manager's container address. Anyone else sending those headers is ignored, so a device
+# can't claim another's address. If the proxy's address changes, its requests fail closed (403).
+TRUSTED_PROXIES = _set(_setting("trusted_proxies", []))
+
+REVIEW = ROOT / ".review"
+STATE = REVIEW / "state.json"
+DECISIONS = REVIEW / "decisions.jsonl"
+LOCK = threading.Lock()
+CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
+# Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
+# puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
+SIGNAL = CLICKS + ("asked", "reopened")
+# Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
+CLICK = threading.Condition()
+LISTENERS: dict = {}  # session id (or an anonymous waiter's label) -> {"active": n, "ts": last seen}
+# Notified on every click and every message: /api/wait?as= sleeps on it, so one long-poll wakes for either.
+WAKE = threading.Condition()
+# The shared cursor of a nameless `board.py wait` (watch.sh): a line count of decisions.jsonl. Named waits are in polls.json.
+WATCH_CURSOR = _setting("watch_cursor", ".watch_cursor")
+
+# Platforms a draft can go to: folder -> (label, color, preview format, on by default).
+# Formats: "slack" (mrkdwn, static/preview.js), "markdown" (GitHub-flavoured), "whatsapp", "text".
+# The inbox never sends anything itself; the agent sends through whatever the Settings page says.
+PLATFORM_DEFS = {
+    "slack": ("Slack", "#611f69", "slack", True),
+    "github": ("GitHub", "#57606a", "markdown", True),
+    "linear": ("Linear", "#5e6ad2", "markdown", True),
+    "jira": ("Jira", "#0052cc", "markdown", False),
+    "teams": ("Microsoft Teams", "#4b53bc", "markdown", False),
+    "whatsapp": ("WhatsApp", "#128c7e", "whatsapp", False),
+    "email": ("Email", "#c5221f", "text", False),
+    "others": ("Other", "#6e7781", "text", True),
+}
+FALLBACK_PLATFORM = "others"  # where a draft with no platform lands, so it can't be removed
+# Folders that aren't platforms: the inbox's own queues.
+SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37")}
+FORMATS = ("slack", "markdown", "whatsapp", "text")
+# A folder nobody configured still gets a stable color of its own, picked from its name.
+AUTO_COLORS = ("#0e7490", "#7c3aed", "#b45309", "#be185d", "#15803d", "#1d4ed8", "#a16207", "#9333ea")
+PLATFORM_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
+COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}){1,2}$")
+
+_req = threading.local()  # per request: whether the reviewer is signed in, for page()
+
+DATABASE_URL = _setting("database_url", "sqlite")
+REF_ASYNC = True  # tests switch it off to see the write before the click returns
