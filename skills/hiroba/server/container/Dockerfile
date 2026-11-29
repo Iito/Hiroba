@@ -4,7 +4,7 @@
 FROM python:3.12-slim
 RUN pip install --no-cache-dir "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
 WORKDIR /app
-COPY *.py default_rules.json watch.sh ./
+COPY *.py *.json watch.sh ./
 COPY hub ./hub
 COPY static ./static
 COPY vendor ./vendor

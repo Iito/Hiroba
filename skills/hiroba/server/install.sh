@@ -41,7 +41,7 @@ app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
 # Whole folders, so a file added to the server needs no edit here. The folders are replaced, not
 # merged, so a file dropped from one version doesn't linger.
-cp "$here"/*.py "$app/"
+cp "$here"/*.py "$here"/*.json "$app/"
 for d in static vendor hub; do
   rm -rf "$app/$d"
   cp -R "$here/$d" "$app/$d"
