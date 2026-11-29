@@ -86,6 +86,9 @@ CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed", "verdict", "r
 # puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
 # "verdict" is a ruling on one finding of a findings/ card (with an item); "read" marks a report read.
 SIGNAL = CLICKS + ("asked", "reopened")
+# Clicks that tell the agent to act on the card. One per version: a retry replays it, any other click is refused until
+# the card is reopened (store.record).
+APPROVALS = ("accepted", "chose")
 # Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
 CLICK = threading.Condition()
 LISTENERS: dict = {}  # session id (or an anonymous waiter's label) -> {"active": n, "ts": last seen}

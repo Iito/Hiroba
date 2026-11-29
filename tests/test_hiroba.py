@@ -216,6 +216,78 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.log()[-1]["sha"], self.sha(rel))
         self.assertIn("status accepted", self.call("GET", "/" + urllib.parse.quote(rel))[1])
 
+    def approve(self, body, code=200):
+        got, out = self.call("POST", "/api/decision", body)
+        self.assertEqual(got, code, out)
+        return json.loads(out.split("\r\n\r\n", 1)[1]) if code == 200 else None
+
+    def test_a_retried_approval_is_logged_once_and_answers_with_the_first_receipt(self):
+        rel = "slack/[reply] fix.md"
+        body = {"path": rel, "action": "accepted", "sha": self.sha(rel)}
+        first = self.approve(body)
+        self.assertEqual((first["action"], first["sha"], first["replay"]), ("accepted", body["sha"], False))
+        again = self.approve(body)  # a dropped response, a double tap, a second device
+        self.assertEqual(again, {**first, "replay": True})
+        self.assertEqual(len(self.log()), 1)  # the agent is woken once
+        self.assertEqual(len(self.api("/api/wait?after=0&timeout=0")["clicks"]), 1)
+        # Anything else on that version would contradict an approval the agent may be acting on.
+        for action, note in (("rejected", ""), ("refresh", ""), ("dismissed", ""), ("chose", "a"), ("accepted", "x")):
+            with self.subTest(action=action, note=note):
+                self.approve({**body, "action": action, "note": note}, 409)
+        self.assertEqual(len(self.log()), 1)
+        self.assertEqual(self.s.load_state()[rel]["status"], "accepted")
+        # A question doesn't change the answer, so it still goes through.
+        self.assertEqual(self.call("POST", "/api/decision", {**body, "action": "asked", "note": "when?"})[0], 200)
+        # The agent sent it and removed the card: the retry still gets its receipt, not a 404.
+        (self.tmp / rel).unlink()
+        self.assertEqual(self.approve(body), {**first, "replay": True})
+        self.approve({**body, "sha": "0" * 64}, 404)  # a version never approved
+        self.approve({**body, "action": "rejected"}, 404)  # only an approval is replayed
+        self.approve({**body, "path": "slack/[reply] never.md"}, 404)
+        self.approve({**body, "path": "../outside.md"}, 404)
+        self.assertEqual(len(self.log()), 2)  # the accept and the question
+
+    def test_a_reopened_or_edited_card_takes_a_new_answer(self):
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        self.approve(body)
+        self.approve({**body, "note": "b"}, 409)
+        self.assertEqual(self.call("POST", "/api/decision", {**body, "action": "reopened", "note": ""})[0], 200)
+        self.assertEqual(self.approve({**body, "note": "b"})["replay"], False)
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nRevised.\n")
+        self.assertEqual(self.approve({**body, "note": "a", "sha": self.sha(rel)})["replay"], False)
+        self.assertEqual([(e["action"], e["note"]) for e in self.log()],
+                         [("chose", "a"), ("reopened", ""), ("chose", "b"), ("chose", "a")])
+
+    def test_two_identical_approvals_at_once_record_one(self):
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        ready = threading.Barrier(2)
+
+        def choose(ip):
+            ready.wait(timeout=5)
+            code, out = self.call("POST", "/api/decision", body, ip=ip)
+            return code, json.loads(out.split("\r\n\r\n", 1)[1])
+
+        with mock.patch.object(self.s.config, "REF_ASYNC", False):
+            threads = [threading.Thread(target=lambda ip=ip: got.append(choose(ip))) for ip in ("127.0.0.1", "10.0.0.5")]
+            got = []
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        self.assertEqual([c for c, _ in got], [200, 200])
+        self.assertEqual(sorted(r["replay"] for _, r in got), [False, True])
+        self.assertEqual(len(self.log()), 1)
+
+    def test_a_go_card_retry_still_needs_the_confirm_step(self):
+        rel = self.go_card()
+        go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel), "confirmed": True}
+        self.approve(go)
+        (self.tmp / rel).unlink()
+        self.approve({k: v for k, v in go.items() if k != "confirmed"}, 409)
+        self.assertEqual(self.approve(go)["replay"], True)
+
     def test_structured_edit_keeps_header_and_fence(self):
         rel = "slack/[reply] fix.md"
         body = {"path": rel, "sha": self.sha(rel), "draft": "@Ana done", "platform": "<@U9> done"}
@@ -2196,7 +2268,8 @@ class HirobaTest(unittest.TestCase):
         # splits on them, wc -l and sed don't: the server dropped the click and its line numbers drifted.
         rel = "decisions/[decision] pr 7.md"
         for note in ("a | after 18:00 then ping me", "b ", "a\x85"):
-            body = {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)}
+            # rejected, not chose: a second pick on one version would be refused, logging nothing
+            body = {"path": rel, "action": "rejected", "note": note, "sha": self.sha(rel)}
             self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
         log = self.tmp / ".review" / "decisions.jsonl"
         wc = log.read_bytes().count(b"\n")
@@ -6810,8 +6883,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(d["messages"]), 5)
         # clicks: a session that started past the end of a cleared decisions.jsonl
         rel = "slack/[reply] fix.md"
-        for _ in range(2):
-            self.s.record(rel, "accepted", "", (self.tmp / rel).read_bytes())
+        for _ in range(2):  # rejected: a second accept of one version would replay the first, logging nothing
+            self.s.record(rel, "rejected", "", (self.tmp / rel).read_bytes())
         c = self.hub_id("s-c", "gamma")
         self.assertEqual(self.s.ids.get(self.tmp, c)["c0"], 2)
         (self.tmp / ".review" / "decisions.jsonl").write_text("")

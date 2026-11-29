@@ -17,7 +17,7 @@ from pathlib import Path
 import ids
 import sessionlog
 from hub import config
-from hub.config import CLICK, CLICKS, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
+from hub.config import APPROVALS, CLICK, CLICKS, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
 
 
 def sha(data: bytes) -> str:
@@ -292,12 +292,46 @@ def history(rel: str) -> list:
     return out
 
 
-def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "", once: bool = False) -> bool:
-    """Log a click and update the card's state. With `item` (a finding id such as "F3") the click is for
+def _status(action: str, note: str) -> str:
+    """The state a click leaves its card in."""
+    if action == "verdict":  # the state is the verdict word itself: the note starts with it
+        return note.split("|", 1)[0].strip().lower()
+    return {"refresh": "updating", "chose": "decided"}.get(action, action)
+
+
+def _replay(held: dict, rel: str, action: str, note: str, digest: str):
+    """For a card-wide click on a version the card already holds an approval for (an Accept, or a
+    pick or Go): the approval again, as a receipt, when the click repeats it (a retry after a dropped
+    response, a double tap, a second device); False when the click says something else, which would
+    contradict an approval the agent may already be acting on; None when there is no such approval.
+    Reopening the card clears it."""
+    if held.get("sha") != digest or held.get("status") not in [_status(a, "") for a in APPROVALS]:
+        return None
+    if (held["status"], held.get("note", "")) != (_status(action, note), note):
+        return False
+    return {"ts": held.get("ts", ""), "path": rel, "action": action, "note": note, "sha": digest, "replay": True}
+
+
+def replay_approval(rel: str, action: str, note: str, digest: str):
+    """The receipt of an approval already recorded for this card's version, or None: for a retry that
+    arrives after the agent acted on the first one and removed the card."""
+    if action not in APPROVALS:
+        return None
+    with LOCK:
+        got = _replay(load_state().get(rel) or {}, rel, action, note, digest)
+    return got or None
+
+
+def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "", once: bool = False):
+    """Log a click and update the card's state, and return the entry logged, or None when the click was
+    refused. With `item` (a finding id such as "F3") the click is for
     that one finding: its state key is "<rel>#F3", and `item_sha` (the finding's sha) is what it is
     valid for, where a card-wide click is valid for the sha of `data`. With `once`, a verdict for a finding
-    that already holds one for the same sha is not recorded (nothing is logged, nobody is woken) and False
-    comes back; the check and the write happen under one lock, so two clicks at once record one."""
+    that already holds one for the same sha is not recorded (nothing is logged, nobody is woken) and None
+    comes back; the check and the write happen under one lock, so two clicks at once record one.
+    A card-wide approval is recorded once per version the same way: repeating it logs nothing and
+    returns the first one's receipt (with "replay": True), and any other click on that version
+    returns None until the card is reopened (_replay)."""
     snapshot(rel, data)
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
@@ -313,7 +347,11 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         key = f"{rel}#{item}" if item else rel
         held = state.get(key) or {}
         if once and held.get("sha") == entry["sha"] and held.get("status") in ("fix", "later", "wontfix"):
-            return False
+            return None
+        if not item and action in CLICKS:
+            prior = _replay(held, rel, action, note, entry["sha"])
+            if prior is not None:
+                return prior or None
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
             entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
         elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
@@ -321,10 +359,7 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         elif label:  # an owner that never resolved to a session (written before ids): by name, as before
             entry["owner"] = label
         if action in CLICKS:
-            status = {"refresh": "updating", "chose": "decided"}.get(action, action)
-            if action == "verdict":  # the state is the verdict word itself: the note starts with it
-                status = note.split("|", 1)[0].strip().lower()
-            state[key] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+            state[key] = {"status": _status(action, note), "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         elif action == "reopened":
             state.pop(key, None)
         tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
@@ -343,7 +378,7 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             if props.get(rel, {}).get("status") == "pending":
                 props[rel]["status"] = "dropped"
                 _save_props(props)
-    if ref_on() and ((action in ("accepted", "chose") and rel.startswith("decisions/"))
+    if ref_on() and ((action in APPROVALS and rel.startswith("decisions/"))
                      or (action == "chose" and "/" in rel and card_type(rel.split("/")[0]) == "reports")):  # a report's answers; reading one decides nothing
         if config.REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
@@ -353,7 +388,7 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         sessionlog.append(ROOT, owner_rec["id"], "click", rel=rel, action=action, **({"item": item} if item else {}))
         if action in ("accepted", "rejected"):
             sessionlog.bump(ROOT, owner_rec["id"], action)
-    return True
+    return entry
 
 
 def new_clicks(after: int) -> tuple:
