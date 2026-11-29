@@ -1,0 +1,386 @@
+"""The Settings page: hub version, reviewer, passkeys, notifications, machines."""
+from __future__ import annotations  # "list | None" hints on Python 3.9
+
+import json
+import re
+import webpush
+from datetime import datetime
+
+from hub import config
+from hub.config import FALLBACK_PLATFORM, FORMATS, PORT, _req
+from hub.drafts import drafts
+from hub.pairing import load_devices, pending_pairs
+from hub.push import push_subs
+from hub.reviewer import _login_seen, passkeys, reviewer_required, reviewer_sessions
+from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
+from hub.update import update_busy, update_status
+from hub.pages.base import _asset, _css, _js, ago, esc, page, tabs_js
+
+
+_UPDATE_VER_RE = re.compile(r"hiroba\s+(\d+\.\d+\.\d+)\b")
+
+
+def _ver_of(subject: str) -> str:
+    """The plugin version in a commit subject like "hiroba 0.11.1: ...", or "" when none parses."""
+    m = _UPDATE_VER_RE.search(str(subject or ""))
+    return m.group(1) if m else ""
+
+
+def _ver_badge(obj: dict) -> str:
+    """vX.Y.Z big and bold with the short sha muted beside it, or the short sha alone when no version
+    parses from the subject. obj is a status.json running/latest/previous dict."""
+    sha7 = esc((obj.get("sha") or "")[:7])
+    ver = _ver_of(obj.get("subject") or "")
+    return f"<b class='uv'>v{esc(ver)}</b> <span class='us'>({sha7})</span>" if ver else f"<span class='us'>{sha7}</span>"
+
+
+def _ver_label(obj: dict) -> str:
+    """Plain (no-markup) "vX.Y.Z" or short sha, for button text and overlay titles."""
+    ver = _ver_of(obj.get("subject") or "")
+    return f"v{ver}" if ver else (obj.get("sha") or "")[:7]
+
+
+def update_html() -> str:
+    """Settings → Hub version."""
+    st = update_status()
+    if not st:
+        return ("<h2 id='sec-update'>Hub version</h2><div class='card'><div class='row2 none'><div class='t'><b>Self-update isn't set up here</b>"
+                "<span>Install the updater on the server (ADMIN.md, \"Self-update\") to update the hub from this page.</span>"
+                "</div></div></div>")
+    run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
+    busy = update_busy(st)
+    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {_ver_badge(run)}</div>"
+            f"<span>{esc(run.get('subject') or '')}</span></div></div>")
+    newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
+    if lat:
+        cs = ""
+        for c in (lat.get("commits") or [])[:15]:
+            csha = esc((c.get("sha") or "")[:7])
+            cver = _ver_of(c.get("subject") or "")
+            head = f"<b>v{esc(cver)}</b> <span class='us'>({csha})</span>" if cver else f"<span class='us'>({csha})</span>"
+            cs += f"<div class='uc'>{head} — {esc(c.get('subject') or '')}</div>"
+        rel = st.get("track") == "releases"
+        if newer:
+            head = ("Newer release: " if rel else "Newer on main: ") + _ver_badge(lat)
+        elif lat.get("ahead"):
+            head = f"Ahead of the latest release ({esc(lat.get('tag') or '')})"
+        elif rel and not lat.get("tag"):
+            head = "No release tagged yet"
+        else:
+            head = "Up to date with the latest release" if rel else "Up to date with main"
+        rows += (f"<div class='row2'><div class='t'><div class='uhead'>{head}</div>"
+                 f"<span>checked {esc(ago(lat.get('checked') or 0))}"
+                 + ("" if lat.get("fast_forward", True) else " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
+                 + "</span>" + (f"<div class='ucommits'>{cs}</div>" if newer and cs else "") + "</div></div>")
+    # Last outcome, at rest. While an update runs, the live progress view below shows this instead.
+    if st.get("state") and not busy:
+        color = "var(--no)" if st["state"] in ("failed", "rolled-back") else "var(--muted)"
+        rows += (f"<div class='row2'><div class='t'><b style='color:{color}'>{esc(st['state'])}</b><span>{esc(st.get('message') or '')} · "
+                 f"{esc(ago(st.get('updated') or 0))}</span>"
+                 + (f"<details><summary class='meta'>Log</summary><pre>{esc(chr(10).join((st.get('log') or [])[-40:]))}</pre></details>" if st.get("log") else "")
+                 + "</div></div>")
+    pk = bool(getattr(_req, "pk_host", "")) and bool(passkeys(_req.pk_host))
+    # Action row: "Check" needs no auth (plain inline button); apply/rollback open the confirm overlay.
+    # The update itself leads when there is one; checking again is the fallback.
+    btns = ""
+    if newer and lat.get("fast_forward", True):
+        lbl = esc(_ver_label(lat))
+        btns += f"<button class='sm pri' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
+    btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    if prev.get("sha"):
+        lbl = esc(_ver_label(prev))
+        btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
+    acts_hidden = " style='display:none'" if busy else ""
+    rows += (f"<div class='row2' id='upacts'{acts_hidden}><div class='t'>"
+             f"<div class='inl' style='margin-top:0'>{btns}</div>"
+             f"<span class='hint'>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
+             "<div id='upm' class='meta'></div></div></div>")
+    # Live progress, seeded server-side so a reload mid-update (or a second tab) shows real state at once.
+    seed = esc(st.get("state") or "") + ((" — " + esc(st.get("message"))) if st.get("message") else "")
+    rows += (f"<div class='row2 uprog{' open' if busy else ''}' id='upprog'><div class='t' style='width:100%'>"
+             "<div class='uprog-track'><div class='uprog-bar' id='upbar'></div></div>"
+             f"<b id='upstate'>{seed}</b>"
+             f"<pre class='ulog' id='uplog'>{esc(chr(10).join((st.get('log') or [])[-12:]))}</pre>"
+             "<div id='updone' class='meta'></div></div></div>")
+    pk_opt = "<label class='meta'><input type='checkbox' id='uppk'> use my passkey</label>" if pk else ""
+    overlay = ("<div class='ovl' id='upov'><div class='ovl-box'>"
+               "<h3 id='uptitle'>Confirm</h3>"
+               f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
+               "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>"
+               f"{pk_opt}<div id='upovm' class='meta'></div>"
+               "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
+               "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
+    js = _js("update.js") + ("<script>upT0=Date.now();upPoll();</script>" if busy else "")
+    return f"<h2 id='sec-update'>Hub version</h2><div class='card{' attn' if newer else ''}'>{rows}{overlay}</div>{js}"
+
+
+_UPDATE_JS = _asset("update.js")
+
+
+SET_CSS = _asset("settings.css")
+
+
+def _switch(name: str, on: bool, disabled: bool = False) -> str:
+    return (f"<label class='sw2'><input type='checkbox' data-k='{esc(name)}'{' checked' if on else ''}{' disabled' if disabled else ''}>"
+            "<span></span></label>")
+
+
+def reviewer_html() -> str:
+    """The Reviewer block on /settings: whether approvals need the passcode, and the signed-in browsers."""
+    if not reviewer_required():
+        return ("<h2 id='sec-reviewer'>Reviewer</h2><div class='card attn'><div class='row2'><div class='t'><b>Approvals aren't protected</b>"
+                "<span>Any program on an allowed device, agents included, can click Accept or save a rule. Set a passcode on the "
+                "server and sign in once per browser: <code>python3 serve.py set-passcode</code>, or in the container "
+                "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>.</span></div></div></div>")
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a browser')}</b><span>{esc(x.get('ip') or '')} · "
+        f"signed in {esc(ago(x.get('ts') or 0))} · seen {esc(ago(x.get('seen') or 0))}</span></div>"
+        f"<button class='sm danger' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
+        for x in reviewer_sessions()
+    ) or "<div class='row2 none'><div class='t'><span>No browser is signed in.</span></div></div>"
+    return (
+        "<h2 id='sec-reviewer'>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
+        f"<div class='card'><div class='sub'>Signed-in browsers</div>{rows}"
+        "<div class='row2'><div class='t'><b>This browser</b><span>Signing out here sends you to the sign-in page.</span></div>"
+        "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
+        + passkeys_html() +
+        "<script>async function revAct(a,id){if(a==='pkdel'&&!confirm('Remove this passkey? It can no longer sign in or confirm an update.'))return;"
+        "const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
+        "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
+        "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
+    )
+
+
+def login_tries_html() -> str:
+    """Wrong passcode tries since the server started, shown at the top of /settings: it may need acting on."""
+    if not reviewer_required() or not _login_seen["n"]:
+        return ""
+    return (f"<div class='card bad'><div class='row2'><div class='t'><b style='color:var(--no)'>{_login_seen['n']} wrong passcode "
+            f"tr{'y' if _login_seen['n'] == 1 else 'ies'} since the server started</b><span>last from "
+            f"{esc(_login_seen['ip'])} · {esc(ago(_login_seen['ts']))}. If that wasn't you, something on that "
+            "device is guessing.</span></div></div></div>")
+
+
+def passkeys_html() -> str:
+    """Passkeys on /settings: the registered ones, and adding one from this browser when it can."""
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(k.get('label') or 'a passkey')}</b><span>{esc(k.get('rp') or '')} · "
+        f"added {esc(ago(k.get('ts') or 0))} · {'used ' + esc(ago(k['used'])) if k.get('used') else 'not used yet'}</span></div>"
+        f"<button class='sm danger' onclick=\"revAct('pkdel','{esc(k.get('id') or '')}')\">Remove</button></div>"
+        for k in passkeys()
+    ) or "<div class='row2 none'><div class='t'><span>No passkeys yet.</span></div></div>"
+    host = getattr(_req, "pk_host", "")
+    if host:
+        add = ("<div class='row2'><div class='t'><b>Add a passkey from this device</b><span>Enter the passcode, then confirm with "
+               "Face ID, a fingerprint or the device PIN.</span><form id='pkf' class='inl'>"
+               "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
+               "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
+               "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
+               "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
+    elif config.HOST_NAMES:
+        links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
+        add = f"<div class='row2 none'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
+    else:
+        add = ("<div class='row2 none'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
+               "then list the name in <code>hostnames</code> and the proxy in <code>trusted_proxies</code>.</span></div></div>")
+    return ("<h2 id='sec-passkeys'>Passkeys</h2><p class='meta'>Sign in, or confirm an update, with Face ID or a fingerprint "
+            f"instead of typing the passcode.</p><div class='card'>{rows}{add}</div>")
+
+
+def notify_html() -> str:
+    """Settings -> Notifications: the devices that get a push when a card lands, and turning it on here."""
+    head = ("<h2 id='sec-notify'>Notifications</h2><p class='meta'>A notification on your phone or computer when an agent "
+            "puts a new card in the inbox. The message is encrypted for your device: the push service (Apple, Google, "
+            "Mozilla) only carries it.</p>")
+    if not webpush.available():
+        return head + ("<div class='card'><div class='row2 none'><div class='t'><span>Notifications need the "
+                       "<code>cryptography</code> package on the server (the container has it).</span></div></div></div>")
+    rows = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a device')}</b><span>on since {esc(ago(x.get('ts') or 0))} · "
+        f"{'last sent ' + esc(ago(x['sent'])) if x.get('sent') else 'nothing sent yet'}"
+        f"{' · ' + str(x['fails']) + ' failed' if x.get('fails') else ''}</span></div>"
+        f"<button class='sm' onclick=\"pushAct('test','{esc(x.get('id') or '')}')\">Test</button>"
+        f"<button class='sm danger' onclick=\"pushAct('remove','{esc(x.get('id') or '')}')\">Remove</button></div>"
+        for x in push_subs()
+    ) or "<div class='row2 none'><div class='t'><span>No device gets notifications yet.</span></div></div>"
+    https = ", ".join(f"<a href='https://{esc(h)}/settings#sec-notify'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
+    where = (f"Open Settings at {https} to turn them on." if https else
+             "They need this inbox on an HTTPS name (a proxy; ADMIN.md, \"Behind an HTTPS proxy\") or opened as localhost.")
+    add = ("<div class='row2'><div class='t'><b>This device</b><span id='pushm'>Checking…</span></div>"
+           "<button class='sm pri' id='pushon' hidden onclick='pushOn()'>Turn on here</button></div>")
+    js = ("<script>const PJ={method:'POST',headers:{'Content-Type':'application/json'}};"
+          "async function pushAct(a,id){if(a==='remove'&&!confirm('Stop notifications on this device?'))return;"
+          "const r=await fetch('/api/push/'+a,{...PJ,body:JSON.stringify({id})});"
+          "if(a==='test'){const o=r.ok?await r.json():{};document.getElementById('pushm').textContent=r.ok?(o.sent?'Test sent':'Not sent: the push service refused it'):await r.text()}else if(r.ok)location.reload()}"
+          "function b64(s){s=s.replace(/-/g,'+').replace(/_/g,'/');s+='='.repeat((4-s.length%4)%4);return Uint8Array.from(atob(s),c=>c.charCodeAt(0))}"
+          "async function pushOn(){const m=document.getElementById('pushm');try{"
+          "const kr=await fetch('/api/push/key');if(!kr.ok){m.textContent=await kr.text();return}const key=(await kr.json()).key;"
+          "const reg=await navigator.serviceWorker.register('/sw.js');await navigator.serviceWorker.ready;"
+          "if(await Notification.requestPermission()!=='granted'){m.textContent='Notifications are blocked for this site: allow them in the browser or system settings.';return}"
+          "let sub=await reg.pushManager.getSubscription();if(!sub)sub=await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:b64(key)});"
+          "const r=await fetch('/api/push/subscribe',{...PJ,body:JSON.stringify({subscription:sub.toJSON()})});"
+          "m.textContent=r.ok?'On for this device':await r.text();if(r.ok)setTimeout(()=>location.reload(),700)}catch(e){m.textContent='Could not turn them on: '+e.message}}"
+          "(async function(){const m=document.getElementById('pushm'),b=document.getElementById('pushon');"
+          "const ios=/iPhone|iPad/.test(navigator.userAgent),app=matchMedia('(display-mode: standalone)').matches||navigator.standalone;"
+          f"if(!window.isSecureContext){{m.innerHTML={json.dumps(where)};return}}"
+          "if(!('serviceWorker' in navigator)||!('PushManager' in window)){m.textContent=ios&&!app?"
+          "'On iPhone and iPad: Share, then Add to Home Screen, open Hiroba from there and turn them on.':'This browser has no Web Push.';return}"
+          "const reg=await navigator.serviceWorker.getRegistration('/');const sub=reg&&await reg.pushManager.getSubscription();"
+          "if(sub&&Notification.permission==='granted'){m.textContent='On for this device.';return}"
+          "m.textContent='Off on this device.';b.hidden=false})()</script>")
+    return head + f"<div class='card'>{rows}{add}</div>" + js
+
+
+def machines_html() -> str:
+    """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
+    reqs = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(p['name'])}</b><span>wants to pair · {esc(p['ip'])} · {esc(ago(p['ts']))}</span></div>"
+        f"<button class='sm' onclick=\"pairAct('deny','{esc(p['id'])}','')\">Deny</button></div>"
+        for p in pending_pairs()
+    )
+    waiting = (f"<div class='sub'>Waiting for your PIN</div>{reqs}" if reqs else
+               "<div class='row2 none'><div class='t'><span>No machine is asking to pair right now.</span></div></div>")
+    approve = (
+        "<div class='row2'><div class='t'><b>Approve with the PIN</b><span>The machine shows it after <code>board.py pair</code>. "
+        "Only approve a request you started yourself.</span>"
+        "<form class='inl' onsubmit='pairApprove();return false'>"
+        "<input type='text' id='pair-pin' inputmode='numeric' autocomplete='off' placeholder='123-456' aria-label='Pairing PIN'>"
+        "<button class='sm pri'>Approve</button></form>"
+        "<div id='pair-msg' class='meta'></div></div></div>"
+    )
+    rows = []
+    for d in load_devices():
+        seen = ("last seen " + ago(d["last_seen"])) if d.get("last_seen") else "not seen yet"
+        paired = datetime.fromtimestamp(d.get("created", 0)).strftime("%Y-%m-%d")
+        rows.append(
+            f"<div class='row2'><div class='t'><b>{esc(d.get('name', ''))}</b><span>{esc(d.get('ip', ''))} · paired {paired} · {esc(seen)}</span></div>"
+            f"<button class='sm danger' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
+        )
+    devs = "".join(rows) or "<div class='row2 none'><div class='t'><span>No paired machines yet.</span></div></div>"
+    shared = "is set" if config.TOKEN else "isn't set"
+    # Pending requests and the PIN box come first on the page: they are the one thing here with a clock on it.
+    return (
+        "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, run "
+        f"<code>board.py pair --url http://&lt;this inbox&gt;:{PORT}</code> on it, then type the PIN it shows here.</p>"
+        f"<div class='card{' attn' if reqs else ''}'>{waiting}{approve}</div>"
+        f"<div class='card'><div class='sub'>Paired machines</div>{devs}</div>"
+        "<p class='meta'>A paired machine gets a key of its own (stored here only as a hash) and access from its address. "
+        f"Revoking a machine cuts only its key. The shared token in the config file {shared}; it keeps working alongside paired keys.</p></div>"
+    )
+
+
+SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-notify", "Notifications"),
+            ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
+
+
+def settings_page() -> bytes:
+    st = load_settings()
+    feats = "".join(
+        f"<div class='row2'><div class='t'><b>{esc(lbl)}</b><span>{esc(help_)}</span></div>{_switch('features.' + k, st['features'][k])}</div>"
+        for k, (lbl, help_, _) in FEATURES.items()
+    ) + (
+        "<div class='row2'><div class='t'><b>Prod go confirmation</b><span>A [go] card needs Go, then Confirm prod go. "
+        "Always on: agents treat only a confirmed go as authorization.</span></div>"
+        + _switch("locked", True, True) + "</div>"
+        + "<div class='row2'><div class='t'><b>Forget a session after N days without activity</b>"
+        "<span>A session counts as live until it ends or stays silent this long. Then its id, name history and "
+        "machine binding are dropped; the id is never reissued. 1 to 365 days.</span></div>"
+        f"<input type='number' min='{FORGET_RANGE[0]}' max='{FORGET_RANGE[1]}' step='1' style='width:90px' "
+        f"data-k='session_forget_days' value='{st['session_forget_days']}' aria-label='Days without activity'></div>"
+    )
+    v = st["voice"]
+    tones = "".join(f"<option value='{k}'{' selected' if v['tone'] == k else ''}>{esc(t)}</option>" for k, t in TONES.items())
+    voice = (
+        "<label class='f'>Sender name in previews</label>"
+        f"<input type='text' data-k='voice.sender' value='{esc(v['sender'])}' placeholder='e.g. your name as it shows in Slack'>"
+        f"<label class='f'>Tone</label><select data-k='voice.tone'>{tones}</select>"
+        "<label class='f'>Language</label>"
+        f"<input type='text' data-k='voice.language' value='{esc(v['language'])}' placeholder='Default: the language of the conversation'>"
+        "<label class='f'>Instructions for agents</label>"
+        f"<textarea data-k='voice.instructions' rows='4' placeholder='e.g. no em dashes, no sign-off, link PRs, keep it under 3 lines'>{esc(v['instructions'])}</textarea>"
+    )
+    fmt_opts = lambda cur: "".join(f"<option value='{f}'{' selected' if f == cur else ''}>{f}</option>" for f in FORMATS)
+    plats = ""
+    for k, p in st["platforms"].items():
+        ek = esc(k)
+        plats += (
+            f"<div class='plat{'' if p['enabled'] else ' off'}' data-p='{ek}'>"
+            "<div class='ph'>"
+            f"<input type='color' class='pc' data-k='platforms.{ek}.color' value='{esc(p['color'])}' title='Tab and chip color' aria-label='Color'>"
+            f"<input type='text' class='pn' data-k='platforms.{ek}.label' value='{esc(p['label'])}' title='Name shown on the tab' aria-label='Name'>"
+            f"<code class='pf' title='Folder agents write drafts in'>{ek}/</code>"
+            f"{_switch('platforms.' + k + '.enabled', p['enabled'])}"
+            + (f"<button class='pdel' onclick=\"removePlat('{ek}')\" title='Remove platform' aria-label='Remove {esc(p['label'])}'><svg width='15' height='15' viewBox='0 0 16 16' aria-hidden='true'><path d='M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4M6.8 6.5v4.5M9.2 6.5v4.5' fill='none' stroke='currentColor' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/></svg></button>"
+               if k != FALLBACK_PLATFORM else "<span class='pdel'></span>")
+            + "</div>"
+            "<div class='pg'>"
+            f"<label><span>Preview</span><select data-k='platforms.{ek}.format'>{fmt_opts(p['format'])}</select></label>"
+            f"<label><span>Sends through</span><input type='text' data-k='platforms.{ek}.connection' value='{esc(p['connection'])}' "
+            "placeholder='e.g. Slack MCP, gh CLI, SMTP'></label>"
+            f"<label class='wide'><span>Notes for agents</span><input type='text' data-k='platforms.{ek}.notes' value='{esc(p['notes'])}' "
+            "placeholder='Channels, recipients, formatting rules'></label></div>"
+            + "</div>"
+        )
+    plats += (
+        "<div class='plat add' id='addp'><div class='sub'>Add a platform</div><div class='ph'>"
+        "<input type='color' class='pc' id='np-color' value='#0e7490' aria-label='Color'>"
+        "<input type='text' class='pn' id='np-label' placeholder='Name, e.g. Discord' aria-label='Name'>"
+        "<input type='text' class='pk' id='np-key' placeholder='folder' aria-label='Folder'>"
+        f"<select id='np-format' aria-label='Preview'>{fmt_opts('markdown')}</select>"
+        "<button class='sm pri' onclick='addPlat()'>Add</button></div></div>"
+    )
+    body = (
+        f"{_css('settings.css')}{_js('passkey.js')}<div class='set'><h1>Settings</h1>"
+        + "<nav class='stab' role='tablist'>"
+        + "".join(f"<a href='#{a}' role='tab'>{t}</a>" for a, t in SET_TABS)
+        + "</nav>"
+        # Alerts that need acting on stay above the tabs; each section is a tab panel.
+        + login_tries_html()
+        + "<div class='tp' data-t='machines'>" + machines_html() + "</div>"
+        + "<div class='tp' data-t='sec-update' hidden>" + update_html() + "</div>"
+        + "<div class='tp' data-t='sec-reviewer' hidden>" + reviewer_html() + "</div>"
+        + "<div class='tp' data-t='sec-notify' hidden>" + notify_html() + "</div>"
+        + f"<div class='tp' data-t='sec-features' hidden><h2 id='sec-features'>Features</h2><div class='card'>{feats}</div></div>"
+        + f"<div class='tp' data-t='sec-voice' hidden><h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div></div>"
+        + "<div class='tp' data-t='sec-platforms' hidden><h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
+        "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
+        "so a platform with no connection stays draft-only.</p>"
+        f"<div class='card'>{plats}</div>"
+        "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
+        "Access rules (allowed devices, port) stay in the config file on this machine.</p></div>"
+        "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice and Platforms save together.</span></div></div>"
+        "<script>"
+        # Tabs: the hash picks the panel, so a reload (after Save) and old #sec-… links land on the same tab.
+        "function markTabs(){document.querySelectorAll('.stab a').forEach(a=>{const p=document.querySelector('.tp[data-t=\"'+a.getAttribute('href').slice(1)+'\"]');"
+        "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}markTabs();"
+        "function collect(){const out={features:{},voice:{},platforms:{}};"
+        "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
+        "const v=e.type==='checkbox'?e.checked:e.type==='number'?parseInt(e.value,10):e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
+        "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});return out}"
+        "async function post(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
+        "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
+        "function saveSettings(){post(collect())}"
+        "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)"
+        "document.getElementById('saved').textContent='Unsaved changes'});"
+        "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
+        "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
+        "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};post(out)}"
+        "function removePlat(k){if(!confirm('Remove this platform? Drafts already in its folder stay there. Add it back with the same folder to restore it.'))return;const out=collect();out.platforms[k]={remove:true};post(out)}"
+        "document.getElementById('np-label').addEventListener('input',e=>{const k=document.getElementById('np-key');"
+        "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
+        "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1');"
+        "const J={method:'POST',headers:{'Content-Type':'application/json'}};"
+        "async function pairApprove(){const pin=document.getElementById('pair-pin').value.trim();if(!pin)return;"
+        "const r=await fetch('/api/pair/approve',{...J,body:JSON.stringify({pin})});const m=document.getElementById('pair-msg');"
+        "if(r.ok){m.textContent='Paired '+(await r.json()).name;setTimeout(()=>location.reload(),800)}else m.textContent=await r.text()}"
+        "async function pairAct(a,id,name){if(a==='revoke'&&!confirm('Revoke '+name+'? Its key stops working right away.'))return;"
+        "const r=await fetch('/api/pair/'+a,{...J,body:JSON.stringify({id})});if(r.ok)location.reload()}"
+        # New requests show up without a reload, so unsaved settings edits survive: swap only the Machines block.
+        "setInterval(async()=>{const p=document.getElementById('pair-pin');if(document.activeElement===p||p.value)return;"
+        "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
+        "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
+        "</script>"
+        + tabs_js("machines", "{'sec-passkeys':'sec-reviewer'}",
+                  "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms'].includes(t);")
+    )
+    return page("Settings", body, "settings", "", drafts())
