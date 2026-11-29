@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Check that splitting serve.py only moved code. Every top-level def/class in the base serve.py
-(default: the one at tag v0.17.0) must appear exactly once across the server folder's serve.py and
+(default: the one at commit fba98fd, before any move) must appear exactly once across the server folder's serve.py and
 hub/**/*.py, with the same ast.dump. Moved code reads the nine module-level names that tests assign
 or rebind as config.X / net.X; those prefixes are stripped before comparing, nothing else is.
 
@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BASE_REF = "v0.17.0:skills/hiroba/server/serve.py"
+BASE_REF = "fba98fd:skills/hiroba/server/serve.py"  # P1: the last serve.py before names moved to hub/
 # Assigned through the module by tests (TOKEN ... _own) or rebound with `global` (_own, _dev_cache, BORN).
 MUTABLE = {"TOKEN", "HOST_NAMES", "TRUSTED_PROXIES", "DATABASE_URL", "REF_ASYNC", "PROC_ARP", "_own", "_dev_cache", "BORN"}
 PREFIXES = {"config", "net"}

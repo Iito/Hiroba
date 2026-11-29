@@ -145,9 +145,12 @@ class HirobaTest(unittest.TestCase):
         self._old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         sys.path.insert(0, str(SERVER))
+        # Fresh import, hub.* included: hub.config reads the environment once, and tests assign its TOKEN etc.
+        for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
+            del sys.modules[m]
         import serve
-        self.s = importlib.reload(serve)
-        self.s._own = (1e18, {"127.0.0.1", "::1"})  # skip ifconfig; this machine = loopback
+        self.s = serve
+        self.s.net._own = (1e18, {"127.0.0.1", "::1"})  # skip ifconfig; this machine = loopback
 
     def tearDown(self):
         sys.path.remove(str(SERVER))
@@ -314,7 +317,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/wait?as=alpha&after=0&mafter=x")[0], 400)
         self.assertTrue(self.s.listening(a))  # counts for the "No agent is listening" banner too
         # Messages ride along only with a key; without one the call still serves clicks.
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.s.post_message("beta", "alpha", "ping")
         d = self.api("/api/wait?as=alpha&after=3&timeout=0")
         self.assertEqual((d["msgs"], d["messages"], d["msg_lines"]), (False, [], 0))
@@ -354,7 +357,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((got["clicks"], [m["body"] for m in got["messages"]], got["msg_lines"]), ([], ["now"], 2))
 
     def test_an_urgent_message_keeps_its_flag_and_only_true_sets_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         a, b = self.named("alpha", "beta")
         post = lambda **b: self.agent("POST", "/api/message", {"from": "alpha", "to": "beta", "body": "x", **b})[0]
         self.assertEqual((post(), post(urgent=True), post(urgent="yes"), post(urgent=1)), (201, 201, 201, 201))
@@ -400,7 +403,7 @@ class HirobaTest(unittest.TestCase):
         d = self.s.wait_both("alpha", 2, 0, 0, True, wake=True)
         self.assertEqual((d["clicks"], len(d["messages"]), d["waking"]), ([], 1, 0))
         # Without wake=1 the endpoint behaves as before: anything for the name ends the wait.
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         d = self.agent("GET", "/api/wait?as=alpha&after=2&mafter=0&timeout=30")[1]
         self.assertEqual((len(d["messages"]), d["waking"], d["urgent"]), (1, 0, 0))
         self.s.post_message("beta", "alpha", "now", urgent=True)
@@ -408,7 +411,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((d["waking"], d["urgent"], d["messages"][0]["urgent"]), (1, 1, True))
 
     def test_signal_counts_what_waits_without_content_or_side_effects(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
         a, = self.named("alpha")
         self.s.set_owner(mine, "alpha")
@@ -444,7 +447,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("/api/signal", self.s.AGENT_PATHS)
 
     def test_board_py_sends_urgent_and_reads_its_signal(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.named("alpha", "beta")
         url = self.live()
         state = Path(tempfile.mkdtemp())
@@ -483,7 +486,7 @@ class HirobaTest(unittest.TestCase):
         return self.s.ids.by_sid(self.tmp, sid)["id"]
 
     def test_wake_hook_registers_the_session_then_continues_a_turn_for_what_waits(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         ev = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-1", **inp}, env=env)
         out = ev("session-start")["hookSpecificOutput"]["additionalContext"]
@@ -511,7 +514,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(ev("stop"), "")
 
     def test_wake_hook_caps_continuations_and_speaks_mid_turn_only_for_urgent(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         env["HIROBA_AS"] = "beta"
         ev = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-2", **inp}, env=env)
@@ -543,7 +546,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("an urgent message just arrived", out["hookSpecificOutput"]["additionalContext"])
 
     def test_wake_hook_speaks_each_hosts_format_and_never_fails_a_turn(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         sid = iter(range(100))
 
@@ -579,7 +582,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("delivering to \"beta\" again", back["hookSpecificOutput"]["additionalContext"])
 
     def test_wake_hook_folds_a_name_the_agent_uses_into_its_session(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         ev = lambda kind, **inp: self.wake_hook("codex", kind, inp={"session_id": "s-4", **inp}, env=env)
         ev("session-start")
@@ -591,7 +594,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(ev("stop")["decision"], "block")
 
     def test_wake_hook_against_a_hub_without_ids_keeps_the_name_flow(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
 
         class Old(self.s.Handler):
             def log_message(h, *a):
@@ -614,7 +617,7 @@ class HirobaTest(unittest.TestCase):
         self.assertGreater(st["reg_after"], time.time())
 
     def test_wake_hook_watch_takes_an_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         self.wake_hook("codex", "session-start", inp={"session_id": "w-1"}, env=env)
         hid = self.wake_id("w-1")
@@ -662,7 +665,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(bad.read_text(), "{not json")
 
     def test_the_watcher_runs_its_command_once_per_batch_worth_a_turn(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.wake_env(self.live())
         out = Path(env["XDG_STATE_HOME"]) / "woken.txt"
         hook = ROOT / "hooks" / "wake-hook.py"
@@ -868,7 +871,7 @@ class HirobaTest(unittest.TestCase):
                                                              "sha": self.sha(upper)})[0], 409)
 
     def test_an_agent_can_post_a_tagged_card_over_http(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
         for title in ("[go] restart api", "[done] cleanup", "[decision] pick a db"):
             code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
@@ -958,7 +961,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/.review/owners.json")[0], 404)  # dot folders are never served
 
     def test_a_repost_cannot_steal_another_sessions_card(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
         post = lambda b: self.call("POST", "/api/draft", b, headers=auth)
         code, out = post({"platform": "github", "title": "Zeta", "content": "hi", "as": "alpha"})
@@ -1173,13 +1176,13 @@ class HirobaTest(unittest.TestCase):
     def test_draft_endpoint_is_off_without_a_token(self):
         # Fail closed: setUp configures no token, so the write path stays disabled even with a header.
         # (This machine alone is keyed while there is no token and no paired device; every other address is not.)
-        self.assertEqual(self.s.TOKEN, "")
+        self.assertEqual(self.s.config.TOKEN, "")
         code, _ = self.call("POST", "/api/draft", {"platform": "github", "title": "X", "content": "hi"},
                             ip="10.0.0.5", headers={"Authorization": "Bearer anything"})
         self.assertEqual(code, 401)
 
     def test_draft_endpoint_token_gate(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         body = {"platform": "github", "title": "A", "content": "hi"}
         self.assertEqual(self.call("POST", "/api/draft", body)[0], 401)  # no header
         self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "Bearer nope"})[0], 401)
@@ -1189,7 +1192,7 @@ class HirobaTest(unittest.TestCase):
                                    headers={"Authorization": "Bearer secret-abc"})[0], 403)
 
     def test_draft_endpoint_writes_and_guards_paths(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
         post = lambda b: self.call("POST", "/api/draft", b, headers=auth)
         code, out = post({"platform": "github", "title": "Fix: OOM/acme-api",
@@ -1251,7 +1254,7 @@ class HirobaTest(unittest.TestCase):
         return [self.s.ids.actor(self.tmp, n, caller="local")["id"] for n in names]
 
     def test_a_posted_draft_remembers_who_posted_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         text = "Destination: PR #5\n\n## Draft\n\nhi"
         post = lambda **b: self.agent("POST", "/api/draft", {"platform": "github", "content": text, **b})
         code, d = post(title="Mine", **{"as": "Laptop 1", "sid": "abc-123"})
@@ -1278,12 +1281,12 @@ class HirobaTest(unittest.TestCase):
     def test_presence_api_is_token_gated(self):
         for path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
             self.assertEqual(self.agent("POST", path, {"as": "alpha"}, ip="10.0.0.5")[0], 401, path)  # no token configured
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, token="nope")[0], 401)
         self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, ip="10.0.0.6")[0], 403)
 
     def test_presence_status_claim_release_over_http(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         code, d = self.agent("POST", "/api/status", {"as": "remote-a", "task": "port the parser", "points": ["half done"],
                                                      "card": "decisions/[decision] pr 7.md", "blocker": "waiting on CI"})
         self.assertEqual(code, 200)
@@ -1306,7 +1309,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("POST", "/api/claim", {**card, "ttl": "soon"})[0], 400)
 
     def test_presence_rejects_bad_input(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         for body in ({"as": "../"}, {"as": ""}, {"as": " - "}, {"as": "日本"}):  # nothing left once normalized
             self.assertEqual(self.agent("POST", "/api/status", body)[0], 400, body)
         self.assertEqual(self.agent("POST", "/api/status", {"as": "ok", "points": "not a list"})[0], 400)
@@ -1316,7 +1319,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(list((self.tmp / ".sessions").glob("*.json")) if (self.tmp / ".sessions").exists() else [], [])
 
     def test_beat_shows_the_machine_and_keeps_prompts_only_when_enabled(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         beat = {"sid": "s9", "name": "remote-a", "state": "working", "cwd": "/w/app", "branch": "main",
                 "host": "studio", "last_prompt": "my secret"}
         self.assertEqual(self.agent("POST", "/api/beat", beat)[0], 200)
@@ -1329,7 +1332,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads((self.tmp / ".sessions" / "s9.json").read_text())["last_prompt"], "my secret")
 
     def test_board_cli_and_heartbeat_hook_work_against_a_remote_inbox(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         elsewhere = Path(tempfile.mkdtemp())  # the "other machine": no inbox folder of its own
         self.addCleanup(shutil.rmtree, elsewhere, ignore_errors=True)
@@ -1388,7 +1391,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_the_heartbeat_gets_its_id_from_a_remote_hub_at_session_start(self):
         import socket
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.beat_env(self.live())
         ctx, _ = self.beat_hook(env, "r7")
         host = socket.gethostname().split(".")[0]
@@ -1397,7 +1400,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn('wait --as "%s" running' % hid, ctx)
 
     def test_the_heartbeat_against_a_hub_without_ids_keeps_the_name(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
 
         class Old(self.s.Handler):
             def log_message(h, *a):
@@ -1415,7 +1418,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Hiroba: you are", ctx)
 
     def test_a_resume_with_the_hub_down_still_knows_the_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.beat_env(self.live())
         first, _ = self.beat_hook(env, "r9")
         hid = re.match(r"Hiroba: you are `([^`]+)`", first).group(1)
@@ -1426,7 +1429,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- agent hub: messages ----------
 
     def test_no_agent_can_speak_as_the_user(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.named("alpha", "beta")
         send = lambda **b: self.agent("POST", "/api/message", {"to": "beta", "body": "do it", **b})
         self.assertEqual(send(**{"from": "user"})[0], 400)
@@ -1445,7 +1448,7 @@ class HirobaTest(unittest.TestCase):
     def test_messages_are_token_gated_and_validated(self):
         self.assertEqual(self.agent("POST", "/api/message", {"from": "a", "to": "b", "body": "hi"}, ip="10.0.0.5")[0], 401)
         self.assertEqual(self.agent("GET", "/api/inbox?as=b", ip="10.0.0.5")[0], 401)
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.named("b")
         for body in ({"from": "a", "to": "b"}, {"from": "a", "to": "b", "body": "  "}, {"from": "../", "to": "b", "body": "x"},
                      {"from": "a", "to": " _ ", "body": "x"}, {"from": "a", "to": "b", "body": "x" * 8001},
@@ -1461,7 +1464,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(n("a__b..c"), "a-b-c")
         self.assertEqual(n("x" * 62 + " y"), "x" * 62)  # cut at 63, never ending on "-"
         self.assertEqual(n("日本語"), "")
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.named("hub-watch")
         # Before, a title with a space got a 400 on every call; now every spelling reaches one name.
         self.assertEqual(self.agent("POST", "/api/message", {"from": "Pi Agent", "to": "Hub Watch", "body": "hi"})[0], 201)
@@ -1472,7 +1475,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads((self.s.SESSIONS / "s1.json").read_text())["name"], "hub-watch")
 
     def test_inbox_gets_direct_messages_and_broadcasts_from_others(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.named("alpha", "beta", "gamma")
         send = lambda frm, to, body, **kw: self.agent("POST", "/api/message", {"from": frm, "to": to, "body": body, **kw})
         self.assertEqual(send("alpha", "beta", "parser is yours")[1]["id"], 1)
@@ -1492,7 +1495,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta&after=4")[1]["messages"]], ["after the rotation"])
 
     def test_inbox_long_poll_wakes_the_moment_a_message_lands(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         got = {}
 
         def wait():
@@ -1511,7 +1514,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([m["body"] for m in got["messages"]], ["now"])
 
     def test_the_inbox_remembers_how_far_each_session_has_read_its_messages(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         b, = self.named("beta")  # everything below is kept by the session's id
         self.s.post_message("alpha", "beta", "ping")
         self.s.post_message("alpha", "*", "to all")
@@ -1540,7 +1543,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.MSG_LISTENERS[b]["active"], 0)
 
     def test_wait_as_counts_as_listening_for_messages(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         b, = self.named("beta")
         self.s.post_message("alpha", "beta", "ping")
         self.agent("GET", "/api/wait?as=beta&after=0&mafter=1&timeout=0")
@@ -1550,7 +1553,7 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(self.s.msg_state("gamma")["listening"])
 
     def test_board_shows_who_listens_for_messages_and_what_was_read(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.beat("alpha")
         self.beat("beta")
         self.s.sync_sessions()  # a heartbeat file from an old local hook gets its id when the board is read
@@ -1700,7 +1703,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_pairing_gives_a_machine_its_own_key_after_the_pin(self):
         stranger = "10.0.0.9"
-        self.s.TOKEN = "secret-abc"  # (with no token and no paired machine, this machine alone is keyed)
+        self.s.config.TOKEN = "secret-abc"  # (with no token and no paired machine, this machine alone is keyed)
         self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
         d = self.pair(ip=stranger)
         self.assertRegex(d["pin"], r"^\d{3}-\d{3}$")
@@ -1777,7 +1780,7 @@ class HirobaTest(unittest.TestCase):
         for host, ok in (("192.0.2.33:8790", True), ("[::1]:8790", True), ("homeserver.local:8790", True), ("localhost", True),
                          ("evil.example:8790", False), ("", False), ("homeserver:8790", False)):
             self.assertEqual(self.s.local_host(host), ok, host)
-        self.s.HOST_NAMES = {"homeserver"}
+        self.s.config.HOST_NAMES = {"homeserver"}
         self.assertTrue(self.s.local_host("homeserver:8790"))
 
     def test_a_bad_content_length_is_refused_without_reading(self):
@@ -1792,7 +1795,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.pending_pairs(), [])
 
     def test_a_revoked_key_stops_working_even_if_the_file_time_does_not_move(self):
-        self.s.TOKEN = "secret-abc"  # (with no token and no paired machine, this machine alone is keyed)
+        self.s.config.TOKEN = "secret-abc"  # (with no token and no paired machine, this machine alone is keyed)
         d = self.pair()
         self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
         key = self.jcall("GET", f"/api/pair/poll?id={d['id']}", ip="10.0.0.9")[1]["token"]
@@ -1810,7 +1813,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 200)
 
     def test_the_shared_token_keeps_working_next_to_paired_keys(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         d = self.pair()
         self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
         self.assertEqual(self.agent("POST", "/api/status", {"as": "mac"})[0], 200)
@@ -1891,7 +1894,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("task no-hook-fresh", page)
 
     def test_a_status_under_another_name_shares_its_sessions_card(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         # The tab is titled "Hiroba"; the agent reports as coordinator. Same session id.
         i = self.hub_id("abc-123", "Hiroba")
         code, st = self.agent("POST", "/api/status", {"as": "coordinator", "task": "coordinate", "sid": "abc-123"})
@@ -1945,7 +1948,7 @@ class HirobaTest(unittest.TestCase):
         return self.call(method, path, body, ip="172.17.0.2", headers=h)
 
     def proxied(self):
-        self.s.HOST_NAMES, self.s.TRUSTED_PROXIES = {"inbox.example.jp"}, {"172.17.0.2"}
+        self.s.config.HOST_NAMES, self.s.config.TRUSTED_PROXIES = {"inbox.example.jp"}, {"172.17.0.2"}
 
     def test_a_trusted_proxy_passes_the_real_client_address_and_nobody_else_can(self):
         self.proxied()
@@ -1990,7 +1993,7 @@ class HirobaTest(unittest.TestCase):
                 os.chmod(rv, 0o600)
 
     def test_malformed_input_gets_a_4xx_not_a_dropped_connection(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         # A non-ASCII bearer would raise TypeError in compare_digest; answer 401, don't drop the socket.
         self.assertEqual(self.call("POST", "/api/draft", {"text": "hi"},
                                    headers={"Authorization": "Bearer café"})[0], 401)
@@ -2324,7 +2327,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("id='signin'", out)
 
     def test_doctor_says_what_is_wrong_and_never_prints_the_key(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         cfg = self.tmp / "doc" / "config.json"
         cfg.parent.mkdir()
@@ -2426,7 +2429,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
 
     def test_only_the_signed_in_reviewer_can_message_sessions_as_the_user(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.beat("beta")
         self.s.sync_sessions()
         b = self.id_of("beta")
@@ -2472,7 +2475,7 @@ class HirobaTest(unittest.TestCase):
         cookie = self.signed_in()
         self.assertEqual(decide(), 401)
         # An agent on the same machine: allowed address, the agent token, a made-up cookie. None of it counts.
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.assertEqual(decide(headers={"Authorization": "Bearer secret-abc"}), 401)
         self.assertEqual(decide(headers={"Cookie": "di_review=guess"}), 401)
         for path, body in (("/api/settings", {}), ("/api/save", {"path": rel, "sha": "x", "content": "x"}),
@@ -2554,21 +2557,21 @@ class HirobaTest(unittest.TestCase):
     # ---------- reference store ----------
 
     def ref_on(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         # In memory, or the real thing when a throwaway database is given (see test_reference_store.py).
         pg = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
         if pg:
             import psycopg
             with psycopg.connect(pg, autocommit=True) as c:
                 c.execute("DROP TABLE IF EXISTS ref_links, ref_history, ref_entries, ref_schema CASCADE")
-        self.s.DATABASE_URL = pg or "memory:"
+        self.s.config.DATABASE_URL = pg or "memory:"
         self.s._ref.update(store=None, err="", tried=0.0)
-        self.s.REF_ASYNC = False
+        self.s.config.REF_ASYNC = False
         return self.s.ref_store()
 
     def test_the_reference_store_is_sqlite_by_default(self):
-        self.s.TOKEN = "secret-abc"
-        self.s.DATABASE_URL = "sqlite"  # what a config without database_url gets
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"  # what a config without database_url gets
         self.s._ref.update(store=None, err="", tried=0.0)
         self.assertEqual(self.agent("POST", "/api/ref/fact/build-box", {"as": "a", "title": "Heavy jobs run on the M4 Pro"})[0], 200)
         code, d = self.agent("GET", "/api/ref?q=heavy")
@@ -2577,8 +2580,8 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("href='/ref'", self.call("GET", "/")[1])
 
     def test_reference_store_can_be_turned_off(self):
-        self.s.TOKEN = "secret-abc"
-        self.s.DATABASE_URL = "off"
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "off"
         self.s._ref.update(store=None, err="", tried=0.0)
         self.assertEqual(self.agent("GET", "/api/ref?q=x")[0], 503)
         self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
@@ -2793,7 +2796,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("ref search", ctx)
         self.assertIn("Recently updated: fact/m4-pro-claims.", ctx)
         self.assertNotIn("Claim the M4 Pro first", ctx)  # titles are free text: never in the session's context
-        self.s.DATABASE_URL = "off"  # no store: the hint stays as it was
+        self.s.config.DATABASE_URL = "off"  # no store: the hint stays as it was
         self.s._ref.update(store=None)
         out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
         self.assertNotIn("ref search", json.loads(out)["hookSpecificOutput"]["additionalContext"])
@@ -2918,7 +2921,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_board_py_rides_out_a_server_restart(self):
         import socket
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         s0 = socket.socket()
         s0.bind(("127.0.0.1", 0))
         port = s0.getsockname()[1]
@@ -2963,7 +2966,7 @@ class HirobaTest(unittest.TestCase):
                                                         "2: eth0    inet6 fe80::1/64 scope link\n", "")
         self.s.subprocess.run = fake
         self.addCleanup(setattr, self.s.subprocess, "run", real)
-        self.s._own = (0.0, set())
+        self.s.net._own = (0.0, set())
         addrs = self.s.own_addresses()
         self.assertEqual(seen, ["/sbin/ifconfig", "ip"])
         self.assertTrue({"192.0.2.20", "fe80::1", "127.0.0.1"} <= addrs)
@@ -2975,8 +2978,8 @@ class HirobaTest(unittest.TestCase):
             raise FileNotFoundError(cmd[0])
         self.s.subprocess.run = gone
         self.addCleanup(setattr, self.s.subprocess, "run", real)
-        self.s._own = (0.0, set())
-        self.s.PROC_ARP = self.tmp / "no-proc-arp"
+        self.s.net._own = (0.0, set())
+        self.s.net.PROC_ARP = self.tmp / "no-proc-arp"
         self.assertEqual(self.call("GET", "/")[0], 200)  # loopback is always this machine
         self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowed by IP
         self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
@@ -2987,8 +2990,8 @@ class HirobaTest(unittest.TestCase):
         arp.write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
                        "192.0.2.73    0x1         0x2         AA:BB:CC:DD:EE:01     *        eth0\n"
                        "192.0.2.99    0x1         0x0         00:00:00:00:00:00     *        eth0\n")
-        self.s.PROC_ARP = arp
-        self.s._macs.clear()
+        self.s.net.PROC_ARP = arp
+        self.s.net._macs.clear()
         self.assertEqual(self.s.mac_of("192.0.2.73"), "aa:bb:cc:dd:ee:01")
         self.assertEqual(self.s.mac_of("192.0.2.99"), "")  # incomplete entry
         self.assertEqual(self.s.mac_of("192.0.2.5"), "")
@@ -3067,11 +3070,11 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Agent messages", page)
         self.assertNotIn("hello", page)
         # The panel is display only: agents still get their messages with it off.
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta")[1]["messages"]], ["hello"])
 
     def test_two_agents_message_each_other_through_the_cli(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
@@ -3102,7 +3105,7 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue((state / "hiroba" / f"inbox-{self.id_of('beta')}.cursor").exists())
 
     def test_two_sessions_find_each_other_by_id_through_hooks_cli_and_hub(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env = self.beat_env(self.live())
         shown = []  # everything any step printed
 
@@ -3154,7 +3157,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("secret-abc", "".join(shown) + page)
 
     def test_board_py_wait_prints_your_clicks_and_messages_and_keeps_two_cursors(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
@@ -3229,7 +3232,7 @@ class HirobaTest(unittest.TestCase):
 
 
     def test_board_py_inbox_marks_the_users_own_messages(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
@@ -3263,7 +3266,7 @@ class HirobaTest(unittest.TestCase):
         return p
 
     def test_board_py_whoami_finds_the_session_by_id_by_name_and_by_claude_session_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         url = self.live()
         i = self.hub_id("abc-123", "Hiroba Dev")
         env, _ = self.cli_env(url)
@@ -3279,7 +3282,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("secret-abc", r.stdout + r.stderr)
 
     def test_board_py_join_registers_a_session_by_hand_and_leave_ends_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env, _ = self.cli_env(self.live())
         other = self.hub_id("s-o", "other")
         out = self.board_cli(env, "join", "--name", "scratch").stdout.strip()
@@ -3294,7 +3297,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("ended", r.stderr)
 
     def test_board_py_against_a_hub_without_session_ids_works_by_name(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
 
         class Old(self.s.Handler):  # a 0.13 hub: /api/session is not a path it knows
             def log_message(h, *a):
@@ -3313,7 +3316,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("no session ids", r.stderr)
 
     def test_board_py_status_and_claims_follow_the_session_through_a_rename(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env, _ = self.cli_env(self.live())
         i = self.hub_id("abc-123", "alpha")
         self.assertEqual(self.board_cli(env, "status", "--as", i, "--task", "t1").stdout.strip(), f"status saved for alpha ({i})")
@@ -3327,13 +3330,13 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.board_cli(env, "release", "backlog/x.md", "--as", "beta").stdout.strip(), "released backlog/x.md")
 
     def test_board_py_status_needs_no_as_inside_claude_code(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env, _ = self.cli_env(self.live(), CLAUDE_CODE_SESSION_ID="abc-123")
         i = self.hub_id("abc-123", "alpha")
         self.assertEqual(self.board_cli(env, "status", "--task", "t3").stdout.strip(), f"status saved for alpha ({i})")
 
     def test_board_py_list_shows_ids_names_and_renames(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env, _ = self.cli_env(self.live())
         i = self.hub_id("abc-123", "alpha")
         self.board_cli(env, "status", "--as", i, "--task", "t2")
@@ -3352,7 +3355,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(status["task"], "t")
 
     def two_sessions(self, **env_extra):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         env, state = self.cli_env(self.live(), **env_extra)
         return env, state, self.hub_id("s-a", "alpha"), self.hub_id("s-b", "beta")
 
@@ -3449,24 +3452,24 @@ class HirobaTest(unittest.TestCase):
         return self.jcall("GET", f"/api/pair/poll?id={d['id']}", ip=ip)[1]["token"]
 
     def test_on_one_machine_with_no_token_the_agent_api_answers_local_callers(self):
-        self.s.TOKEN = ""
+        self.s.config.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)
         self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5")[0], 401)
 
     def test_the_tokenless_local_rule_is_off_once_a_token_or_a_paired_machine_exists(self):
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
-        self.s.TOKEN = ""
+        self.s.config.TOKEN = ""
         self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
 
     def test_a_proxy_or_tunnel_on_this_host_is_not_this_machine(self):
         # nginx, cloudflared or ssh -R on the hub's host connect from 127.0.0.1 with the public name
-        self.s.TOKEN = ""
+        self.s.config.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.s.HOST_NAMES = {"inbox.example.com"}
+        self.s.config.HOST_NAMES = {"inbox.example.com"}
         for host in ("inbox.example.com", "inbox.example.com:443", "mac.local:8790"):
             self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 403, host)
             self.assertIn(self.jcall("POST", "/api/message", body, headers={"Host": host})[0], (401, 403), host)
@@ -3475,7 +3478,7 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 200, host)
 
     def test_a_forwarded_request_is_never_a_local_caller(self):
-        self.s.TOKEN = ""
+        self.s.config.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
         for header in ("X-Forwarded-For", "X-Real-IP", "Forwarded", "X-Forwarded-Host", "Via", "Cf-Connecting-Ip"):
             self.assertIn(self.jcall("POST", "/api/message", body, headers={header: "10.0.0.7"})[0], (401, 403), header)
@@ -3498,7 +3501,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_browser_on_this_machine_is_never_a_local_caller(self):
         # Any page the browser visits can fire requests at 127.0.0.1; browsers always mark them.
-        self.s.TOKEN = ""
+        self.s.config.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
         for headers in ({"Origin": "https://evil.example"}, {"Origin": "null"}, {"Sec-Fetch-Site": "cross-site"},
                         {"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "image"}, {"Sec-Fetch-User": "?1"}):
@@ -3513,7 +3516,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- session ids: the heartbeat and /api/session ----------
 
     def test_the_first_heartbeat_gets_an_id_and_later_ones_keep_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         code, d = self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "Hiroba Dev"})
         self.assertEqual((code, d["ok"], d["name"]), (200, True, "hiroba-dev"))
         self.assertRegex(d["id"], r"^[a-hjkmnp-z][a-hjkmnp-z2-9]{3}$")
@@ -3521,7 +3524,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotEqual(self.hub_id("xyz-789", "other"), d["id"])
 
     def test_a_renamed_session_keeps_its_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "alpha")
         self.assertEqual(self.hub_id("abc-123", "beta"), i)
         code, d = self.agent("GET", f"/api/session?as={i}")
@@ -3529,7 +3532,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("alpha", d["names"])
 
     def test_a_resumed_session_keeps_its_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "alpha")
         self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "ended", "name": "alpha"})
         self.assertEqual(self.agent("GET", f"/api/session?as={i}")[1]["state"], "ended")
@@ -3537,7 +3540,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", f"/api/session?as={i}")[1]["state"], "idle")
 
     def test_session_lookup_by_host_session_id_by_id_and_by_name(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "Alpha")
         for q in ("sid=abc-123", f"as={i}", "as=Alpha"):
             code, d = self.agent("GET", "/api/session?" + q)
@@ -3549,7 +3552,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(self.s.ids.load(self.tmp)["sessions"]), 1)  # looking never registers anyone
 
     def test_a_host_without_heartbeats_registers_and_ends_by_hand(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         reg = lambda **b: self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "scratch", **b})
         code, d = reg()
         self.assertEqual((code, d["created"], d["kind"], d["name"]), (200, True, "cli", "scratch"))
@@ -3562,13 +3565,13 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["error"]), (400, "bad"))  # a host session ends by its heartbeat
 
     def test_resolving_an_actor_mints_a_named_session_for_an_unknown_name(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         code, d = self.agent("POST", "/api/session", {"as": "codex-fix"})
         self.assertEqual((code, d["kind"], d["name"]), (200, "name", "codex-fix"))
         self.assertEqual(self.agent("POST", "/api/session", {"as": "codex-fix"})[1]["id"], d["id"])
 
     def test_an_id_registered_by_one_machine_cannot_be_used_from_another(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         k1, k2 = self.paired_key("laptop", "10.0.0.9"), self.paired_key("pi", "10.0.0.8")
         beat = lambda key: self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "alpha"}, token=key)
         code, d = beat(k1)
@@ -3581,14 +3584,14 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", f"/api/session?as={i}", token=k2)[0], 200)  # who someone is stays readable
 
     def test_agents_cannot_take_the_name_hub(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         self.assertEqual(self.agent("POST", "/api/message", {"from": "hub", "to": "*", "body": "x"})[0], 400)
         self.assertEqual(self.agent("POST", "/api/message", {"from": "user", "to": "*", "body": "x"})[0], 400)
 
     # ---------- session ids: status, claims, drafts ----------
 
     def test_a_status_is_stored_under_the_id_whatever_name_it_was_sent_as(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "Hiroba")
         for who, task, extra in ((i, "t1", {}), ("hiroba", "t2", {}), ("coordinator", "t3", {"sid": "abc-123"})):
             code, d = self.agent("POST", "/api/status", {"as": who, "task": task, **extra})
@@ -3599,7 +3602,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", f"/api/session?as={i}")[1]["aka"], ["coordinator"])
 
     def test_a_claim_is_held_by_id_so_a_rename_does_not_lose_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         card = "decisions/[decision] pr 7.md"
         i, j = self.hub_id("abc-123", "alpha"), self.hub_id("def-456", "beta")
         self.assertEqual(self.agent("POST", "/api/claim", {"as": i, "card": card})[0], 200)
@@ -3611,14 +3614,14 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("POST", "/api/release", {"as": "alpha", "card": card})[1]["result"], "released")
 
     def test_a_posted_card_remembers_its_owners_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "Hiroba")
         code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": "Mine", "content": "x", "as": i})
         self.assertEqual((code, d), (201, {"path": "github/Mine.md", "owner": "hiroba", "owner_id": i}))
         self.assertEqual(self.s.load_owners()["github/Mine.md"]["owner_id"], i)
 
     def test_an_unknown_or_foreign_as_gets_a_json_error_not_a_guess(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         code, d = self.agent("POST", "/api/status", {"as": "user"})
         self.assertEqual((code, d["error"]), (400, "bad"))
         self.hub_id("s-1", "atlas")
@@ -3630,7 +3633,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- session ids: messages ----------
 
     def pair_of(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         return self.hub_id("s-a", "alpha"), self.hub_id("s-b", "beta")
 
     def test_a_message_is_addressed_by_id_and_carries_both_ids_and_names(self):
@@ -3707,7 +3710,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([m["body"] for m in self.agent("GET", f"/api/inbox?as={c}&after=0")[1]["messages"]], ["fresh"])
 
     def test_mail_sent_to_a_name_before_ids_reaches_the_session_that_had_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         log = self.tmp / ".messages" / "log.jsonl"
         log.parent.mkdir()
         log.write_text(json.dumps({"id": 1, "ts": "2026-11-28T09:00:00", "from": "zeta", "to": "alpha", "body": "old"}) + "\n")
@@ -3745,7 +3748,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(([m["body"] for m in got["messages"]], got["waking"]), (["fyi all", "direct"], 1))
 
     def test_one_machine_cannot_read_or_send_as_another_machines_id(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         k1, k2 = self.paired_key("laptop", "10.0.0.9"), self.paired_key("pi", "10.0.0.8")
         b = self.agent("POST", "/api/beat", {"sid": "s-b", "state": "idle", "name": "beta"}, token=k1)[1]["id"]
         a = self.hub_id("s-a", "alpha")
@@ -3803,7 +3806,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((len(got["clicks"]), got["waking"]), (1, 0))
 
     def test_a_click_logged_by_name_before_ids_still_reaches_that_session(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         (self.tmp / ".review" / "decisions.jsonl").write_text(json.dumps(
             {"ts": "2026-11-28T09:00:00", "path": "slack/x.md", "action": "asked", "note": "", "sha": "s", "owner": "alpha"}) + "\n")
         self.beat("alpha")
@@ -3896,7 +3899,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- session ids: the pages ----------
 
     def test_the_board_shows_name_and_id_and_what_a_session_was_called(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "alpha")
         self.hub_id("abc-123", "beta")
         self.agent("POST", "/api/status", {"as": "coordinator", "sid": "abc-123", "task": "t"})
@@ -3909,7 +3912,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("· tab: ", page)
 
     def test_two_sessions_with_one_name_are_two_cards(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
         page = self.call("GET", "/board")[1]
         self.assertEqual(page.count("<div class='sc "), 2)
@@ -3997,7 +4000,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual({tuple(c["names"][:2]) for c in d["candidates"]}, {("xray", "gamma"), ("yankee", "gamma")})
 
     def test_a_session_silent_past_the_window_is_forgotten_and_its_id_never_comes_back(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         c = self.hub_id("s-c", "gamma")
         self.hub_id("s-keep", "kept")
         self.backdate(c, 5)
@@ -4050,7 +4053,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- session ids: review findings ----------
 
     def test_the_same_sid_under_another_host_is_one_session_and_another_machine_cannot_take_it(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         k1, k2 = self.paired_key("laptop", "10.0.0.9"), self.paired_key("pi", "10.0.0.8")
         beat = lambda key, host: self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "alpha", "host": host}, token=key)
         code, d = beat(k1, "laptop")
@@ -4084,7 +4087,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(send()[0], 201)
 
     def test_a_retired_or_id_shaped_token_is_never_registered_as_a_name(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         a, _ = self.pair_of()
         (self.tmp / ".review" / "ids-retired.jsonl").write_text(json.dumps({"id": "k7q2"}) + "\n" + json.dumps({"id": "m4r9"}) + "\n")
         before = (self.tmp / ".review" / "ids.json").read_text()
@@ -4126,7 +4129,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.ids.get(self.tmp, c)["c0"], 0)
 
     def test_an_unkeyed_wait_or_a_signal_never_writes_an_alias_or_folds_a_named_session(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         host = self.hub_id("abc-123", "alpha")
         named = self.named("coordinator")[0]
         reg = self.tmp / ".review" / "ids.json"
@@ -4144,7 +4147,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.ids.get(self.tmp, named)["id"], host)
 
     def test_a_blank_or_garbled_registry_is_503_and_is_never_overwritten(self):
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         a, _ = self.pair_of()
         reg = self.tmp / ".review" / "ids.json"
         for text in ("", "{nope"):
@@ -4194,7 +4197,7 @@ class HirobaTest(unittest.TestCase):
         self.s.migrate_ids()
         g = self.s.ids.actor(self.tmp, "ghost", mint=False)
         self.assertEqual((g["owner"], g["m0"]), ("shared", 1))
-        self.s.TOKEN = "secret-abc"
+        self.s.config.TOKEN = "secret-abc"
         d = self.agent("GET", f"/api/inbox?as={g['id']}&after=0")[1]
         self.assertEqual([m["body"] for m in d["messages"]], ["sent before the upgrade"])
         d = self.agent("GET", f"/api/inbox?as={g['id']}&after={d['lines']}")[1]
