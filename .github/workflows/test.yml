@@ -37,10 +37,9 @@ jobs:
       # The same pins as the hub's container (container/Dockerfile).
       - run: pip install "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
       - name: tests
-        working-directory: tests
         env:
           HIROBA_TEST_DATABASE_URL: postgresql://postgres:ci@localhost:5432/postgres
-        run: python -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater test_webpush
+        run: python -m unittest discover -s tests
 
   stdlib-only:
     # The single-machine install runs on whatever python3 the machine has, with nothing from pip:
@@ -49,8 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: tests
-        working-directory: tests
-        run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest test_hiroba test_hiroba_ids test_reference_store test_hooks test_updater test_webpush
+        run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
 
   wake-module:
     runs-on: ubuntu-latest

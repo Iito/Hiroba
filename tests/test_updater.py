@@ -161,6 +161,30 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertNotIn("compose", (self.t / "docker.log").read_text())
 
+    def test_the_new_trees_own_test_list_is_the_one_that_runs(self):
+        # The updater that runs is the deployed (old) copy, so the tree it tests says what to test.
+        (self.work / SUB / "updater").mkdir()
+        (self.work / SUB / "updater" / "tests.txt").write_text("# comment\ntests/test_a.py\n\ntests/test_b.py\n")
+        two = self.push("v2")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        log = (self.t / "docker.log").read_text()
+        self.assertIn("unittest tests.test_a tests.test_b\n", log)
+        self.assertNotIn("test_hiroba", log)
+
+    def test_without_a_test_list_the_built_in_one_runs(self):
+        two = self.push("v2")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertIn("tests.test_hiroba tests.test_hiroba_ids tests.test_reference_store tests.test_webpush", (self.t / "docker.log").read_text())
+
+    def test_the_shipped_test_list_names_real_files(self):
+        sub = ROOT / SUB / "updater" / "tests.txt"
+        names = [l.strip() for l in sub.read_text().splitlines() if l.strip() and not l.startswith("#")]
+        self.assertTrue(names)
+        for n in names:
+            self.assertTrue((ROOT / n).is_file(), n)
+
     def test_a_one_off_test_failure_is_retried_once(self):
         two = self.push("v2")
         (self.fake / "flaky").write_text("")
