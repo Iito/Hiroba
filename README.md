@@ -163,6 +163,26 @@ Nothing in the seed data is real or machine-specific.
 
 What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y.Z` tag on `main`, pushed only on a commit the [tests](.github/workflows/test.yml) passed on; self-updating hubs install releases only.
 
+## Built with
+
+<!-- credits:start -->
+
+Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit (see [AGENTS.md](AGENTS.md#attribution-who-built-what)); `python3 tools/credits.py --write` updates it.
+
+| Model | Wrote | Planned |
+|---|--:|--:|
+| Claude Fable 5.2 |  | 15 |
+| Claude Sonnet 5.5 | 15 |  |
+| Claude Opus 5.5 | 4 |  |
+
+| Agent | Commits |
+|---|--:|
+| Claude Code | 18 |
+
+18 of 91 commits say who built them. The rest were made before these lines existed, or by hand.
+
+<!-- credits:end -->
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The bundled `marked` and `mermaid` keep their own MIT licenses in `skills/hiroba/server/vendor/`.
