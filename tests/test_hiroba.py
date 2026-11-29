@@ -858,8 +858,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": "true"})[0], 409)
         self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True})[0], 200)
         self.assertEqual(self.log()[-1]["path"], rel)
-        self.assertIn("send(card,action,value,true)", page)  # Today's Confirm prod go
-        self.assertIn("confirmed:true", draft)
+        self.assertIn("send(card,action,value,true)", self.s.T_JS)  # Today's Confirm prod go (its JS is a file now)
+        self.assertIn("confirmed:true", self.s.JS)
         # the tag is matched whatever its case, on the card page as on Today
         upper = "decisions/[GO] restart db.md"
         (self.tmp / upper).write_text("Go line: \"restart db\".\n\n## Decision\n\nRestart it.\n")
@@ -1130,6 +1130,37 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("slackRender", out)
         self.assertEqual(self.call("GET", "/_static/../serve.py")[0], 404)
+
+    def test_versioned_static_urls_are_cached_for_good_and_nothing_else_is(self):
+        url = self.s._asset_url("app.js")
+        ver = url.split("?v=")[1]
+        self.assertRegex(ver, r"^[0-9a-f]{10}$")
+        raw = self.call("GET", url)[1]
+        self.assertIn("Cache-Control: private, max-age=31536000, immutable", raw)
+        self.assertNotIn("no-store", raw)
+        for path in ("/_static/app.js", "/_static/app.js?v=", "/_static/app.js?v=0123456789", "/_static/marked.min.js?v=" + ver):
+            raw = self.call("GET", path)[1]
+            self.assertIn("200", raw.split("\r\n", 1)[0], path)
+            self.assertIn("Cache-Control: no-store", raw, path)
+            self.assertNotIn("immutable", raw, path)
+
+    def test_css_is_served_as_css(self):
+        raw = self.call("GET", self.s._asset_url("app.css"))[1]
+        self.assertIn("Content-Type: text/css", raw)
+        self.assertIn(":root", raw)
+
+    def test_every_asset_a_page_links_resolves(self):
+        for path in ("/", "/settings", "/board", "/ref", "/login", "/ref?kind=x"):
+            page = self.call("GET", path)[1]
+            urls = re.findall(r"(?:href|src)='(/_static/[^']+)'", page)
+            self.assertTrue(urls, path)
+            for u in urls:
+                raw = self.call("GET", u)[1]
+                self.assertIn("200", raw.split("\r\n", 1)[0], (path, u))
+        # The pages carry the code in files now, not inline.
+        self.assertIn("today.js?v=", self.call("GET", "/")[1])
+        self.assertIn("app.js?v=", self.call("GET", "/board")[1])
+        self.assertIn("passkey.js?v=", self.call("GET", "/settings")[1])
 
     def test_no_personal_addresses_in_sources(self):
         import re as _re
