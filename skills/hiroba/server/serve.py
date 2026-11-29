@@ -139,6 +139,8 @@ REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
 LOCK = threading.Lock()
+DRAFT_LOCK = threading.Lock()  # keep a hub edit from landing between SHA validation and the click
+APPROVALS = ("accepted", "chose")
 CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
 # Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
 # puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
@@ -414,10 +416,14 @@ def version_text(h: str) -> str:
         return ""
 
 
-def history(rel: str) -> list:
+def history(rel: str, *, required: bool = False) -> list:
     try:
         lines = jsonl_lines(DECISIONS)
+    except FileNotFoundError:
+        return []
     except OSError:
+        if required:
+            raise
         return []
     out = []
     for line in lines:
@@ -430,15 +436,31 @@ def history(rel: str) -> list:
     return out
 
 
-def record(rel: str, action: str, note: str, data: bytes) -> None:
+def prior_approval(rel: str, digest: str) -> dict | None:
+    # Called under LOCK so a retry and the original write see one committed decision.
+    for prior in reversed(history(rel, required=True)):
+        if prior.get("action") == "reopened":
+            break
+        if prior.get("sha") == digest and prior.get("action") in APPROVALS:
+            return prior
+    return None
+
+
+def record(rel: str, action: str, note: str, data: bytes) -> dict | None:
     snapshot(rel, data)
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
     owner_live = owner_rec is not None and ids.is_live(ROOT, owner_rec, forget_days=forget_days())
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
-        state = load_state()
         entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
+        if action in CLICKS:
+            prior = prior_approval(rel, entry["sha"])
+            if prior is not None:
+                return prior if (prior["action"], prior.get("note", "")) == (action, note) else None
+        if action in APPROVALS:
+            entry["id"] = secrets.token_hex(16)
+        state = load_state()
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
             entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
         elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
@@ -466,11 +488,12 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
             if props.get(rel, {}).get("status") == "pending":
                 props[rel]["status"] = "dropped"
                 _save_props(props)
-    if ref_on() and action in ("accepted", "chose") and rel.startswith("decisions/"):
+    if ref_on() and action in APPROVALS and rel.startswith("decisions/"):
         if REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
             ref_on_click(rel, action, note, data)
+    return entry
 
 
 def new_clicks(after: int) -> tuple:
@@ -1723,9 +1746,9 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
             f"### {title}\n\n{body}\n\n## Context\n\nProposed by {who} from {ip} at {datetime.now().strftime('%Y-%m-%d %H:%M')}.\n")
     data = text.encode()
     target = ROOT / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    with LOCK:
+    with DRAFT_LOCK, LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
         props = _load_props()
         props[rel] = {"kind": kind, "id": id_, "title": title, "body": body, "from": frm, "as": who,
                       "sha": sha(data), "ts": int(time.time()), "status": "pending"}
@@ -4256,13 +4279,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send(403, b"forbidden", "text/plain")
         return False
 
-    def resolve(self, raw: str):
+    def resolve(self, raw: str, *, missing_ok: bool = False):
         # A non-str path (bad JSON body) or an embedded NUL byte would raise rather than 404, dropping
         # the connection; treat anything malformed as "not found" so the caller answers a clean 4xx.
         try:
             rel = Path(urllib.parse.unquote(raw).lstrip("/"))
             target = (ROOT / rel).resolve()
-            if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or not target.exists():
+            if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or (not missing_ok and not target.exists()):
                 return None, None
         except (TypeError, ValueError):
             return None, None
@@ -4509,23 +4532,40 @@ class Handler(BaseHTTPRequestHandler):
             return self.post_msg(body)
         if path == "/api/session":
             return self.session_post(body)
+        with DRAFT_LOCK:
+            return self.review_post(path, body)
+
+    def review_post(self, path: str, body: dict) -> None:
+        action = body.get("action") if path == "/api/decision" else None
+        approves = action in APPROVALS
         try:
-            rel, target = self.resolve(body["path"])
+            rel, target = self.resolve(body["path"], missing_ok=approves)
         except KeyError:
             return self.send(400, b"bad request", "text/plain")
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
-        data = target.read_bytes()
+        # A production approval always needs the explicit confirm step, including on replay.
+        if approves and rel.name.lower().startswith("[go]") and body.get("confirmed") is not True:
+            return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
+        note = str(body.get("note", ""))[:2000] if action in SIGNAL else ""
+        try:
+            data = target.read_bytes()
+        except FileNotFoundError:
+            if approves:  # the agent may already have acted and removed the draft
+                with LOCK:
+                    prior = prior_approval(rel.as_posix(), body.get("sha"))
+                if prior is not None and (prior["action"], prior.get("note", "")) == (action, note):
+                    return self.send_json(200, prior)
+            return self.send(404, b"not found", "text/plain")
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
-        if path == "/api/decision" and body.get("action") in SIGNAL:
-            # A [go] card is a prod change: the page asks Go, then Confirm prod go, and the server holds
-            # it to that, so one stray POST can't authorize it.
-            if (rel.name.lower().startswith("[go]") and body["action"] in ("accepted", "chose")
-                    and body.get("confirmed") is not True):
-                return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
-            record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
+        if action in SIGNAL:
+            receipt = record(rel.as_posix(), action, note, data)
+            if receipt is None:
+                return self.send(409, b"This revision has already been approved. Reload and check the decision.", "text/plain")
+            if approves:
+                return self.send_json(200, receipt)
         elif path == "/api/save":
             if isinstance(body.get("content"), str):
                 new = body["content"]
@@ -5042,10 +5082,11 @@ class Handler(BaseHTTPRequestHandler):
         # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
         if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
             return self.send(400, b"bad request", "text/plain")
-        if target.exists() and not body.get("overwrite"):
-            return self.send(409, b"a draft with that title already exists", "text/plain")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content.replace("\r\n", "\n").encode())
+        with DRAFT_LOCK:
+            if target.exists() and not body.get("overwrite"):
+                return self.send(409, b"a draft with that title already exists", "text/plain")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content.replace("\r\n", "\n").encode())
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}

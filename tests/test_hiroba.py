@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 import urllib.parse
 from pathlib import Path
@@ -203,6 +204,103 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
         self.assertEqual(self.log()[-1]["sha"], self.sha(rel))
         self.assertIn("status accepted", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_approval_retries_return_the_first_receipt_after_restart(self):
+        rel = "slack/[reply] fix.md"
+        body = {"path": rel, "action": "accepted", "sha": self.sha(rel)}
+
+        def approve(request):
+            code, response = self.call("POST", "/api/decision", request)
+            self.assertEqual(code, 200)
+            return json.loads(response.split("\r\n\r\n", 1)[1])
+
+        first = approve(body)
+        self.s = importlib.reload(self.s)
+        self.s._load_versions()
+        self.assertEqual(approve(body), first)
+        self.assertEqual(self.log(), [first])
+        self.assertTrue(first["id"])
+        click, = self.api("/api/wait?after=0&timeout=0")["clicks"]
+        self.assertEqual(json.loads(click), first)
+
+        (self.tmp / rel).write_text(DRAFT + "\nRevised.")
+        self.assertEqual(self.call("POST", "/api/decision", body)[0], 409)
+        revised = approve(dict(body, sha=self.sha(rel)))
+        self.assertNotEqual(revised["id"], first["id"])
+        (self.tmp / rel).unlink()
+        self.assertEqual(approve(dict(body, sha=revised["sha"])), revised)
+        self.assertEqual(self.call("POST", "/api/decision", dict(body, sha="unknown"))[0], 404)
+        self.assertEqual(self.log(), [first, revised])
+
+    def test_concurrent_approval_retries_deliver_one_click(self):
+        self.s.REF_ASYNC = False
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        ready = threading.Barrier(2)
+
+        def choose(ip):
+            ready.wait(timeout=5)
+            code, response = self.call("POST", "/api/decision", body, ip=ip)
+            return code, response.split("\r\n\r\n", 1)[1]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.map(choose, ("127.0.0.1", "10.0.0.5"))
+        self.assertEqual(first[0], 200)
+        self.assertEqual(first, second)
+        self.assertEqual(self.log(), [json.loads(first[1])])
+        self.assertEqual(self.call("POST", "/api/decision", dict(body, note="b"))[0], 409)
+        for action in ("accepted", "rejected", "dismissed", "refresh"):
+            with self.subTest(action=action):
+                self.assertEqual(self.call("POST", "/api/decision", dict(body, action=action))[0], 409)
+        self.assertEqual(len(self.log()), 1)
+        self.assertEqual(self.s.load_state()[rel]["status"], "decided")
+
+    def test_existing_approval_can_be_retried_and_an_explicit_reopen_allows_a_new_one(self):
+        self.s.REF_ASYNC = False
+        rel = "decisions/[decision] pr 7.md"
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        old = {**body, "ts": "2026-01-01T00:00:00"}
+        self.s.DECISIONS.write_text(json.dumps(old) + "\n")
+
+        code, response = self.call("POST", "/api/decision", body)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(response.split("\r\n\r\n", 1)[1]), old)
+        self.assertEqual(self.log(), [old])
+
+        self.assertEqual(self.call("POST", "/api/decision", dict(body, action="reopened"))[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", dict(body, note="b"))[0], 200)
+        self.assertEqual([row["action"] for row in self.log()], ["chose", "reopened", "chose"])
+        self.assertEqual(self.log()[-1]["note"], "b")
+
+    def test_edit_cannot_land_between_approval_sha_check_and_log_write(self):
+        rel = "slack/[reply] fix.md"
+        body = {"path": rel, "action": "accepted", "sha": self.sha(rel)}
+        checked, finish, edited = threading.Event(), threading.Event(), threading.Event()
+        record = self.s.record
+
+        def pause_approval(path, action, note, data):
+            if action == "accepted":
+                checked.set()
+                self.assertTrue(finish.wait(timeout=5))
+            return record(path, action, note, data)
+
+        def edit():
+            result = self.call("POST", "/api/save", dict(body, content=DRAFT + "\nRevised."))
+            edited.set()
+            return result
+
+        with mock.patch.object(self.s, "record", pause_approval), ThreadPoolExecutor(max_workers=2) as pool:
+            approve = pool.submit(self.call, "POST", "/api/decision", body)
+            self.assertTrue(checked.wait(timeout=5))
+            save = pool.submit(edit)
+            try:
+                self.assertFalse(edited.wait(timeout=0.2))
+            finally:
+                finish.set()
+            self.assertEqual(approve.result(timeout=5)[0], 200)
+            self.assertEqual(save.result(timeout=5)[0], 200)
+        self.assertEqual([row["action"] for row in self.log()], ["accepted", "edited"])
+        self.assertEqual(self.call("POST", "/api/decision", body)[0], 409)
 
     def test_structured_edit_keeps_header_and_fence(self):
         rel = "slack/[reply] fix.md"
@@ -1582,7 +1680,7 @@ class HirobaTest(unittest.TestCase):
         # splits on them, wc -l and sed don't: the server dropped the click and its line numbers drifted.
         rel = "decisions/[decision] pr 7.md"
         for note in ("a | after 18:00 then ping me", "b ", "a\x85"):
-            body = {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)}
+            body = {"path": rel, "action": "asked", "note": note, "sha": self.sha(rel)}
             self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
         log = self.tmp / ".review" / "decisions.jsonl"
         wc = log.read_bytes().count(b"\n")
@@ -3962,7 +4060,7 @@ class HirobaTest(unittest.TestCase):
         # clicks: a session that started past the end of a cleared decisions.jsonl
         rel = "slack/[reply] fix.md"
         for _ in range(2):
-            self.s.record(rel, "accepted", "", (self.tmp / rel).read_bytes())
+            self.s.record(rel, "asked", "q", (self.tmp / rel).read_bytes())
         c = self.hub_id("s-c", "gamma")
         self.assertEqual(self.s.ids.get(self.tmp, c)["c0"], 2)
         (self.tmp / ".review" / "decisions.jsonl").write_text("")

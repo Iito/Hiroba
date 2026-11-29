@@ -105,6 +105,8 @@ A card can ask several questions. Open each one with `**1. Question.**` on its o
 
 Each line in `decisions.jsonl` looks like `{"ts", "path", "action", "note", "sha"}`, plus `"owner"` when the card belongs to a session: the one that posted it with `as`, else the one holding a live claim on it, else the one whose `board.py status --card` points at it. Act on a line whose `owner` is another session only if that session asked you to.
 
+Approval POSTs return their log entry as JSON. New approvals include an `id`. Retrying the same approval returns the stored entry without another click. Its receipt records the reviewer's decision. Execution and the reference-store update happen separately.
+
 | action | meaning | what you do |
 |---|---|---|
 | `accepted` | go to send **this exact text** | Check that the file's sha256 equals `sha`. If it differs, ask. Re-check the destination for new replies, then send the platform section and delete the file |
