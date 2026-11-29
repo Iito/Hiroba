@@ -4,6 +4,11 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.17.1
+
+- Settings → Passkeys threw a SyntaxError on the signed-in HTTPS page (a stray `}`), so the
+  Add passkey form didn't run its script. A test now parses every inline script on the signed-in pages.
+
 ## 0.17.0
 
 - Notifications: Settings → Notifications turns on Web Push for a signed-in browser, and the hub
