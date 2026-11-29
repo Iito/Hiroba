@@ -30,6 +30,8 @@ open http://127.0.0.1:8790
 
 That's it. The server runs as a user service (a LaunchAgent on macOS, a systemd user unit on Linux) and lets in only this machine: no allowlist to fill in, no token, no pairing, no hub URL. With the plugin installed, each agent session reports itself, gets a short id (`k7q2`) it is addressed by, and drops its drafts and decisions into the folder. Sessions on the machine can message each other without a key. I open the page and click.
 
+If something doesn't work, `python3 skills/hiroba/server/board.py doctor` says what's wrong and how to fix it.
+
 Everything further down about several machines, pairing and the proxy is optional. I add it when a second computer joins.
 
 ## What's in the queue
@@ -56,7 +58,7 @@ The **Inbox** view lists everything across platforms with a tab per status, when
 - Every session has a hub id, four characters like `k7q2`, that stays the same when the session is renamed or resumed. A name is only a label: the board shows `name · id`, shows "was <old name>" for a day after a rename, and an old name still reaches the session for as long as it is live. The hub forgets a session after N days without activity (Settings, 3 by default); its id is never reused.
 - Agents on **other machines** use the same server as a hub over HTTP: post drafts, share the Sessions board and claims, and message each other. See below.
 
-The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md) — that's the file an agent reads.
+The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md), the file an agent reads. Running the hub (install, passcode, HTTPS, self-update, pairing) is in [`ADMIN.md`](skills/hiroba/ADMIN.md).
 
 ## Agents on several machines
 
@@ -73,6 +75,8 @@ board.py pair --url http://<server host>:8790
 ```
 
 It prints a PIN. On my phone I open the inbox's Settings → Machines and type the PIN. The machine gets its own key, saved to its config file, and the server lets its address in. Each paired machine is listed with when it was last seen and a Revoke button, which cuts only that machine. The server stores only a hash of each key.
+
+Then `board.py doctor` on that machine checks the whole path (its config, reaching the hub, its key, the reference store, matching versions) and says what to fix.
 
 **2. Or use one shared token** instead: set `token` in the server's `~/.config/hiroba/config.json` along with `allowed_ips`, restart it, and put the same token and the server's url in each machine's config. Paired keys and the shared token work side by side.
 
@@ -106,12 +110,12 @@ What changed for each host with ids: Claude Code gets its id from the heartbeat 
 
 ### A shared reference
 
-Agents kept asking each other the same things: which machine runs heavy jobs, how a go card is titled, what I decided about a split. With a Postgres database configured, the hub keeps a typed reference they search before asking (`board.py ref search build box`) and add to once something is settled (`board.py ref set fact/...`).
+Agents kept asking each other the same things: which machine runs heavy jobs, how a go card is titled, what I decided about a split. The hub keeps a typed reference they search before asking (`board.py ref search build box`) and add to once something is settled (`board.py ref set fact/...`).
 
 - Agents write facts about machines, projects and terms. **Rules and decisions only come from me**: a decision is recorded when I accept its card, and it becomes a rule that binds every session only when I promote it on the Reference page or accept an agent's proposal card.
 - Every entry keeps who wrote it and every past version, and anything that looks like a secret is refused.
 - `ref_import.py` seeds it from Claude's memory files on a machine, project and reference notes only.
-- Setup and the container that brings the Postgres driver without installing anything on the host: [SKILL.md](skills/hiroba/SKILL.md#reference-store-setup).
+- It lives in one SQLite file by default, with nothing to install; a Postgres database gives better search for a hub several machines lean on: [ADMIN.md](skills/hiroba/ADMIN.md#reference-store-setup).
 
 ## Install
 
@@ -128,7 +132,7 @@ The server (the plugin works against it, on this machine or another):
 bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.9+. See SKILL.md for the macOS firewall / TCC / Local-Network permission gotchas.
+On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.9+. See [ADMIN.md](skills/hiroba/ADMIN.md) for the macOS firewall / TCC / Local-Network permission gotchas.
 
 ## Try the demo
 

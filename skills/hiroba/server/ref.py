@@ -1,8 +1,8 @@
 """Reference store: the shared, typed facts agents look up before asking each other.
 
-Two backends behind one interface: PgStore (Postgres, via psycopg) for real use, and MemoryStore
-for tests and for trying the hub without a database. serve.py imports this module only when the
-store is configured, so the hub itself stays stdlib-only.
+Three backends behind one interface: SqliteStore (one file, stdlib; the default), PgStore
+(Postgres via psycopg, with real text search, for a hub several machines lean on), and MemoryStore
+for tests. serve.py imports this module only when the store is used.
 
 Kinds agents may write: machine, project, term, fact. Kinds only the user makes: rule, decision
 (see serve.py: decisions come from accepted cards, rules from an accepted proposal card or the
@@ -10,11 +10,14 @@ Reference page).
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
+from pathlib import Path
 
 KINDS = ("machine", "project", "term", "fact", "rule", "decision")
 AGENT_KINDS = ("machine", "project", "term", "fact")
@@ -153,23 +156,9 @@ class MemoryStore:
             return [public(copy.deepcopy(h)) for h in reversed(self.history.get((kind, id_), []))]
 
     def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
-        words = [w for w in re.findall(r"\w+", q.lower()) if w]
-        hits = []
         with self.lock:
-            for e in self.entries.values():
-                if kind and e["kind"] != kind:
-                    continue
-                if e["state"] != "active" and not include_retired:
-                    continue
-                hay = " ".join([e["kind"], e["id"], e["title"], e["body"], json.dumps(e["fields"])]).lower()
-                score = sum(hay.count(w) + 3 * (w in e["id"] or w in e["title"].lower()) for w in words) if words else 1
-                squashed = re.sub(r"[^a-z0-9]", "", q.lower())
-                if len(squashed) >= 3 and squashed in e["id"].replace("-", ""):
-                    score += 5
-                if score:
-                    hits.append((score, e["updated_at"], e))
-        hits.sort(key=lambda h: (-h[0], -h[1].timestamp()))
-        return [_hit(public(copy.deepcopy(e)), q) for _, _, e in hits[:limit]]
+            rows = [copy.deepcopy(e) for e in self.entries.values()]
+        return _rank(rows, q, kind, limit, include_retired)
 
     def index(self) -> dict:
         with self.lock:
@@ -180,6 +169,27 @@ class MemoryStore:
                 counts[e["kind"]] = counts.get(e["kind"], 0) + 1
                 recent.append({"ref": f"{e['kind']}/{e['id']}", "title": e["title"]})
             return {"counts": counts, "entries": recent[:40]}
+
+
+def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: bool) -> list:
+    """Word-count ranking done in Python, for the stores without a search engine of their own. Fine
+    for a reference of hundreds or a few thousand entries, which is what one person's agents keep."""
+    words = [w for w in re.findall(r"\w+", q.lower()) if w]
+    squashed = re.sub(r"[^a-z0-9]", "", q.lower())
+    hits = []
+    for e in rows:
+        if kind and e["kind"] != kind:
+            continue
+        if e["state"] != "active" and not include_retired:
+            continue
+        hay = " ".join([e["kind"], e["id"], e["title"], e["body"], json.dumps(e["fields"])]).lower()
+        score = sum(hay.count(w) + 3 * (w in e["id"] or w in e["title"].lower()) for w in words) if words else 1
+        if len(squashed) >= 3 and squashed in e["id"].replace("-", ""):
+            score += 5
+        if score:
+            hits.append((score, e["updated_at"], e))
+    hits.sort(key=lambda h: (-h[0], -h[1].timestamp()))
+    return [_hit(public(e), q) for _, _, e in hits[:limit]]
 
 
 def _hit(e: dict, q: str) -> dict:
@@ -367,10 +377,169 @@ class PgStore:
         return {"counts": counts, "entries": [dict(r) for r in recent]}
 
 
-def open_store(dsn: str | None):
-    """The configured store: Postgres for a postgres:// url, in-memory for "memory:", else None."""
-    if not dsn:
+SQLITE_SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS ref_schema (version integer NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS ref_entries (
+        kind text NOT NULL, id text NOT NULL, title text NOT NULL, body text NOT NULL DEFAULT '',
+        fields text NOT NULL DEFAULT '{}', state text NOT NULL DEFAULT 'active', source text NOT NULL DEFAULT '{}',
+        verified_at text, created_at text NOT NULL, updated_at text NOT NULL, version integer NOT NULL DEFAULT 1,
+        PRIMARY KEY (kind, id))""",
+    """CREATE TABLE IF NOT EXISTS ref_links (
+        from_kind text NOT NULL, from_id text NOT NULL, rel text NOT NULL, to_kind text NOT NULL, to_id text NOT NULL,
+        source text NOT NULL DEFAULT '{}', created_at text NOT NULL,
+        PRIMARY KEY (from_kind, from_id, rel, to_kind, to_id),
+        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE,
+        FOREIGN KEY (to_kind, to_id) REFERENCES ref_entries ON DELETE CASCADE)""",
+    """CREATE TABLE IF NOT EXISTS ref_history (
+        kind text NOT NULL, id text NOT NULL, version integer NOT NULL, row text NOT NULL,
+        changed_at text NOT NULL, PRIMARY KEY (kind, id, version))""",
+]
+
+
+class SqliteStore:
+    """One file, stdlib only: the default, so a hub has a reference store with nothing to install.
+    Same behaviour as PgStore; search ranks in Python (_rank) instead of with Postgres' text search."""
+
+    def __init__(self, path):
+        import sqlite3
+        self.sqlite3 = sqlite3
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        # Created private before SQLite opens it; its -wal and -shm files take the same mode.
+        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        c = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        try:
+            c.execute("PRAGMA journal_mode=WAL")  # readers don't wait on a writer; outside a transaction
+        finally:
+            c.close()
+        with self._conn() as c:
+            for stmt in SQLITE_SCHEMA:
+                c.execute(stmt)
+            if not c.execute("SELECT 1 FROM ref_schema").fetchone():
+                c.execute("INSERT INTO ref_schema VALUES (1)")
+
+    @contextlib.contextmanager
+    def _conn(self):
+        # A connection per call, as PgStore does; BEGIN IMMEDIATE so a put's read-check-write is one
+        # writer at a time across the hub's threads (and any other process on the file).
+        c = self.sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        c.row_factory = self.sqlite3.Row
+        c.execute("PRAGMA foreign_keys=ON")
+        try:
+            c.execute("BEGIN IMMEDIATE")
+            yield c
+            c.execute("COMMIT")
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+        finally:
+            c.close()
+
+    @staticmethod
+    def _entry(r) -> dict:
+        e = dict(r)
+        e["fields"], e["source"] = json.loads(e["fields"]), json.loads(e["source"])
+        for k in ("verified_at", "created_at", "updated_at"):
+            e[k] = datetime.fromisoformat(e[k]) if e.get(k) else None
+        return e
+
+    def get(self, kind: str, id_: str) -> dict | None:
+        with self._conn() as c:
+            r = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=? AND id=?", (kind, id_)).fetchone()
+            if not r:
+                return None
+            links = c.execute(
+                "SELECT from_kind||'/'||from_id AS \"from\", rel, to_kind||'/'||to_id AS \"to\", source FROM ref_links "
+                "WHERE (from_kind=? AND from_id=?) OR (to_kind=? AND to_id=?) ORDER BY created_at",
+                (kind, id_, kind, id_)).fetchall()
+        out = public(self._entry(r))
+        out["links"] = [{**dict(l), "source": json.loads(l["source"])} for l in links]
+        return out
+
+    def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
+            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        fields = fields or {}
+        check_entry(kind, title, body, fields)
+        if state not in STATES:
+            raise RefError(400, "state must be active or retired")
+        now = _now().isoformat()
+        with self._conn() as c:
+            cur = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=? AND id=?", (kind, id_)).fetchone()
+            if cur and not force and version != cur["version"]:
+                raise RefError(409, f"{kind}/{id_} is at version {cur['version']}: get it, merge, and send that version")
+            if not cur and version not in (None, 0) and not force:
+                raise RefError(409, f"{kind}/{id_} doesn't exist (yet): create it without a version")
+            args = (title.strip(), body, json.dumps(fields), state, json.dumps(source or {}))
+            if cur:
+                c.execute("INSERT OR IGNORE INTO ref_history (kind, id, version, row, changed_at) VALUES (?, ?, ?, ?, ?)",
+                          (kind, id_, cur["version"], json.dumps(public(self._entry(cur))), now))
+                c.execute("UPDATE ref_entries SET title=?, body=?, fields=?, state=?, source=?, verified_at=?, updated_at=?, "
+                          "version=version+1 WHERE kind=? AND id=?", (*args, now, now, kind, id_))
+            else:
+                c.execute("INSERT INTO ref_entries (kind, id, title, body, fields, state, source, verified_at, created_at, updated_at) "
+                          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (kind, id_, *args, now, now, now))
+            r = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=? AND id=?", (kind, id_)).fetchone()
+        return public(self._entry(r))
+
+    def verify(self, kind: str, id_: str) -> dict:
+        with self._conn() as c:
+            c.execute("UPDATE ref_entries SET verified_at=? WHERE kind=? AND id=?", (_now().isoformat(), kind, id_))
+            r = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=? AND id=?", (kind, id_)).fetchone()
+        if not r:
+            raise RefError(404, f"no {kind}/{id_}")
+        return public(self._entry(r))
+
+    def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        fk, fi = frm.split("/", 1)
+        tk, ti = to.split("/", 1)
+        try:
+            with self._conn() as c:
+                c.execute("INSERT INTO ref_links (from_kind, from_id, rel, to_kind, to_id, source, created_at) VALUES (?,?,?,?,?,?,?) "
+                          "ON CONFLICT (from_kind, from_id, rel, to_kind, to_id) DO UPDATE SET source=excluded.source",
+                          (fk, fi, rel, tk, ti, json.dumps(source or {}), _now().isoformat()))
+        except self.sqlite3.IntegrityError:
+            raise RefError(404, f"both ends must exist: {frm}, {to}")
+        return {"from": frm, "rel": rel, "to": to, "source": source or {}}
+
+    def unlink(self, frm: str, rel: str, to: str) -> bool:
+        fk, fi = frm.split("/", 1)
+        tk, ti = to.split("/", 1)
+        with self._conn() as c:
+            n = c.execute("DELETE FROM ref_links WHERE from_kind=? AND from_id=? AND rel=? AND to_kind=? AND to_id=?",
+                          (fk, fi, rel, tk, ti)).rowcount
+        return n > 0
+
+    def versions(self, kind: str, id_: str) -> list:
+        with self._conn() as c:
+            rows = c.execute("SELECT row FROM ref_history WHERE kind=? AND id=? ORDER BY version DESC", (kind, id_)).fetchall()
+        return [json.loads(r["row"]) for r in rows]
+
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+        with self._conn() as c:
+            rows = [self._entry(r) for r in c.execute(f"SELECT {COLS} FROM ref_entries").fetchall()]
+        return _rank(rows, q, kind, limit, include_retired)
+
+    def index(self) -> dict:
+        with self._conn() as c:
+            counts = {r["kind"]: r["n"] for r in c.execute(
+                "SELECT kind, count(*) AS n FROM ref_entries WHERE state='active' GROUP BY kind").fetchall()}
+            recent = c.execute("SELECT kind||'/'||id AS ref, title FROM ref_entries WHERE state='active' "
+                               "ORDER BY updated_at DESC LIMIT 40").fetchall()
+        return {"counts": counts, "entries": [dict(r) for r in recent]}
+
+
+def open_store(dsn: str | None, root=None):
+    """The configured store: Postgres for a postgres:// url, SQLite for "sqlite" (a file in the
+    drafts folder's .review) or "sqlite:/path", in-memory for "memory:", else None ("" or "off")."""
+    if not dsn or dsn == "off":
         return None
     if dsn == "memory:":
         return MemoryStore()
+    if dsn == "sqlite" or dsn.startswith("sqlite:"):
+        path = dsn[len("sqlite:"):] if dsn.startswith("sqlite:") else ""
+        if not path:
+            if root is None:
+                raise RefError(500, "sqlite needs a path or the drafts folder")
+            path = Path(root) / ".review" / "reference.sqlite3"
+        return SqliteStore(Path(path).expanduser())
     return PgStore(dsn)

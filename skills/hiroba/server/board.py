@@ -313,6 +313,110 @@ def _fail(code: int, data) -> None:
     sys.exit(f"inbox error {code}: {data}")
 
 
+# ---------- doctor: check this machine's setup and say what to fix ----------
+
+def _probe(url: str, path: str, token: str, timeout: float = 5) -> tuple:
+    """(status, body) or (None, reason): one request, no retries, never exits."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {token}"} if token else {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+    except (urllib.error.URLError, OSError) as e:
+        return None, str(getattr(e, "reason", e))
+
+
+def _plugin_version() -> str:
+    try:
+        return json.loads((Path(__file__).resolve().parents[3] / ".claude-plugin" / "plugin.json").read_text()).get("version", "")
+    except (OSError, ValueError, IndexError):
+        return ""
+
+
+def cmd_doctor(a, root: Path) -> None:
+    """Each check prints ok / warn / fail and, when it isn't ok, the fix. Never prints a key."""
+    fails = warns = 0
+
+    def say(level: str, what: str, fix: str = "") -> None:
+        nonlocal fails, warns
+        fails += level == "fail"
+        warns += level == "warn"
+        print(f"{level:4}  {what}" + (f"\n      -> {fix}" if fix else ""))
+
+    v = sys.version_info
+    say("ok" if v >= (3, 9) else "fail", f"python {v.major}.{v.minor}", "" if v >= (3, 9) else "Hiroba needs Python 3.9 or newer")
+    cfg_path = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+    cfg = _config()
+    if not cfg_path.exists():
+        say("ok", f"no config file at {cfg_path}: defaults (this machine only)")
+    elif not cfg and cfg_path.read_text().strip():
+        say("fail", f"{cfg_path} isn't valid JSON", "fix the file; until then every setting is ignored")
+    else:
+        mode = cfg_path.stat().st_mode & 0o777
+        secret = any(cfg.get(k) for k in ("token", "key", "database_url"))
+        if secret and mode & 0o077:
+            say("warn", f"{cfg_path} holds a key and is mode {mode:o}", f"chmod 600 {cfg_path}")
+        else:
+            say("ok", f"config {cfg_path}" + (f" (mode {mode:o})" if secret else ""))
+    url, token = remote()
+    local = not url
+    if local:
+        url = f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}"
+        say("ok", f"local mode: the hub on this machine, drafts in {root}")
+        if not root.is_dir():
+            say("warn", f"the drafts folder {root} doesn't exist yet", "it's created when the server starts")
+    else:
+        say("ok", f"remote mode: hub at {url}")
+    code, body = _probe(url, "/login", "")
+    if code is None:
+        say("fail", f"can't reach the hub at {url}: {body}",
+            "start it: install.sh (ADMIN.md, \"Installing the server\"), or python3 serve.py" if local else
+            "check the hub is up and this machine can reach it (firewall, VPN, macOS Local Network permission)")
+        print(f"\n{fails} problem(s)")
+        sys.exit(1)
+    say("ok" if code == 200 else "warn", f"hub answers ({code})")
+    # /api/session checks the key and never writes; an unknown sid is a 404 behind a good key.
+    # (/api/board won't do: the board is readable on the allowlist alone, key or not.)
+    code, body = _probe(url, "/api/session?sid=hiroba-doctor-probe", token)
+    if code in (401,):
+        say("fail", "the hub refused this machine's key" if token else "no key for the hub",
+            f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
+    elif code == 403 and body.strip() == b"forbidden":
+        say("fail", "the hub doesn't allow this machine's address", "pair it (board.py pair), or add its IP to allowed_ips on the hub")
+    elif code in (200, 404):
+        say("ok", "agent API accepts this machine's key")
+    else:
+        say("warn", f"agent API answered {code}: {body[:120].decode(errors='replace')}")
+    code, body = _probe(url, "/api/ref/index", token)
+    if code == 200:
+        try:
+            n = sum(json.loads(body).get("counts", {}).values())
+        except (ValueError, AttributeError):
+            n = 0
+        say("ok", f"reference store: {n} entries")
+    elif code == 503:
+        say("warn", f"reference store: {body.decode(errors='replace')[:120]}", "ADMIN.md, \"Reference store setup\"")
+    mine = _plugin_version()
+    code, body = _probe(url, "/api/update", token)
+    if code == 200 and mine:
+        try:
+            st = json.loads(body)
+        except ValueError:
+            st = {}
+        m = re.search(r"\b(\d+\.\d+\.\d+)\b", (st.get("running") or {}).get("subject", ""))
+        if m and m.group(1) != mine:
+            say("warn", f"hub runs {m.group(1)}, this plugin is {mine}",
+                "update the older one: the hub from Settings -> Hub version, the plugin with /plugin marketplace update hiroba")
+        elif m:
+            say("ok", f"hub and plugin both {mine}")
+    print(f"\n{fails} problem(s)" if fails else "\nall good" + (f" ({warns} warning(s))" if warns else ""))
+    if fails:
+        sys.exit(1)
+
+
 # ---------- CLI ----------
 
 def session_id() -> str | None:
@@ -903,6 +1007,7 @@ def main() -> None:
     r.add_argument("card")
     r.add_argument("--as", dest="name")
     sub.add_parser("list")
+    sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
     m.add_argument("--as", dest="name")
     m.add_argument("--to", help="a session id, a name or *; optional with --re, which answers its sender")
@@ -969,7 +1074,7 @@ def main() -> None:
     x.add_argument("--body", required=True, help='the exact text, or "-" for stdin')
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
-    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
+    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave,
      "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 

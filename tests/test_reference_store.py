@@ -1,10 +1,13 @@
-"""The reference store's behaviour, run against both backends.
+"""The reference store's behaviour, run against every backend.
 
-MemoryStore always runs. PgStore runs when HIROBA_TEST_DATABASE_URL points at a throwaway
+MemoryStore and SqliteStore always run. PgStore runs when HIROBA_TEST_DATABASE_URL points at a throwaway
 database (its tables are dropped before every test) and psycopg is importable; otherwise it's skipped.
 """
 import os
+import shutil
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -99,6 +102,41 @@ class StoreContract:
 class MemoryStoreTest(StoreContract, unittest.TestCase):
     def store(self):
         return ref.MemoryStore()
+
+
+class SqliteStoreTest(StoreContract, unittest.TestCase):
+    def store(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        return ref.open_store("sqlite", self.dir)
+
+    def test_the_default_file_is_private_and_survives_a_restart(self):
+        self.st.put("fact", "kept", "Kept", "body", {"a": 1})
+        path = Path(self.dir) / ".review" / "reference.sqlite3"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        again = ref.open_store("sqlite", self.dir)
+        self.assertEqual((again.get("fact", "kept")["title"], again.get("fact", "kept")["fields"]), ("Kept", {"a": 1}))
+
+    def test_concurrent_writers_get_a_conflict_not_a_lost_update(self):
+        self.st.put("fact", "race", "v1")
+        results = []
+
+        def write(n):
+            try:
+                results.append(self.st.put("fact", "race", f"w{n}", version=1)["version"])
+            except ref.RefError as e:
+                results.append(e.code)
+
+        ts = [threading.Thread(target=write, args=(n,)) for n in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(sorted(results), [2] + [409] * 7)
+
+    def test_off_and_unset_mean_no_store(self):
+        self.assertIsNone(ref.open_store("off", self.dir))
+        self.assertIsNone(ref.open_store("", self.dir))
 
 
 @unittest.skipUnless(PG_URL, "set HIROBA_TEST_DATABASE_URL to a throwaway database to run these")

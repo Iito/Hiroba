@@ -2268,6 +2268,29 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Set-Cookie: ", out)
         self.assertIn("id='signin'", out)
 
+    def test_doctor_says_what_is_wrong_and_never_prints_the_key(self):
+        self.s.TOKEN = "secret-abc"
+        url = self.live()
+        cfg = self.tmp / "doc" / "config.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"url": url, "token": "secret-abc"}))
+        os.chmod(cfg, 0o644)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        doctor = lambda **kw: subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env={**env, "HIROBA_CONFIG": str(cfg), **kw},
+                                             capture_output=True, text=True, timeout=30)
+        r = doctor()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("agent API accepts this machine's key", r.stdout)
+        self.assertIn(f"chmod 600 {cfg}", r.stdout)  # a key in a world-readable file
+        self.assertNotIn("secret-abc", r.stdout + r.stderr)
+        r = doctor(HIROBA_TOKEN="wrong")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("refused this machine's key", r.stdout)
+        self.assertIn("pair --url", r.stdout)
+        r = doctor(HIROBA_URL="http://127.0.0.1:9")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("can't reach the hub", r.stdout)
+
     def test_without_a_passcode_approvals_work_as_before(self):
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
@@ -2416,11 +2439,13 @@ class HirobaTest(unittest.TestCase):
         self.s.REF_ASYNC = False
         return self.s.ref_store()
 
-    def test_reference_store_stays_off_without_a_database(self):
+    def test_reference_store_can_be_turned_off(self):
         self.s.TOKEN = "secret-abc"
+        self.s.DATABASE_URL = "off"
+        self.s._ref.update(store=None, err="", tried=0.0)
         self.assertEqual(self.agent("GET", "/api/ref?q=x")[0], 503)
         self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
-        self.assertIn("isn't set up", self.call("GET", "/ref")[1])
+        self.assertIn("reference store is off", self.call("GET", "/ref")[1])
         self.assertNotIn("href='/ref'", self.call("GET", "/")[1])
         rel = "decisions/[decision] pr 7.md"  # clicks work as before
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
@@ -2631,7 +2656,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("ref search", ctx)
         self.assertIn("Recently updated: fact/m4-pro-claims.", ctx)
         self.assertNotIn("Claim the M4 Pro first", ctx)  # titles are free text: never in the session's context
-        self.s.DATABASE_URL = ""  # no store: the hint stays as it was
+        self.s.DATABASE_URL = "off"  # no store: the hint stays as it was
         self.s._ref.update(store=None)
         out = subprocess.run(["bash", str(hook)], input=ev, env=env, capture_output=True, text=True, timeout=10).stdout
         self.assertNotIn("ref search", json.loads(out)["hookSpecificOutput"]["additionalContext"])
