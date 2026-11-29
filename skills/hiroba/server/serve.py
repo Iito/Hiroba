@@ -8,7 +8,7 @@ exact text decided on, so an agent can watch the log, or long-poll /api/wait, an
 
 Access: this machine always; other LAN devices only if their MAC (looked up in the
 ARP table) or IP is listed in the config. Nothing is allowed by default.
-Config: env vars, or ~/.config/hiroba/config.json (see SKILL.md).
+Config: env vars, or ~/.config/hiroba/config.json (see ADMIN.md).
 Dotfiles (.review, .obsidian, .DS_Store) are never served.
 """
 
@@ -466,7 +466,7 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
             if props.get(rel, {}).get("status") == "pending":
                 props[rel]["status"] = "dropped"
                 _save_props(props)
-    if DATABASE_URL and action in ("accepted", "chose") and rel.startswith("decisions/"):
+    if ref_on() and action in ("accepted", "chose") and rel.startswith("decisions/"):
         if REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
@@ -1568,7 +1568,7 @@ def update_html() -> str:
     st = update_status()
     if not st:
         return ("<h2 id='sec-update'>Hub version</h2><div class='card'><div class='row2 none'><div class='t'><b>Self-update isn't set up here</b>"
-                "<span>Install the updater on the server (SKILL.md, \"Self-update\") to update the hub from this page.</span>"
+                "<span>Install the updater on the server (ADMIN.md, \"Self-update\") to update the hub from this page.</span>"
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
     busy = update_busy(st)
@@ -1652,13 +1652,14 @@ async function upPoll(){try{var r=await fetch('/api/update',{headers:{'Accept':'
 
 
 # ---------- reference store: facts agents look up before asking ----------
-# Optional. With "database_url" in the config (or HIROBA_DATABASE_URL), the hub keeps a typed,
-# searchable reference in Postgres (ref.py). Agents write facts; rules and decisions come only from
-# the user: a decision when they accept a card, a rule when they accept a proposal card or save one
-# on the Reference page. Without a url, every /api/ref route answers 503 and the rest of the hub
-# runs as before, stdlib-only.
+# On by default: the hub keeps a typed, searchable reference (ref.py) in one SQLite file,
+# <root>/.review/reference.sqlite3, stdlib only. "database_url" in the config (or HIROBA_DATABASE_URL)
+# picks Postgres instead (a postgres:// url, needs psycopg: the container has it), another SQLite file
+# ("sqlite:/path"), or "off". Agents write facts; rules and decisions come only from the user: a
+# decision when they accept a card, a rule when they accept a proposal card or save one on the
+# Reference page. Off, every /api/ref route answers 503 and the rest of the hub runs as before.
 
-DATABASE_URL = _setting("database_url", "")
+DATABASE_URL = _setting("database_url", "sqlite")
 _ref = {"store": None, "err": "", "tried": 0.0}
 _ref_lock = threading.Lock()
 REF_PROPOSALS = REVIEW / "ref_proposals.json"
@@ -1666,17 +1667,21 @@ REL_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 REF_ASYNC = True  # tests switch it off to see the write before the click returns
 
 
+def ref_on() -> bool:
+    return bool(DATABASE_URL) and DATABASE_URL != "off"
+
+
 def ref_store():
     """The store, opened on first use and retried every 30 s while it fails, so the hub serves
     everything else even when Postgres is down or still starting."""
-    if not DATABASE_URL:
+    if not ref_on():
         return None
     with _ref_lock:
         if _ref["store"] is None and time.time() - _ref["tried"] > 30:
             _ref["tried"] = time.time()
             try:
                 import ref as refmod
-                _ref["store"], _ref["err"] = refmod.open_store(DATABASE_URL), ""
+                _ref["store"], _ref["err"] = refmod.open_store(DATABASE_URL, ROOT), ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
                 _ref["err"] = f"{type(e).__name__}: {e}"[:300]
                 print(f"reference store unavailable: {_ref['err']}", flush=True)
@@ -2423,7 +2428,7 @@ def sidebar(active: str, items: list) -> str:
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
         + "</a>",
         (f"<a class='it{' on' if active == 'board' else ''}' href='/board'><span class='lbl'>Sessions</span></a>" if feature("board") else "")
-        + (f"<a class='it{' on' if active == 'ref' else ''}' href='/ref'><span class='lbl'>Reference</span></a>" if DATABASE_URL and feature("reference") else "")
+        + (f"<a class='it{' on' if active == 'ref' else ''}' href='/ref'><span class='lbl'>Reference</span></a>" if ref_on() and feature("reference") else "")
         + f"<a class='it{' on' if active == 'settings' else ''}' href='/settings'><span class='lbl'>Settings</span></a><h6>Platforms</h6>",
     ]
     table = platform_table()
@@ -3617,7 +3622,7 @@ def _ref_source(src: dict) -> str:
 
 
 def _ref_unavailable() -> bytes:
-    msg = ("The reference store isn't set up: add <code>database_url</code> to the server's config." if not DATABASE_URL
+    msg = ("The reference store is off (<code>database_url</code> is <code>off</code> in the server's config)." if not ref_on()
            else "The reference store can't be reached right now" + (f": <code>{esc(_ref['err'])}</code>" if _ref["err"] else "") + ".")
     return page("Reference", f"<h1>Reference</h1><div class='empty'>{msg}</div>", active="ref")
 
@@ -4632,7 +4637,7 @@ class Handler(BaseHTTPRequestHandler):
         """The store, or None after answering 503 (not configured, or the database is down)."""
         st = ref_store()
         if st is None:
-            msg = "reference store not configured: set database_url in the server's config" if not DATABASE_URL \
+            msg = "reference store is off: database_url is \"off\" in the server's config" if not ref_on() \
                 else "reference store unavailable right now; try again shortly"
             self.send(503, msg.encode(), "text/plain")
         return st

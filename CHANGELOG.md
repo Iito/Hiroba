@@ -1,8 +1,20 @@
 # Changelog
 
 Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, never an
-untagged push (see SKILL.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
+untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
+
+## 0.16.0
+
+- The reference store is on by default, in one SQLite file (`<root>/.review/reference.sqlite3`,
+  mode 600), stdlib only: no Postgres needed. `database_url` still picks Postgres (better search, for
+  a hub several machines lean on), another SQLite file (`sqlite:/path`), or `off`. A hub that already
+  has a `database_url` keeps it.
+- `board.py doctor` checks a machine's setup end to end (Python, the config file and its mode,
+  reaching the hub, its key, the reference store, hub and plugin versions) and says what to fix.
+  It never prints a key.
+- SKILL.md holds only what agents need; running the hub (install, passcode, HTTPS, self-update,
+  the reference store's backend, pairing) moved to ADMIN.md, so agents load less.
 
 ## 0.15.0
 
@@ -13,7 +25,8 @@ and `hosts/pi/package.json`.
 - CI on every push and pull request: the hub's tests on Python 3.12 and 3.13 with a throwaway
   Postgres, the stdlib-only install on macOS's own `/usr/bin/python3` (3.9), and the wake
   module under `claude plugin test`.
-- Passkey tests skip, instead of failing, when the `cryptography` package isn't installed.
+- Passkey tests skip, instead of failing, when the `cryptography` package isn't installed, and a
+  restart test no longer depends on the machine's speed.
 
 ## 0.14.5
 
