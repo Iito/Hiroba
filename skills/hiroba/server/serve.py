@@ -37,6 +37,13 @@ import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for 
 import webpush  # webpush.py next to this file: notifications to the reviewer's devices
 import board  # board.py next to this file: the session-board core, shared with the CLI
 import ids  # ids.py next to this file: session ids, shared with the CLI and the heartbeat hook
+from hub import config, net  # TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL, REF_ASYNC, PROC_ARP and _own are
+# read and assigned as config.X / net.X only: tests and `global` rebind them on the module, one shared binding.
+from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, AUTO_COLORS, BOARD_LOCK, CLICK, CLICKS,  # noqa: F401
+                        COLOR, CONFIG_FILE, DECISIONS, FALLBACK_PLATFORM, FORMATS, HOST, HTML_CSP, LISTENERS, LOCK,
+                        PLATFORM_DEFS, PLATFORM_KEY, PORT, REVIEW, ROOT, SIGNAL, STATE, STOPPING, SYSTEM_FOLDERS,
+                        WAKE, WATCH_CURSOR, _req, _set, _setting)
+from hub.net import local_host, mac_of, own_addresses  # noqa: F401
 from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
@@ -76,44 +83,6 @@ MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope":
             "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
             "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
                       {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
-# Headers on the inbox's own HTML pages. frame-ancestors + X-Frame-Options stop clickjacking; the
-# rest keeps a page (or a snippet injected into one, e.g. through a diagram) from reaching off-origin.
-# script-src keeps 'unsafe-inline': the pages carry inline <script> blocks and ~70 inline event
-# handlers (onclick=, onsubmit=, ...), which a nonce does not cover, so a nonce would mean rewriting
-# the whole UI to addEventListener. The mermaid bundle loads from 'self' (/_static/), no external origin.
-HTML_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
-            "object-src 'none'; form-action 'self'")
-
-CONFIG_FILE = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
-try:
-    _cfg = json.loads(CONFIG_FILE.read_text())
-except (OSError, ValueError):
-    _cfg = {}
-
-
-def _setting(name: str, default):
-    return os.environ.get("HIROBA_" + name.upper()) or _cfg.get(name, default)
-
-
-def _set(value) -> set:
-    items = value.split(",") if isinstance(value, str) else (value or [])
-    return {i.strip().lower() for i in items if i.strip()}
-
-
-ROOT = Path(_setting("root", "~/Documents/drafts")).expanduser().resolve()
-PORT = int(_setting("port", 8790))
-# Other LAN devices allowed, by MAC (ARP lookup per client IP) or by IP. Empty = this machine only.
-ALLOWED_MACS = _set(_setting("allowed_macs", []))
-ALLOWED_IPS = _set(_setting("allowed_ips", []))
-# Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
-# so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
-TOKEN = _setting("token", "")
-# The address to listen on. Unset, a fresh install listens on 127.0.0.1 only; once anything lets
-# other machines in (an allowlist, a token, a paired device, a proxy) it listens on every address.
-# Set "host": "0.0.0.0" to pair a first device.
-HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _setting("trusted_proxies", [])
-                                      or (ROOT / ".review" / "devices.json").exists()) else "127.0.0.1")
 # Agent API inputs. A session name is what board.py and the heartbeat use as --as / name.
 
 
@@ -138,147 +107,8 @@ def sender_name(raw) -> str:
 
 SID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # ASCII only; always used with fullmatch
 BEAT_STATES = ("working", "idle", "waiting", "ended")
-BOARD_LOCK = threading.Lock()
-# Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.
-STOPPING = threading.Event()
-ACTIVE = [0]  # requests being handled, so a stop can let them finish
-ACTIVE_LOCK = threading.Lock()
-# Extra host names this inbox is reached by, beyond IP addresses, localhost and *.local (see local_host).
-HOST_NAMES = _set(_setting("hostnames", []))
-# Reverse proxies (by exact address) whose X-Real-IP and X-Forwarded-Proto headers are believed, e.g.
-# Nginx Proxy Manager's container address. Anyone else sending those headers is ignored, so a device
-# can't claim another's address. If the proxy's address changes, its requests fail closed (403).
-TRUSTED_PROXIES = _set(_setting("trusted_proxies", []))
 
 
-def local_host(host: str) -> bool:
-    """Whether a Host header names this inbox the way a LAN device does: an IP address, localhost,
-    a *.local name, or one listed in `hostnames`. A DNS-rebinding page uses its own domain instead."""
-    host = host.strip().lower()
-    name = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.rsplit(":", 1)[0]
-    try:
-        ipaddress.ip_address(name)
-        return True
-    except ValueError:
-        return bool(name) and (name == "localhost" or name.endswith((".local", ".localhost")) or name in HOST_NAMES)
-
-REVIEW = ROOT / ".review"
-STATE = REVIEW / "state.json"
-DECISIONS = REVIEW / "decisions.jsonl"
-LOCK = threading.Lock()
-CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
-# Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
-# puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
-SIGNAL = CLICKS + ("asked", "reopened")
-# Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
-CLICK = threading.Condition()
-LISTENERS: dict = {}  # session id (or an anonymous waiter's label) -> {"active": n, "ts": last seen}
-# Notified on every click and every message: /api/wait?as= sleeps on it, so one long-poll wakes for either.
-WAKE = threading.Condition()
-# The shared cursor of a nameless `board.py wait` (watch.sh): a line count of decisions.jsonl. Named waits are in polls.json.
-WATCH_CURSOR = _setting("watch_cursor", ".watch_cursor")
-
-# Platforms a draft can go to: folder -> (label, color, preview format, on by default).
-# Formats: "slack" (mrkdwn, static/preview.js), "markdown" (GitHub-flavoured), "whatsapp", "text".
-# The inbox never sends anything itself; the agent sends through whatever the Settings page says.
-PLATFORM_DEFS = {
-    "slack": ("Slack", "#611f69", "slack", True),
-    "github": ("GitHub", "#57606a", "markdown", True),
-    "linear": ("Linear", "#5e6ad2", "markdown", True),
-    "jira": ("Jira", "#0052cc", "markdown", False),
-    "teams": ("Microsoft Teams", "#4b53bc", "markdown", False),
-    "whatsapp": ("WhatsApp", "#128c7e", "whatsapp", False),
-    "email": ("Email", "#c5221f", "text", False),
-    "others": ("Other", "#6e7781", "text", True),
-}
-FALLBACK_PLATFORM = "others"  # where a draft with no platform lands, so it can't be removed
-# Folders that aren't platforms: the inbox's own queues.
-SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37")}
-FORMATS = ("slack", "markdown", "whatsapp", "text")
-# A folder nobody configured still gets a stable color of its own, picked from its name.
-AUTO_COLORS = ("#0e7490", "#7c3aed", "#b45309", "#be185d", "#15803d", "#1d4ed8", "#a16207", "#9333ea")
-PLATFORM_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
-COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}){1,2}$")
-
-_own = (0.0, set())
-
-
-def own_addresses() -> set:
-    # Re-read every 30s so a DHCP change on the LAN keeps working.
-    global _own
-    if time.time() - _own[0] > 30:
-        # ifconfig on macOS; Linux often lacks net-tools, so fall back to iproute2's `ip -o addr`.
-        # Both print "inet <addr>" (Linux adds "/prefix", which the pattern stops before). This runs
-        # on every request, so a missing tool must never raise.
-        out = ""
-        for cmd in (["/sbin/ifconfig"], ["ip", "-o", "addr"]):
-            try:
-                out = subprocess.run(cmd, capture_output=True, text=True).stdout
-            except OSError:
-                continue
-            if out:
-                break
-        addrs = set(re.findall(r"inet6? ([0-9a-f.:]+)", out)) | {"127.0.0.1", "::1"}
-        if not out:  # a slim container has neither tool: the kernel's routing table lists local addresses
-            try:
-                addrs |= set(re.findall(r"\|-- ([0-9.]+)\n\s+/32 host LOCAL", Path("/proc/net/fib_trie").read_text()))
-            except OSError:
-                pass
-        _own = (time.time(), addrs)
-    return _own[1]
-
-
-_macs: dict = {}
-
-
-# Optional ARP table dumps (`arp -an` output, refreshed at least every minute) written by a process that
-# has Local Network access. Newer macOS hides the ARP table from a launchd-run Python.
-ARP_DUMPS = [Path(p).expanduser() for p in _set(_setting("arp_dumps", []))]
-PROC_ARP = Path("/proc/net/arp")  # Linux only
-
-
-def mac_of(ip: str) -> str:
-    # arp prints octets without leading zeros (2:0:...); normalise to 02:00:...
-    hit = _macs.get(ip)
-    if hit and time.time() - hit[0] < 60:
-        return hit[1]
-    # One outgoing UDP packet makes macOS ask for Local Network access (needed to read ARP)
-    # and refreshes the neighbour entry; the discard port ignores it.
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
-            u.sendto(b"", (ip, 9))
-    except OSError:
-        pass
-    out = ""
-    for dump in ARP_DUMPS:
-        try:
-            if time.time() - dump.stat().st_mtime < 60:
-                out = next((l for l in dump.read_text().splitlines() if f"({ip}) at " in l), "")
-        except OSError:
-            continue
-        if out:
-            break
-    mac = ""
-    if not out and PROC_ARP.exists():
-        # Linux: the kernel's table, no tools needed. Columns: IP, HW type, flags, MAC, mask, device.
-        try:
-            for line in PROC_ARP.read_text().splitlines()[1:]:
-                f = line.split()
-                if len(f) >= 4 and f[0] == ip and f[3].replace("0", "").replace(":", ""):  # all zeros: incomplete
-                    mac = f[3].lower()
-                    break
-        except OSError:
-            pass
-    elif not out:
-        try:
-            out = subprocess.run(["/usr/sbin/arp", "-n", ip], capture_output=True, text=True).stdout
-        except OSError:
-            out = ""
-    m = re.search(r" at ([0-9a-f:]+) ", out)
-    if m:
-        mac = ":".join(f"{int(o, 16):02x}" for o in m.group(1).split(":"))
-    _macs[ip] = (time.time(), mac)
-    return mac
 
 
 def sha(data: bytes) -> str:
@@ -494,7 +324,7 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
                 props[rel]["status"] = "dropped"
                 _save_props(props)
     if ref_on() and action in ("accepted", "chose") and rel.startswith("decisions/"):
-        if REF_ASYNC:
+        if config.REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
             ref_on_click(rel, action, note, data)
@@ -1080,7 +910,7 @@ def revoke_device(dev_id: str) -> bool:
 
 def single_machine() -> bool:
     """A hub with no shared token and no paired machine: one computer, nothing to tell apart."""
-    return not TOKEN and not load_devices()
+    return not config.TOKEN and not load_devices()
 
 
 def listening(who: str | None = None) -> bool:
@@ -1114,7 +944,6 @@ _login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
 _login_seen = {"n": 0, "ts": 0, "ip": ""}  # every wrong try since start, for Settings: noticed, not just slowed
 LOGIN_FREE, LOGIN_MAX_WAIT = 3, 900
 PASSCODE_MIN = 12
-_req = threading.local()  # per request: whether the reviewer is signed in, for page()
 
 
 def is_reviewer_path(path: str) -> bool:
@@ -1299,7 +1128,7 @@ def _take_challenge(client_data: bytes, purpose: str, host: str) -> str:
 def passkey_host(host: str) -> str:
     """The host name a passkey can belong to here, or "" (an IP, an unlisted name)."""
     name = host.strip().lower().rsplit(":", 1)[0] if not host.strip().startswith("[") else ""
-    return name if name in HOST_NAMES else ""
+    return name if name in config.HOST_NAMES else ""
 
 
 def passkeys(rp_id: str = "") -> list:
@@ -1441,9 +1270,9 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
         if pk_host and https and passkeys(pk_host):
             pk = ("<button id='pkb' style='margin:14px 0 4px'>Sign in with a passkey</button>"
                   "<div class='meta'>Or use the passcode:</div>")
-        elif HOST_NAMES and any(passkeys(h) for h in HOST_NAMES):
+        elif config.HOST_NAMES and any(passkeys(h) for h in config.HOST_NAMES):
             pk = "".join(f"<div class='meta'>Passkeys work at <a href='https://{esc(h)}/login'>https://{esc(h)}</a>.</div>"
-                         for h in sorted(HOST_NAMES) if passkeys(h))
+                         for h in sorted(config.HOST_NAMES) if passkeys(h))
         body = (
             "<h1>Sign in</h1><div class='meta'>Approvals need the reviewer's passcode, once per browser.</div>" + pk +
             "<form id='lf' style='display:flex;gap:8px;margin:14px 0;max-width:420px'>"
@@ -1807,16 +1636,14 @@ def push_watcher() -> None:
 # decision when they accept a card, a rule when they accept a proposal card or save one on the
 # Reference page. Off, every /api/ref route answers 503 and the rest of the hub runs as before.
 
-DATABASE_URL = _setting("database_url", "sqlite")
 _ref = {"store": None, "err": "", "tried": 0.0}
 _ref_lock = threading.Lock()
 REF_PROPOSALS = REVIEW / "ref_proposals.json"
 REL_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
-REF_ASYNC = True  # tests switch it off to see the write before the click returns
 
 
 def ref_on() -> bool:
-    return bool(DATABASE_URL) and DATABASE_URL != "off"
+    return bool(config.DATABASE_URL) and config.DATABASE_URL != "off"
 
 
 def ref_store():
@@ -1829,7 +1656,7 @@ def ref_store():
             _ref["tried"] = time.time()
             try:
                 import ref as refmod
-                _ref["store"], _ref["err"] = refmod.open_store(DATABASE_URL, ROOT), ""
+                _ref["store"], _ref["err"] = refmod.open_store(config.DATABASE_URL, ROOT), ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
                 _ref["err"] = f"{type(e).__name__}: {e}"[:300]
                 print(f"reference store unavailable: {_ref['err']}", flush=True)
@@ -2560,8 +2387,8 @@ def passkeys_html() -> str:
                "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
                "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
                "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
-    elif HOST_NAMES:
-        links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
+    elif config.HOST_NAMES:
+        links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
         add = f"<div class='row2 none'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
     else:
         add = ("<div class='row2 none'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
@@ -2586,7 +2413,7 @@ def notify_html() -> str:
         f"<button class='sm danger' onclick=\"pushAct('remove','{esc(x.get('id') or '')}')\">Remove</button></div>"
         for x in push_subs()
     ) or "<div class='row2 none'><div class='t'><span>No device gets notifications yet.</span></div></div>"
-    https = ", ".join(f"<a href='https://{esc(h)}/settings#sec-notify'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
+    https = ", ".join(f"<a href='https://{esc(h)}/settings#sec-notify'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
     where = (f"Open Settings at {https} to turn them on." if https else
              "They need this inbox on an HTTPS name (a proxy; ADMIN.md, \"Behind an HTTPS proxy\") or opened as localhost.")
     add = ("<div class='row2'><div class='t'><b>This device</b><span id='pushm'>Checking…</span></div>"
@@ -2640,7 +2467,7 @@ def machines_html() -> str:
             f"<button class='sm danger' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
         )
     devs = "".join(rows) or "<div class='row2 none'><div class='t'><span>No paired machines yet.</span></div></div>"
-    shared = "is set" if TOKEN else "isn't set"
+    shared = "is set" if config.TOKEN else "isn't set"
     # Pending requests and the PIN box come first on the page: they are the one thing here with a clock on it.
     return (
         "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, run "
@@ -3695,7 +3522,7 @@ class Handler(BaseHTTPRequestHandler):
     def client_ip(self) -> str:
         """The client's address: the socket's peer, or what a trusted proxy says the client was."""
         peer = self.client_address[0].removeprefix("::ffff:")
-        if peer in TRUSTED_PROXIES and getattr(self, "headers", None) is not None:  # no headers yet on a garbled request
+        if peer in config.TRUSTED_PROXIES and getattr(self, "headers", None) is not None:  # no headers yet on a garbled request
             real = str(self.headers.get("X-Real-IP", "")).strip().removeprefix("::ffff:")
             try:
                 return str(ipaddress.ip_address(real))
@@ -3761,13 +3588,13 @@ class Handler(BaseHTTPRequestHandler):
         if not passkey.available():
             return "Passkeys need the cryptography package on the server (the container has it)."
         if not passkey_host(self.headers.get("Host", "")) or not self.via_https():
-            names = ", ".join(f"https://{h}" for h in sorted(HOST_NAMES)) or "an https name listed in hostnames"
+            names = ", ".join(f"https://{h}" for h in sorted(config.HOST_NAMES)) or "an https name listed in hostnames"
             return f"Passkeys work only over HTTPS on this inbox's name: open {names}."
         return ""
 
     def via_https(self) -> bool:
         peer = self.client_address[0].removeprefix("::ffff:")
-        return (peer in TRUSTED_PROXIES and getattr(self, "headers", None) is not None
+        return (peer in config.TRUSTED_PROXIES and getattr(self, "headers", None) is not None
                 and str(self.headers.get("X-Forwarded-Proto", "")).lower() == "https")
 
     def bearer(self) -> str:
@@ -3779,7 +3606,7 @@ class Handler(BaseHTTPRequestHandler):
         forwarded address (X-Real-IP) and the socket peer is the proxy, not the client. A forwarded
         address is attacker-controlled, so it must never earn the machine-local shortcut below."""
         peer = self.client_address[0].removeprefix("::ffff:")
-        if peer not in TRUSTED_PROXIES or getattr(self, "headers", None) is None:
+        if peer not in config.TRUSTED_PROXIES or getattr(self, "headers", None) is None:
             return False
         real = str(self.headers.get("X-Real-IP", "")).strip().removeprefix("::ffff:")
         try:
@@ -4136,7 +3963,7 @@ class Handler(BaseHTTPRequestHandler):
         # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
         # the connection. A non-ASCII token can't match the hex TOKEN anyway.
         try:
-            if TOKEN and hmac.compare_digest(sent, TOKEN):
+            if config.TOKEN and hmac.compare_digest(sent, config.TOKEN):
                 return True
         except TypeError:
             pass
