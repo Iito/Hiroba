@@ -222,6 +222,13 @@ export const compactRow = (text: string): string | null => {
   return ["hiroba", n(head[1] ?? "0", "message"), n(head[2] ?? "0", "click")].filter((x) => x !== "").join(" · ") + "  (ctrl+o to read)";
 };
 
+/**
+ * Whether a prompt is the person's own: typed or queued at the terminal, or sent from their phone
+ * through Remote Control. The type names it "composer", but Claude Code 2.1.332 stamps a typed prompt
+ * "human"; matching only "composer" meant a session went quiet for good after MAX_STARTS wake-ups.
+ */
+export const isPerson = (kind: string): boolean => kind === "composer" || kind === "human" || kind === "bridge";
+
 /** Who the module listens as: the hub id, or (legacy) the normalized title. */
 const identOf = (live: Live): string => (live.mode === "id" ? live.id : live.mode === "legacy" ? live.name : "");
 /** How notices name this session: k7q2 (hiroba-dev), or the 0.13 "name" form in legacy mode. */
@@ -660,7 +667,7 @@ export const register: Register = (on, options) => {
 
   // The person typing resets the run of plugin-started turns, and takes what is queued with the prompt.
   on("prompt.submit", async ($, e, next) => {
-    if (e.origin.kind !== "composer" || e.command !== undefined) return next(e);
+    if (!isPerson(e.origin.kind) || e.command !== undefined) return next(e);
     live.starts = 0;
     if (identOf(live) === "" || live.saved.queue.length === 0) return next(e);
     const batch = live.saved.queue;

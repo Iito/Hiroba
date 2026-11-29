@@ -41,8 +41,8 @@ app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
 cp "$here/serve.py" "$app/serve.py"
 mkdir -p "$app/vendor" && cp "$here/vendor/marked.min.js" "$here/vendor/LICENSE-marked.md" "$here/vendor/mermaid.min.js" "$here/vendor/LICENSE-mermaid.md" "$app/vendor/"
-mkdir -p "$app/static" && cp "$here/static/preview.js" "$here/static/logo.svg" "$here/static/favicon.svg" "$here/static/apple-touch-icon.png" "$app/static/"
-cp "$here/board.py" "$here/ref.py" "$here/passkey.py" "$here/ids.py" "$app/"
+mkdir -p "$app/static" && cp "$here/static/preview.js" "$here/static/logo.svg" "$here/static/favicon.svg" "$here/static/apple-touch-icon.png" "$here/static/sw.js" "$app/static/"
+cp "$here/board.py" "$here/ref.py" "$here/passkey.py" "$here/webpush.py" "$here/ids.py" "$app/"
 # the standard library is all it needs; earlier versions built a venv for the markdown package
 rm -rf "$app/.venv"
 

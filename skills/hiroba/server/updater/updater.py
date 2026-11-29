@@ -38,7 +38,7 @@ PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
 DATA = Path(os.environ.get("HIROBA_DATA", HOME / "drafts"))
 DIR = DATA / ".review" / "update"
 SUB = os.environ.get("HIROBA_SUB", "skills/hiroba/server")  # the server folder inside the repo
-TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py"]
+TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py", "tests/test_webpush.py"]
 BRANCH = os.environ.get("HIROBA_BRANCH", "main")
 # Releases by default: main takes several pushes a day, and a tag is a version someone meant to ship.
 TRACK = "main" if os.environ.get("HIROBA_TRACK", "releases") == "main" else "releases"

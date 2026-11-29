@@ -64,6 +64,15 @@ The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS n
 - Over HTTPS through the proxy, the sign-in cookie is also `Secure`.
 - **Passkeys** work only there (browsers refuse them on plain http or a bare IP). In Settings → Passkeys on the HTTPS name, a signed-in browser adds one with the passcode plus Face ID, a fingerprint or the device PIN; `/login` then offers "Sign in with a passkey". Passkeys must verify the user every time. A failed passkey sign-in counts as a wrong try. A new passcode signs browsers out but keeps the passkeys; the passcode stays as the way back in. Needs the `cryptography` package (the container has it).
 
+### Notifications
+
+The hub can tell the reviewer's phone or computer that a new card is waiting, with Web Push. In Settings → Notifications, a signed-in browser taps **Turn on here**. From then on, a card that lands in the inbox (any folder but `backlog/`) sends one notification, and several close together go out as one ("3 new cards"). Tapping it opens the card.
+
+- Needs a secure origin: the HTTPS name above (or the page opened as `localhost`), plus the `cryptography` package (the container has it). On iPhone and iPad, add the inbox to the Home Screen first (Share → Add to Home Screen) and turn notifications on from there; iOS gives Web Push only to Home Screen apps.
+- The message is encrypted for the device that subscribed (RFC 8291), so the push service (Apple, Google, Mozilla, Microsoft) carries only ciphertext. It holds the card's title, never its text.
+- The hub only sends to those push services. `"push_hosts": ["push.example.net"]` adds another, and `"push_subject"` sets the contact URL or `mailto:` the hub signs its pushes with (default: this project's page).
+- The hub's push key pair lives in `<root>/.review/vapid.json` (mode 600); the subscribed devices in `push.json`. Settings lists each device with a **Test** and a **Remove** button. A device the push service reports as gone is dropped on its own.
+
 ### Self-update
 
 When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows the newest release, **Update to …** installs it, **Roll back to …** goes back one version. A release is a `vX.Y.Z` tag on `main`; untagged pushes are never offered. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs what the clone's remote tagged, after its tests pass: point the clone only at a repo you trust.
@@ -71,7 +80,7 @@ When the hub runs in the container, the user can update it from Settings → **H
 The hub itself never touches Docker. It writes `<root>/.review/update/request.json`; `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page:
 
 1. Fetch `main` and its tags into its own clone. Only the highest `vX.Y.Z` tag that `main` contains is deployed, and only as a fast-forward of what runs (a rewritten `main` needs a hand deploy). A hub running ahead of the newest release is offered nothing until a release passes it. To follow every push to `main` instead, set `HIROBA_TRACK=main` in the drop-in below.
-2. Run `tests/test_hiroba.py`, `tests/test_hiroba_ids.py` and `tests/test_reference_store.py` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
+2. Run `tests/test_hiroba.py`, `tests/test_hiroba_ids.py`, `tests/test_reference_store.py` and `tests/test_webpush.py` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
 3. Copy the running server folder to `<server>.prev`, copy the new version in (keeping `container/.env`), `docker compose up -d --build`.
 4. Wait up to 90 s for `/login` to answer; if it doesn't, put `<server>.prev` back.
 
