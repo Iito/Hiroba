@@ -1,0 +1,23 @@
+
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin:10px 0 24px}
+.quiet summary{cursor:pointer;display:flex;gap:10px;align-items:baseline}.quiet summary h2{display:inline;margin:0}.quiet .sc{opacity:.65}
+.sc{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;box-shadow:var(--shadow);border-left:4px solid var(--muted)}
+.sc.working{border-left-color:var(--ok)}.sc.waiting{border-left-color:var(--warn)}.sc.blocked{border-left-color:var(--no)}.sc.stale{opacity:.65}
+.sc h3{margin:0;font-size:15px;display:flex;gap:8px;align-items:center}.sc h3 span.st{margin-left:auto;font-size:12px;font-weight:600}
+.sc h3 .sid{font-size:12px;font-weight:400;color:var(--muted)}.sc h3 .sid::before{content:"· "}
+.msg .sid,.cl .sid{font-size:11px;font-weight:400;color:var(--muted)}.msg .sid::before{content:"· "}
+.st.working{color:var(--ok)}.st.waiting{color:var(--warn)}.st.idle,.st.stale{color:var(--muted)}
+.sc .meta{color:var(--muted);font-size:12px;word-break:break-all}.sc .task{margin:6px 0 2px;font-weight:600}
+.sc ul{margin:4px 0 0;padding-left:18px;font-size:13px}.sc .blk{color:var(--no);font-size:13px;margin-top:4px}
+.sc .ls.on{color:var(--ok)}.sc .ls b{color:var(--no)}
+.sc .ask{font-size:12px;color:var(--muted);margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.summary{display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px}.summary span{background:var(--card);border:1px solid var(--line);border-radius:999px;padding:2px 12px;font-size:13px}
+table.cl{display:table;width:100%;font-size:13px;background:var(--card)}
+.msgs{display:flex;flex-direction:column;gap:8px;margin:10px 0 24px;max-height:520px;overflow:auto}
+.msg{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:9px 12px;box-shadow:var(--shadow)}
+.msg:target{border-color:var(--acc)}
+.msg .mh{font-size:13px;display:flex;gap:6px;align-items:baseline;flex-wrap:wrap}.msg .mt{margin-left:auto;color:var(--muted);font-size:12px}
+.msg .tk{color:var(--muted);margin-right:6px}.msg .tk.ok{color:var(--ok)}
+.msg .vf{font-size:11px;color:var(--ok);border:1px solid var(--ok);border-radius:999px;padding:0 6px}
+.say{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-start;margin:8px 0}.say textarea{flex:1;min-width:200px;font:inherit;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+.msg .mb{margin-top:4px;font-size:14px;white-space:pre-wrap;word-break:break-word}

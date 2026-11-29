@@ -4,6 +4,13 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- The pages' CSS and JavaScript now live in `server/static/` as files instead of strings in
+  `serve.py`, linked as `/_static/<name>?v=<hash>`. A browser keeps a file for good under its
+  hashed URL (`private, max-age=31536000, immutable`) and fetches a new release by its new URL;
+  any other request for a static file stays `no-store`. `.css` is served as `text/css`.
+
 ## 0.17.2
 
 - Settings on a hub with self-update loaded the passkey script twice, and the second copy threw
