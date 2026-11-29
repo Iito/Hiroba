@@ -173,13 +173,13 @@ Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit (see 
 |---|--:|--:|
 | Claude Fable 5.2 |  | 15 |
 | Claude Sonnet 5.5 | 15 |  |
-| Claude Opus 5.5 | 4 |  |
+| Claude Opus 5.5 | 5 |  |
 
 | Agent | Commits |
 |---|--:|
-| Claude Code | 18 |
+| Claude Code | 19 |
 
-18 of 91 commits say who built them. The rest were made before these lines existed, or by hand.
+19 of 92 commits say who built them. The rest were made before these lines existed, or by hand.
 
 <!-- credits:end -->
 
