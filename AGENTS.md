@@ -65,6 +65,8 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - The version lives in `.claude-plugin/plugin.json` and `hosts/pi/package.json`. Add a line to
   `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
   maintainer. A hub's self-updater installs tags only.
+- Before tagging, run `python3 tools/credits.py --write` and commit the README's "Built with"
+  table with the release. It counts the trailers up to that point.
 
 ## Attribution: who built what
 
