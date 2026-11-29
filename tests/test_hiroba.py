@@ -178,7 +178,7 @@ class HirobaTest(unittest.TestCase):
             def log_message(h, *a):
                 pass
 
-        s.mac_of = lambda _ip: ""
+        importlib.import_module("hub.handler").mac_of = lambda _ip: ""  # Handler resolves mac_of from its own module
         h = H()
         (h.do_POST if method == "POST" else h.do_GET)()
         out = h.wfile.getvalue()
