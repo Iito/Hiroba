@@ -65,6 +65,14 @@ from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WA
         passkey_assert, passkey_host, passkey_login, passkey_login_options, passkey_register_options, passkey_remove,
         passkeys, reauth, reviewer_drop, reviewer_login, reviewer_required, reviewer_session, reviewer_sessions,
         set_passcode)  # noqa: F401
+from hub import push as _push, refs as _refs, update as _update
+from hub.update import (UPDATE_ACTIONS, UPDATE_BUSY_STATES, UPDATE_BUSY_TTL, UPDATE_DIR, update_busy, update_request,
+        update_status, update_write_queued)  # noqa: F401
+from hub.push import (PUSH, PUSH_EVERY, PUSH_HOSTS, PUSH_SKIP, PUSH_SUBJECT, VAPID, _card_paths, _json_load,
+        _json_save_private, _push_lock, card_notice, push_keys, push_remove, push_send, push_subs, push_subscribe,
+        push_watch_once, push_watcher)  # noqa: F401
+from hub.refs import (RECORD_CARD, REF_PROPOSALS, REL_RE, _load_props, _ref, _ref_lock, _save_props, is_proposal,
+        ref_index_text, ref_on, ref_on_click, ref_parse, ref_propose, ref_store)  # noqa: F401
 from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
@@ -181,52 +189,6 @@ def cli_set_passcode() -> None:
     print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login.")
 
 
-# ---------- self-update: Settings asks, an updater on the host does the work ----------
-# The hub never touches Docker (that would make any hub bug root on the host). It writes
-# <root>/.review/update/request.json; updater/updater.py, started on the host by a systemd path
-# unit, fetches main, runs the tests in a throwaway container, switches the hub, checks it answers,
-# rolls back if not, and writes status.json for this page. The updater only ever deploys the tip of
-# main it fetched itself, so a request can't name arbitrary code.
-
-UPDATE_DIR = REVIEW / "update"
-UPDATE_ACTIONS = ("check", "apply", "rollback")
-
-
-UPDATE_BUSY_STATES = ("queued", "checking", "testing", "switching", "health", "rolling-back")
-# A busy status older than this means the updater was killed mid-run and won't finish: don't wedge the
-# buttons at "testing"/"switching" forever. Longer than the health wait, so a real run isn't cut off.
-UPDATE_BUSY_TTL = 3600
-
-
-def update_status() -> dict:
-    try:
-        d = json.loads((UPDATE_DIR / "status.json").read_text())
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
-        return {}
-
-
-def update_busy(st: dict) -> bool:
-    """Whether an update is actively running. A busy state whose status hasn't been touched within the
-    TTL is treated as stale (a killed updater left it behind), so the buttons unwedge. A busy status
-    with no timestamp to age it by is treated as live (the updater stamps one on every step)."""
-    if st.get("state") not in UPDATE_BUSY_STATES:
-        return False
-    updated = st.get("updated")
-    return not updated or time.time() - updated < UPDATE_BUSY_TTL
-
-
-def update_request(action: str, sha_: str = "", by: str = "") -> dict:
-    if action not in UPDATE_ACTIONS:
-        raise ValueError("unknown update action")
-    req = {"id": secrets.token_hex(4), "action": action, "sha": sha_[:40], "ts": int(time.time()), "by": by[:80]}
-    UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-    tmp = UPDATE_DIR / f".request.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(req))
-    os.replace(tmp, UPDATE_DIR / "request.json")
-    return req
-
-
 _UPDATE_VER_RE = re.compile(r"hiroba\s+(\d+\.\d+\.\d+)\b")
 
 
@@ -248,22 +210,6 @@ def _ver_label(obj: dict) -> str:
     """Plain (no-markup) "vX.Y.Z" or short sha, for button text and overlay titles."""
     ver = _ver_of(obj.get("subject") or "")
     return f"v{ver}" if ver else (obj.get("sha") or "")[:7]
-
-
-def update_write_queued(label: str) -> None:
-    """Mark the update busy the instant a request is written, before the host updater wakes: this makes
-    update_busy() true at once (so a second tab can't double-submit) and gives the poller something to
-    show. A full-dict atomic write that preserves running/latest/previous; the host updater overwrites
-    "queued" within seconds. Any failure here is logged and swallowed so it never breaks the 202."""
-    try:
-        st = update_status()
-        st.update(state="queued", message=f"update requested by {label}"[:200], updated=int(time.time()))
-        UPDATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = UPDATE_DIR / f".status.{os.getpid()}.tmp"
-        tmp.write_text(json.dumps(st))
-        os.replace(tmp, UPDATE_DIR / "status.json")
-    except Exception as e:
-        print(f"update: couldn't write queued status: {e}", flush=True)
 
 
 def update_html() -> str:
@@ -341,310 +287,6 @@ def update_html() -> str:
 
 
 _UPDATE_JS = _asset("update.js")
-
-
-# ---------- notifications: tell the reviewer's phone a card is waiting ----------
-# Web Push (webpush.py): a browser that signed in turns it on in Settings -> Notifications, which
-# registers /sw.js and hands the hub a push subscription. A watcher notices new cards and sends one
-# encrypted message per batch; the push service sees only ciphertext. Needs `cryptography` and a
-# secure origin (the HTTPS name, or localhost): what passkeys need too.
-
-PUSH = REVIEW / "push.json"  # {"subs": [{id, endpoint, p256dh, auth, label, ts, sent, fails}], "seen": [rel, ...]}
-VAPID = REVIEW / "vapid.json"  # the hub's own push key pair, made on first use, mode 600
-PUSH_HOSTS = tuple(_set(_setting("push_hosts", [])))  # push services beyond webpush.PUSH_HOSTS
-PUSH_SUBJECT = _setting("push_subject", "https://github.com/Iito/Hiroba")  # who to contact about our pushes
-PUSH_EVERY = 5.0
-PUSH_SKIP = ("backlog/",)  # task notes, not something waiting on the reviewer
-_push_lock = threading.Lock()
-
-
-def _json_load(path: Path, default):
-    try:
-        d = json.loads(path.read_text())
-        return d if isinstance(d, type(default)) else default
-    except (OSError, ValueError):
-        return default
-
-
-def _json_save_private(path: Path, d) -> None:
-    REVIEW.mkdir(exist_ok=True)
-    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(d, indent=1))
-    os.replace(tmp, path)
-
-
-def push_keys() -> dict:
-    with _push_lock:
-        k = _json_load(VAPID, {})
-        if not (k.get("private") and k.get("public")):
-            k = webpush.new_keys()
-            _json_save_private(VAPID, k)
-        return k
-
-
-def push_subs() -> list:
-    return _json_load(PUSH, {}).get("subs", [])
-
-
-def push_subscribe(sub: dict, label: str) -> dict:
-    clean = webpush.check_subscription(sub, PUSH_HOSTS)
-    with _push_lock:
-        d = _json_load(PUSH, {})
-        subs = [x for x in d.get("subs", []) if x.get("endpoint") != clean["endpoint"]][-19:]  # at most 20 devices
-        rec = {"id": secrets.token_hex(4), **clean, "label": label[:80], "ts": int(time.time()), "sent": 0, "fails": 0}
-        d["subs"] = subs + [rec]
-        if "seen" not in d:  # the first device: what's waiting now isn't news
-            d["seen"] = sorted(_card_paths())
-        _json_save_private(PUSH, d)
-        return rec
-
-
-def push_remove(sub_id: str) -> bool:
-    with _push_lock:
-        d = _json_load(PUSH, {})
-        keep = [x for x in d.get("subs", []) if x.get("id") != sub_id]
-        if len(keep) == len(d.get("subs", [])):
-            return False
-        d["subs"] = keep
-        _json_save_private(PUSH, d)
-        return True
-
-
-def push_send(message: dict, only: str = "") -> dict:
-    """Send to every subscribed device (or one): {"sent": n, "gone": n, "failed": n}. A device the push
-    service says is gone (404/410) is dropped; one that fails 10 times in a row too."""
-    keys, out = push_keys(), {"sent": 0, "gone": 0, "failed": 0}
-    results = {}
-    for sub in push_subs():
-        if only and sub.get("id") != only:
-            continue
-        try:
-            results[sub["id"]] = webpush.send(sub, message, keys, PUSH_SUBJECT, extra_hosts=PUSH_HOSTS)
-        except (webpush.PushError, KeyError, ValueError) as e:
-            print(f"push: not sent to {sub.get('label')}: {e}", flush=True)
-            results[sub.get("id")] = -1
-    with _push_lock:
-        d = _json_load(PUSH, {})
-        keep = []
-        for sub in d.get("subs", []):
-            code = results.get(sub.get("id"))
-            if code is None:
-                keep.append(sub)
-            elif 200 <= code < 300:
-                sub.update(sent=int(time.time()), fails=0)
-                out["sent"] += 1
-                keep.append(sub)
-            elif code in (404, 410):
-                out["gone"] += 1
-                print(f"push: {sub.get('label')} unsubscribed (push service said {code}); dropped", flush=True)
-            else:
-                sub["fails"] = sub.get("fails", 0) + 1
-                out["failed"] += 1
-                print(f"push: {sub.get('label')} failed ({code or 'unreachable'})", flush=True)
-                if sub["fails"] < 10:
-                    keep.append(sub)
-        d["subs"] = keep
-        _json_save_private(PUSH, d)
-    return out
-
-
-def _card_paths() -> set:
-    return {f.relative_to(ROOT).as_posix() for f in ROOT.rglob("*.md")
-            if visible(f) and not f.relative_to(ROOT).as_posix().startswith(PUSH_SKIP)}
-
-
-def card_notice(new: list) -> dict:
-    """What the notification says: the card's title for one, a count and the first few for several."""
-    names = [Path(r).stem for r in sorted(new)]
-    if len(new) == 1:
-        plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
-        label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
-        return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
-    return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
-            "url": "/", "tag": "hiroba-card"}
-
-
-def push_watch_once() -> list:
-    """One pass of the watcher: the new cards it announced (and now counts as seen)."""
-    if not push_subs():
-        return []
-    now = _card_paths()
-    with _push_lock:
-        d = _json_load(PUSH, {})
-        seen = set(d.get("seen", []))
-        new = sorted(now - seen)
-        d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
-        _json_save_private(PUSH, d)
-    if new:
-        push_send(card_notice(new))
-    return new
-
-
-def push_watcher() -> None:
-    while not STOPPING.is_set():
-        try:
-            push_watch_once()
-        except Exception as e:  # a full disk or an odd file must not stop the watcher
-            print(f"push watcher: {type(e).__name__}: {e}", flush=True)
-        STOPPING.wait(PUSH_EVERY)
-
-
-# ---------- reference store: facts agents look up before asking ----------
-# On by default: the hub keeps a typed, searchable reference (ref.py) in one SQLite file,
-# <root>/.review/reference.sqlite3, stdlib only. "database_url" in the config (or HIROBA_DATABASE_URL)
-# picks Postgres instead (a postgres:// url, needs psycopg: the container has it), another SQLite file
-# ("sqlite:/path"), or "off". Agents write facts; rules and decisions come only from the user: a
-# decision when they accept a card, a rule when they accept a proposal card or save one on the
-# Reference page. Off, every /api/ref route answers 503 and the rest of the hub runs as before.
-
-_ref = {"store": None, "err": "", "tried": 0.0}
-_ref_lock = threading.Lock()
-REF_PROPOSALS = REVIEW / "ref_proposals.json"
-REL_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
-
-
-def ref_on() -> bool:
-    return bool(config.DATABASE_URL) and config.DATABASE_URL != "off"
-
-
-def ref_store():
-    """The store, opened on first use and retried every 30 s while it fails, so the hub serves
-    everything else even when Postgres is down or still starting."""
-    if not ref_on():
-        return None
-    with _ref_lock:
-        if _ref["store"] is None and time.time() - _ref["tried"] > 30:
-            _ref["tried"] = time.time()
-            try:
-                import ref as refmod
-                _ref["store"], _ref["err"] = refmod.open_store(config.DATABASE_URL, ROOT), ""
-            except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
-                _ref["err"] = f"{type(e).__name__}: {e}"[:300]
-                print(f"reference store unavailable: {_ref['err']}", flush=True)
-        return _ref["store"]
-
-
-def ref_parse(raw: str) -> tuple:
-    """"kind/id" -> (kind, normalized id), or ("", "") when it can't be one."""
-    import ref as refmod
-    kind, _, id_ = str(raw or "").strip().partition("/")
-    id_ = agent_name(id_)
-    return (kind, id_) if kind in refmod.KINDS and id_ else ("", "")
-
-
-def _load_props() -> dict:
-    try:
-        return json.loads(REF_PROPOSALS.read_text())
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_props(p: dict) -> None:
-    REVIEW.mkdir(exist_ok=True)
-    tmp = REF_PROPOSALS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-    tmp.write_text(json.dumps(p, indent=1, ensure_ascii=False))
-    os.replace(tmp, REF_PROPOSALS)
-
-
-def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, frm: str = "") -> str:
-    """An agent's proposed rule or decision, as a go card. The exact entry is kept server-side with
-    the card's sha: accepting that card, unchanged, is what writes it."""
-    rel = f"decisions/GO - {kind} {id_}.md"
-    what = "a rule every session follows" if kind == "rule" else "a decision"
-    src = f" It comes from `{frm}`." if frm else ""
-    text = (f"Destination: reference store, {kind}/{id_}\n\n"
-            f"**Go = the hub saves `{kind}/{id_}` below as {what}.** Nothing else happens.\n\n"
-            f"## Decision\n\n{who} proposes this {kind}.{src} Save keeps it as written, Drop discards the proposal. "
-            "If you want other wording, edit it on the Reference page instead: editing this card cancels the proposal.\n\n"
-            f"### {title}\n\n{body}\n\n## Context\n\nProposed by {who} from {ip} at {datetime.now().strftime('%Y-%m-%d %H:%M')}.\n")
-    data = text.encode()
-    target = ROOT / rel
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    with LOCK:
-        props = _load_props()
-        props[rel] = {"kind": kind, "id": id_, "title": title, "body": body, "from": frm, "as": who,
-                      "sha": sha(data), "ts": int(time.time()), "status": "pending"}
-        _save_props(props)
-    return rel
-
-
-def is_proposal(rel: str) -> bool:
-    """A card the hub wrote for an agent's rule or decision proposal, still waiting."""
-    return _load_props().get(rel, {}).get("status") == "pending"
-
-
-# Cards that only report something ("[done] ...", "FYI - ..."), as opposed to asking for a choice.
-RECORD_CARD = re.compile(r"^\s*(?:\[(?:done|fyi)\]|(?:done|fyi)\b)", re.I)
-
-
-def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
-    """After the user accepts a card in decisions/: write the proposal it carries, or record the
-    card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
-    if action not in ("accepted", "chose") or not rel.startswith("decisions/"):
-        return
-    st = ref_store()
-    if st is None:
-        return
-    import ref as refmod
-    card_sha = sha(data)
-    try:
-        with LOCK:
-            props = _load_props()
-            p = props.get(rel)
-        if p:
-            if p["sha"] != card_sha:
-                p["status"] = "stale: the card changed after it was proposed"
-            else:
-                st.put(p["kind"], p["id"], p["title"], p["body"], {},
-                       source={"by": "user", "via": "card", "card": rel, "sha": card_sha, "proposed_by": p["as"]}, force=True)
-                if p.get("from"):
-                    try:
-                        st.link(f"{p['kind']}/{p['id']}", "derived-from", p["from"], {"by": "user", "card": rel})
-                    except refmod.RefError:
-                        pass
-                p["status"] = "applied"
-            with LOCK:
-                props = _load_props()
-                props[rel] = p
-                _save_props(props)
-            return
-        text = data.decode("utf-8", errors="replace")
-        stem = Path(rel).stem
-        if RECORD_CARD.match(stem) or resolved_line(text):
-            return  # a heads-up or a done record: acknowledging it decides nothing
-        title = re.sub(r"^(?:\[(?:go|decision)\]\s*|GO\s*-\s*)", "", stem, flags=re.I).strip() or stem
-        dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
-        picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
-        body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"[:refmod.MAX_BODY]
-        # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
-        # and never force-overwrite a different card already parked at this id: append the sha instead.
-        cid = agent_name(title) or ("decision-" + card_sha[:8])
-        existing = st.get("decision", cid)
-        if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
-            cid = f"{cid}-{card_sha[:8]}"
-        st.put("decision", cid, title[:refmod.MAX_TITLE], body,
-               {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300]},
-               source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True)
-    except Exception as e:
-        print(f"reference store: couldn't record {rel}: {e}", flush=True)
-
-
-def ref_index_text(limit: int = 15) -> str:
-    """The compact index the session-start hook shows: what exists, so agents look before asking."""
-    st = ref_store()
-    if st is None:
-        return ""
-    ix = st.index()
-    if not ix["counts"]:
-        return "The reference store is empty so far."
-    counts = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(ix["counts"].items()))
-    # Ids only: this text lands in every session's context, and titles are free text any key holder
-    # can write. An id is lowercase-with-dashes, too narrow to carry instructions; ref get shows the rest.
-    recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
-    return f"Reference store: {counts}. Recently updated: {recent}."
 
 
 # ---------- draft parsing ----------
@@ -3613,10 +3255,16 @@ def handed_socket():
     return socket.socket(fileno=3)
 
 
-# hub.store calls these upward; they still live here until their modules exist (refs, sessions, settings),
+# hub.store calls these upward; ref_on, ref_on_click, _load_props and _save_props now come from hub.refs (serve.py re-imports
+# them, so globals() still resolves); the rest still live here until their modules exist (sessions, settings),
 # so they are bound onto hub.store, which finds them as its own globals. Replaced by function-local imports then.
 for _n in ("board_data", "forget_days", "ref_on", "ref_on_click", "_load_props", "_save_props"):
     setattr(_store, _n, globals()[_n])
+# hub.push and hub.refs call these upward too (settings, drafts and names still live here).
+for _n in ("load_settings",):
+    setattr(_push, _n, globals()[_n])
+for _n in ("agent_name", "resolved_line"):
+    setattr(_refs, _n, globals()[_n])
 # hub.pairing calls _read_json upward; it still lives here until the sessions module exists.
 for _n in ("_read_json",):
     setattr(_pairing, _n, globals()[_n])

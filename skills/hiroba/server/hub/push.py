@@ -1,0 +1,166 @@
+"""Web Push: VAPID keys, subscriptions, sending, and the watcher that announces new cards.
+Layer: config -> store -> push. load_settings (card_notice) still lives in serve.py, which binds it onto this module."""
+from __future__ import annotations  # "dict | None" hints on Python 3.9
+
+import json
+import os
+import secrets
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+
+import webpush  # webpush.py next to serve.py: the same module object serve.py and the tests see
+from hub.config import REVIEW, ROOT, STOPPING, _set, _setting
+from hub.store import visible
+
+# load_settings is bound onto this module by serve.py until the settings module exists.
+
+
+
+# ---------- notifications: tell the reviewer's phone a card is waiting ----------
+# Web Push (webpush.py): a browser that signed in turns it on in Settings -> Notifications, which
+# registers /sw.js and hands the hub a push subscription. A watcher notices new cards and sends one
+# encrypted message per batch; the push service sees only ciphertext. Needs `cryptography` and a
+# secure origin (the HTTPS name, or localhost): what passkeys need too.
+
+PUSH = REVIEW / "push.json"  # {"subs": [{id, endpoint, p256dh, auth, label, ts, sent, fails}], "seen": [rel, ...]}
+VAPID = REVIEW / "vapid.json"  # the hub's own push key pair, made on first use, mode 600
+PUSH_HOSTS = tuple(_set(_setting("push_hosts", [])))  # push services beyond webpush.PUSH_HOSTS
+PUSH_SUBJECT = _setting("push_subject", "https://github.com/Iito/Hiroba")  # who to contact about our pushes
+PUSH_EVERY = 5.0
+PUSH_SKIP = ("backlog/",)  # task notes, not something waiting on the reviewer
+_push_lock = threading.Lock()
+
+
+def _json_load(path: Path, default):
+    try:
+        d = json.loads(path.read_text())
+        return d if isinstance(d, type(default)) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _json_save_private(path: Path, d) -> None:
+    REVIEW.mkdir(exist_ok=True)
+    tmp = path.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(d, indent=1))
+    os.replace(tmp, path)
+
+
+def push_keys() -> dict:
+    with _push_lock:
+        k = _json_load(VAPID, {})
+        if not (k.get("private") and k.get("public")):
+            k = webpush.new_keys()
+            _json_save_private(VAPID, k)
+        return k
+
+
+def push_subs() -> list:
+    return _json_load(PUSH, {}).get("subs", [])
+
+
+def push_subscribe(sub: dict, label: str) -> dict:
+    clean = webpush.check_subscription(sub, PUSH_HOSTS)
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        subs = [x for x in d.get("subs", []) if x.get("endpoint") != clean["endpoint"]][-19:]  # at most 20 devices
+        rec = {"id": secrets.token_hex(4), **clean, "label": label[:80], "ts": int(time.time()), "sent": 0, "fails": 0}
+        d["subs"] = subs + [rec]
+        if "seen" not in d:  # the first device: what's waiting now isn't news
+            d["seen"] = sorted(_card_paths())
+        _json_save_private(PUSH, d)
+        return rec
+
+
+def push_remove(sub_id: str) -> bool:
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        keep = [x for x in d.get("subs", []) if x.get("id") != sub_id]
+        if len(keep) == len(d.get("subs", [])):
+            return False
+        d["subs"] = keep
+        _json_save_private(PUSH, d)
+        return True
+
+
+def push_send(message: dict, only: str = "") -> dict:
+    """Send to every subscribed device (or one): {"sent": n, "gone": n, "failed": n}. A device the push
+    service says is gone (404/410) is dropped; one that fails 10 times in a row too."""
+    keys, out = push_keys(), {"sent": 0, "gone": 0, "failed": 0}
+    results = {}
+    for sub in push_subs():
+        if only and sub.get("id") != only:
+            continue
+        try:
+            results[sub["id"]] = webpush.send(sub, message, keys, PUSH_SUBJECT, extra_hosts=PUSH_HOSTS)
+        except (webpush.PushError, KeyError, ValueError) as e:
+            print(f"push: not sent to {sub.get('label')}: {e}", flush=True)
+            results[sub.get("id")] = -1
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        keep = []
+        for sub in d.get("subs", []):
+            code = results.get(sub.get("id"))
+            if code is None:
+                keep.append(sub)
+            elif 200 <= code < 300:
+                sub.update(sent=int(time.time()), fails=0)
+                out["sent"] += 1
+                keep.append(sub)
+            elif code in (404, 410):
+                out["gone"] += 1
+                print(f"push: {sub.get('label')} unsubscribed (push service said {code}); dropped", flush=True)
+            else:
+                sub["fails"] = sub.get("fails", 0) + 1
+                out["failed"] += 1
+                print(f"push: {sub.get('label')} failed ({code or 'unreachable'})", flush=True)
+                if sub["fails"] < 10:
+                    keep.append(sub)
+        d["subs"] = keep
+        _json_save_private(PUSH, d)
+    return out
+
+
+def _card_paths() -> set:
+    return {f.relative_to(ROOT).as_posix() for f in ROOT.rglob("*.md")
+            if visible(f) and not f.relative_to(ROOT).as_posix().startswith(PUSH_SKIP)}
+
+
+def card_notice(new: list) -> dict:
+    """What the notification says: the card's title for one, a count and the first few for several."""
+    names = [Path(r).stem for r in sorted(new)]
+    if len(new) == 1:
+        plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
+        label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
+        return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
+    return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
+            "url": "/", "tag": "hiroba-card"}
+
+
+def push_watch_once() -> list:
+    """One pass of the watcher: the new cards it announced (and now counts as seen)."""
+    if not push_subs():
+        return []
+    now = _card_paths()
+    with _push_lock:
+        d = _json_load(PUSH, {})
+        seen = set(d.get("seen", []))
+        new = sorted(now - seen)
+        d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
+        _json_save_private(PUSH, d)
+    if new:
+        push_send(card_notice(new))
+    return new
+
+
+def push_watcher() -> None:
+    while not STOPPING.is_set():
+        try:
+            push_watch_once()
+        except Exception as e:  # a full disk or an odd file must not stop the watcher
+            print(f"push watcher: {type(e).__name__}: {e}", flush=True)
+        STOPPING.wait(PUSH_EVERY)
