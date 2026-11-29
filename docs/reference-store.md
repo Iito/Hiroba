@@ -81,7 +81,7 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 - The database URL, with the role's password, lives only in `~/.config/hiroba/config.json` (0600) as `database_url`, like the token.
 - One-time setup: create the role and database with `psql` (for a containerized Postgres, `docker exec <container> psql`), generating the password on the server so it never leaves it.
 - The schema is applied on startup with `CREATE ... IF NOT EXISTS` and a `schema_version` table.
-- The reference store is optional: without `database_url` the hub runs as today, and the `/api/ref` routes answer 503 "reference store not configured". serve.py stays stdlib-only and imports psycopg only when the store is on.
+- The reference store is optional: without `database_url` the hub runs as today, and the `/api/ref` routes answer 503 "reference store not configured". The hub stays stdlib-only and imports psycopg only when the store is on.
 
 **Cost**: the container gives up the systemd socket handover, so a restart drops connections for about 2-3 seconds. board.py's 5-second retry covers commands, and long-polls reconnect. Passing the held socket into the container can come later if that turns out to matter.
 
