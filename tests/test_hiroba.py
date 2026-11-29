@@ -1998,6 +1998,23 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {}, **{"X-Forwarded-Proto": "http"})[0], 400)
         self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {})[0], 200)
 
+    @needs_crypto
+    @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
+    def test_every_inline_script_parses_on_the_signed_in_https_pages(self):
+        # The passkey block on /settings shipped with a stray "}" that only the signed-in HTTPS page
+        # renders: no Python test saw it, the browser threw a SyntaxError.
+        self.proxied()
+        self.s.set_passcode("correct horse")
+        out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
+        cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        for page in ("/", "/settings", "/board", "/login"):
+            html = self.via_proxy("GET", page, **cookie)[1]
+            scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+            self.assertTrue(scripts, page)
+            for js in scripts:
+                r = subprocess.run(["node", "--check", "-"], input=js, capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, f"{page}: {r.stderr[-400:]}")
+
     def add_passkey(self):
         self.proxied()
         self.s.set_passcode("correct horse")

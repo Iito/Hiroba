@@ -3016,7 +3016,7 @@ def passkeys_html() -> str:
                "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
                "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
                f"<script>{PK_JS}document.getElementById('pkf').onsubmit=e=>{{e.preventDefault();"
-               "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}}</script>")
+               "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
     elif HOST_NAMES:
         links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(HOST_NAMES))
         add = f"<div class='row2 none'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
