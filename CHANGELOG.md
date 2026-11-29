@@ -4,7 +4,7 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## Unreleased
+## 0.18.1
 
 - The README's "Built with" table is an image that CI redraws on every push to `main` and
   publishes on the `credits` branch (`credits.svg`, with the counts in `credits.json`), so it's
