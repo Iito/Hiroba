@@ -21,10 +21,10 @@ import board  # board.py next to serve.py: the session-board core, shared with t
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 import sessionlog  # sessionlog.py next to serve.py: per-session details and history
 from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
-from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
+from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, APPROVALS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, mac_of, own_addresses, own_names)
-from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, sanitize_seg,
+from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve,
@@ -263,14 +263,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send(403, b"forbidden", "text/plain")
         return False
 
-    def resolve(self, raw: str):
+    def resolve(self, raw: str, missing_ok: bool = False):
         # A non-str path (bad JSON body) or an embedded NUL byte would raise rather than 404, dropping
         # the connection; treat anything malformed as "not found" so the caller answers a clean 4xx.
+        # With missing_ok a path to nothing resolves too (same guards, no case check: there is no name on
+        # disk to match), for an approval retried after its card was removed.
         try:
             rel = Path(urllib.parse.unquote(raw).lstrip("/"))
             target = (ROOT / rel).resolve()
-            if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or not target.exists():
+            if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts):
                 return None, None
+            if not target.exists():
+                return (rel, target) if missing_ok and rel.parts else (None, None)
             # On a case-insensitive disk (macOS) "findings/Card.md" opens "findings/card.md", but owners,
             # claims and state are keyed by the exact name: a case variant would miss the owner check in
             # /api/finding and split a card's state. Only the name as it is on disk resolves.
@@ -601,28 +605,39 @@ class Handler(BaseHTTPRequestHandler):
             return self.post_msg(body)
         if path == "/api/session":
             return self.session_post(body)
+        approves = path == "/api/decision" and body.get("item") is None and body.get("action") in APPROVALS
+        note = str(body.get("note", ""))[:2000]
         try:
-            rel, target = self.resolve(body["path"])
+            rel, target = self.resolve(body["path"], missing_ok=approves)
         except KeyError:
             return self.send(400, b"bad request", "text/plain")
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
-        data = target.read_bytes()
+        # A [go] card is a prod change: the page asks Go, then Confirm prod go, and the server holds
+        # it to that, so one stray POST can't authorize it. Checked before anything else, a retry included.
+        if approves and rel.name.lower().startswith("[go]") and body.get("confirmed") is not True:
+            return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
+        try:
+            data = target.read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            # Gone, most likely because the agent acted on this approval and removed the card before the
+            # page saw the answer: a retry of that same approval gets its receipt, anything else a 404.
+            got = replay_approval(rel.as_posix(), body["action"], note, body.get("sha")) if approves else None
+            return self.send_json(200, got) if got else self.send(404, b"not found", "text/plain")
         if path == "/api/decision" and body.get("item") is not None:
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
-            # A [go] card is a prod change: the page asks Go, then Confirm prod go, and the server holds
-            # it to that, so one stray POST can't authorize it.
-            if (rel.name.lower().startswith("[go]") and body["action"] in ("accepted", "chose")
-                    and body.get("confirmed") is not True):
-                return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
-            bad = self.report_click(rel, data, body["action"], str(body.get("note", ""))[:2000])
+            bad = self.report_click(rel, data, body["action"], note)
             if bad:
                 return self.send(400, bad.encode(), "text/plain")
-            record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
+            got = record(rel.as_posix(), body["action"], note, data)
+            if got is None:
+                return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
+            if approves:  # the receipt: what was recorded, or with "replay" what had been already
+                return self.send_json(200, {k: got[k] for k in ("ts", "path", "action", "note", "sha")} | {"replay": bool(got.get("replay"))})
         elif path == "/api/save":
             if isinstance(body.get("content"), str):
                 new = body["content"]
