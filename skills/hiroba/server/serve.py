@@ -44,7 +44,6 @@ from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, AUTO_COL
                         PLATFORM_DEFS, PLATFORM_KEY, PORT, REVIEW, ROOT, SIGNAL, STATE, STOPPING, SYSTEM_FOLDERS,
                         WAKE, WATCH_CURSOR, _req, _set, _setting)
 from hub.net import local_host, mac_of, own_addresses  # noqa: F401
-from hub import store as _store
 from hub.store import (OWNERS, OWNERS_LOCK, SAFE_SEG, TITLE_SEG, VERSIONS, VERSION_LOG, _from_end, _last_version,
                         _load_versions, _rec, _scope, card_owners, click_is_for, clicks_for, history, jsonl_lines,
                         load_owners, load_state, new_clicks, record, sanitize_seg, set_owner, sha, snapshot, stats_of,
@@ -53,7 +52,6 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         _listen, _save_polls, click_wakes, fold_merged, heal_starts, merge_cursors, messages_for,
                         msg_from, msg_state, msg_to, msg_wakes, note_poll, polls, post_message, recent_messages,
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
-from hub import pairing as _pairing
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
         device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
         pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
@@ -65,7 +63,6 @@ from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WA
         passkey_assert, passkey_host, passkey_login, passkey_login_options, passkey_register_options, passkey_remove,
         passkeys, reauth, reviewer_drop, reviewer_login, reviewer_required, reviewer_session, reviewer_sessions,
         set_passcode)  # noqa: F401
-from hub import push as _push, refs as _refs, update as _update
 from hub.update import (UPDATE_ACTIONS, UPDATE_BUSY_STATES, UPDATE_BUSY_TTL, UPDATE_DIR, update_busy, update_request,
         update_status, update_write_queued)  # noqa: F401
 from hub.push import (PUSH, PUSH_EVERY, PUSH_HOSTS, PUSH_SKIP, PUSH_SUBJECT, VAPID, _card_paths, _json_load,
@@ -73,6 +70,15 @@ from hub.push import (PUSH, PUSH_EVERY, PUSH_HOSTS, PUSH_SKIP, PUSH_SUBJECT, VAP
         push_watch_once, push_watcher)  # noqa: F401
 from hub.refs import (RECORD_CARD, REF_PROPOSALS, REL_RE, _load_props, _ref, _ref_lock, _save_props, is_proposal,
         ref_index_text, ref_on, ref_on_click, ref_parse, ref_propose, ref_store)  # noqa: F401
+from hub import sessions  # BORN is rebound by hub.sessions.migrate_ids: read it as sessions.BORN, one shared binding.
+from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, RESOLVED, SECTION, drafts,  # noqa: F401
+        fmt_choice, mention_map, parse, parse_decision, rebuild, resolved_line)
+from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platform, _forget_days_of,  # noqa: F401
+        auto_color, clean_settings, default_settings, feature, forget_days, load_settings, pinfo, platform_table,
+        save_settings, settings_api)
+from hub.sessions import (BEAT_STATES, CLAIMS, RESERVED_NAMES, SESSIONS, SID_RE, _read_json, _status_file,  # noqa: F401
+        _status_owner, _SWEEP_AT, agent_name, board_api, board_data, migrate_ids, purge_sessions, sender_name,
+        start_migration, sync_sessions)
 from pathlib import Path
 
 # Markdown is rendered in the browser by the bundled vendor/marked.min.js (MIT), so the server
@@ -112,30 +118,6 @@ MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope":
             "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
             "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
                       {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
-# Agent API inputs. A session name is what board.py and the heartbeat use as --as / name.
-
-
-def agent_name(raw) -> str:
-    """Session or machine name, normalized like a Kubernetes name (DNS-1123 label): lowercase,
-    every run of other characters becomes one "-", no "-" at either end, at most 63 chars.
-    Session titles carry spaces ("Hiroba" -> "hiroba"); "" means nothing usable was left."""
-    return re.sub(r"[^a-z0-9]+", "-", str(raw or "").lower()).strip("-")[:63].rstrip("-")
-
-
-# The reviewer. Only the signed-in reviewer's compose box sends as "user" (POST /api/say), so a
-# message from "user" marked verified is the user's own words; no agent may take the name.
-RESERVED_NAMES = {"user", "hub"}
-
-
-def sender_name(raw) -> str:
-    """agent_name for a caller naming itself (`as`, `from`, a heartbeat's `name`): a reserved name
-    comes back as "", which every caller already treats as "no usable name"."""
-    n = agent_name(raw)
-    return "" if n in RESERVED_NAMES else n
-
-
-SID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # ASCII only; always used with fullmatch
-BEAT_STATES = ("working", "idle", "waiting", "ended")
 
 
 # Browser side of the passkey ceremonies: base64url <-> bytes, then navigator.credentials.
@@ -287,191 +269,6 @@ def update_html() -> str:
 
 
 _UPDATE_JS = _asset("update.js")
-
-
-# ---------- draft parsing ----------
-
-SECTION = re.compile(r"^## (.+)$", re.M)
-# "Slack (mrkdwn)", "GitHub (GFM)", "WhatsApp (text)": a section holding the exact text to send.
-PLATFORM_TITLE = re.compile(r"^[\w .-]+\s+\([\w .-]+\)$")
-
-
-def parse(text: str) -> dict:
-    """Split a draft into header, the markdown draft and the platform-format copy.
-
-    Layout written by the agent: header lines (Destination: ...), "## Draft (markdown)",
-    then "## Slack (mrkdwn)" / "## GitHub (GFM)" / ... whose body may be one ``` fence.
-    """
-    heads = list(SECTION.finditer(text))
-    header = text[: heads[0].start()] if heads else text
-    sections = []
-    for i, m in enumerate(heads):
-        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-        sections.append({"title": m.group(1).strip(), "start": m.start(), "body_start": m.end(), "end": end})
-    draft = next((s for s in sections if s["title"].lower().startswith("draft")), None)
-    plat = next((s for s in sections if draft and s["start"] > draft["start"]), None)
-    # No Draft section: the first "## <Platform> (<format>)" section is still the text that gets sent.
-    if not draft:
-        plat = next((s for s in sections if PLATFORM_TITLE.match(s["title"])), None)
-    urls = re.findall(r"https?://[^\s)>\]]+", header)
-    dest_line = next((l for l in header.splitlines() if l.lower().startswith("destination:")), "")
-    info = {
-        "header": header.strip(),
-        "dest_url": urls[0] if urls else "",
-        "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (header.strip().splitlines()[0] if header.strip() and urls and header.strip().splitlines()[0].startswith("http") else ""),
-        "dest_label": re.sub(r"https?://\S+", "", dest_line.split(":", 1)[1]).strip(" ,") if dest_line else "",
-        "structured": bool(draft and plat),
-        "platform_only": bool(plat and not draft),
-        "draft": "",
-        "platform_title": "",
-        "platform": "",
-        "fenced": False,
-        "mirror": False,
-    }
-    if draft:
-        dbody = text[draft["body_start"] : draft["end"]].strip("\n")
-        dfence = FENCE.fullmatch(dbody.strip())
-        info["draft_fenced"] = dfence.group(1) if dfence else ""
-        info["draft"] = dfence.group(2) if dfence else dbody
-    if plat:
-        body = text[plat["body_start"] : plat["end"]].strip("\n")
-        fence = FENCE.fullmatch(body.strip())
-        info["platform_title"] = plat["title"]
-        info["fenced"] = fence.group(1) if fence else ""
-        info["platform"] = fence.group(2) if fence else body.strip()
-        info["mirror"] = info["platform"].strip().lower().startswith("same text as above")
-    return info
-
-
-# A fenced section body: ``` or ~~~ (optionally with a language), closed by the same marker.
-FENCE = re.compile(r"(```|~~~)[a-z]*\n(.*?)\n\1", re.S)
-
-
-def rebuild(text: str, draft: str, platform: str) -> str:
-    """Write edited draft/platform bodies back into the file, keeping everything else."""
-    heads = list(SECTION.finditer(text))
-    info = parse(text)
-    if not info["structured"]:
-        raise ValueError("not a structured draft")
-    out, last = [], 0
-    for i, m in enumerate(heads):
-        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
-        title = m.group(1).strip()
-        out.append(text[last : m.end()])
-        if title.lower().startswith("draft"):
-            body = draft.strip("\n")
-            f = FENCE.fullmatch(body)
-            body = f.group(2) if f else body
-            if info.get("draft_fenced"):
-                body = info["draft_fenced"] + "\n" + body + "\n" + info["draft_fenced"]
-            out.append("\n\n" + body + "\n\n")
-        elif title == info["platform_title"]:
-            body = platform.strip("\n")
-            if info["mirror"]:
-                body = text[m.end() : end].strip("\n")
-            elif info["fenced"]:
-                body = info["fenced"] + "\n" + body + "\n" + info["fenced"]
-            out.append("\n\n" + body + "\n" + ("\n" if i + 1 < len(heads) else ""))
-        else:
-            out.append(text[m.end() : end])
-        last = end
-    return "".join(out)
-
-
-def mention_map(draft: str, platform: str) -> dict:
-    # Pair "@Name" in the markdown draft with "<@U...>" in the Slack copy, in order of appearance.
-    names = re.findall(r"(?<![\w<])@([A-Za-z][\w.-]*)", draft)
-    ids = re.findall(r"<@(U[A-Z0-9]+)(?:\|[^>]*)?>", platform)
-    return {n: i for n, i in zip(names, ids)}
-
-
-OPTION = re.compile(r"^\s*[-*] \*\*\(([a-z])\)\s*([^*]+?)\.?\*\*", re.M)
-RECO = re.compile(r"\*\*Recommendation:\s*([^*]+)\*\*")
-QUESTION = re.compile(r"^\s*(?:#{2,4}\s*|\*\*)(\d+)\.\s*([^*\n]+?)\.?(?:\*\*.*)?$")
-COMBINE = re.compile(r"\b(choose any|pick any|select any|any that apply|combinable)\b", re.I)
-
-
-def parse_decision(text: str) -> dict:
-    """Options are bullets like `- **(a) Title.** ...`; the recommendation line names letters.
-
-    A card can hold several questions, each opened by `**1. Title.**` or `### 1. Title`, with its
-    own options and recommendation. Option ids are then "1a", "2b"... so answers stay per question.
-    """
-    groups, cur = [], {"q": "", "title": "", "options": [], "recommended": [], "rec_text": ""}
-    for line in text.splitlines():
-        q = QUESTION.match(line)
-        if q and not OPTION.match(line):
-            if cur["options"] or cur["q"]:
-                groups.append(cur)
-            cur = {"q": q.group(1), "title": q.group(2).strip(), "options": [], "recommended": [], "rec_text": ""}
-            continue
-        o = OPTION.match(line)
-        if o:
-            cur["options"].append((o.group(1), o.group(2).strip().rstrip(".")))
-            continue
-        r = RECO.search(line)
-        if r and not cur["rec_text"]:
-            cur["rec_text"] = r.group(1).strip().rstrip(".")
-            head = re.split(r",|\b(?:changed|then|from|was|instead|rather|not|so|but|unless|after|before)\b", r.group(1), 1)[0]
-            cur["recommended"] = re.findall(r"\(([a-z])\)", head)
-    groups.append(cur)
-    groups = [g for g in groups if g["options"]]
-    multi = len(groups) > 1
-    first_opt = OPTION.search(text)
-    lead = text[: first_opt.start()] if first_opt else text
-    for g in groups:
-        letters = {l for l, _ in g["options"]}
-        g["recommended"] = [l for l in g["recommended"] if l in letters]
-        pre = g["q"] if multi else ""
-        g["ids"] = [(pre + l, l, t) for l, t in g["options"]]
-        g["rec_ids"] = [pre + l for l in g["recommended"]]
-        # Options are mutually exclusive (pick one) unless the question says so, or the
-        # recommendation itself names more than one option (e.g. "(c), with (d)").
-        scope = g["title"] if multi else lead
-        g["combinable"] = bool(COMBINE.search(scope or ""))
-    return {
-        "groups": groups,
-        "multi": multi,
-        "options": [(i, t) for g in groups for i, _, t in g["ids"]],
-        "recommended": [i for g in groups for i in g["rec_ids"]],
-        "rec_text": " / ".join(g["rec_text"] for g in groups if g["rec_text"]),
-    }
-
-
-def fmt_choice(ids: list, multi: bool) -> str:
-    """Single question: "a+c". Several: "1:a 2:b+c"."""
-    if not multi:
-        return "+".join(sorted(ids))
-    per = {}
-    for i in ids:
-        per.setdefault(re.match(r"\d+", i).group(0), []).append(i.lstrip("0123456789"))
-    return " ".join(f"{q}:{'+'.join(sorted(v))}" for q, v in sorted(per.items(), key=lambda kv: int(kv[0])))
-
-
-def drafts() -> list:
-    state = load_state()
-    items = []
-    for f in ROOT.rglob("*.md"):
-        if not visible(f):
-            continue
-        rel = f.relative_to(ROOT).as_posix()
-        data = f.read_bytes()
-        snapshot(rel, data)
-        info = parse(data.decode("utf-8", errors="replace"))
-        items.append(
-            {
-                "rel": rel,
-                "name": f.stem,
-                "platform": f.relative_to(ROOT).parts[0] if len(f.relative_to(ROOT).parts) > 1 else "",
-                "mtime": f.stat().st_mtime,
-                "status": status_of(state, rel, data),
-                "revised": bool(state.get(rel)) and state[rel].get("sha") != sha(data),
-                "dest": info["dest_line"] or info["dest_label"] or info["dest_url"],
-                "preview": re.sub(r"\s+", " ", info["draft"] or info["header"])[:220],
-            }
-        )
-    items.sort(key=lambda d: -d["mtime"])
-    return items
 
 
 # ---------- rendering ----------
@@ -627,209 +424,6 @@ def row(d: dict) -> str:
         + (f"<div class='meta' style='margin:0 0 4px'>→ {dest_html(d['dest'], links=False)}</div>" if d["dest"] else "")
         + f"<div class='pv'>{esc(d['preview'])}</div></a>"
     )
-
-
-# ---------- settings ----------
-
-# Reviewer preferences, edited on /settings and read by agents from GET /api/settings. Network access
-# (allowed MACs/IPs, host, port) is deliberately NOT here: it stays in the config file on this machine.
-SETTINGS = REVIEW / "settings.json"
-FEATURES = {
-    "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
-    "today_sessions": ("Sessions on Today", "The column of sessions next to the Today lane.", True),
-    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the card's session picked them up.", True),
-    "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
-    "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
-    "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
-    "messages": ("Agent messages", "What sessions say to each other (board.py send), on the Sessions page. Every allowed device can read them.", True),
-    "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
-    "reference": ("Reference", "The Reference page: the facts, rules and decisions agents look up (needs database_url).", True),
-    "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
-}
-TONES = {
-    "persona": "Write as me, using my voice/persona skill if there is one",
-    "concise": "Short and direct, no filler",
-    "friendly": "Warm and casual",
-    "formal": "Polite and formal",
-    "custom": "Only the instructions below",
-}
-
-
-FORGET_RANGE = (1, 365)
-
-
-def _forget_days_of(v) -> int | None:
-    """session_forget_days as a whole number of days in range, else None. A bool is not a number here."""
-    if isinstance(v, bool) or not isinstance(v, int) or not FORGET_RANGE[0] <= v <= FORGET_RANGE[1]:
-        return None
-    return v
-
-
-_FORGET: list = [None, ids.FORGET_DAYS]  # [file signature, days]: read the settings file only when it changed
-
-
-def forget_days() -> int:
-    """session_forget_days: a session counts as live until it ended or was silent this many days, and
-    its id, name history and binding are purged after as many days with no sign of life."""
-    try:
-        st = SETTINGS.stat()
-        sig = (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
-        sig = None
-    if _FORGET[0] != sig or sig is None:
-        _FORGET[0] = sig
-        got = _forget_days_of(_read_json(SETTINGS).get("session_forget_days")) if sig else None
-        _FORGET[1] = got or ids.FORGET_DAYS
-    return _FORGET[1]
-
-
-def default_settings() -> dict:
-    return {
-        "session_forget_days": ids.FORGET_DAYS,
-        "features": {k: v[2] for k, v in FEATURES.items()},
-        "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
-        "platforms": {k: {"label": v[0], "color": v[1], "format": v[2], "enabled": v[3], "connection": "", "notes": "", "custom": False}
-                      for k, v in PLATFORM_DEFS.items()},
-    }
-
-
-def load_settings() -> dict:
-    out = default_settings()
-    saved = _read_json(SETTINGS)
-    out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
-    for k in out["features"]:
-        if isinstance(saved.get("features", {}).get(k), bool):
-            out["features"][k] = saved["features"][k]
-    for k in out["voice"]:
-        v = saved.get("voice", {}).get(k)
-        if isinstance(v, str):
-            out["voice"][k] = v
-    if out["voice"]["tone"] not in TONES:
-        out["voice"]["tone"] = "persona"
-    for k, got in (saved.get("platforms") or {}).items():
-        if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
-            continue
-        if got.get("removed") is True:  # a built-in the reviewer removed; the defaults would bring it back
-            if k != FALLBACK_PLATFORM:
-                out["platforms"].pop(k, None)
-            continue
-        if k not in out["platforms"]:  # one the reviewer added
-            out["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
-                                   "connection": "", "notes": "", "custom": True}
-        _apply_platform(out["platforms"][k], got, strict=False)
-    return out
-
-
-def auto_color(key: str) -> str:
-    return AUTO_COLORS[int(hashlib.sha256(key.encode()).hexdigest(), 16) % len(AUTO_COLORS)]
-
-
-def _apply_platform(cur: dict, got: dict, strict: bool) -> None:
-    """Copy valid fields of `got` into a platform's settings; with strict, a bad field raises ValueError."""
-    for f, val in got.items():
-        ok = (
-            (f == "enabled" and isinstance(val, bool))
-            or (f in ("connection", "notes") and isinstance(val, str))
-            or (f == "label" and isinstance(val, str) and 0 < len(val.strip()) <= 40)
-            or (f == "color" and isinstance(val, str) and bool(COLOR.match(val)))
-            or (f == "format" and val in FORMATS)
-        )
-        if ok:
-            cur[f] = val.strip()[:500] if isinstance(val, str) else val
-        elif strict and f not in ("custom", "remove"):
-            raise ValueError(f"bad field {f}")
-
-
-def platform_table(st: dict | None = None) -> dict:
-    """Every folder the inbox knows: configured platforms (enabled or not), the system queues, and any
-    other folder on disk. key -> {label, color, format, enabled, system}."""
-    st = st or load_settings()
-    out = {k: {"label": v["label"], "color": v["color"], "format": v["format"], "enabled": v["enabled"], "system": False}
-           for k, v in st["platforms"].items()}
-    for k, (lbl, color) in SYSTEM_FOLDERS.items():
-        out[k] = {"label": lbl, "color": color, "format": "markdown", "enabled": True, "system": True}
-    try:
-        on_disk = [p.name for p in ROOT.iterdir() if p.is_dir() and visible(p)]
-    except OSError:
-        on_disk = []
-    for k in on_disk:
-        out.setdefault(k, {"label": k.replace("-", " ").title(), "color": auto_color(k), "format": "text", "enabled": True, "system": False})
-    return out
-
-
-def pinfo(key: str) -> tuple:
-    """(label, color) for a platform folder, for chips and tabs."""
-    t = platform_table().get(key)
-    return (t["label"], t["color"]) if t else ((key.title() or "Other"), auto_color(key or "other"))
-
-
-def feature(name: str) -> bool:
-    return load_settings()["features"].get(name, True)
-
-
-def clean_settings(body) -> dict:
-    """Validate a settings POST: known keys only, bounded strings. Raises ValueError."""
-    if not isinstance(body, dict):
-        raise ValueError("settings must be an object")
-    cur = load_settings()
-    removed = {k for k in PLATFORM_DEFS if k not in cur["platforms"]}
-    if "session_forget_days" in body:
-        days = _forget_days_of(body["session_forget_days"])
-        if days is None:
-            raise ValueError(f"session_forget_days must be a whole number of days from {FORGET_RANGE[0]} to {FORGET_RANGE[1]}")
-        cur["session_forget_days"] = days
-    for k, v in (body.get("features") or {}).items():
-        if k not in FEATURES or not isinstance(v, bool):
-            raise ValueError(f"unknown feature {k}")
-        cur["features"][k] = v
-    for k, v in (body.get("voice") or {}).items():
-        if k not in cur["voice"] or not isinstance(v, str):
-            raise ValueError(f"unknown voice field {k}")
-        cur["voice"][k] = v[:2000]
-    if cur["voice"]["tone"] not in TONES:
-        raise ValueError("unknown tone")
-    for k, v in (body.get("platforms") or {}).items():
-        if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
-            raise ValueError(f"bad platform {k}")
-        if v.get("remove") is True:
-            if k == FALLBACK_PLATFORM:
-                raise ValueError(f"{k} catches drafts with no platform: switch it off instead")
-            cur["platforms"].pop(k, None)
-            if k in PLATFORM_DEFS:
-                removed.add(k)
-            continue
-        removed.discard(k)
-        if k not in cur["platforms"] and k in PLATFORM_DEFS:  # adding a removed built-in back: its defaults return
-            cur["platforms"][k] = dict(default_settings()["platforms"][k])
-        elif k not in cur["platforms"]:  # adding one
-            cur["platforms"][k] = {"label": k.title(), "color": auto_color(k), "format": "text", "enabled": True,
-                                   "connection": "", "notes": "", "custom": True}
-        try:
-            _apply_platform(cur["platforms"][k], v, strict=True)
-        except ValueError as e:
-            raise ValueError(f"{k}: {e}") from None
-    for k in removed:
-        cur["platforms"][k] = {"removed": True}
-    return cur
-
-
-def save_settings(new: dict) -> None:
-    REVIEW.mkdir(exist_ok=True)
-    tmp = SETTINGS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(new, indent=2, ensure_ascii=False) + "\n")
-    tmp.replace(SETTINGS)
-
-
-def settings_api() -> dict:
-    """What an agent reads before writing a draft: voice, enabled platforms and how to send there."""
-    st = load_settings()
-    return {
-        **st,
-        "tone_text": TONES[st["voice"]["tone"]],
-        "platform_info": {k: {"label": v["label"], "color": v["color"], "format": v["format"], "folder": k + "/"}
-                          for k, v in st["platforms"].items()},
-        "enabled_platforms": [k for k, v in st["platforms"].items() if v["enabled"]],
-    }
 
 
 SET_CSS = _asset("settings.css")
@@ -1132,287 +726,7 @@ def context_chip(dest: str) -> str:
 
 # ---------- session board ----------
 
-SESSIONS = ROOT / ".sessions"
-CLAIMS = ROOT / ".claims"
 BOARD_CSS = _asset("board.css")
-
-
-def _read_json(p: Path) -> dict:
-    try:
-        return json.loads(p.read_text())
-    except Exception:
-        return {}
-
-
-BORN = None  # how a new session counts the logs it starts after: None = their length now; migrate_ids uses (0, 0)
-_SWEEP_AT = [0.0]
-
-
-def _status_file(id_: str) -> Path:
-    return SESSIONS / "by-id" / f"{id_}.json"
-
-
-def purge_sessions() -> int:
-    """Drop every session with no sign of life for session_forget_days: its record, names, status and
-    read cursors. Its id stays in ids-retired.jsonl, so it is never issued again."""
-    before = set(ids.load(ROOT)["sessions"])
-    n = ids.sweep(ROOT, forget_days=forget_days())
-    if not n:
-        return 0
-    gone = before - set(ids.load(ROOT)["sessions"])
-    with POLLS_LOCK:
-        d = polls()
-        if any(i in d for i in gone):
-            _save_polls({k: v for k, v in d.items() if k not in gone})
-    for i in gone:
-        try:
-            _status_file(i).unlink()
-        except OSError:
-            pass
-        LISTENERS.pop(i, None)
-        MSG_LISTENERS.pop(i, None)
-    return n
-
-
-def _status_owner(n: str, ts: float, beat_sid: dict, ended_at: dict, now: float, win: float, fd: int):
-    """The session an old name-keyed status belongs to: the one live session called that, else the
-    session of the newest heartbeat with that name, else (for a status inside the window) a new named
-    session. A name whose heartbeat ended after the status was written is that ended session's: it is
-    never turned into a named session of its own."""
-    try:
-        return ids.actor(ROOT, n, caller="local", mint=False, forget_days=fd)
-    except ids.IdError as e:
-        if e.error == "ambiguous" or e.code == 503:
-            raise
-    hn = ids.norm(n)
-    rec = ids.by_sid(ROOT, beat_sid[hn][1]) if hn in beat_sid else None
-    if rec is not None:
-        return rec
-    if now - ts > win or ended_at.get(hn, 0) >= ts:
-        return None
-    return ids.actor(ROOT, n, caller="local", mint=True, born=BORN, forget_days=fd)
-
-
-def sync_sessions() -> dict:
-    """Bring the files into line with the registry; cheap when there is nothing to do. It gives an id
-    to every live heartbeat file that has none (a session that started before ids, or under an old
-    local hook), follows a rename the heartbeat shows, moves name-keyed statuses (an old local
-    board.py still writes them) to by-id/, and adds owner_id to live claims. It is both the one-time
-    migration and the compatibility path. Returns how much it did."""
-    out = {"sessions": 0, "statuses": 0, "claims": 0, "unresolved": 0}
-    now, fd = time.time(), forget_days()
-    win = fd * 86400
-    with BOARD_LOCK:
-        beat_sid, ended_at = {}, {}  # heartbeat name -> its newest sid; name -> when its newest heartbeat ended
-        for f in SESSIONS.glob("*.json"):
-            d = _read_json(f)
-            sid, ts = d.get("sid"), d.get("ts")
-            if not isinstance(sid, str) or not SID_RE.fullmatch(sid) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
-                continue
-            hn = ids.norm(d.get("name"))
-            if hn and ts >= beat_sid.get(hn, (0, ""))[0]:
-                beat_sid[hn] = (ts, sid)
-                ended_at[hn] = ts if d.get("state") == "ended" else 0
-            # A session that ended over an hour ago is off the board, so it gets no id; one that ended
-            # within the hour still shows (greyed) and does.
-            if now - ts > win or (d.get("state") == "ended" and now - ts > 3600):
-                continue
-            host, name = str(d.get("host") or ""), sender_name(d.get("name"))
-            rec = ids.by_sid(ROOT, sid, host)
-            if rec is not None and (not name or name == rec.get("name")):
-                continue
-            try:
-                ids.ensure(ROOT, sid, host=host, kind="claude", name=name,
-                           caller="shared" if host else "local", born=BORN, forget_days=fd)
-            except ids.IdError as e:
-                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
-                    raise
-                continue
-            out["sessions"] += rec is None
-        for f in sorted((SESSIONS / "by-name").glob("*.json")):
-            d = _read_json(f)
-            n, sid = d.get("name"), d.get("sid")
-            if not isinstance(n, str) or not n:
-                continue
-            ts = d.get("ts") if isinstance(d.get("ts"), (int, float)) else 0
-            try:
-                rec = ids.by_sid(ROOT, sid) if isinstance(sid, str) and sid else None
-                if rec is not None:  # the status says which session it belongs to: the name is an alias of it
-                    ids.ensure(ROOT, rec["sid"], host=rec.get("host", ""), kind=rec["kind"], alias=n,
-                               caller="local", forget_days=fd)
-                    rec = ids.get(ROOT, rec["id"])
-                else:
-                    rec = _status_owner(n, ts, beat_sid, ended_at, now, win, fd)
-            except ids.IdError as e:
-                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
-                    raise
-                rec = None
-            if rec is None:
-                out["unresolved"] += 1
-                continue
-            dest = _status_file(rec["id"])
-            cur = board.read(dest)
-            new = dict(cur if cur.get("ts", 0) > ts else d)
-            new["id"], new["name"] = rec["id"], rec.get("name") or rec["id"]
-            if rec["kind"] == "name":
-                new.pop("sid", None)  # a named session has no host session id
-            if new != cur:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                board.write(dest, new)
-            try:
-                f.unlink()
-            except OSError:
-                pass
-            out["statuses"] += 1
-        for f in CLAIMS.glob("*.json"):
-            c = _read_json(f)
-            if c.get("owner_id") or not c.get("owner") or c.get("expires", 0) <= now:
-                continue
-            try:
-                rec = ids.actor(ROOT, str(c["owner"]), caller="local", mint=False, forget_days=fd)
-            except ids.IdError as e:
-                if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
-                    raise
-                continue
-            c["owner_id"] = rec["id"]
-            board.write(f, c)
-            out["claims"] += 1
-        if now - _SWEEP_AT[0] > 60:
-            _SWEEP_AT[0] = now
-            try:
-                purge_sessions()
-            except ids.IdError as e:  # a busy lock or a registry it will not touch: try again next minute
-                print(f"Session purge skipped: {e.message}", flush=True)
-    fold_merged()
-    return out
-
-
-def migrate_ids() -> None:
-    """The one-time upgrade to session ids (the first start of a hub that has them), under BORN = (0, 0):
-    these sessions predate the stamp, so they keep the mail and clicks addressed to their names."""
-    global BORN
-    if ids.migrated(ROOT):
-        return
-    BORN = lambda: (0, 0)
-    try:
-        done = sync_sessions()
-        moved = 0
-        with OWNERS_LOCK:  # card owners: the id of whoever posted each card, found by session id, then by name
-            owners = load_owners()
-            for rel, o in owners.items():
-                if not isinstance(o, dict) or o.get("owner_id") or not o.get("owner"):
-                    continue
-                rec = ids.by_sid(ROOT, o["sid"]) if o.get("sid") else None
-                try:
-                    rec = rec or ids.actor(ROOT, str(o["owner"]), caller="local", mint=False, forget_days=forget_days())
-                except ids.IdError as e:
-                    if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
-                        raise
-                    continue
-                o["owner_id"] = rec["id"]
-            if owners:
-                tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
-                tmp.write_text(json.dumps(owners, indent=1, ensure_ascii=False))
-                os.replace(tmp, OWNERS)
-        lost = done["unresolved"]
-        with POLLS_LOCK:  # read cursors: rekeyed from names to ids; a name with no live session is dropped
-            old = polls()
-            if old:
-                backup = POLLS.with_name("polls.pre-ids.json")
-                if not backup.exists():  # the first copy is the one worth keeping
-                    backup.write_text(POLLS.read_text())
-                fresh: dict = {}
-                for key, v in old.items():
-                    try:
-                        rec = ids.actor(ROOT, key, caller="local", mint=False, forget_days=forget_days())
-                    except ids.IdError as e:
-                        if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
-                            raise
-                        # A 0.13 listener known only from polls.json (no status, no heartbeat): it still
-                        # has mail waiting past its cursors, so it becomes a named session that starts
-                        # at those cursors and gets that mail once.
-                        cur = lambda k: v[k] if isinstance(v.get(k), int) and not isinstance(v.get(k), bool) and v[k] >= 0 else 0
-                        try:
-                            rec = ids.actor(ROOT, key, caller="shared", mint=True, born=lambda: (cur("msg"), cur("click")),
-                                            forget_days=forget_days())
-                        except ids.IdError as e2:
-                            if e2.code == 503:
-                                raise
-                            lost += 1
-                            continue
-                    fresh[rec["id"]] = _higher(fresh.get(rec["id"], {}), v)
-                    moved += 1
-                _save_polls(fresh)
-        ids.stamp_migrated(ROOT)
-    finally:
-        BORN = None
-    print(f"Session ids: migrated {done['sessions']} sessions, {done['statuses']} statuses, "
-          f"{moved} read cursors ({lost} names had no live session)", flush=True)
-
-
-def start_migration(tries: int = 5, wait: float = 0.5) -> None:
-    """migrate_ids() at hub start. A busy registry lock (503) is retried briefly; if it stays busy, or the
-    registry file is unusable, the hub logs it and starts anyway (it answers 503 until it is fixed)."""
-    for k in range(tries):
-        try:
-            migrate_ids()
-            return
-        except ids.IdError as e:
-            if e.error != "busy" or k == tries - 1:
-                print(f"Session ids: migration skipped ({e.message})", flush=True)
-                return
-            time.sleep(wait)
-
-
-def board_data() -> dict:
-    """The sessions on the board, keyed by id: {"sessions": {id: public() + beat + stat}, "claims", "now"}.
-    A session is on it with a heartbeat from the last session_forget_days that did not end over an hour
-    ago, or a status in the same window whose session did not end over an hour after the status."""
-    sync_sessions()
-    now, fd = time.time(), forget_days()
-    win = fd * 86400
-    sessions = {}
-    for rec in list(ids.load(ROOT)["sessions"].values()):
-        if rec.get("merged"):
-            continue
-        b, s = ids.beat_of(ROOT, rec), _read_json(_status_file(rec["id"]))
-        if not b.get("ts"):
-            b = {}
-        # A heartbeat says it ended itself; a session with no heartbeat (cli, named) is ended by its record.
-        ended_at = b["ts"] if b.get("state") == "ended" else (rec.get("ended") or 0)
-        gone = bool(ended_at) and now - ended_at > 3600
-        beat = b if b and now - b["ts"] <= win and not gone else {}
-        # A task status lives as long as its session: it goes once the session ended (an hour on)
-        # or nothing came from it for the window. Otherwise every session that ever reported a task
-        # would stay on the board as a stale card for good.
-        if s and (now - max(s.get("ts", 0), b.get("ts", 0)) > win or (gone and ended_at >= s.get("ts", 0))):
-            s = {}
-        if beat or s:
-            sessions[rec["id"]] = {**ids.public(ROOT, rec, now, fd), "beat": beat, "stat": s}
-    claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
-    return {"sessions": sessions, "claims": claims, "now": now}
-
-
-def board_api() -> dict:
-    """What /api/board answers: `beats` and `stats` still keyed by session name (its id when it has
-    none) for older clients, each entry with its `id`, plus `sessions`, a flat list with the ids."""
-    d = board_data()
-    beats, stats, flat = {}, {}, []
-    for id_, s in d["sessions"].items():
-        key, b, st = s["name"] or id_, s["beat"], s["stat"]
-        if b and b.get("ts", 0) >= beats.get(key, {}).get("ts", 0):
-            beats[key] = {**b, "id": id_}
-        if st and st.get("ts", 0) >= stats.get(key, {}).get("ts", 0):
-            stats[key] = {**st, "id": id_}
-        flat.append({"id": id_, "name": s["name"], "names": s["names"], "host": s["host"], "kind": s["kind"],
-                     "state": s["state"], "was": s["was"], "aka": s["aka"],
-                     "listening": msg_state(ids.get(ROOT, id_))["listening"],
-                     "task": st.get("task", ""), "card": st.get("card", ""), "blocker": st.get("blocker", ""),
-                     "ts": b.get("ts") or st.get("ts") or 0, "beat_ts": b.get("ts") or 0})
-    if not feature("prompts"):
-        for b in beats.values():
-            b.pop("last_prompt", None)
-    return {"beats": beats, "stats": stats, "claims": d["claims"], "sessions": flat, "now": d["now"]}
 
 
 QUIET_AFTER = 6 * 3600  # idle or stale this long, a session folds into the Quiet group
@@ -1771,15 +1085,6 @@ def go_line(text: str, title: str) -> str:
     """What the confirm step says it authorizes: the card's go line, else its title."""
     m = GO_LINE.search(text)
     return m.group(1).strip() if m else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
-
-
-RESOLVED = re.compile(r"^\*\*(outcome|decision|resolved|moot|done|applied)\b", re.M | re.I)
-
-
-def resolved_line(text: str):
-    """The card's own outcome line, read only from the lead (before the first ## section),
-    so an "**Outcome:**" inside a sub-check section doesn't mark a live card resolved."""
-    return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
 
 
 def _kind(d: dict) -> str:
@@ -2699,7 +2004,7 @@ class Handler(BaseHTTPRequestHandler):
         sid = sid if isinstance(sid, str) and SID_RE.fullmatch(sid) else None
         try:
             rec = ids.actor(ROOT, raw, sid=sid, host=host or None, caller=self.caller(), devices=self.devices(),
-                            mint=mint, born=BORN, forget_days=forget_days(), touch=touch)
+                            mint=mint, born=sessions.BORN, forget_days=forget_days(), touch=touch)
         except ids.IdError as e:
             if standin and e.error == "unknown":
                 return {"id": ids.norm(raw), "name": ids.norm(raw)}
@@ -2794,7 +2099,7 @@ class Handler(BaseHTTPRequestHandler):
             rec, events = ids.ensure(ROOT, str(body.get("sid") or ""), host=str(body.get("host") or "")[:200],
                                      kind=str(body.get("kind") or "cli"), name=sender_name(body.get("name")),
                                      caller=self.caller(), devices=self.devices(), alias=sender_name(body.get("alias")),
-                                     born=BORN, forget_days=fd)
+                                     born=sessions.BORN, forget_days=fd)
         except ids.IdError as e:
             return self.id_error(e)
         fold_merged()
@@ -2894,7 +2199,7 @@ class Handler(BaseHTTPRequestHandler):
             # machine is refused, and leaves nothing behind.
             try:
                 rec, _events = ids.ensure(ROOT, sid, host=beat["host"], kind="claude", name=name, caller=self.caller(),
-                                          devices=self.devices(), born=BORN, forget_days=forget_days())
+                                          devices=self.devices(), born=sessions.BORN, forget_days=forget_days())
             except ids.IdError as e:
                 return self.id_error(e)
             SESSIONS.mkdir(parents=True, exist_ok=True)
@@ -3253,21 +2558,6 @@ def handed_socket():
     for k in ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"):
         os.environ.pop(k, None)
     return socket.socket(fileno=3)
-
-
-# hub.store calls these upward; ref_on, ref_on_click, _load_props and _save_props now come from hub.refs (serve.py re-imports
-# them, so globals() still resolves); the rest still live here until their modules exist (sessions, settings),
-# so they are bound onto hub.store, which finds them as its own globals. Replaced by function-local imports then.
-for _n in ("board_data", "forget_days", "ref_on", "ref_on_click", "_load_props", "_save_props"):
-    setattr(_store, _n, globals()[_n])
-# hub.push and hub.refs call these upward too (settings, drafts and names still live here).
-for _n in ("load_settings",):
-    setattr(_push, _n, globals()[_n])
-for _n in ("agent_name", "resolved_line"):
-    setattr(_refs, _n, globals()[_n])
-# hub.pairing calls _read_json upward; it still lives here until the sessions module exists.
-for _n in ("_read_json",):
-    setattr(_pairing, _n, globals()[_n])
 
 
 def main() -> None:
