@@ -1,0 +1,191 @@
+"""Pairing: a key per machine, approved with a PIN on /settings; devices.json; device lookup.
+Layer: config -> net -> store -> messages -> pairing."""
+from __future__ import annotations  # "dict | None" hints on Python 3.9
+
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+
+from hub import config
+from hub.config import LISTENERS, REVIEW, STOPPING
+from hub.store import sha
+
+# _read_json still lives in serve.py until the sessions module exists; serve.py binds it onto this module.
+
+
+# ---------- pairing: a key per machine, approved with a PIN on /settings ----------
+# A new machine asks with POST /api/pair/start and shows the PIN it gets back; the reviewer types
+# that PIN on /settings. Typing it, rather than clicking a request, proves the request approved is
+# the one on the screen in front of them, not one some other device on the LAN sent. Approval
+# stores only a hash of the machine's new key and adds the machine's IP to the allowlist.
+
+DEVICES = REVIEW / "devices.json"
+PAIR = threading.Condition()  # guards PAIRS and devices.json; wakes /api/pair/poll
+PAIRS: dict = {}  # request id -> {name, ip, pin, ts, status, token}
+PAIR_TTL = 600
+PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
+# Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
+# changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
+AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
+               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session"}
+_dev_cache: tuple = (None, [])
+
+
+def is_agent_path(path: str) -> bool:
+    return path in AGENT_PATHS or path == "/api/ref" or path.startswith("/api/ref/")
+
+
+def _dev_stamp() -> tuple:
+    # Not mtime alone: on a coarse-clock filesystem two saves in one tick share it, and a revoked
+    # key would stay cached as valid. Saves here update the cache directly; this catches hand edits.
+    st = DEVICES.stat()
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def load_devices() -> list:
+    global _dev_cache
+    try:
+        stamp = _dev_stamp()
+    except OSError:
+        return []
+    if _dev_cache[0] != stamp:
+        _dev_cache = (stamp, _read_json(DEVICES).get("devices", []))
+    return _dev_cache[1]
+
+
+def save_devices(devs: list) -> None:
+    global _dev_cache
+    REVIEW.mkdir(exist_ok=True)
+    tmp = DEVICES.with_suffix(f".{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps({"devices": devs}, indent=1, ensure_ascii=False))
+    tmp.replace(DEVICES)
+    _dev_cache = (_dev_stamp(), [dict(d) for d in devs])
+
+
+def device_ips() -> set:
+    return {d["ip"] for d in load_devices() if d.get("ip")}
+
+
+def device_for_token(token: str) -> dict | None:
+    if not token:
+        return None
+    h = sha(token.encode())
+    return next((d for d in load_devices() if hmac.compare_digest(d.get("token_sha", ""), h)), None)
+
+
+def touch_device(dev: dict, ip: str) -> None:
+    """Last seen (written at most every 5 minutes) and the address the key last came from."""
+    now = int(time.time())
+    if now - dev.get("last_seen", 0) < 300 and dev.get("seen_ip") == ip:
+        return
+    with PAIR:
+        devs = [dict(d) for d in load_devices()]
+        for d in devs:
+            if d["id"] == dev["id"]:
+                d["last_seen"], d["seen_ip"] = now, ip
+        save_devices(devs)
+
+
+def _prune_pairs(now: float) -> None:
+    for k, p in list(PAIRS.items()):
+        if p["status"] == "pending" and now - p["ts"] > PAIR_TTL:
+            p["status"] = "expired"
+        if now - p["ts"] > PAIR_TTL + 300:  # never collected: forget it, and any key it carried
+            PAIRS.pop(k)
+
+
+def pair_start(name: str, ip: str) -> dict | None:
+    with PAIR:
+        now = time.time()
+        _prune_pairs(now)
+        for k, p in list(PAIRS.items()):
+            if p["ip"] == ip and p["status"] == "pending":  # one pending request per machine
+                PAIRS.pop(k)
+        if sum(p["status"] == "pending" for p in PAIRS.values()) >= PAIR_MAX:
+            return None
+        taken = {p["pin"] for p in PAIRS.values() if p["status"] == "pending"}
+        pin = f"{secrets.randbelow(10 ** 6):06d}"
+        while pin in taken:
+            pin = f"{secrets.randbelow(10 ** 6):06d}"
+        rid = secrets.token_hex(16)
+        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": ""}
+        return {"id": rid, "pin": f"{pin[:3]}-{pin[3:]}", "expires": int(now + PAIR_TTL)}
+
+
+def pending_pairs() -> list:
+    with PAIR:
+        _prune_pairs(time.time())
+        return [{"id": k, "name": p["name"], "ip": p["ip"], "ts": p["ts"]} for k, p in PAIRS.items() if p["status"] == "pending"]
+
+
+def pair_approve(pin: str) -> dict | None:
+    pin = re.sub(r"\D", "", pin)
+    with PAIR:
+        _prune_pairs(time.time())
+        hit = next((p for p in PAIRS.values() if p["status"] == "pending" and hmac.compare_digest(p["pin"], pin)), None)
+        if not hit:
+            return None
+        token = secrets.token_hex(32)
+        # Re-pairing the same machine (same name and address) replaces its old key.
+        devs = [dict(d) for d in load_devices() if not (d.get("name") == hit["name"] and d.get("ip") == hit["ip"])]
+        dev = {"id": secrets.token_hex(4), "name": hit["name"], "ip": hit["ip"], "token_sha": sha(token.encode()),
+               "created": int(time.time()), "last_seen": 0}
+        save_devices(devs + [dev])
+        hit["status"], hit["token"] = "approved", token
+        PAIR.notify_all()
+        return dev
+
+
+def pair_deny(rid: str) -> bool:
+    with PAIR:
+        p = PAIRS.get(rid)
+        if not p or p["status"] != "pending":
+            return False
+        p["status"] = "denied"
+        PAIR.notify_all()
+        return True
+
+
+def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
+    """The request's status; the new key comes back exactly once, to the machine that asked."""
+    end = time.time() + timeout
+    with PAIR:
+        while True:
+            _prune_pairs(time.time())
+            p = PAIRS.get(rid)
+            if not p or p["ip"] != ip:
+                return None
+            if p["status"] != "pending" or time.time() >= end or STOPPING.is_set():
+                out = {"status": p["status"]}
+                if p["status"] == "approved":
+                    out.update(token=p["token"], name=p["name"])
+                if p["status"] != "pending":
+                    PAIRS.pop(rid)
+                return out
+            PAIR.wait(min(end - time.time(), 20))
+
+
+def revoke_device(dev_id: str) -> bool:
+    with PAIR:
+        devs = [dict(d) for d in load_devices()]
+        keep = [d for d in devs if d.get("id") != dev_id]
+        if len(keep) == len(devs):
+            return False
+        save_devices(keep)
+        return True
+
+
+def single_machine() -> bool:
+    """A hub with no shared token and no paired machine: one computer, nothing to tell apart."""
+    return not config.TOKEN and not load_devices()
+
+
+def listening(who: str | None = None) -> bool:
+    # Waiting now, or seen in the last minute (board.py wait re-arms between long-polls).
+    if who is None:
+        return any(listening(k) for k in list(LISTENERS))
+    l = LISTENERS.get(who)
+    return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))

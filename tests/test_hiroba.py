@@ -4349,7 +4349,7 @@ class PublicReleaseFixesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HIROBA_ROOT": d, "HIROBA_CONFIG": d + "/c.json"}):
             s = importlib.import_module("serve")
             no_scrypt = type("H", (), {"pbkdf2_hmac": staticmethod(hashlib.pbkdf2_hmac), "sha256": hashlib.sha256})
-            with mock.patch.object(s, "hashlib", no_scrypt):
+            with mock.patch.object(importlib.import_module("hub.reviewer"), "hashlib", no_scrypt):  # _hash_pass lives in hub.reviewer
                 stored = s._hash_pass("open sesame")
                 self.assertTrue(stored.startswith("pbkdf2$"))
                 self.assertTrue(s._check_pass("open sesame", stored))
