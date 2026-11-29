@@ -35,15 +35,20 @@ from pathlib import Path
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
 
 
+def _config_path() -> Path:
+    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+
+
 def _config() -> dict:
     try:
-        return json.loads(Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser().read_text())
+        return json.loads(_config_path().read_text())
     except (OSError, ValueError):
         return {}
 
 
-def _root() -> Path:
-    return Path(os.environ.get("HIROBA_ROOT") or _config().get("root") or "~/Documents/drafts").expanduser()
+def _root(cfg: dict | None = None) -> Path:
+    root = os.environ.get("HIROBA_ROOT") or (cfg if cfg is not None else _config()).get("root")
+    return Path(root or "~/Documents/drafts").expanduser()
 
 
 # ---------- shared core (also used by serve.py) ----------
@@ -244,10 +249,11 @@ def held_msg(cur: dict) -> str:
 
 # ---------- remote mode: the same commands over the inbox's HTTP API ----------
 
-def remote() -> tuple:
+def remote(cfg: dict | None = None) -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
     another machine: every command goes over HTTP instead of touching local files."""
-    cfg = _config()
+    if cfg is None:
+        cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
     return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
 
@@ -336,7 +342,7 @@ def _plugin_version() -> str:
         return ""
 
 
-def cmd_doctor(a, root: Path) -> None:
+def cmd_doctor() -> None:
     """Each check prints ok / warn / fail and, when it isn't ok, the fix. Never prints a key."""
     fails = warns = 0
 
@@ -348,22 +354,33 @@ def cmd_doctor(a, root: Path) -> None:
 
     v = sys.version_info
     say("ok" if v >= (3, 9) else "fail", f"python {v.major}.{v.minor}", "" if v >= (3, 9) else "Hiroba needs Python 3.9 or newer")
-    cfg_path = Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
-    cfg = _config()
-    if not cfg_path.exists():
+    cfg_path = _config_path()
+    try:
+        with cfg_path.open() as f:
+            cfg = json.load(f)
+            mode = os.fstat(f.fileno()).st_mode & 0o777
+    except FileNotFoundError:
+        cfg = {}
         say("ok", f"no config file at {cfg_path}: defaults (this machine only)")
-    elif not cfg and cfg_path.read_text().strip():
+    except ValueError:
         say("fail", f"{cfg_path} isn't valid JSON", "fix the file; until then every setting is ignored")
+        sys.exit(1)
+    except OSError:
+        say("fail", f"can't read config {cfg_path}", "check the file and its permissions")
+        sys.exit(1)
     else:
-        mode = cfg_path.stat().st_mode & 0o777
+        if not isinstance(cfg, dict):
+            say("fail", f"Config must be a JSON object in {cfg_path}", "use {} for defaults")
+            sys.exit(1)
         secret = any(cfg.get(k) for k in ("token", "key", "database_url"))
         if secret and mode & 0o077:
             say("warn", f"{cfg_path} holds a key and is mode {mode:o}", f"chmod 600 {cfg_path}")
         else:
             say("ok", f"config {cfg_path}" + (f" (mode {mode:o})" if secret else ""))
-    url, token = remote()
+    url, token = remote(cfg)
     local = not url
     if local:
+        root = _root(cfg)
         url = f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}"
         say("ok", f"local mode: the hub on this machine, drafts in {root}")
         if not root.is_dir():
@@ -852,10 +869,6 @@ def cmd_wait(a, root: Path) -> None:
             time.sleep(max(0.0, min(15, end - time.time())))
 
 
-def _config_path() -> Path:
-    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
-
-
 def cmd_pair(a, root: Path) -> None:
     """Get this machine its own key: the inbox shows the request on /settings, the user types the PIN."""
     import socket
@@ -1074,7 +1087,9 @@ def main() -> None:
     x.add_argument("--body", required=True, help='the exact text, or "-" for stdin')
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
-    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
+    if a.cmd == "doctor":
+        return cmd_doctor()
+    {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave,
      "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 

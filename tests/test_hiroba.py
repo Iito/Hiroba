@@ -2293,6 +2293,32 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("can't reach the hub", r.stdout)
 
+    def test_doctor_distinguishes_defaults_from_invalid_config(self):
+        port = urllib.parse.urlsplit(self.live()).port
+        cfg = self.tmp / "config.json"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update(HIROBA_CONFIG=str(cfg), HIROBA_PORT=str(port), HIROBA_ROOT=str(self.tmp))
+
+        cases = (
+            (None, 0, "all good"),
+            ("{}", 0, "all good"),
+            ('{"token": "secret-abc"', 1, "isn't valid JSON"),
+            ("[]", 1, "Config must be a JSON object"),
+            ("null", 1, "Config must be a JSON object"),
+        )
+        for content, status, message in cases:
+            with self.subTest(content=content):
+                if content is not None:
+                    cfg.write_text(content)
+                result = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(message, result.stdout)
+                self.assertNotIn("secret-abc", result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
+                if status == 0:
+                    self.assertIn("hub answers (200)", result.stdout)
+
     # ---------- notifications ----------
 
     PUSH_SUB = {"endpoint": "https://fcm.googleapis.com/fcm/send/dev-1",
