@@ -4,6 +4,12 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.17.2
+
+- Settings on a hub with self-update loaded the passkey script twice, and the second copy threw
+  "already declared", so Add passkey still didn't work after 0.17.1. It loads once per page now, and
+  the test parses each page's scripts together, with self-update set up.
+
 ## 0.17.1
 
 - Settings → Passkeys threw a SyntaxError on the signed-in HTTPS page (a stray `}`), so the
