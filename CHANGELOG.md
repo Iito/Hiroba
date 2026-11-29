@@ -4,8 +4,15 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## Unreleased
+## 0.18.0
 
+- `serve.py` is split up: it's now the entry point (about 180 lines), and the hub lives in
+  `hub/`, one module per area (config, network, cards, messages, pairing, sign-in, update, push,
+  reference store, drafts, settings, sessions, the request handler) plus `hub/pages/`. Every
+  function moved unchanged; `tools/movecheck.py` checks that against 0.17. Nothing changes for
+  agents, the API or the pages.
+- install.sh, the Dockerfile and the updater take whole folders, so a new file needs no list. The
+  updater reads its test list from the new version (`updater/tests.txt`).
 - The pages' CSS and JavaScript now live in `server/static/` as files instead of strings in
   `serve.py`, linked as `/_static/<name>?v=<hash>`. A browser keeps a file for good under its
   hashed URL (`private, max-age=31536000, immutable`) and fetches a new release by its new URL;
