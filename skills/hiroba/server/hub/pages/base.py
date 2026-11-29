@@ -64,6 +64,10 @@ CSS = _asset("app.css")
 JS = _asset("app.js")
 
 
+# Browser side of the passkey ceremonies: base64url <-> bytes, then navigator.credentials.
+PK_JS = _asset("passkey.js")
+
+
 def esc(s: str) -> str:
     return html.escape(s, quote=True)
 
