@@ -2688,12 +2688,15 @@ class HirobaTest(unittest.TestCase):
         a.send_signal(sig.SIGTERM)
         self.assertEqual(a.wait(10), 0)
         b = start()
+        at_restart = ok[0]
         threads[1].join(10)
         time.sleep(1.0)
         done.set()
         threads[0].join(20)
         self.assertEqual(errors, [])
-        self.assertGreater(ok[0], 20)
+        # Served on both sides of the restart; how many is only the machine's speed (a CI runner is slow).
+        self.assertGreater(at_restart, 3)
+        self.assertGreater(ok[0], at_restart)
         self.assertLess(polled["secs"], 4)  # answered when the stop began, not after its 30 s
         self.assertEqual(polled["body"]["clicks"], [])
         self.assertIn("the socket systemd handed over", (self.tmp / "srv.log").read_text())
