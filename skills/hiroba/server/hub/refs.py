@@ -1,5 +1,5 @@
 """The reference store as the hub uses it: opening ref.py's store, proposals as cards, recording accepted cards.
-Layer: config -> store -> refs. agent_name and resolved_line still live in serve.py, which binds them onto this module.
+Layer: config -> store -> refs. agent_name and resolved_line come from hub.sessions / hub.drafts (bottom imports).
 Not ref.py (the store itself); this is the hub's glue around it."""
 from __future__ import annotations  # "dict | None" hints on Python 3.9
 
@@ -15,7 +15,6 @@ from hub import config
 from hub.config import LOCK, REVIEW, ROOT
 from hub.store import sha
 
-# agent_name and resolved_line are bound onto this module by serve.py until their modules exist.
 
 
 
@@ -173,3 +172,8 @@ def ref_index_text(limit: int = 15) -> str:
     # can write. An id is lowercase-with-dashes, too narrow to carry instructions; ref get shows the rest.
     recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
     return f"Reference store: {counts}. Recently updated: {recent}."
+
+
+# Upward names (refs is below drafts/sessions): bound at the end so the import cycle resolves, only called at run time.
+from hub.drafts import resolved_line  # noqa: E402
+from hub.sessions import agent_name  # noqa: E402

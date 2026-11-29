@@ -13,7 +13,6 @@ from hub import config
 from hub.config import LISTENERS, REVIEW, STOPPING
 from hub.store import sha
 
-# _read_json still lives in serve.py until the sessions module exists; serve.py binds it onto this module.
 
 
 # ---------- pairing: a key per machine, approved with a PIN on /settings ----------
@@ -189,3 +188,7 @@ def listening(who: str | None = None) -> bool:
         return any(listening(k) for k in list(LISTENERS))
     l = LISTENERS.get(who)
     return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
+
+
+# Upward name (pairing is below sessions): bound at the end so the import cycle resolves, only called at run time.
+from hub.sessions import _read_json  # noqa: E402

@@ -1,5 +1,5 @@
 """Web Push: VAPID keys, subscriptions, sending, and the watcher that announces new cards.
-Layer: config -> store -> push. load_settings (card_notice) still lives in serve.py, which binds it onto this module."""
+Layer: config -> store -> push. card_notice reads load_settings from hub.settings (bottom import)."""
 from __future__ import annotations  # "dict | None" hints on Python 3.9
 
 import json
@@ -14,7 +14,6 @@ import webpush  # webpush.py next to serve.py: the same module object serve.py a
 from hub.config import REVIEW, ROOT, STOPPING, _set, _setting
 from hub.store import visible
 
-# load_settings is bound onto this module by serve.py until the settings module exists.
 
 
 
@@ -164,3 +163,7 @@ def push_watcher() -> None:
         except Exception as e:  # a full disk or an odd file must not stop the watcher
             print(f"push watcher: {type(e).__name__}: {e}", flush=True)
         STOPPING.wait(PUSH_EVERY)
+
+
+# Upward name (push is below settings): bound at the end so the import cycle resolves, only called at run time.
+from hub.settings import load_settings  # noqa: E402

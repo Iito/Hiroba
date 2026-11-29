@@ -1,7 +1,7 @@
 """Cards and clicks: where a card's text, owner, versions and decisions are kept, and the click log.
 Layer: config -> net -> store -> messages. Reads REF_ASYNC as config.REF_ASYNC.
 Names defined further up the stack (board_data, forget_days, ref_on, ref_on_click, _load_props, _save_props)
-are bound onto this module by serve.py until their own modules exist; see the end of serve.py."""
+are imported at the bottom of this file."""
 from __future__ import annotations  # "int | None" hints on Python 3.9
 
 import hashlib
@@ -327,3 +327,10 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an an
         with CLICK:
             LISTENERS[who]["active"] -= 1
             LISTENERS[who]["ts"] = time.time()
+
+
+# Upward names (store is below refs/sessions/settings): bound at the end so the import cycle resolves,
+# these are only called at run time, never at import.
+from hub.refs import _load_props, _save_props, ref_on, ref_on_click  # noqa: E402
+from hub.sessions import board_data  # noqa: E402
+from hub.settings import forget_days  # noqa: E402
