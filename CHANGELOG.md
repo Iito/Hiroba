@@ -26,6 +26,23 @@ and `hosts/pi/package.json`.
   Findings and reports have tabs for their statuses (tracking, closed, read).
 - A platform you had already named `findings` or `reports` keeps its label and color; the hub logs
   one line about it. A new platform can't take those names.
+- `skills/hiroba/SKILL.md` says which card to use: `decisions/` only for a choice the user must make
+  now, `findings/` for bugs, regressions, gaps and risks to track, `reports/` for reading material
+  with optional questions. It gives both file formats, the `verdict`, `read` and per-report `chose`
+  log lines, and what the owning session does on Fix, Later, Won't fix and Ask. The default rule
+  `findings-go-on-a-card` keeps its id and now points at `findings/`; a hub that already seeded it
+  keeps the old wording until the user resets it on the Reference page.
+- `board.py finding fixed|withdrawn|tracked <card> F3 --ref <link>` writes the Fixed, Withdrawn or
+  Tracked line under a finding through a new agent-key call, `POST /api/finding`, inside the hub's
+  lock, so a session on another machine can't overwrite the file. The path must be a card in
+  `findings/`, the id `F<n>`, and the ref one line of up to 300 characters, shown escaped. The
+  finding's sha doesn't change, so the user's verdict stays.
+- A report's answers are saved in the reference store as `decision/<title>`: the picks, the TL;DR
+  and the questions, not the whole report. Push notifications for a findings card say "Findings"
+  ("Findings · 2 high") and for a report "Report" ("Report · 2 questions").
+- A whole-card Accept or Reject posted to a findings card that has findings is refused with 400:
+  answer each finding. The card pages' keyboard hint lists only the keys that work on a findings
+  card or a report.
 
 ## 0.18.3
 
