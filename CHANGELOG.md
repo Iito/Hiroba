@@ -6,6 +6,9 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- `POST /api/draft` accepts the `[reply]`, `[comment]`, `[approval]` and `[requests]` title prefixes that
+  SKILL.md names, and commas and apostrophes in a title. A refused title now gets a 400 that names
+  the refused characters and the allowed set, not a bare "bad request".
 - Findings and report cards, hub side. `findings/` and `reports/` are system folders. A findings
   card holds `### F<n>. Title` sections, each with its own sha, so editing F2 leaves F1's verdict
   alone, and the card's status is derived: pending, tracking or closed. A verdict (Fix, Later,
