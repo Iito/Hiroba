@@ -6,6 +6,12 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- The iPhone Home Screen app gets the two gestures iOS leaves out of a standalone web app, in the new
+  `static/standalone.js` that every page loads. Pulling down from the top of a page past 70 px reloads
+  it, with a small indicator; it is skipped while a text field has focus, a menu, the diagram viewer or
+  the editor is open, or something typed or picked would be lost. A swipe right from the left edge
+  (start within 20 px, move past 80 px, mostly horizontal) goes back, or opens the menu when there is
+  no page to go back to. Neither is active in a Safari tab, so Safari keeps its own gestures.
 - After an update or a rollback, the updater runs the newly deployed `updater.py` once with `--refresh`,
   so Settings shows the new version's own status fields (such as release links) without another
   click on "Check for updates". The refresh is one check: it doesn't start another, keeps the state
