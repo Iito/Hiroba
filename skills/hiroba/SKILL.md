@@ -116,7 +116,7 @@ A card can ask several questions. Open each one with `**1. Question.**` on its o
 
 ## Writing a findings card
 
-One file in `findings/` per review pass (about ten findings at most; start a new card instead of growing one). Each finding is a `### F<n>. Title` section. You pick the ids: never renumber or reuse one.
+One file in `findings/` per review pass (about ten findings at most; start a new card instead of growing one). Each finding is a `### F<n>. Title` section. You pick the ids: never renumber or reuse one. Text inside a code fence (``` or ~~~) is never read as a heading or a resolution line, so a `# comment` or a `### F2.` in a code block stays part of its finding.
 
 ```markdown
 Destination: hiroba hub, https://github.com/example/hiroba
@@ -137,7 +137,7 @@ Where: pfctl -sr. Check: who added it. Proposed: remove it once confirmed unused
 - The user answers each finding on its own: **Fix**, **Later**, **Won't fix** or **Ask**. There is no whole-card Accept or Reject. Editing one finding keeps the verdicts on the others; editing a finding's own text makes it undecided again.
 - A finding is open until it is Fixed, Withdrawn or Won't fix. The card closes when none is open.
 
-When you resolve a finding, mark it with `board.py finding fixed|withdrawn|tracked <card> F2 --ref "<link, reason or backlog path>"`. The hub writes the line under the finding (`**Fixed:** <commit, PR or card link>`, `**Withdrawn:** <why it was not real>`, `**Tracked:** backlog/x.md`). It never changes the finding's sha, so the user's verdict stays. On the hub's own machine you can write that line into the file yourself; from another machine use the command, so you don't overwrite the file. Never delete an open finding.
+When you resolve a finding, mark it with `board.py finding fixed|withdrawn|tracked <card> F2 --ref "<link, reason or backlog path>"`. The hub writes the line under the finding (`**Fixed:** <commit, PR or card link>`, `**Withdrawn:** <why it was not real>`, `**Tracked:** backlog/x.md`). It never changes the finding's sha, so the user's verdict stays. On the hub's own machine you can write that line into the file yourself; from another machine use the command, so you don't overwrite the file. Only the card's owner session may (the command sends your session id, or `--as <id>`; anyone else gets 403), and the page shows "Fixed per <your name>". Never delete an open finding.
 
 ## Writing a report
 

@@ -584,7 +584,11 @@ def cmd_claim(a, root: Path) -> None:
 
 def cmd_finding(a, root: Path) -> None:
     """Mark a finding of a findings/ card fixed, withdrawn or tracked: the hub writes the line under it."""
-    code, d = http("POST", "/api/finding", {"path": a.card, "item": a.item, "kind": a.kind, "ref": a.ref})
+    who = me(a, root)  # --as, else the host's session id: the hub records who wrote the line, and only the card's owner may
+    body = {"path": a.card, "item": a.item, "kind": a.kind, "ref": a.ref, "as": who["id"]}
+    if session_id():
+        body["sid"] = session_id()
+    code, d = http("POST", "/api/finding", body)
     if code != 200:
         sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
     print(f"{d['item']} {d['resolution']} in {d['path']}")
@@ -1019,6 +1023,7 @@ def main() -> None:
     r.add_argument("--as", dest="name")
     fz = sub.add_parser("finding", help="write Fixed / Withdrawn / Tracked under a finding of a findings/ card, through the hub")
     fz.add_argument("kind", choices=("fixed", "withdrawn", "tracked"))
+    fz.add_argument("--as", dest="name", help="your session id or name (default: this Claude Code session); must be the card's owner")
     fz.add_argument("card", help="the card, e.g. findings/Review.md")
     fz.add_argument("item", help="the finding, e.g. F3")
     fz.add_argument("--ref", required=True, help="a commit, PR or card link (fixed), why it isn't real (withdrawn), backlog/<title>.md (tracked); one line, up to 300 characters")

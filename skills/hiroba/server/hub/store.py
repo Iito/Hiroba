@@ -81,6 +81,40 @@ def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "") -> None:
         os.replace(tmp, OWNERS)
 
 
+# ---------- who wrote a finding's resolution line ----------
+# The line itself sits in the card (the agent's word); who wrote it is kept beside the cards, append-only, so the
+# page can say "Fixed per <writer>". Not decisions.jsonl: that file is the reviewer's clicks and nothing else.
+
+FINDINGS_LOG = REVIEW / "findings.jsonl"  # {"ts", "path", "item", "kind", "ref", "by_id", "by_name"}
+
+
+def note_resolution(rel: str, item: str, kind: str, ref: str, by_id: str, by_name: str) -> None:
+    """Append who wrote `kind` under finding `item` of card `rel`. The caller holds LOCK (the card write and this
+    line are one step)."""
+    REVIEW.mkdir(exist_ok=True)
+    with FINDINGS_LOG.open("a") as f:
+        f.write(json.dumps({"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "item": item, "kind": kind,
+                            "ref": ref, "by_id": by_id, "by_name": by_name}, ensure_ascii=False) + "\n")
+
+
+def finding_writers(rel: str) -> dict:
+    """{(item, kind, ref): by_name} for card `rel`: the newest record of each resolution line it was written with.
+    A line nobody recorded (written by hand) has no entry."""
+    out = {}
+    try:
+        lines = jsonl_lines(FINDINGS_LOG)
+    except OSError:
+        return out
+    for line in lines:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and e.get("path") == rel and e.get("by_name"):
+            out[(str(e.get("item")), str(e.get("kind")), str(e.get("ref")))] = str(e["by_name"])
+    return out
+
+
 def stats_of(bd: dict) -> list:
     """The status dicts of a board_data() answer."""
     return [s["stat"] for s in bd["sessions"].values() if s.get("stat")]
@@ -194,10 +228,12 @@ def history(rel: str) -> list:
     return out
 
 
-def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "") -> None:
+def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "", once: bool = False) -> bool:
     """Log a click and update the card's state. With `item` (a finding id such as "F3") the click is for
     that one finding: its state key is "<rel>#F3", and `item_sha` (the finding's sha) is what it is
-    valid for, where a card-wide click is valid for the sha of `data`."""
+    valid for, where a card-wide click is valid for the sha of `data`. With `once`, a verdict for a finding
+    that already holds one for the same sha is not recorded (nothing is logged, nobody is woken) and False
+    comes back; the check and the write happen under one lock, so two clicks at once record one."""
     snapshot(rel, data)
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
@@ -211,6 +247,9 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         else:
             entry = {"ts": ts, "path": rel, "action": action, "note": note, "sha": sha(data)}
         key = f"{rel}#{item}" if item else rel
+        held = state.get(key) or {}
+        if once and held.get("sha") == entry["sha"] and held.get("status") in ("fix", "later", "wontfix"):
+            return False
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
             entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
         elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
@@ -241,11 +280,12 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
                 props[rel]["status"] = "dropped"
                 _save_props(props)
     if ref_on() and ((action in ("accepted", "chose") and rel.startswith("decisions/"))
-                     or (action == "chose" and rel.startswith("reports/"))):  # a report's answers; reading one decides nothing
+                     or (action == "chose" and "/" in rel and card_type(rel.split("/")[0]) == "reports")):  # a report's answers; reading one decides nothing
         if config.REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
             ref_on_click(rel, action, note, data)
+    return True
 
 
 def new_clicks(after: int) -> tuple:
@@ -344,4 +384,4 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an an
 # these are only called at run time, never at import.
 from hub.refs import _load_props, _save_props, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
-from hub.settings import forget_days  # noqa: E402
+from hub.settings import card_type, forget_days  # noqa: E402

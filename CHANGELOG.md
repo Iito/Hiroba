@@ -24,8 +24,9 @@ and `hosts/pi/package.json`.
   Tracked line, your verdict, and its own buttons. It has no whole-card Accept or Reject. A report's
   page shows the TL;DR and the text, with buttons only for the options under `## Questions`.
   Findings and reports have tabs for their statuses (tracking, closed, read).
-- A platform you had already named `findings` or `reports` keeps its label and color; the hub logs
-  one line about it. A new platform can't take those names.
+- A platform you had already named `findings` or `reports` keeps its label and color, and its cards
+  stay plain drafts with Accept and Reject; the hub logs one line about it. A new platform can't
+  take those names.
 - `skills/hiroba/SKILL.md` says which card to use: `decisions/` only for a choice the user must make
   now, `findings/` for bugs, regressions, gaps and risks to track, `reports/` for reading material
   with optional questions. It gives both file formats, the `verdict`, `read` and per-report `chose`
@@ -35,8 +36,21 @@ and `hosts/pi/package.json`.
 - `board.py finding fixed|withdrawn|tracked <card> F3 --ref <link>` writes the Fixed, Withdrawn or
   Tracked line under a finding through a new agent-key call, `POST /api/finding`, inside the hub's
   lock, so a session on another machine can't overwrite the file. The path must be a card in
-  `findings/`, the id `F<n>`, and the ref one line of up to 300 characters, shown escaped. The
-  finding's sha doesn't change, so the user's verdict stays.
+  `findings/` (not a symbolic link), the id `F<n>`, and the ref one line of up to 300 characters,
+  shown escaped. The finding's sha doesn't change, so the user's verdict stays. The call needs
+  `as`, the session writing it, and only the card's owner may (403 otherwise; any session when the
+  card has no owner). Who wrote the line is kept in `.review/findings.jsonl` and the page says
+  "Fixed per <name>"; the click log stays the reviewer's alone.
+- Code fences in a findings card or a report are code: a `# comment` or a `### F2.` inside a ``` or
+  ~~~ block no longer ends or starts a finding, and `## Questions` is read outside fences only. The
+  hub writes a resolution line outside the fence. A file with Windows line endings parses the same
+  and is saved with LF.
+- A second verdict on a finding that already has one for the same text is refused with 409 (undo it
+  first), so a double tap doesn't wake the agent twice, and Today and the card page disable a
+  finding's buttons while a click is on its way. Today's background refresh keeps a visible Undo and
+  the finding rows you opened.
+- A whole-card choice or update request on a findings card that has findings is refused, and so is a
+  choice on a report with no questions or with a pick letter that isn't one of the options.
 - A report's answers are saved in the reference store as `decision/<title>`: the picks, the TL;DR
   and the questions, not the whole report. Push notifications for a findings card say "Findings"
   ("Findings · 2 high") and for a report "Report" ("Report · 2 questions").

@@ -148,7 +148,7 @@ def card_notice(new: list) -> dict:
     if len(new) == 1:
         plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
         label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
-        if plat in ("findings", "reports"):
+        if card_type(plat):
             label = _card_label(plat, new[0])
         return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
     return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
@@ -182,4 +182,4 @@ def push_watcher() -> None:
 
 # Upward name (push is below settings): bound at the end so the import cycle resolves, only called at run time.
 from hub.drafts import parse_findings, parse_report  # noqa: E402
-from hub.settings import load_settings  # noqa: E402
+from hub.settings import card_type, load_settings  # noqa: E402
