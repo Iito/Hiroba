@@ -58,7 +58,8 @@ class UpdaterTest(unittest.TestCase):
         self.env = {**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}", "FAKE_LOG": str(self.t / "docker.log"),
                     "FAKE_DIR": str(self.fake), "HIROBA_SRC": str(self.t / "src"), "HIROBA_DEPLOY": str(deploy),
                     "HIROBA_DATA": str(self.t / "drafts"), "HIROBA_HEALTH": self.health,
-                    "HIROBA_HEALTH_WAIT": "2", "HIROBA_UPDATER_STATE": str(self.t / "state"), "HIROBA_TRACK": "main"}
+                    "HIROBA_HEALTH_WAIT": "2", "HIROBA_UPDATER_STATE": str(self.t / "state"), "HIROBA_TRACK": "main",
+                    "HIROBA_BUILD_LOCK": str(self.t / "build.lock")}
         self.dir = self.t / "drafts" / ".review" / "update"
 
     def g(self, *a):
@@ -367,5 +368,382 @@ class ReleaseTrackTest(UpdaterTest):
         self.assertIn("ahead of the latest release v1.0.0", st["message"])
 
     # The inherited tests drive main-tracking; here they would only re-run the same flows.
+    for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
+        locals()[_n] = None
+
+
+def load_updater():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("updater_branch_mod", UPDATER)
+    u = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(u)
+    return u
+
+
+class BuildLockTest(UpdaterTest):
+    """Prod's and dev's updaters share one blocking lock around the tests and the build."""
+
+    def test_tests_and_builds_wait_for_the_shared_build_lock(self):
+        import fcntl
+        import time
+        two = self.push("v2")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "request.json").write_text(json.dumps({"id": "r1", "action": "apply", "sha": two}))
+        with open(self.t / "build.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)  # another updater is building
+            proc = subprocess.Popen([sys.executable, str(UPDATER)], env=self.env, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
+            time.sleep(1.5)
+            self.assertIsNone(proc.poll())  # still waiting, not failed and not running
+            log = self.t / "docker.log"
+            self.assertFalse(log.exists() and "run --rm" in log.read_text())
+        proc.wait(timeout=60)
+        st = json.loads((self.dir / "status.json").read_text())
+        self.assertEqual(st["state"], "done", st.get("log"))
+
+    def test_the_test_image_is_named_by_the_environment(self):
+        self.env["HIROBA_TEST_IMAGE"] = "hiroba-dev-test"
+        two = self.push("v2")
+        self.assertEqual(self.ask("apply", two)["state"], "done")
+        log = (self.t / "docker.log").read_text()
+        self.assertIn("build -q -t hiroba-dev-test", log)
+        self.assertIn("-w /src hiroba-dev-test python3", log)
+
+    def test_the_default_channel_has_no_branch_requests(self):
+        for action in ("branches", "copy"):
+            st = self.ask(action)
+            self.assertEqual((st["state"], st["message"]), ("failed", "unknown request"))
+        self.assertNotIn("branches", self.ask("check"))
+        self.assertNotIn("image prune", (self.t / "docker.log").read_text() if (self.t / "docker.log").exists() else "")
+
+    for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
+        locals()[_n] = None
+
+
+GIT_WRAPPER = """#!/bin/sh
+echo "$*" >> "$FAKE_DIR/git.log"
+"$REAL_GIT" "$@"; rc=$?
+# A remote that answers ls-remote with more than heads: the updater must not trust the flag alone.
+case "$*" in *ls-remote*) [ -f "$FAKE_DIR/extra-refs" ] && cat "$FAKE_DIR/extra-refs" ;; esac
+exit $rc
+"""
+
+
+class BranchTrackTest(UpdaterTest):
+    """HIROBA_TRACK=branch: a dev hub deploys any branch of the repo chosen on its page."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.update(HIROBA_TRACK="branch", REAL_GIT=shutil.which("git"), HIROBA_COPY_FROM=str(self.t / "prod"))
+        bin_ = self.t / "bin"
+        (bin_ / "git").write_text(GIT_WRAPPER)
+        (bin_ / "git").chmod(0o755)
+        # The fake docker also notes whether the cards had been copied when the hub was stopped or started.
+        (bin_ / "docker").write_text(FAKE_DOCKER.replace(
+            "  compose*) ", '  compose*) echo "$* | card=$(cat "$HIROBA_DATA/card.md" 2>/dev/null)" >> "$FAKE_DIR/events"; '))
+        (self.deploy / "container" / ".env").write_text("HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=hiroba-dev\n")
+        self.make_prod()
+
+    # -- fixtures
+    def make_prod(self):
+        prod = self.t / "prod"
+        (prod / ".review" / "update").mkdir(parents=True)
+        for name, text in {"card.md": "prod card\n", ".review/state.json": "{}\n", ".review/decisions.jsonl": "{\"a\":1}\n",
+                           ".review/reviewer.json": "PROD-PASSCODE", ".review/devices.json": "PROD-DEVICES",
+                           ".review/push.json": "PROD-PUSH", ".review/vapid.json": "PROD-VAPID",
+                           ".review/polls.json": "PROD-POLLS", ".review/reference.sqlite3": "PROD-DB",
+                           ".review/reference.sqlite3-wal": "PROD-WAL", ".review/update/request.json": "PROD-REQUEST",
+                           ".review/update/status.json": "PROD-STATUS", ".watch_cursor": "9", "half.tmp": "x"}.items():
+            (prod / name).write_text(text)
+        (prod / "outside-link").symlink_to("/etc/hosts")
+        dev = self.t / "drafts"
+        (dev / ".review" / "update").mkdir(parents=True)
+        for name, text in {".review/reviewer.json": "DEV-PASSCODE", ".review/devices.json": "DEV-DEVICES",
+                           "old.md": "stale dev card\n"}.items():
+            (dev / name).write_text(text)
+        self.prod = prod
+
+    def tree(self, root):
+        out = {}
+        for p in sorted(root.rglob("*")):
+            st = p.lstat()
+            out[str(p.relative_to(root))] = (st.st_mtime_ns, st.st_ino, st.st_nlink, p.read_bytes() if p.is_file() and not p.is_symlink() else b"")
+        return out
+
+    def branch(self, name, label=None, base=None):
+        """A branch on origin with one commit of its own; returns the sha."""
+        self.g("checkout", "-q", "-B", name, *([base] if base else []))
+        sha = self.commit(label or name)
+        self.g("push", "-q", "-f", "origin", f"{name}:refs/heads/{name}")
+        self.g("checkout", "-q", "main")
+        return sha
+
+    UNSET = object()
+
+    def ask_b(self, action, branch=UNSET, sha=None, **extra):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        req = {"id": "r1", "action": action, **extra}
+        if branch is not self.UNSET:
+            req["branch"] = branch
+        if sha is not None:
+            req["sha"] = sha
+        (self.dir / "request.json").write_text(json.dumps(req))
+        subprocess.run([sys.executable, str(UPDATER)], env=self.env, check=True, capture_output=True, timeout=120)
+        return json.loads((self.dir / "status.json").read_text())
+
+    def git_log(self):
+        f = self.fake / "git.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def docker_log(self):
+        f = self.t / "docker.log"
+        return f.read_text() if f.exists() else ""
+
+    # -- listing
+    def test_branches_lists_heads_only_and_checks_every_name(self):
+        fx = self.branch("feature/x")
+        self.g("push", "-q", "origin", f"{fx}:refs/pull/1/head")  # a pull request: never deployable
+        self.branch("é-branch")                                   # git allows it, the updater's pattern doesn't
+        (self.fake / "extra-refs").write_text(f"{fx}\trefs/pull/2/head\n{fx}\trefs/tags/v1\n{fx}\trefs/remotes/o/x\n{fx}\tHEAD\n")
+        st = self.ask_b("branches")
+        self.assertEqual(st["state"], "idle", st.get("log"))
+        self.assertEqual(st["track"], "branch")
+        self.assertEqual(st["branches"], [{"name": "feature/x", "sha": fx}, {"name": "main", "sha": self.first}])
+        self.assertTrue(any(l.endswith(" ls-remote --heads origin") for l in self.git_log()), self.git_log())
+        self.assertEqual(st["branch"], "")  # nothing deployed from a branch yet
+
+    def test_the_list_is_cut_at_100(self):
+        for i in range(103):
+            self.g("push", "-q", "origin", f"{self.first}:refs/heads/b{i:03d}")
+        st = self.ask_b("branches")
+        self.assertEqual(len(st["branches"]), 100)
+        self.assertIn("104 in all", st["message"])
+
+    def test_a_check_lists_the_branches_too(self):
+        self.assertEqual([b["name"] for b in self.ask_b("check")["branches"]], ["main"])
+
+    # -- deploying
+    def test_apply_deploys_the_branch_after_the_tests_and_records_it(self):
+        fx = self.branch("feature/x")
+        st = self.ask_b("apply", "feature/x", fx)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+        self.assertEqual((self.deploy / "container" / ".env").read_text().split()[0], "HIROBA_GID=1003")
+        self.assertEqual((st["branch"], st["running"]["sha"], st["previous"]["sha"]), ("feature/x", fx, self.first))
+        self.assertEqual(json.loads((self.t / "state" / "branch.json").read_text()), {"branch": "feature/x", "sha": fx})
+        fetch = [l for l in self.git_log() if l.startswith("-C") and " fetch " in l]
+        self.assertEqual(len(fetch), 1)
+        self.assertTrue(fetch[0].endswith("fetch --quiet --no-tags --force origin +refs/heads/feature/x:refs/remotes/origin/feature/x"), fetch)
+        log = self.docker_log()
+        self.assertLess(log.index("run --rm --network none"), log.index("compose"))
+        self.assertEqual(self.ask_b("check")["branch"], "feature/x")  # a later check still names it
+        # Roll back: the branch name is only claimed while its commit runs.
+        st = self.ask_b("rollback")
+        self.assertEqual((st["state"], st["branch"], st["running"]["sha"]), ("done", "", self.first))
+
+    def test_a_force_pushed_or_unrelated_branch_is_deployable(self):
+        # No fast-forward rule on this channel: switching to a branch from other history is normal.
+        self.g("checkout", "-q", "--orphan", "rewrite")
+        other = self.commit("unrelated")
+        self.g("push", "-q", "-f", "origin", "rewrite:refs/heads/rewrite")
+        st = self.ask_b("apply", "rewrite", other)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual(st["branch"], "rewrite")
+
+    def test_the_deployed_copy_of_the_updater_is_never_run_on_the_host(self):
+        # The branch's own updater.py is branch code: the dev updater runs only released code on the host.
+        fx = self.push_branch_with_stub()
+        st = self.ask_b("apply", "feature/stub", fx)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual(self.refresh_log(), [])
+
+    def push_branch_with_stub(self):
+        self.g("checkout", "-q", "-B", "feature/stub")
+        sha = self.commit("stub", self.stub("branch"))
+        self.g("push", "-q", "origin", "feature/stub:refs/heads/feature/stub")
+        self.g("checkout", "-q", "main")
+        return sha
+
+    def test_the_sha_must_equal_the_fetched_tip(self):
+        fx = self.branch("feature/x")
+        for sha in (self.first, fx[:7], fx.upper(), "", None):
+            st = self.ask_b("apply", "feature/x", sha)
+            self.assertEqual(st["state"], "failed", (sha, st.get("log")))
+        moved = self.branch("feature/x", "x2")  # pushed again after the page listed fx
+        st = self.ask_b("apply", "feature/x", fx)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn(moved[:7], st["message"])
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertNotIn("compose", self.docker_log())
+
+    def test_a_pull_request_ref_or_an_unknown_branch_is_not_deployable(self):
+        fx = self.branch("feature/x")
+        self.g("push", "-q", "origin", f"{fx}:refs/pull/1/head")
+        for name in ("pull/1/head", "refs/pull/1/head", "no-such-branch", "Feature/x"):
+            st = self.ask_b("apply", name, fx)
+            self.assertEqual(st["state"], "failed", (name, st.get("log")))
+        self.assertFalse([l for l in self.git_log() if " fetch " in l])
+        self.assertNotIn("compose", self.docker_log())
+
+    HOSTILE = ["../x", "a/../b", "a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.hidden", ".hidden", "-x", "--upload-pack=touch /tmp/pwn",
+               "a b", "a@{b", "@{-1}", "main\n", "main;id", "$(id)", "`id`", "a\\b", "é", "a" * 101, "feature.", "", None, 5, ["main"], {"a": 1}]
+
+    def test_hostile_branch_names_stop_before_git(self):
+        fx = self.branch("feature/x")
+        for name in self.HOSTILE:
+            st = self.ask_b("apply", name, fx)
+            self.assertEqual(st["state"], "failed", (name, st.get("log")))
+            self.assertIn("branch name", st["message"], name)
+        self.assertEqual([l for l in self.git_log() if " fetch " in l or "ls-remote" in l], [])
+        self.assertEqual(self.docker_log(), "")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+
+    def test_each_name_guard_stands_on_its_own(self):
+        import re
+        u = load_updater()
+        real_run, real_re = u.subprocess.run, u.BRANCH_RE
+
+        class Accepts:  # git check-ref-format, patched to accept everything
+            returncode = 0
+
+        def stage(regex, git):
+            u.BRANCH_RE = regex if regex is not None else real_re
+            u.subprocess.run = (lambda *a, **k: Accepts()) if git else real_run
+
+        try:
+            # 1. Only this file's own rules answer (the pattern and git both patched open).
+            stage(re.compile(r".*", re.S), True)
+            for name in ("feature/x-1.2", "main", "a" * 100, "fix_1/ok"):
+                self.assertTrue(u.valid_branch(name), name)
+            for name in ("a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.b", "a@{b", None, 7):
+                self.assertFalse(u.valid_branch(name), name)
+            # 2. The pattern alone (git patched open).
+            stage(None, True)
+            for name in ("a b", "-x", "--upload-pack=x", "é", "a\n", "$(id)", ";ls", "`id`", "a\\b", "a" * 101, ""):
+                self.assertFalse(u.valid_branch(name), name)
+            # 3. git's own check alone: names the rules above let through.
+            stage(re.compile(r".*", re.S), False)
+            self.assertTrue(u.valid_branch("feature/x"))
+            for name in ("feature.", "a/b.", "a~b", "a^b", "a:b", "a b"):
+                self.assertFalse(u.valid_branch(name), name)
+        finally:
+            u.BRANCH_RE, u.subprocess.run = real_re, real_run
+
+    def test_min_base_refuses_a_branch_without_the_tag(self):
+        self.env["HIROBA_MIN_BASE"] = "v0.19.0"
+        self.branch("old")                      # forks from v1
+        self.g("checkout", "-q", "main")
+        released = self.push("release")
+        self.tag("v0.19.0", released)
+        new = self.branch("new", base="main")
+        old_sha = self.g("rev-parse", "old")
+        st = self.ask_b("apply", "old", old_sha)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("v0.19.0", st["message"])
+        self.assertNotIn("compose", self.docker_log())
+        st = self.ask_b("apply", "new", new)
+        self.assertEqual(st["state"], "done", st.get("log"))
+
+    def test_a_min_base_tag_that_does_not_exist_refuses(self):
+        self.env["HIROBA_MIN_BASE"] = "v9.9.9"
+        fx = self.branch("feature/x")
+        self.assertEqual(self.ask_b("apply", "feature/x", fx)["state"], "failed")
+        self.assertNotIn("compose", self.docker_log())
+
+    def test_failing_tests_leave_the_dev_hub_and_its_branch_alone(self):
+        fx = self.branch("feature/x")
+        (self.fake / "fail-tests").write_text("")
+        st = self.ask_b("apply", "feature/x", fx)
+        self.assertEqual(st["state"], "failed")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertEqual(st.get("branch", ""), "")
+        self.assertFalse((self.t / "state" / "branch.json").exists())
+        self.assertNotIn("compose", self.docker_log())
+        self.assertFalse((self.t / "drafts" / "card.md").exists())  # no copy before the tests passed
+
+    def test_a_branch_that_does_not_come_up_is_rolled_back(self):
+        fx = self.branch("feature/x")
+        (self.fake / "broken").write_text(fx)
+        st = self.ask_b("apply", "feature/x", fx)
+        self.assertEqual(st["state"], "rolled-back", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertFalse((self.t / "state" / "branch.json").exists())
+        self.assertNotEqual(st.get("branch"), "feature/x")
+
+    def test_dangling_images_of_the_project_are_pruned_after_a_deploy(self):
+        fx = self.branch("feature/x")
+        self.ask_b("apply", "feature/x", fx)
+        self.assertIn("image prune -f --filter label=com.docker.compose.project=hiroba-dev", self.docker_log())
+
+    # -- the copy
+    def test_a_deploy_copies_the_cards_before_the_hub_starts_and_keeps_the_dev_files(self):
+        before = self.tree(self.prod)
+        fx = self.branch("feature/x")
+        st = self.ask_b("apply", "feature/x", fx)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        dev = self.t / "drafts"
+        self.assertEqual((dev / "card.md").read_text(), "prod card\n")
+        self.assertEqual((dev / ".review" / "decisions.jsonl").read_text(), "{\"a\":1}\n")
+        self.assertFalse((dev / "old.md").exists())  # --delete: dev is a copy of prod, not a mix
+        # Nothing secret or device-bound came across, and the dev files of those names survived --delete.
+        self.assertEqual((dev / ".review" / "reviewer.json").read_text(), "DEV-PASSCODE")
+        self.assertEqual((dev / ".review" / "devices.json").read_text(), "DEV-DEVICES")
+        for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal"):
+            self.assertFalse((dev / ".review" / name).exists(), name)
+        for name in (".watch_cursor", "half.tmp", "outside-link"):
+            self.assertFalse((dev / name).exists(), name)
+        self.assertNotIn("PROD-REQUEST", "".join(p.read_text() for p in (dev / ".review" / "update").iterdir() if p.is_file()))
+        self.assertFalse((dev / ".review" / "update" / "request.json").exists())  # it would start the dev updater
+        # The cards were there before the hub was stopped-and-started again, and the hub was stopped first.
+        events = (self.fake / "events").read_text().splitlines()
+        stop = next(i for i, l in enumerate(events) if " stop " in f" {l.split('|')[0]} ")
+        up = next(i for i, l in enumerate(events) if " up " in f" {l.split('|')[0]} ")
+        self.assertLess(stop, up)
+        self.assertTrue(events[up].endswith("card=prod card"), events[up])
+        self.assertTrue(events[stop].endswith("card="), events[stop])
+        self.assertEqual(self.tree(self.prod), before)  # the real hub's folder: not touched at all, no hard links
+        self.assertTrue(all(v[2] == 1 for k, v in self.tree(self.prod).items() if (self.prod / k).is_file()))
+        self.assertTrue(all(v[2] == 1 for k, v in self.tree(dev).items() if (dev / k).is_file()))
+
+    def test_the_copy_action_refreshes_the_cards_without_a_build(self):
+        fx = self.branch("feature/x")
+        self.ask_b("apply", "feature/x", fx)
+        (self.prod / "card.md").write_text("newer prod card\n")
+        (self.t / "drafts" / "dev-only.md").write_text("made on dev\n")
+        (self.t / "docker.log").unlink()
+        st = self.ask_b("copy")
+        self.assertEqual((st["state"], st["message"]), ("done", "copied the cards again"), st.get("log"))
+        self.assertEqual((self.t / "drafts" / "card.md").read_text(), "newer prod card\n")
+        self.assertFalse((self.t / "drafts" / "dev-only.md").exists())
+        log = self.docker_log()
+        self.assertIn("compose -f container/compose.yml stop", log)
+        self.assertIn("compose -f container/compose.yml up -d\n", log)
+        self.assertNotIn("--build", log)
+        self.assertNotIn("run --rm", log)  # no tests for a copy
+        self.assertEqual((self.prod / "card.md").read_text(), "newer prod card\n")
+
+    def test_the_copy_refuses_a_source_that_overlaps_the_dev_folder(self):
+        (self.t / "drafts" / "keep.md").write_text("mine\n")
+        for src in (self.t / "drafts", self.t, self.t / "drafts" / ".review"):
+            self.env["HIROBA_COPY_FROM"] = str(src)
+            st = self.ask_b("copy")
+            self.assertEqual(st["state"], "failed", (src, st.get("log")))
+            self.assertIn("inside each other", st["message"])
+            self.assertEqual((self.t / "drafts" / "keep.md").read_text(), "mine\n")
+        self.assertNotIn(" stop", self.docker_log())
+
+    def test_the_copy_refuses_without_a_source_or_a_hub(self):
+        self.env["HIROBA_COPY_FROM"] = str(self.t / "nowhere")
+        self.assertIn("isn't a folder", self.ask_b("copy")["message"])
+        del self.env["HIROBA_COPY_FROM"]
+        self.assertIn("HIROBA_COPY_FROM", self.ask_b("copy")["message"])
+
+    def test_a_deploy_without_a_copy_source_copies_nothing(self):
+        del self.env["HIROBA_COPY_FROM"]
+        fx = self.branch("feature/x")
+        self.assertEqual(self.ask_b("apply", "feature/x", fx)["state"], "done")
+        self.assertTrue((self.t / "drafts" / "old.md").exists())
+
+    # The inherited tests drive the main channel; this class has its own.
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
         locals()[_n] = None
