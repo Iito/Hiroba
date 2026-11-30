@@ -65,6 +65,8 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - The version lives in `.claude-plugin/plugin.json` and `hosts/pi/package.json`. Add a line to
   `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
   maintainer. A hub's self-updater installs tags only.
+- Tag the release commit itself, the one whose subject is `hiroba X.Y.Z: ...` and that sets the
+  version. Land other changes before it, or in the next release.
 
 ## Attribution: who built what
 
