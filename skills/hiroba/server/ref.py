@@ -54,6 +54,11 @@ def secret_in(*texts) -> str | None:
     return None
 
 
+READ_ONLY_MSG = "The reference is read-only on this hub."
+# SQLSTATEs a read-only database role answers a write with: insufficient_privilege, read_only_sql_transaction.
+READ_ONLY_SQLSTATES = ("42501", "25006")
+
+
 class RefError(Exception):
     """A refused write. code is the HTTP status serve.py answers with."""
 
@@ -96,7 +101,8 @@ def public(e: dict) -> dict:
 class MemoryStore:
     """In-process store with the same behaviour as PgStore, minus real ranking."""
 
-    def __init__(self):
+    def __init__(self, read_only: bool = False):
+        self.read_only = read_only
         self.lock = threading.Lock()
         self.entries: dict = {}
         self.links: dict = {}
@@ -113,6 +119,8 @@ class MemoryStore:
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
             version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
         check_entry(kind, title, body, fields)
         if state not in STATES:
@@ -133,6 +141,8 @@ class MemoryStore:
             return public(copy.deepcopy(e))
 
     def verify(self, kind: str, id_: str) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         with self.lock:
             e = self.entries.get((kind, id_))
             if not e:
@@ -141,6 +151,8 @@ class MemoryStore:
             return public(copy.deepcopy(e))
 
     def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         with self.lock:
             for ref in (frm, to):
                 if tuple(ref.split("/", 1)) not in self.entries:
@@ -150,6 +162,8 @@ class MemoryStore:
             return dict(l)
 
     def unlink(self, frm: str, rel: str, to: str) -> bool:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         with self.lock:
             return self.links.pop((frm, rel, to), None) is not None
 
@@ -239,13 +253,20 @@ COLS = "kind, id, title, body, fields, state, source, verified_at, created_at, u
 
 
 class PgStore:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, read_only: bool = False):
         import psycopg  # only here: the hub runs without it when no database is configured
         from psycopg.rows import dict_row
         from psycopg.types.json import Jsonb
         self.psycopg, self.dict_row, self.Jsonb = psycopg, dict_row, Jsonb
         self.dsn = dsn
+        self.read_only = read_only
         self.trgm = False
+        if read_only:
+            # A SELECT-only role can't create tables or extensions: the schema is the owner's. Whether
+            # fuzzy search is available is read from the catalog instead of by trying to create it.
+            with self._conn() as c:
+                self.trgm = c.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'").fetchone() is not None
+            return
         with self._conn() as c:
             for stmt in SCHEMA:
                 c.execute(stmt)
@@ -279,6 +300,8 @@ class PgStore:
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
             version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
         check_entry(kind, title, body, fields)
         if state not in STATES:
@@ -305,6 +328,8 @@ class PgStore:
         return public(e)
 
     def verify(self, kind: str, id_: str) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         with self._conn() as c:
             e = c.execute(f"UPDATE ref_entries SET verified_at=now() WHERE kind=%s AND id=%s RETURNING {COLS}", (kind, id_)).fetchone()
         if not e:
@@ -312,6 +337,8 @@ class PgStore:
         return public(e)
 
     def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fk, fi = frm.split("/", 1)
         tk, ti = to.split("/", 1)
         try:
@@ -324,6 +351,8 @@ class PgStore:
         return {"from": frm, "rel": rel, "to": to, "source": source or {}}
 
     def unlink(self, frm: str, rel: str, to: str) -> bool:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fk, fi = frm.split("/", 1)
         tk, ti = to.split("/", 1)
         with self._conn() as c:
@@ -402,10 +431,15 @@ class SqliteStore:
     """One file, stdlib only: the default, so a hub has a reference store with nothing to install.
     Same behaviour as PgStore; search ranks in Python (_rank) instead of with Postgres' text search."""
 
-    def __init__(self, path):
+    def __init__(self, path, read_only: bool = False):
         import sqlite3
         self.sqlite3 = sqlite3
         self.path = str(path)
+        self.read_only = read_only
+        if read_only:  # never creates the file, its folder or its schema; a missing file raises, so the store is "unavailable"
+            with self._conn() as c:
+                c.execute("SELECT 1 FROM ref_entries LIMIT 1").fetchall()
+            return
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         # Created private before SQLite opens it; its -wal and -shm files take the same mode.
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
@@ -424,11 +458,14 @@ class SqliteStore:
     def _conn(self):
         # A connection per call, as PgStore does; BEGIN IMMEDIATE so a put's read-check-write is one
         # writer at a time across the hub's threads (and any other process on the file).
-        c = self.sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        if self.read_only:
+            c = self.sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True, timeout=10, isolation_level=None)
+        else:
+            c = self.sqlite3.connect(self.path, timeout=10, isolation_level=None)
         c.row_factory = self.sqlite3.Row
         c.execute("PRAGMA foreign_keys=ON")
         try:
-            c.execute("BEGIN IMMEDIATE")
+            c.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
             yield c
             c.execute("COMMIT")
         except BaseException:
@@ -461,6 +498,8 @@ class SqliteStore:
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
             version: int | None = None, state: str = "active", force: bool = False) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
         check_entry(kind, title, body, fields)
         if state not in STATES:
@@ -485,6 +524,8 @@ class SqliteStore:
         return public(self._entry(r))
 
     def verify(self, kind: str, id_: str) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         with self._conn() as c:
             c.execute("UPDATE ref_entries SET verified_at=? WHERE kind=? AND id=?", (_now().isoformat(), kind, id_))
             r = c.execute(f"SELECT {COLS} FROM ref_entries WHERE kind=? AND id=?", (kind, id_)).fetchone()
@@ -493,6 +534,8 @@ class SqliteStore:
         return public(self._entry(r))
 
     def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fk, fi = frm.split("/", 1)
         tk, ti = to.split("/", 1)
         try:
@@ -505,6 +548,8 @@ class SqliteStore:
         return {"from": frm, "rel": rel, "to": to, "source": source or {}}
 
     def unlink(self, frm: str, rel: str, to: str) -> bool:
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
         fk, fi = frm.split("/", 1)
         tk, ti = to.split("/", 1)
         with self._conn() as c:
@@ -548,18 +593,18 @@ def seed_defaults(st, rules: list) -> int:
     return n
 
 
-def open_store(dsn: str | None, root=None):
+def open_store(dsn: str | None, root=None, read_only: bool = False):
     """The configured store: Postgres for a postgres:// url, SQLite for "sqlite" (a file in the
     drafts folder's .review) or "sqlite:/path", in-memory for "memory:", else None ("" or "off")."""
     if not dsn or dsn == "off":
         return None
     if dsn == "memory:":
-        return MemoryStore()
+        return MemoryStore(read_only)
     if dsn == "sqlite" or dsn.startswith("sqlite:"):
         path = dsn[len("sqlite:"):] if dsn.startswith("sqlite:") else ""
         if not path:
             if root is None:
                 raise RefError(500, "sqlite needs a path or the drafts folder")
             path = Path(root) / ".review" / "reference.sqlite3"
-        return SqliteStore(Path(path).expanduser())
-    return PgStore(dsn)
+        return SqliteStore(Path(path).expanduser(), read_only)
+    return PgStore(dsn, read_only)

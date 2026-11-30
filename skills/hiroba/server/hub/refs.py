@@ -46,8 +46,10 @@ def ref_store():
             _ref["tried"] = time.time()
             try:
                 import ref as refmod
-                st = refmod.open_store(config.DATABASE_URL, ROOT)
-                _seed_default_rules(st, refmod)
+                ro = config.read_only()
+                st = refmod.open_store(config.DATABASE_URL, ROOT, read_only=ro)
+                if not ro:  # a read-only hub never writes, the default rules included
+                    _seed_default_rules(st, refmod)
                 _ref["store"], _ref["err"] = st, ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
                 _ref["err"] = f"{type(e).__name__}: {e}"[:300]
@@ -126,6 +128,9 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
     if report and action != "chose":
         return  # a report is recorded for the answers to its questions only
     if action not in ("accepted", "chose") or not (report or rel.startswith("decisions/")):
+        return
+    if config.read_only():  # the click itself is still recorded in the hub's files; the reference just isn't
+        print(f"reference store: {rel} was {action}; not written to the reference: it is read-only on this hub", flush=True)
         return
     st = ref_store()
     if st is None:

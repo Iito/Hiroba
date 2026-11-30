@@ -4,6 +4,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 import json
 import urllib.parse
 
+from hub import config
 from hub.refs import _ref, ref_on, ref_parse, ref_store
 from hub.pages.base import _asset, _css, _js, esc, href, linkify, page
 
@@ -25,6 +26,10 @@ def _ref_source(src: dict) -> str:
     if src.get("by") == "hiroba" and src.get("default"):
         return "<span class='tag user'>Hiroba default</span>"
     return f"<span class='tag'>by {esc(str(src.get('by', '?')))}</span>"
+
+
+READ_ONLY_NOTE = ("<div class='meta' id='rf-ro'>This hub's reference is read-only: it is a view of the real inbox's reference, "
+                  "so nothing can be saved, restored or removed here. Make changes in the real inbox.</div>")
 
 
 def _ref_unavailable() -> bytes:
@@ -58,7 +63,8 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         for h in hits
     ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
     opts = "".join(f"<option>{k}</option>" for k in refmod.KINDS)
-    new = (
+    ro = config.read_only()
+    new = "" if ro else (
         "<details><summary>New entry</summary><form id='rf-new' class='rf' onsubmit='refSave(\"rf-new\");return false'>"
         f"<div class='row'><select name='kind' onchange='this.form.ref.value=this.value+\"/\"+this.form.slug.value'>{opts}</select>"
         "<input name='slug' placeholder='id, e.g. build-box' oninput='this.form.ref.value=this.form.kind.value+\"/\"+this.value'>"
@@ -71,7 +77,8 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         f"{_css('ref.css')}<div class='rf'><h1>Reference</h1>"
         "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
         "rules and decisions only from you.</div>"
-        f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
+        + (READ_ONLY_NOTE if ro else "")
+        + f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
         + (f"<input type='hidden' name='kind' value='{esc(kind)}'>" if kind else "")
         + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
         f"{rows}{new}</div>{_js('ref.js')}"
@@ -96,17 +103,21 @@ def ref_entry_page(raw: str) -> bytes:
     ref_ = f"{kind}/{id_}"
     fields = "".join(f"<tr><td>{esc(k)}</td><td>{linkify(json.dumps(v, ensure_ascii=False) if not isinstance(v, str) else v)}</td></tr>"
                      for k, v in (e.get("fields") or {}).items())
+    ro = config.read_only()
     links = "".join(
         f"<tr><td><a href='/ref/{esc(l['from'])}'>{esc(l['from'])}</a></td><td>{esc(l['rel'])}</td>"
         f"<td><a href='/ref/{esc(l['to'])}'>{esc(l['to'])}</a></td>"
-        f"<td><button class='sm' onclick=\"refUnlink('{esc(l['from'])}','{esc(l['rel'])}','{esc(l['to'])}')\">Remove</button></td></tr>"
+        + ("" if ro else f"<td><button class='sm' onclick=\"refUnlink('{esc(l['from'])}','{esc(l['rel'])}','{esc(l['to'])}')\">Remove</button></td>")
+        + "</tr>"
         for l in e.get("links", []))
     hist_rows = "".join(
         f"<tr><td>v{h.get('version')}</td><td>{esc(str(h.get('updated_at', ''))[:16].replace('T', ' '))}</td><td>{esc(h.get('title', ''))}</td>"
-        f"<td>{_ref_source(h.get('source') or {})}</td><td><button class='sm' onclick='refRestore(\"{esc(ref_)}\",{int(h.get('version', 0))})'>Restore</button></td></tr>"
+        f"<td>{_ref_source(h.get('source') or {})}</td>"
+        + ("" if ro else f"<td><button class='sm' onclick='refRestore(\"{esc(ref_)}\",{int(h.get('version', 0))})'>Restore</button></td>")
+        + "</tr>"
         for h in hist)
     states = "".join(f"<option{' selected' if s_ == e['state'] else ''}>{s_}</option>" for s_ in refmod.STATES)
-    edit = (
+    edit = "" if ro else (
         f"<details><summary>Edit</summary><form id='rf-edit' onsubmit='refSave(\"rf-edit\");return false'>"
         f"<input type='hidden' name='ref' value='{esc(ref_)}'><input type='hidden' name='version' value='{e['version']}'>"
         f"<div class='row'><input name='title' value='{esc(e['title'])}' style='flex:1'>"
@@ -114,7 +125,7 @@ def ref_entry_page(raw: str) -> bytes:
         f"<textarea name='body'>{esc(e['body'])}</textarea><div class='row'><button>Save</button></div></form></details>"
     )
     promote = ""
-    if kind == "decision":
+    if kind == "decision" and not ro:
         promote = (
             "<details><summary>Make it a rule</summary><div class='meta'>A decision covers this one case; a rule binds every session. "
             "Write the rule as narrowly as you mean it.</div>"
@@ -128,6 +139,7 @@ def ref_entry_page(raw: str) -> bytes:
     seen = str(e.get("verified_at") or "")[:16].replace("T", " ")
     body = (
         f"{_css('ref.css')}<div class='rf'><div class='meta'><a href='/ref'>Reference</a> · <a href='/ref?kind={kind}'>{kind}</a></div>"
+        + (READ_ONLY_NOTE if ro else "") +
         f"<h1>{esc(e['title'])}</h1><div class='meta'><code>{esc(ref_)}</code> · v{e['version']} · checked {esc(seen)}"
         + (" <span class='tag warn'>unverified</span>" if e.get("unverified") else "")
         + (" <span class='tag'>retired</span>" if e["state"] != "active" else "")

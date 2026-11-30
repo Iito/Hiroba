@@ -8,6 +8,7 @@ and `hosts/pi/package.json`.
 
 - **Compose parameters:** `container/compose.yml` takes `HIROBA_NAME`, `HIROBA_IMAGE`, `HIROBA_CONFIG_DIR` and `COMPOSE_PROJECT_NAME` from `container/.env`, so a second hub can run beside the first. The defaults are unchanged, and the project name stays `container`.
 - **Dev mode (`"dev": true` or `HIROBA_DEV=1`):** a hub for trying a branch beside the real one. It answers no agent: the token, paired keys and the one-machine rule all stop working, and agent calls get 403 "dev hub: agents talk to prod". Pairing and push are off (the Machines and Notifications sections say so, and no `vapid.json` is made). Every page carries a fixed orange "DEV · branch @ sha" strip and a "Hiroba DEV" title, and the Home Screen app is named "Hiroba DEV" with an orange icon.
+- **Read-only reference (`"database_read_only": true`, implied by dev):** the reference store opens under a SELECT-only database role. It skips schema setup and seeding the default rules, reads whether `pg_trgm` is installed from the catalog, and refuses every write with 403 "The reference is read-only on this hub." before it reaches the database. If the database itself answers a write with SQLSTATE 42501 or 25006, the hub gives the same 403 instead of reconnecting. The Reference page hides its save, restore and remove buttons and says why. Accepting a card still records your click, and the log notes that the decision was not written to the reference.
 
 ## 0.19.0
 

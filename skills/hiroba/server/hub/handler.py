@@ -728,6 +728,8 @@ class Handler(BaseHTTPRequestHandler):
         except refmod.RefError as e:
             return self.send(e.code, str(e).encode(), "text/plain")
         except Exception as e:  # the database went away mid-request
+            if getattr(e, "sqlstate", None) in refmod.READ_ONLY_SQLSTATES:  # insufficient_privilege, read_only_sql_transaction
+                return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")  # the role is read-only: not an outage
             print(f"reference store error: {e}", flush=True)
             with _ref_lock:
                 _ref["store"], _ref["tried"] = None, 0.0  # reconnect on the next call
@@ -764,6 +766,8 @@ class Handler(BaseHTTPRequestHandler):
         import ref as refmod
         if not self.token_ok():
             return
+        if config.read_only():
+            return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")
         st = self.ref_ready()
         if st is None:
             return
@@ -811,6 +815,8 @@ class Handler(BaseHTTPRequestHandler):
     def ref_ui(self, path: str, body: dict) -> None:
         """The Reference page's writes: the user's own, so any kind, rules included."""
         import ref as refmod
+        if config.read_only():
+            return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")
         st = self.ref_ready()
         if st is None:
             return
