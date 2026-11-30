@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **Compose parameters:** `container/compose.yml` takes `HIROBA_NAME`, `HIROBA_IMAGE`, `HIROBA_CONFIG_DIR` and `COMPOSE_PROJECT_NAME` from `container/.env`, so a second hub can run beside the first. The defaults are unchanged, and the project name stays `container`.
+
 ## 0.19.0
 
 ### Findings and report cards
