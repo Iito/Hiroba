@@ -153,11 +153,17 @@ def label(raw, cap: int) -> str:
 
 def _rollout(sid: str) -> Path | None:
     """The Codex rollout file of a session: sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl."""
-    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
-        return None
+    if not re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}", sid):
+        return None   # Codex's session ids are UUIDs; anything else is not looked up
     home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
-    found = sorted(home.glob("sessions/*/*/*/rollout-*-%s.jsonl" % sid))
-    return found[-1] if found else None
+    try:
+        base = (home / "sessions").resolve()
+        for f in reversed(sorted(home.glob("sessions/*/*/*/rollout-*-%s.jsonl" % sid))):
+            if f.resolve().is_relative_to(base) and f.is_file():   # a link out of the sessions folder is not followed
+                return f
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return None
 
 
 def codex_details(sid: str) -> dict:
@@ -169,7 +175,7 @@ def codex_details(sid: str) -> dict:
         with open(f, "rb") as fh:
             first = fh.readline(ROLLOUT_HEAD)
             meta = json.loads(first)
-            if meta.get("type") == "session_meta" and isinstance(meta.get("payload"), dict):
+            if isinstance(meta, dict) and meta.get("type") == "session_meta" and isinstance(meta.get("payload"), dict):
                 out["agent_version"] = meta["payload"].get("cli_version")
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
@@ -184,7 +190,7 @@ def codex_details(sid: str) -> dict:
             d = json.loads(line)
         except ValueError:
             continue  # the cut first line of the tail
-        p = d.get("payload") if d.get("type") == "turn_context" else None
+        p = d.get("payload") if isinstance(d, dict) and d.get("type") == "turn_context" else None
         if isinstance(p, dict):
             out.update(model=p.get("model"), effort=p.get("effort"), mode=p.get("approval_policy"))
             break
@@ -199,12 +205,17 @@ def client_version() -> str:
 
 
 def details(host: str, sid: str) -> dict:
-    d = codex_details(sid) if host == "codex" else {}
-    d["client"] = label(client_version(), CAPS["client"])
-    d["os"] = label("%s %s" % (platform.system(), platform.machine()), CAPS["os"])
-    d = {k: v for k, v in d.items() if v}
-    d["via"] = "hook"
-    return d
+    """What this hook can say about the session. Never raises: a source it cannot read costs the details,
+    not the wake check. `via: "hook"` is this client's label for where the values came from, not proof."""
+    try:
+        d = codex_details(sid) if host == "codex" else {}
+        d["client"] = label(client_version(), CAPS["client"])
+        d["os"] = label("%s %s" % (platform.system(), platform.machine()), CAPS["os"])
+        d = {k: v for k, v in d.items() if v}
+        d["via"] = "hook"
+        return d
+    except Exception:  # noqa: BLE001
+        return {"via": "hook"}
 
 
 def report(hid: str, sid: str, d: dict) -> bool:
@@ -305,10 +316,14 @@ def run(host: str, kind: str, inp: dict, now: float) -> dict:
         else:
             st["reg_after"] = now + BACKOFF  # an old hub, or none: the name flow below, and no asking again for a minute
     hid = st.get("id", "")
-    if hid and kind in ("prompt", "stop") and now >= st.get("reg_after", 0):
+    if hid and kind in ("prompt", "stop") and now >= max(st.get("reg_after", 0), st.get("quiet_until", 0), st.get("report_after", 0)):
         mine = details(host, sid)  # the model and effort show up after the first turn, and can change
-        if mine != st.get("sent") and report(hid, sid, mine):
-            st["sent"] = mine
+        if mine != st.get("sent"):
+            if report(hid, sid, mine):
+                st["sent"] = mine
+                st.pop("report_after", None)
+            else:
+                st["report_after"] = now + BACKOFF  # a hub that is down costs one try a minute, not one per turn
     alts = ()
     pre = ""
     if hid:

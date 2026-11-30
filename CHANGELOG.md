@@ -51,6 +51,13 @@ and `hosts/pi/package.json`.
   Mistral Vibe and Pi report no model or version yet, since I could not check a source for them, and their
   page rows read "not reported". Nothing a host sends includes a prompt, a path, an environment variable
   or a token.
+- A detail an agent reports about itself is tagged "self-reported" field by field, so one filled in after a
+  hook's report still shows it. A report that names no `via` now counts as the agent's own and no longer
+  overwrites what a hook reported. A session page's "Older" link pages by time and reads back past the
+  newest 64 KB when the log holds more, and a session folded into another adds its counters to the
+  survivor's summary line.
+- `wake-hook.py` backs off for a minute after a failed report instead of retrying (and waiting up to two
+  seconds) at every prompt and turn end, and a rollout file it cannot read costs only the details.
 - `wake-hook.py watch` takes `--agent <name>` and `--model <id>` for a host the hub has no hook for, such as
   OpenClaw. The page shows them as self-reported.
 - `board.py status --summary "<text>"` (600 characters) sets the one-line summary a session's page shows, with
