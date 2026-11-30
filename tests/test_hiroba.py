@@ -4242,6 +4242,89 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["error"], {c["id"] for c in d["candidates"]}), (409, "ambiguous", {x, y}))
         self.assertEqual({tuple(c["names"][:2]) for c in d["candidates"]}, {("xray", "gamma"), ("yankee", "gamma")})
 
+    DETAILS = {"agent": "omp", "agent_version": "2.1.332", "model": "claude-fable-5-2", "effort": "high",
+               "mode": "acceptEdits", "client": "0.19.0", "os": "Darwin arm64", "via": "hook"}
+
+    def test_a_beat_carries_optional_details_that_session_and_board_show_back(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", **self.DETAILS)
+        want = {k: v for k, v in self.DETAILS.items() if k not in ("os", "via")}
+        got = self.agent("GET", f"/api/session?as={a}")[1]
+        self.assertEqual({k: got[k] for k in want}, want)
+        board = self.api("/api/board")["sessions"]
+        self.assertEqual({k: next(x for x in board if x["id"] == a)[k] for k in want}, want)
+        meta = json.loads((self.tmp / ".sessions" / "meta" / f"{a}.json").read_text())
+        self.assertEqual((meta["os"], meta["via"]), ("Darwin arm64", "hook"))
+        self.assertNotIn("os", got)   # kept in the meta file for the page, not in the public record
+
+    def test_a_beat_without_details_changes_nothing_and_a_session_without_any_reads_blank(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", model="claude-a", effort="low")
+        self.hub_id("s-a", "alpha")
+        self.hub_id("s-a", "alpha", model="", effort=None)   # empty is "no change", never "clear"
+        got = self.agent("GET", f"/api/session?as={a}")[1]
+        self.assertEqual((got["model"], got["effort"]), ("claude-a", "low"))
+        b = self.hub_id("s-b", "beta")
+        got = self.agent("GET", f"/api/session?as={b}")[1]
+        self.assertEqual((got["model"], got["effort"], got["mode"], got["agent_version"], got["client"]), ("",) * 5)
+        self.assertEqual(got["agent"], "claude")   # the default label is the host kind
+
+    def test_the_session_call_takes_the_same_details_on_register_and_on_resolve(self):
+        self.s.config.TOKEN = "secret-abc"
+        code, d = self.agent("POST", "/api/session", {"sid": "s-x", "kind": "codex", "name": "xray", "model": "gpt-x", "agent": "codex"})
+        self.assertEqual((code, d["model"], d["agent"]), (200, "gpt-x", "codex"))
+        code, d = self.agent("POST", "/api/session", {"as": d["id"], "effort": "medium"})
+        self.assertEqual((code, d["model"], d["effort"]), (200, "gpt-x", "medium"))
+        self.assertEqual(self.agent("GET", f"/api/session?as={d['id']}")[1]["effort"], "medium")
+
+    def test_details_are_cut_filtered_and_never_reach_the_beat_file(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", model="<script>alert(1)</script>" + "m" * 200, mode="a\nb", effort=["x"],
+                        agent={"x": 1}, client="9" * 40, via="root", env="SECRET=1", token="tok")
+        got = self.agent("GET", f"/api/session?as={a}")[1]
+        self.assertEqual(got["model"], ("scriptalert(1)/script" + "m" * 200)[:80])
+        self.assertEqual((got["mode"], got["effort"], got["client"]), ("a b", "", "9" * 16))
+        self.assertEqual(got["agent"], "claude")
+        self.assertEqual(self.sl_meta(a).get("via"), None)
+        beat = json.loads((self.tmp / ".sessions" / "s-a.json").read_text())
+        self.assertEqual(set(beat), {"event", "cwd", "branch", "detail", "host", "sid", "name", "state", "ts"})
+        blob = (self.tmp / ".sessions" / "meta" / f"{a}.json").read_text()
+        for leak in ("SECRET", "tok", "<"):
+            self.assertNotIn(leak, blob)
+
+    def sl_meta(self, i):
+        return self.s.sessions.sessionlog.get_meta(self.tmp, i)
+
+    def test_a_prompt_never_lands_in_the_details(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", last_prompt="secret prompt", prompt="secret prompt", model="m")
+        self.assertEqual(self.sl_meta(a), {"model": "m"})
+        self.assertNotIn("secret prompt", json.dumps(self.agent("GET", f"/api/session?as={a}")[1]))
+
+    def test_a_changed_model_is_logged_and_a_self_report_does_not_beat_a_hook(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", model="claude-a", via="hook")
+        self.hub_id("s-a", "alpha", model="claude-b", via="hook")
+        self.hub_id("s-a", "alpha", model="guess", via="self")
+        self.assertEqual(self.agent("GET", f"/api/session?as={a}")[1]["model"], "claude-b")
+        ev, = self.s.sessions.sessionlog.tail(self.tmp, a)
+        self.assertEqual((ev["t"], ev["from"], ev["to"]), ("model", "claude-a", "claude-b"))
+
+    def test_a_refused_beat_leaves_no_details_behind(self):
+        self.s.config.TOKEN = "secret-abc"
+        code, _ = self.agent("POST", "/api/beat", {"sid": "bad sid", "state": "idle", "model": "m"})
+        self.assertEqual(code, 400)
+        self.assertFalse((self.tmp / ".sessions" / "meta").exists())
+
+    def test_a_local_heartbeat_file_with_details_is_folded_into_the_meta(self):
+        self.beat("alpha", model="claude-a", effort="high", agent="claude", last_prompt="x" * 3)
+        self.s.sync_sessions()
+        i = self.id_of("alpha")
+        self.assertEqual(self.sl_meta(i), {"model": "claude-a", "effort": "high", "agent": "claude"})
+        self.beat("alpha", model="claude-b")
+        self.s.sync_sessions()
+        self.assertEqual(self.sl_meta(i)["model"], "claude-b")
+
     def test_forgetting_a_session_deletes_its_event_log_and_details_but_not_anyone_elses(self):
         self.s.config.TOKEN = "secret-abc"
         c, keep = self.hub_id("s-c", "gamma"), self.hub_id("s-keep", "kept")
