@@ -15,7 +15,7 @@ from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
 from hub.store import card_owners, jsonl_lines, sha, stats_of
-from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sidebar,
+from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sess_href, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state
 
@@ -92,7 +92,7 @@ def _card(d: dict, owner: tuple | None = None) -> str:
     own = ""
     if owner:  # (label, how, id) from card_owners()
         how = {"posted": "posted by", "claimed": "claimed by", "working": "status card of"}.get(owner[1], "owner")
-        own = f"<span class='own' title='{how} {esc(owner[0])}{' · ' + esc(owner[2]) if owner[2] else ''}'>{esc(owner[0])}</span>"
+        own = _own_chip(owner)
     head = (
         f"<div class='hd'><span class='kind'>{esc(label)}</span>{ctx}{own}<span class='t'><a href='{href(d['rel'])}'>{esc(title)}</a></span>"
         f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div>"
@@ -153,7 +153,10 @@ def _own_chip(owner: tuple | None) -> str:
     if not owner:
         return ""
     how = {"posted": "posted by", "claimed": "claimed by", "working": "status card of"}.get(owner[1], "owner")
-    return f"<span class='own' title='{how} {esc(owner[0])}{' · ' + esc(owner[2]) if owner[2] else ''}'>{esc(owner[0])}</span>"
+    tip = f"{how} {esc(owner[0])}{' · ' + esc(owner[2]) if owner[2] else ''}"
+    to = sess_href(owner[2])
+    return (f"<a class='own' href='{to}' title='{tip}'>{esc(owner[0])}</a>" if to
+            else f"<span class='own' title='{tip}'>{esc(owner[0])}</span>")
 
 
 def _days(ts: float) -> str:

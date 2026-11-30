@@ -1947,7 +1947,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(page.count("<div class='sc "), 2)  # hiroba and loner, no third card
         self.assertIn("aka coordinator", page)
         self.assertNotIn("· tab: ", page)
-        self.assertIn("idle", re.search(r"<h3>hiroba<code class='sid'[^>]*>[^<]*</code><span class='st (\w+)'", page).group(1))
+        self.assertIn("idle", re.search(r"<h3><a class='sl' href='/board/\w+'>hiroba<code class='sid'[^>]*>[^<]*</code></a><span class='st (\w+)'", page).group(1))
         # board.py sends the id Claude Code gives every command it runs.
         board = self.s.board
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "11569f3b-d82c"}):
@@ -1966,10 +1966,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Quiet (2)", page)
         grid, quiet = page.split("<details class='quiet'>")
         for n in ("busy", "short-idle"):
-            self.assertIn(f"<h3>{n}<", grid)
+            self.assertRegex(grid, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
         for n in ("left-open", "old-check"):
-            self.assertIn(f"<h3>{n}<", quiet)
-            self.assertNotIn(f"<h3>{n}<", grid)
+            self.assertRegex(quiet, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
+            self.assertNotRegex(grid, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
         self.assertIn("quiet: <b>2</b>", page)
         self.assertIn("idle: <b>1</b>", page)
         today = self.call("GET", "/")[1]
@@ -4147,7 +4147,7 @@ class HirobaTest(unittest.TestCase):
         self.hub_id("abc-123", "beta")
         self.agent("POST", "/api/status", {"as": "coordinator", "sid": "abc-123", "task": "t"})
         page = self.call("GET", "/board")[1]
-        self.assertIn("<h3>beta<code class='sid'", page)
+        self.assertIn("'>beta<code class='sid'", page)
         self.assertIn(f"board.py send --to {i}'>{i}</code>", page)
         self.assertIn("was alpha", page)
         self.assertIn("aka coordinator", page)
@@ -4458,6 +4458,193 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(sorted({e["t"] for e in self.evs(a)}), ["claim", "click", "msg_in", "post", "start", "task"])
         self.assertFalse((self.tmp / ".sessions" / "log" / f"{old}.jsonl").exists())
         self.assertEqual(self.counts(a).get("accepted"), 1)
+
+    # ---------- the session page, /board/<id> ----------
+
+    EVIL = "<img src=x onerror=1>"
+
+    def sp(self, i, cookie=None, query=""):
+        code, out = self.call("GET", f"/board/{i}{query}", headers=cookie)
+        return code, out.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in out else out
+
+    def test_session_page_renders_a_live_session_with_its_details_state_and_timeline(self):
+        a, b = self.pair_of()
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha", "cwd": "/w/x", "branch": "feat",
+                                         "model": "claude-x", "effort": "high", "mode": "acceptEdits", "agent_version": "2.1.3",
+                                         "client": "0.19.0", "os": "Darwin arm64", "via": "hook", "host": "mac"})
+        self.s.board.set_status(self.tmp, a, task="build the page", points=["did one thing"], blocker="waiting on you")
+        self.s.board.claim(self.tmp, "decisions/[decision] pr 7.md", a, from_cwd=False)
+        self.agent("POST", "/api/message", {"from": b, "to": a, "body": "hello alpha"})
+        code, html = self.sp(a)
+        self.assertEqual(code, 200)
+        for want in ("alpha", f"<code class='sid'>{a}</code>", "build the page", "waiting on you", "did one thing",
+                     "claude-x", "high", "acceptEdits", "2.1.3", "0.19.0", "Darwin arm64", "/w/x", "feat",
+                     "claimed <a href='/decisions/%5Bdecision%5D%20pr%207.md'>[decision] pr 7</a>", "hello alpha",
+                     f"<a href='/board#m1'>#1</a> from <a href='/board/{b}'>", "/_static/session.css?v=", "/_static/session.js?v=",
+                     "Hiroba client"):
+            self.assertIn(want, html)
+        self.assertNotIn("<form id='say'", html)    # no passcode set: the compose box stays closed, as on /board
+        self.assertNotRegex(html, r"<script>[^<]*fetch\('/api/say'")  # and no new inline script carries the page's logic
+
+    def test_session_page_for_an_ended_session_is_greyed_and_cannot_be_messaged(self):
+        a, _b = self.pair_of()
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
+        cookie = self.signed_in()
+        code, html = self.sp(a, cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("class='sp ended'", html)
+        self.assertIn("has ended", html)
+        self.assertIn("<span class='nr'>not reported</span>", html)
+        self.assertNotIn("<form id='say'", html)
+        self.assertEqual([m for m in re.findall(r"<span class='st (\w+)'", html)], ["ended"])
+        self.assertIn("<li class='ev end'>", html)
+        live = self.sp(self.hub_id("s-b", "beta"), cookie)[1]
+        self.assertIn("<form id='say'", live)
+        self.assertNotIn("<option value='*'>", live)    # one session: no "everyone"
+
+    def test_session_page_for_a_folded_id_redirects_to_the_survivor_and_a_name_to_its_id(self):
+        self.s.config.TOKEN = "secret-abc"
+        old, = self.named("gamma")
+        a = self.hub_id("s-g", "gamma")
+        self.assertNotEqual(old, a)
+        out = self.call("GET", f"/board/{old}")[1]
+        self.assertTrue(out.startswith("HTTP/1.0 302"), out[:60])
+        self.assertIn(f"Location: /board/{a}\r\n", out)
+        self.assertIn(f"Location: /board/{a}\r\n", self.call("GET", "/board/gamma")[1])
+        self.assertIn(f"Location: /board/{a}\r\n", self.call("GET", f"/board/{a.upper()}")[1])
+        self.assertEqual(self.sp(a)[0], 200)
+
+    def test_session_page_unknown_ids_are_404_and_forgotten_ones_410(self):
+        a, _b = self.pair_of()
+        self.assertEqual(self.sp("zzzz9")[0], 404)
+        self.assertEqual(self.sp("no-such-name")[0], 404)
+        self.assertEqual(self.sp("a/b")[0], 404)
+        self.assertEqual(self.sp("../../etc")[0], 404)
+        self.assertEqual(self.sp("x" * 200)[0], 404)
+        with (self.tmp / ".review" / "ids-retired.jsonl").open("a") as f:
+            f.write(json.dumps({"id": "kk77"}) + "\n")
+        code, html = self.sp("kk77")
+        self.assertEqual(code, 410)
+        self.assertIn("forgotten after 3 days", html)
+        self.assertEqual(self.sp(a)[0], 200)
+
+    def test_session_page_is_linked_from_the_board_messages_and_owners(self):
+        a, b = self.pair_of()
+        rel = self.card_of(a)
+        self.agent("POST", "/api/message", {"from": a, "to": b, "body": "hi"})
+        board = self.call("GET", "/board")[1]
+        self.assertRegex(board, rf"<h3><a class='sl' href='/board/{a}'>alpha<code class='sid'")
+        self.assertIn(f"<a class='sl' href='/board/{b}'><b>beta</b>", board)
+        self.assertIn(f"<td title='{a}'><a href='/board/{a}'>alpha</a></td>", board)
+        today = self.call("GET", "/")[1]
+        self.assertIn(f"<a class='own' href='/board/{a}'", today)
+        self.assertEqual(self.call("GET", "/board/" + a)[0], 200)
+
+    def test_session_page_message_bodies_need_the_reviewer_once_a_passcode_is_set(self):
+        a, b = self.pair_of()
+        self.agent("POST", "/api/message", {"from": b, "to": a, "body": "SECRET-BODY <b>x</b>"})
+        self.assertIn("SECRET-BODY &lt;b&gt;x&lt;/b&gt;", self.sp(a)[1])      # no passcode: as /board shows them
+        cookie = self.signed_in()
+        self.assertIn("SECRET-BODY &lt;b&gt;x&lt;/b&gt;", self.sp(a, cookie)[1])
+        code, html = self.sp(a)
+        self.assertEqual(code, 200)                                          # still readable like /board
+        self.assertNotIn("SECRET-BODY", html)
+        self.assertIn("#1", html)
+        self.assertIn("shown to the signed-in reviewer only", html)
+        self.assertNotIn("SECRET-BODY", self.sp(a, {"Cookie": "di_review=guess"})[1])
+
+    def test_session_page_shows_only_the_id_when_the_message_line_is_gone(self):
+        a, b = self.pair_of()
+        self.agent("POST", "/api/message", {"from": b, "to": a, "body": "first"})
+        self.agent("POST", "/api/message", {"from": b, "to": a, "body": "SECOND-BODY"})
+        (self.tmp / ".messages" / "log.jsonl").write_text(json.dumps({"id": 1, "from_id": b, "to_id": a, "body": "rotated"}) + "\n")
+        html = self.sp(a)[1]
+        self.assertIn("rotated", html)             # #1 still sits at its offset
+        self.assertNotIn("SECOND-BODY", html)
+        self.assertIn("#2", html)                  # #2's offset is past the end of the new log: only its id
+        (self.tmp / ".messages" / "log.jsonl").unlink()
+        self.assertEqual(self.sp(a)[0], 200)
+
+    def test_session_page_escapes_every_field(self):
+        a, b = self.pair_of()
+        e = self.EVIL
+        sl = self.s.sessions.sessionlog
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha", "cwd": f"/w/{e}", "branch": e,
+                                         "detail": e, "model": e, "agent": e})
+        self.s.board.set_status(self.tmp, a, task=e, points=[e], blocker=e)
+        for t, f in (("task", {"text": e}), ("point", {"text": e}), ("blocker", {"text": e}), ("summary", {"text": e}),
+                     ("model", {"from": e, "to": e}), ("rename", {"from": e, "to": e}), ("claim", {"card": e, "ttl": 1}),
+                     ("post", {"card": f"decisions/{e}.md"}), ("click", {"rel": e, "action": e, "item": e}),
+                     ("msg_out", {"msg": 1, "peer": e, "off": 0}), ("xyz", {}), ("trimmed", {"dropped": e})):
+            sl.append(self.tmp, a, t, **f)
+        sl.update_meta(self.tmp, a, {"agent": "ok"})
+        meta = sl.get_meta(self.tmp, a)
+        meta.update({"summary": e, "os": e, "model": e, "mode": e, "effort": e, "client": e, "agent_version": e, "agent": e})
+        sl._save_meta(self.tmp, a, meta)
+        reg = json.loads((self.tmp / ".review" / "ids.json").read_text())
+        reg["sessions"][a]["host"] = e
+        reg["sessions"][a]["name"] = e
+        (self.tmp / ".review" / "ids.json").write_text(json.dumps(reg))
+        self.s.ids._SETTINGS_SIG.clear()
+        for cookie in (None, self.signed_in()):
+            code, html = self.sp(a, cookie)
+            self.assertEqual(code, 200)
+            self.assertNotIn(e, html)
+            self.assertNotIn("<img src=x", html)
+            self.assertIn("&lt;img src=x onerror=1&gt;", html)
+        board = self.call("GET", "/board")[1]
+        self.assertNotIn(e, board)
+
+    def test_session_page_pages_the_timeline_and_filters_it(self):
+        a, _b = self.pair_of()
+        sl = self.s.sessions.sessionlog
+        for n in range(120):
+            sl.append(self.tmp, a, "point", text=f"point-{n:03d}", now=1_700_000_000 + n)
+        sl.append(self.tmp, a, "post", card="decisions/[decision] pr 7.md", now=1_700_000_500)
+        html = self.sp(a)[1]
+        self.assertEqual(html.count("<li class='ev "), 50)
+        self.assertIn("point-119", html)
+        self.assertIn("point-071", html)      # the card post is newest, then 49 points
+        self.assertNotIn("point-070", html)
+        older = re.search(r"class='older' href='([^']+)'", html).group(1).replace("&amp;", "&")
+        page2 = self.call("GET", older.split("#")[0])[1]
+        self.assertEqual(page2.count("<li class='ev "), 50)
+        self.assertIn("point-070", page2)
+        self.assertIn("point-021", page2)
+        self.assertNotIn("point-071", page2)
+        cards = self.sp(a, query="?f=cards")[1]
+        self.assertEqual(cards.count("<li class='ev "), 1)
+        self.assertNotIn("class='older'", cards)
+        self.assertEqual(self.sp(a, query="?f=nope&before=zz")[0], 200)
+        self.assertIn("history since", html)
+
+    def test_session_page_never_scans_a_shared_log(self):
+        a, b = self.pair_of()
+        for n in range(5):
+            self.agent("POST", "/api/message", {"from": b, "to": a, "body": f"m{n}"})
+        rel = self.card_of(a)
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        cookie = self.signed_in()
+        import hub.messages as hm, hub.store as hs, hub.pages.session as ps
+        calls = []
+        real = hs.jsonl_lines
+        def counting(p):
+            calls.append(str(p))
+            return real(p)
+        for mod in (hm, hs, ps, sys.modules["hub.pages.board"], sys.modules["hub.pages.today"], sys.modules["hub.handler"]):
+            if hasattr(mod, "jsonl_lines"):
+                p = mock.patch.object(mod, "jsonl_lines", counting)
+                p.start()
+                self.addCleanup(p.stop)
+        real_clicks = hs.clicks_for
+        p = mock.patch.object(hs, "clicks_for", lambda *x, **k: calls.append("clicks") or real_clicks(*x, **k))
+        p.start()
+        self.addCleanup(p.stop)
+        html = self.sp(a, cookie)[1]
+        self.assertIn("m4", html)
+        self.assertEqual(calls, [])
+        self.call("GET", "/board")
+        self.assertTrue(calls)      # the patch does reach the readers: the board page does scan
 
     def test_history_local_mode_writes_the_same_events_without_a_hub(self):
         cli = [sys.executable, str(SERVER / "board.py")]

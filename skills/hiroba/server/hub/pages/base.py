@@ -9,6 +9,7 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
+import ids
 from hub import config
 from hub.config import ROOT, SYSTEM_FOLDERS, _req
 from hub.drafts import drafts
@@ -113,6 +114,11 @@ PK_JS = _asset("passkey.js")
 
 def esc(s: str) -> str:
     return html.escape(s, quote=True)
+
+
+def sess_href(id_) -> str:
+    """The session page of a hub id, or "" when `id_` is not shaped like one (a name, "user", "*")."""
+    return f"/board/{id_}" if ids.is_id(id_) else ""
 
 
 def chip(platform: str) -> str:

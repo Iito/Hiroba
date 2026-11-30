@@ -11,7 +11,7 @@ from hub.messages import msg_state, polls, recent_messages
 from hub.sessions import board_data
 from hub.settings import load_settings
 from hub.store import card_owners, stats_of
-from hub.pages.base import _asset, _css, ago, chip, esc, href, linkify, page, tabs_js
+from hub.pages.base import _asset, _css, ago, chip, esc, href, linkify, page, sess_href, tabs_js
 
 
 BOARD_CSS = _asset("board.css")
@@ -53,7 +53,9 @@ def listen_html(rec) -> str:
 def end_html(name: str, id_) -> str:
     """One end of a message: the name it had when sent, and its id beside it (when it had one)."""
     code = f"<code class='sid'>{esc(str(id_))}</code>" if id_ and id_ not in ("*", "user") and id_ != name else ""
-    return f"<b>{esc(name)}</b>{code}"
+    to = sess_href(id_)
+    ends = f"<b>{esc(name)}</b>{code}"
+    return f"<a class='sl' href='{to}'>{ends}</a>" if to else ends
 
 
 def message_html(m: dict, seen: dict | None = None) -> str:
@@ -78,15 +80,16 @@ def message_html(m: dict, seen: dict | None = None) -> str:
             f"<div class='mb'>{linkify(str(m.get('body', '')))}</div></div>")
 
 
-def say_html(sessions: list) -> str:
-    """The reviewer's compose box on the Sessions page. Only a signed-in reviewer gets it: what it
+def say_html(sessions: list, only: bool = False) -> str:
+    """The reviewer's compose box on the Sessions page (`only`: just the sessions listed, no "everyone", for
+    one session's own page). Only a signed-in reviewer gets it: what it
     sends is stamped from "user" and verified, so it must never be open to every allowed device."""
     if not getattr(_req, "required", False):
         return ("<div class='meta'>To message sessions from here, set a reviewer passcode "
                 "(<code>serve.py set-passcode</code>) and sign in.</div>")
     if not getattr(_req, "signed_in", False):
         return "<div class='meta'><a href='/login'>Sign in</a> to message sessions from here.</div>"
-    opts = "<option value='*'>everyone</option>" + "".join(
+    opts = ("" if only else "<option value='*'>everyone</option>") + "".join(
         f"<option value='{esc(i)}'>{esc(n + ' · ' + i if n else i)}</option>" for i, n in sessions)
     return ("<form id='say' class='say'><select id='say-to' aria-label='To'>" + opts + "</select>"
             "<textarea id='say-body' rows='2' maxlength='8000' placeholder='Message a session as yourself'></textarea>"
@@ -100,7 +103,9 @@ def owner_cell(label: str, oid: str = "", extra: str = "") -> str:
     rec = ids.get(ROOT, oid) if oid else None
     if rec is not None:
         label, oid = rec.get("name") or rec["id"], rec["id"]
-    return f"<td title='{esc(oid)}'{extra}>{esc(label)}</td>" if oid else f"<td{extra}>{esc(label)}</td>"
+    to = sess_href(oid) if rec is not None else ""
+    text = f"<a href='{to}'>{esc(label)}</a>" if to else esc(label)
+    return f"<td title='{esc(oid)}'{extra}>{text}</td>" if oid else f"<td{extra}>{text}</td>"
 
 
 def board_page() -> bytes:
@@ -129,6 +134,7 @@ def board_page() -> bytes:
             where = f"<b>{esc(b['host'])}</b>" + (f": {where}" if where else "")
         name = sx["name"]
         title = (f"{esc(name)}<code class='sid' title='board.py send --to {esc(id_)}'>{esc(id_)}</code>" if name else esc(id_))
+        title = f"<a class='sl' href='{sess_href(id_)}'>{title}</a>"
         names_line = " · ".join(x for x in (f"was {esc(sx['was'])}" if sx["was"] else "",
                                             f"aka {esc(', '.join(sx['aka']))}" if sx["aka"] else "") if x)
         names_line = (f"<div class='meta' title='{esc('names: ' + ', '.join(sx['names']))}'>{names_line}</div>"
