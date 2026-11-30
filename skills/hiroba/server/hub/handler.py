@@ -211,7 +211,15 @@ class Handler(BaseHTTPRequestHandler):
             target = (ROOT / rel).resolve()
             if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or not target.exists():
                 return None, None
-        except (TypeError, ValueError):
+            # On a case-insensitive disk (macOS) "findings/Card.md" opens "findings/card.md", but owners,
+            # claims and state are keyed by the exact name: a case variant would miss the owner check in
+            # /api/finding and split a card's state. Only the name as it is on disk resolves.
+            here = ROOT
+            for part in rel.parts:
+                if part not in os.listdir(here):
+                    return None, None
+                here = here / part
+        except (TypeError, ValueError, OSError):
             return None, None
         return rel, target
 

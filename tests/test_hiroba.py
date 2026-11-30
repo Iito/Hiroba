@@ -5126,6 +5126,15 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((real / "Deep.md").read_text(), "### F1. d\n")
         self.assertNotIn("Fixed", (self.tmp / "slack" / "[reply] fix.md").read_text())
 
+    def test_a_card_resolves_only_by_its_exact_name(self):
+        # On a case-insensitive disk "findings/review.md" opens "findings/Review.md", but the owner check
+        # looks the name up as sent: a case variant must not get past it.
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        for variant in ("findings/review.md", "Findings/Review.md", "findings/REVIEW.md"):
+            self.assertEqual(self.s.Handler.resolve(None, variant), (None, None), variant)
+            self.assertEqual(self.resolve_finding(variant, "F1", "fixed", "x")[0], 404, variant)
+        self.assertNotEqual(self.s.Handler.resolve(None, rel), (None, None))
+
     def test_save_and_draft_overwrite_take_the_hubs_lock(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
         self.s.config.TOKEN = "secret-abc"
