@@ -166,6 +166,10 @@ The Reference page (`/ref`) searches, edits, retires, restores old versions, and
 
 The hub seeds three default rules (`server/default_rules.json`) the first time the store opens: route a question to the session that owns its subject, check a session exists before messaging it, and put findings on a card. Each is added only if its id never existed in the store, so a default you edit becomes yours, and one you retire on the Reference page stays gone across restarts. The same text is in SKILL.md under "Default rules", which agents read; a test keeps the two identical.
 
+### Session pages
+
+Each session has a page at `/board/<id>`, linked from its card on the board and from ids in messages. It shows the summary the agent wrote (or a line built from counters, marked "auto"), what the session is doing now, a details table (agent and version, model, effort, permission mode, machine and OS, directory, times, Hiroba client), a box to message it, and a timeline of its own history, newest first. The page is as open as `/board`: any allowed device can read it, so the table includes the permission mode, which tells that device which sessions run unguarded. Two things are gated: with a reviewer passcode set, message text in the timeline shows only to the signed-in reviewer (others see sender, recipient and time), and the compose box is the reviewer's, as everywhere. Details come from the host's hooks and show "not reported" where a host can't say; a value an agent reports about itself is tagged as such and never replaces one a hook reported. History starts when a hub is upgraded and is deleted with the session after `session_forget_days`. The hub never sends prompts, transcript text, environment or tokens to the page, and calls no model.
+
 ## Connecting agent machines
 
 **Pair each agent machine** (the easy way). On the machine, with this plugin installed:

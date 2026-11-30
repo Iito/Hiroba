@@ -43,6 +43,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
+  const reports: { via: string; auth: string; body: Record<string, unknown> }[] = [];
   const status: (string | undefined)[] = [];
   const store = new Map<string, unknown>();
   const answer = async (): Promise<{ status: number; text: string }> => {
@@ -52,6 +53,11 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
   };
   on("process.run", async (_$, e) => {
+    if (e.argv.includes("POST") && String(e.argv.at(-1)).endsWith("/api/session")) {
+      const body = JSON.parse(String(e.argv[e.argv.indexOf("--data-binary") + 1]));
+      reports.push({ via: "curl", auth: e.init?.stdin ?? "", body });
+      return { value: { exitCode: 0, stdout: "{}\n200", stderr: "" } };
+    }
     if (String(e.argv.at(-1)).includes("/api/session?")) {
       const got = sessionReply(String(e.argv.at(-1)));
       if (lan !== "curl") return { value: { exitCode: 7, stdout: "", stderr: "Failed to connect" } };
@@ -67,6 +73,11 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { value: { exitCode: 0, stdout: `${got.text}\n${got.status}`, stderr: "" } };
   });
   on("http.fetch", async (_$, e) => {
+    if (e.init?.method === "POST" && e.url.endsWith("/api/session")) {
+      if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
+      reports.push({ via: "host", auth: e.init?.headers?.["Authorization"] ?? "", body: JSON.parse(String(e.init?.body)) });
+      return { value: { status: 200, ok: true, headers: {}, text: "{}" } };
+    }
     if (e.url.includes("/api/session?")) {
       const got = sessionReply(e.url);
       if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
@@ -103,13 +114,14 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   on("command.register", (_$, e) => ({ value: { command: e.name } }));
   on("session.start", (_$, e) => ({ cwd: e.cwd }));
   on("session.id", () => ({ value: "s1" }));
+  on("session.version", () => ({ value: { version: "2.1.332", base: "2.1.332" } }));
   on("turn.start", (_$, e) => ({ turnId: e.turnId }));
   on("turn.complete", () => ({ text: "" }));
   on("ui.status", (_$, e) => {
     status.push(e.text);
     return { value: undefined };
   });
-  return { urls, auth, submitted, status, store, curls, lookups, signals };
+  return { reports, urls, auth, submitted, status, store, curls, lookups, signals };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -402,4 +414,28 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
 test("a prompt the person typed counts, however the host stamps it; a plugin's or a peer's never", async () => {
   for (const kind of ["composer", "human", "bridge"]) expect(isPerson(kind)).toBe(true);
   for (const kind of ["plugin", "peer", "task-notification", "sdk", "unclassified"]) expect(isPerson(kind)).toBe(false);
+});
+
+test("the Claude Code version goes to the hub once, as a short value, the key in a header only", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0), empty(0, 0)]);
+  await $.session.start(start);
+  await clock.advance(30_000);
+  expect(rig.reports.length).toBe(1);
+  expect(rig.reports[0]?.body).toEqual({ as: "k7q2", sid: "s1", agent_version: "2.1.332", via: "hook" });
+  expect(rig.reports[0]?.auth).toBe("Bearer k-123");
+  expect(JSON.stringify(rig.reports[0]?.body)).not.toMatch(/k-123/);
+});
+
+test("cut off from the LAN, the version goes through curl too", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "curl");
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.reports.length).toBe(1);
+  expect(rig.reports[0]?.via).toBe("curl");
+  expect(rig.reports[0]?.auth).toMatch(/Bearer k-123/);
+  expect(rig.reports[0]?.body["agent_version"]).toBe("2.1.332");
 });

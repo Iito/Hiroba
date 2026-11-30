@@ -5,7 +5,7 @@ anything that speaks Claude Code's hook format).
   wake-hook.py <host> <session-start|prompt|after-tool|stop>   # what the host runs; hook JSON on stdin
   wake-hook.py install <host> | uninstall <host>               # add or remove the hooks in the host's own config
   wake-hook.py status <host> [--session ID]                    # what this session listens as, and what waits
-  wake-hook.py watch --as ID|NAME -- CMD [ARG]...               # a watcher: runs CMD when something worth a turn waits
+  wake-hook.py watch --as ID|NAME [--agent NAME] [--model ID] [--once] -- CMD [ARG]...   # a watcher: runs CMD when something worth a turn waits
 
 <host> is codex, gemini, vibe or claude (Claude Code's format, for hosts that load it).
 
@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import re
 import socket
 import sys
@@ -130,6 +131,88 @@ def name_in(inp: dict) -> str:
     return norm(next((g for g in m.groups() if g), "")) if m else ""
 
 
+# ---------- what the host says about itself (the session page's details) ----------
+# Short plain values only, from sources checked against a real file: never a prompt, an environment
+# variable, a token or a path. What no source here can vouch for is left out ("not reported" on the page).
+#   codex   the session's rollout file (session_meta.cli_version, the last turn_context's model, effort
+#           and approval_policy; read against Codex 0.169.0). The stdin payload's own fields are not
+#           trusted for this: the hook's input was never captured here.
+#   gemini, vibe   nothing: neither is installed where this was built and neither documents a local
+#           source this hook could read, so only the client and OS rows are sent.
+
+_LABEL_BAD = re.compile(r"[^A-Za-z0-9 ._:/@+()\[\]-]")
+CAPS = {"agent_version": 32, "model": 80, "effort": 16, "mode": 32, "client": 16, "os": 32}
+ROLLOUT_HEAD, ROLLOUT_TAIL = 1 << 20, 1 << 20  # bytes read: the first line, and the end of the file
+
+
+def label(raw, cap: int) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return _LABEL_BAD.sub("", " ".join(raw.split())).strip()[:cap].strip()
+
+
+def _rollout(sid: str) -> Path | None:
+    """The Codex rollout file of a session: sessions/YYYY/MM/DD/rollout-<time>-<session id>.jsonl."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", sid):
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+    found = sorted(home.glob("sessions/*/*/*/rollout-*-%s.jsonl" % sid))
+    return found[-1] if found else None
+
+
+def codex_details(sid: str) -> dict:
+    out: dict = {}
+    f = _rollout(sid)
+    if f is None:
+        return out
+    try:
+        with open(f, "rb") as fh:
+            first = fh.readline(ROLLOUT_HEAD)
+            meta = json.loads(first)
+            if meta.get("type") == "session_meta" and isinstance(meta.get("payload"), dict):
+                out["agent_version"] = meta["payload"].get("cli_version")
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - ROLLOUT_TAIL))
+            tail = fh.read().split(b"\n")
+    except (OSError, ValueError):
+        return {k: v for k, v in ((k, label(v, CAPS[k])) for k, v in out.items()) if v}
+    for line in reversed(tail):
+        if b'"turn_context"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue  # the cut first line of the tail
+        p = d.get("payload") if d.get("type") == "turn_context" else None
+        if isinstance(p, dict):
+            out.update(model=p.get("model"), effort=p.get("effort"), mode=p.get("approval_policy"))
+            break
+    return {k: v for k, v in ((k, label(v, CAPS[k])) for k, v in out.items()) if v}
+
+
+def client_version() -> str:
+    try:
+        return str(json.loads((HERE.parent / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8")).get("version") or "")
+    except (OSError, ValueError):
+        return ""
+
+
+def details(host: str, sid: str) -> dict:
+    d = codex_details(sid) if host == "codex" else {}
+    d["client"] = label(client_version(), CAPS["client"])
+    d["os"] = label("%s %s" % (platform.system(), platform.machine()), CAPS["os"])
+    d = {k: v for k, v in d.items() if v}
+    d["via"] = "hook"
+    return d
+
+
+def report(hid: str, sid: str, d: dict) -> bool:
+    """POST the details to the session's record. Whether the hub took them (an old hub ignores the keys
+    and answers anyway)."""
+    return _post_session({"as": hid, "sid": sid, **d}, timeout=2.0) is not None
+
+
 # ---------- the hub ----------
 
 def _config() -> dict:
@@ -172,9 +255,9 @@ def _post_session(body: dict, timeout: float = 3.0):
         return None
 
 
-def register(host: str, sid: str, name: str = "", alias: str = "") -> dict | None:
+def register(host: str, sid: str, name: str = "", alias: str = "", extra: dict | None = None) -> dict | None:
     """Tell the hub this host session exists (and any name the agent uses for it); its record, with the id."""
-    body = {"sid": sid, "kind": host, "host": socket.gethostname().split(".")[0], "name": name, "alias": alias}
+    body = {"sid": sid, "kind": host, "host": socket.gethostname().split(".")[0], "name": name, "alias": alias, **(extra or {})}
     return _post_session(body)
 
 
@@ -212,13 +295,20 @@ def run(host: str, kind: str, inp: dict, now: float) -> dict:
     if kind == "prompt":
         st["continuations"] = 0  # the person spoke: a new run of turn-end continuations may start
     if not st.get("id") and now >= st.get("reg_after", 0):
-        got = register(host, sid, norm(os.environ.get("HIROBA_AS")) or st.get("name", ""))
+        mine = details(host, sid) if kind != "after-tool" else {}
+        got = register(host, sid, norm(os.environ.get("HIROBA_AS")) or st.get("name", ""), extra=mine)
         if got:
             st["id"], st["name"] = got["id"], got.get("name") or ""
             st.pop("reg_after", None)
+            if mine:
+                st["sent"] = mine
         else:
             st["reg_after"] = now + BACKOFF  # an old hub, or none: the name flow below, and no asking again for a minute
     hid = st.get("id", "")
+    if hid and kind in ("prompt", "stop") and now >= st.get("reg_after", 0):
+        mine = details(host, sid)  # the model and effort show up after the first turn, and can change
+        if mine != st.get("sent") and report(hid, sid, mine):
+            st["sent"] = mine
     alts = ()
     pre = ""
     if hid:
@@ -360,7 +450,7 @@ def install(host: str, remove: bool = False) -> str:
     return ("removed from " if remove else "installed in ") + str(p)
 
 
-def watch(name: str, cmd: list, once: bool = False) -> None:
+def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str = "") -> None:
     """Wait on the hub for `name` and run `cmd` once for each new batch worth a turn. Runs until killed."""
     import subprocess
     url, token = _hub()
@@ -368,6 +458,9 @@ def watch(name: str, cmd: list, once: bool = False) -> None:
     rec = _post_session({"as": name})
     who = rec["id"] if rec else name
     ident = who + (" (%s)" % rec["name"] if rec and rec.get("name") else "")
+    said = {k: v for k, v in (("agent", label(agent, 32)), ("model", label(model, 80))) if v}
+    if rec and said:  # self-reported: the operator's own words for what runs this session
+        _post_session({"as": who, **said, "via": "self"}, timeout=3.0)
     alts = [n for n in [name, rec.get("name") if rec else ""] if n and n != who]
     told, fails = None, 0
     while True:
@@ -408,7 +501,9 @@ def watch(name: str, cmd: list, once: bool = False) -> None:
 def main(argv: list) -> None:
     if len(argv) >= 5 and argv[0] == "watch" and argv[1] == "--as" and "--" in argv:
         rest = argv[3:argv.index("--")]
-        return watch(norm(argv[2]), argv[argv.index("--") + 1:], once="--once" in rest)
+        flag = lambda n: next((rest[i + 1] for i, a in enumerate(rest[:-1]) if a == n), "")
+        return watch(norm(argv[2]), argv[argv.index("--") + 1:], once="--once" in rest,
+                     agent=flag("--agent"), model=flag("--model"))
     if len(argv) >= 2 and argv[0] in ("install", "uninstall") and argv[1] in HOSTS:
         print(install(argv[1], remove=argv[0] == "uninstall"))
         if argv[0] == "install" and argv[1] == "codex":

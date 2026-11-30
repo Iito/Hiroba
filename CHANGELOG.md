@@ -43,6 +43,16 @@ and `hosts/pi/package.json`.
 
 - A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
 - Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
+- Session details now arrive from the hosts. Claude Code reports its model (at start and on every `/model`
+  switch, through a new `PostModelSwitch` hook entry), permission mode, effort and the Hiroba plugin version
+  from its hook input, and its own version from the wake module (`$.session.version()`). Codex reports its
+  version, model, effort and approval policy from the session's rollout file, re-read at each turn end so a
+  change shows. Codex, Gemini CLI and Mistral Vibe also send the plugin version and the OS. Gemini CLI,
+  Mistral Vibe and Pi report no model or version yet, since I could not check a source for them, and their
+  page rows read "not reported". Nothing a host sends includes a prompt, a path, an environment variable
+  or a token.
+- `wake-hook.py watch` takes `--agent <name>` and `--model <id>` for a host the hub has no hook for, such as
+  OpenClaw. The page shows them as self-reported.
 - `board.py status --summary "<text>"` (600 characters) sets the one-line summary a session's page shows, with
   "updated ... ago", and logs a `summary` event. With none, the page shows a line built from the session's
   counters and status, marked "auto"; the hub calls no model. The Claude Code SessionStart note and SKILL.md
