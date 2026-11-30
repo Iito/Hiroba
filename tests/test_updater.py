@@ -64,15 +64,18 @@ class UpdaterTest(unittest.TestCase):
     def g(self, *a):
         return subprocess.run(["git", "-C", str(self.work), *a], check=True, capture_output=True, text=True, env=self.git_env).stdout.strip()
 
-    def commit(self, label):
+    def commit(self, label, updater=None):
         (self.work / SUB / "serve.py").write_text(f"# {label}\n")
+        if updater is not None:  # the updater.py this version ships (a stub that records its calls, or the real one)
+            (self.work / SUB / "updater").mkdir(exist_ok=True)
+            (self.work / SUB / "updater" / "updater.py").write_text(updater)
         (self.work / SUB / "container" / "compose.yml").write_text("services: {}\n")
         self.g("add", "-A")
         self.g("commit", "-q", "-m", f"hub {label}")
         return self.g("rev-parse", "HEAD")
 
-    def push(self, label):
-        sha = self.commit(label)
+    def push(self, label, updater=None):
+        sha = self.commit(label, updater)
         self.g("push", "-q", "origin", "main")
         return sha
 
@@ -130,6 +133,75 @@ class UpdaterTest(unittest.TestCase):
         self.assertEqual(st["state"], "done", st.get("log"))
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertEqual(st["previous"]["sha"], two)
+
+    # A stand-in for the deployed updater.py: it records how it was called and, when asked to
+    # --refresh, adds a field to status.json the way a newer updater's check would.
+    STUB = """import json, os, sys
+open(os.environ["FAKE_DIR"] + "/refresh.log", "a").write("STUB_LABEL " + " ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1:] == ["--refresh"]:
+    f = os.environ["HIROBA_DATA"] + "/.review/update/status.json"
+    st = json.load(open(f))
+    st["new_field"] = "STUB_LABEL"
+    st["state"] = "checking"
+    json.dump(st, open(f, "w"))
+sys.exit(EXIT)
+"""
+
+    def stub(self, label, exit_code=0):
+        return self.STUB.replace("STUB_LABEL", label).replace("EXIT", str(exit_code))
+
+    def refresh_log(self):
+        f = self.fake / "refresh.log"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def test_after_an_update_the_new_updater_runs_a_check_once(self):
+        two = self.push("v2", self.stub("v2"))
+        st = self.ask("apply", two)
+        self.assertEqual(self.refresh_log(), ["v2 --refresh"])  # once: the refresh doesn't ask for another
+        self.assertEqual(st["new_field"], "v2")  # the page sees what the new version's check wrote
+        self.assertEqual(st["state"], "done", st.get("log"))  # and keeps the state the switch ended with
+        self.assertEqual(st["request"]["action"], "apply")
+        self.assertEqual(st["running"]["sha"], two)
+
+    def test_after_a_rollback_the_restored_copy_is_asked_even_when_it_is_older(self):
+        old = self.stub("v1", 3)  # an updater that predates --refresh: ignores it and ends non-zero
+        (self.deploy / "updater").mkdir()
+        (self.deploy / "updater" / "updater.py").write_text(old)
+        two = self.push("v2", self.stub("v2"))
+        self.ask("apply", two)
+        st = self.ask("rollback")
+        self.assertEqual(self.refresh_log(), ["v2 --refresh", "v1 --refresh"])
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual(st["running"]["sha"], self.first)
+        self.assertTrue(any("exited 3" in l for l in st["log"]))
+
+    def test_a_failed_update_and_a_failed_health_check_ask_nobody(self):
+        (self.fake / "fail-tests").write_text("")
+        two = self.push("v2", self.stub("v2"))
+        self.assertEqual(self.ask("apply", two)["state"], "failed")
+        self.assertEqual(self.refresh_log(), [])
+        (self.fake / "fail-tests").unlink()
+        self.assertEqual(self.ask("check")["state"], "idle")
+        self.assertEqual(self.refresh_log(), [])  # a plain check never refreshes
+
+    def test_a_rolled_back_update_asks_the_restored_copy(self):
+        (self.deploy / "updater").mkdir()
+        (self.deploy / "updater" / "updater.py").write_text(self.stub("v1"))
+        two = self.push("v2", self.stub("v2"))
+        (self.fake / "broken").write_text(two + "\n")
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "rolled-back", st.get("log"))
+        self.assertEqual(self.refresh_log(), ["v1 --refresh"])
+
+    def test_the_real_updater_refreshes_under_the_parents_lock_without_looping(self):
+        two = self.push("v2", UPDATER.read_text())
+        st = self.ask("apply", two)
+        self.assertEqual((st["state"], st["message"].split()[0]), ("done", "running"), st.get("log"))
+        log = st["log"]
+        at = next(i for i, l in enumerate(log) if "asking the deployed updater" in l)
+        self.assertTrue(any("[idle] up to date" in l for l in log[at:]), log[at:])  # the child really checked
+        self.assertEqual(sum("asking the deployed updater" in l for l in log), 1)
+        self.assertFalse((self.dir / "request.json").exists())
 
     def test_manual_rollback_keeps_the_host_env(self):
         two = self.push("v2")
