@@ -128,6 +128,11 @@ class SoftPasskey:
         return {"id": self.b64(self.cred), "clientDataJSON": self.b64(cd), "authenticatorData": self.b64(ad), "signature": self.b64(sig)}
 
 
+def platform_system():
+    import platform
+    return platform.system()
+
+
 class HirobaTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
@@ -627,6 +632,75 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(hid, out.read_text())
         self.assertIn("wait --as %s --timeout 0" % hid, out.read_text())
         self.assertNotIn("secret-abc", out.read_text())
+
+    def codex_home(self, sid, rows):
+        """A Codex home with one rollout file, laid out as Codex 0.169.0 writes it (the rows are cut down
+        from a real one: session_meta first, a turn_context for each turn; every personal value replaced)."""
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        d = home / "sessions" / "2026" / "11" / "30"
+        d.mkdir(parents=True)
+        (d / ("rollout-2026-11-30T08-45-25-%s.jsonl" % sid)).write_text("".join(json.dumps(r) + "\n" for r in rows))
+        return home
+
+    CODEX_META = {"type": "session_meta", "payload": {
+        "session_id": "01a229b2-fc0f-7f23-80ea-5eb37ba05b7f", "id": "01a229b2-fc0f-7f23-80ea-5eb37ba05b7f",
+        "cwd": "/work/example", "originator": "codex_exec", "cli_version": "0.169.0", "source": "exec",
+        "model_provider": "openai", "base_instructions": {"text": "you are a coding agent"}}}
+
+    def codex_turn(self, model, effort, approval="never"):
+        return {"type": "turn_context", "payload": {
+            "turn_id": "t", "cwd": "/work/example", "approval_policy": approval, "model": model,
+            "collaboration_mode": {"mode": "default", "settings": {"model": model, "reasoning_effort": effort}},
+            "effort": effort, "summary": "none", "sandbox_policy": {"type": "workspace-write"}}}
+
+    def test_wake_hook_reports_codex_details_from_the_rollout_file_and_nothing_else(self):
+        self.s.config.TOKEN = "secret-abc"
+        sid = "01a229b2-fc0f-7f23-80ea-5eb37ba05b7f"
+        home = self.codex_home(sid, [self.CODEX_META, {"type": "event_msg", "payload": {"type": "user_message", "message": "private prompt"}},
+                                     self.codex_turn("gpt-5.4-xhigh", "medium")])
+        env = {**self.wake_env(self.live()), "CODEX_HOME": str(home)}
+        # a payload with fields Codex's hook input may or may not carry: none of them is read or sent
+        inp = {"session_id": sid, "model": "stdin-model", "prompt": "private prompt", "cwd": "/work/example",
+               "transcript_path": str(home / "elsewhere.jsonl")}
+        self.wake_hook("codex", "session-start", inp=inp, env=env)
+        meta = lambda: self.s.sessions.sessionlog.get_meta(self.tmp, self.wake_id(sid))
+        m = meta()
+        self.assertEqual((m["agent_version"], m["model"], m["effort"], m["mode"], m["via"]),
+                         ("0.169.0", "gpt-5.4-xhigh", "medium", "never", "hook"))
+        self.assertRegex(m["client"], r"^\d+\.\d+\.\d+")
+        self.assertIn(platform_system(), m["os"])
+        self.assertNotIn("private prompt", json.dumps(m))
+        self.assertNotIn("stdin-model", json.dumps(m))
+        # a later turn on another model and effort: the next turn end reports the change, once
+        rollout = next(home.glob("sessions/*/*/*/rollout-*.jsonl"))
+        rollout.write_text(rollout.read_text() + json.dumps(self.codex_turn("gpt-5.5", "high", "on-request")) + "\n")
+        self.wake_hook("codex", "stop", inp=inp, env=env)
+        m = meta()
+        self.assertEqual((m["model"], m["effort"], m["mode"]), ("gpt-5.5", "high", "on-request"))
+        log = (self.tmp / ".sessions" / "log" / (self.wake_id(sid) + ".jsonl")).read_text()
+        self.assertEqual(log.count('"t":"model"'), 1)
+        self.assertNotIn("secret-abc", json.dumps(m))
+
+    def test_wake_hook_without_a_rollout_file_reports_only_what_it_knows(self):
+        self.s.config.TOKEN = "secret-abc"
+        env = {**self.wake_env(self.live()), "CODEX_HOME": str(Path(tempfile.mkdtemp()))}
+        self.addCleanup(shutil.rmtree, env["CODEX_HOME"], ignore_errors=True)
+        for host, sid in (("codex", "no-file-1"), ("gemini", "gem-1"), ("vibe", "vibe-1")):
+            self.wake_hook(host, "session-start", inp={"session_id": sid, "model": "claimed-model"}, env=env)
+            m = self.s.sessions.sessionlog.get_meta(self.tmp, self.wake_id(sid))
+            self.assertEqual({k for k in m if k in ("agent_version", "model", "effort", "mode")}, set(), host)
+            self.assertEqual((m["via"], bool(m["client"]), bool(m["os"])), ("hook", True, True), host)
+
+    def test_wake_hook_watch_can_say_what_agent_and_model_it_watches(self):
+        self.s.config.TOKEN = "secret-abc"
+        env = self.wake_env(self.live())
+        hid = self.s.ids.ensure(self.tmp, "claw-1", host="", kind="cli", name="claw", caller="local")[0]["id"]  # no hook ran
+        self.s.post_message("alpha", hid, "wake up")  # so the one wait returns at once
+        self.wake_hook("watch", "--as", hid, "--once", "--agent", "openclaw", "--model", "claude-example-1<b>", "--", "true", env=env)
+        m = self.s.sessions.sessionlog.get_meta(self.tmp, hid)
+        self.assertEqual((m["agent"], m["model"], m["via"]), ("openclaw", "claude-example-1b", "self"))
+        self.assertNotIn("effort", m)
 
     def test_wake_hook_installs_into_each_hosts_own_config_and_out_again(self):
         tmp = Path(tempfile.mkdtemp())

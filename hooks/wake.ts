@@ -80,6 +80,8 @@ interface Live {
   waitSeconds: number;
   /** The heartbeat's note went out before this module was on, still telling the model to run board.py wait. */
   isToldToWait: boolean;
+  /** The Claude Code version went to the hub (once per load). */
+  isVersionSent: boolean;
   urgent: "inject" | "queue";
   delivery: "idle" | "next-prompt";
 }
@@ -363,6 +365,51 @@ const viaCurl = async (
   return { status, ok: status >= 200 && status < 300, text: run.stdout.slice(0, cut) };
 };
 
+/**
+ * POST a small JSON body to the hub, the same way getHub reaches it (the host first, then curl). Best effort:
+ * the caller ignores a failure. The body holds only short plain values, never a prompt or the key; the key
+ * goes in a header, and to curl on stdin.
+ */
+const postHub = async (
+  $: EngineInterface,
+  live: Live,
+  url: string,
+  token: string,
+  body: Record<string, string>,
+): Promise<void> => {
+  const text = JSON.stringify(body);
+  if (!live.viaCurl) {
+    try {
+      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
+      return;
+    } catch {
+      // fall through to curl
+    }
+  }
+  const quoted = token.replace(/[\\"]/g, "");
+  await $.process.run(
+    ["/usr/bin/curl", "-sS", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
+    { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: 8000 },
+  );
+};
+
+/**
+ * Tells the hub which Claude Code runs this session (`$.session.version()`), once per module load. The
+ * command-hook heartbeat can't read it. Never throws: a hub that is old, absent or busy just goes on
+ * without the row ("not reported").
+ */
+const reportVersion = async ($: EngineInterface, live: Live, config: Config): Promise<void> => {
+  live.isVersionSent = true;
+  try {
+    const v = await $.session.version();
+    const shown = (v.base ?? v.version ?? "").slice(0, 32);
+    if (shown === "" || live.id === "") return;
+    await postHub($, live, `${config.url}/api/session`, config.token, { as: live.id, sid: live.sid, agent_version: shown, via: "hook" });
+  } catch {
+    live.isVersionSent = false;
+  }
+};
+
 /** The hub refused or failed in a way that should be announced as such (not "can't be reached"). */
 class HubRefusal extends Error {}
 
@@ -439,6 +486,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
     }
   }
   if (live.mode === "legacy") live.name = await nameOf($, live);
+  if (live.mode === "id" && live.id !== "" && !live.isVersionSent) await reportVersion($, live, config);
   if (live.mode === "unknown" || identOf(live) === "") return 5_000; // not known to the hub / unnamed so far: look again soon
   await follow($, live);
   const as = encodeURIComponent(identOf(live));
@@ -546,6 +594,7 @@ export const register: Register = (on, options) => {
     viaCurl: false,
     pollStartedAt: 0,
     isToldToWait: false,
+    isVersionSent: false,
     urgent: options["urgent"] === "queue" ? "queue" : "inject",
     delivery: options["delivery"] === "next-prompt" ? "next-prompt" : "idle",
     waitSeconds: Math.max(5, Math.min(50, Number.isFinite(seconds) ? seconds : 25)),

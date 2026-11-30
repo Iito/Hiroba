@@ -10,6 +10,7 @@
 # and Windows Git Bash keep working unchanged.
 import json
 import os
+import platform
 import re
 import socket
 import subprocess
@@ -46,6 +47,42 @@ def expanduser_tilde(path, home):
     if path.startswith("~"):
         return home + path[1:]
     return path
+
+
+_LABEL_BAD = re.compile(r"[^A-Za-z0-9 ._:/@+()\[\]-]")
+
+
+def label(raw, cap):
+    """A short plain value for the hub: text only, odd characters dropped, cut to the hub's cap. The hub
+    cleans again; this keeps a prompt, a path or a blob from ever leaving the machine by accident."""
+    if not isinstance(raw, str):
+        return ""
+    return _LABEL_BAD.sub("", " ".join(raw.split())).strip()[:cap].strip()
+
+
+def plugin_version():
+    """This plugin's own version, for the session page's "Hiroba client" row."""
+    return load_json(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                  ".claude-plugin", "plugin.json")).get("version") or ""
+
+
+def details(inp, event):
+    """What this hook payload says about the session, as the wire's optional keys (types file 2.1.332):
+    model from SessionStart.model or PostModelSwitch.to_model, mode from permission_mode, effort from
+    effort.level (tool-context events only). The Claude Code version is reported by wake.ts."""
+    out = {}
+    model = inp.get("to_model") if event == "PostModelSwitch" else inp.get("model")
+    eff = inp.get("effort")
+    for key, raw, cap in (("model", model, 80), ("mode", inp.get("permission_mode"), 32),
+                          ("effort", eff.get("level") if isinstance(eff, dict) else None, 16)):
+        v = label(raw, cap)
+        if v:
+            out[key] = v
+    if event == "SessionStart":
+        out["client"] = label(plugin_version(), 16)
+        out["os"] = label("%s %s" % (platform.system(), platform.machine()), 32)
+    out["via"] = "hook"
+    return {k: v for k, v in out.items() if v}
 
 
 def main():
@@ -94,7 +131,8 @@ def main():
 
     states = {"SessionStart": "working", "UserPromptSubmit": "working",
               "PreToolUse": "working", "PostToolUse": "working",
-              "Stop": "idle", "Notification": "waiting", "SessionEnd": "ended"}
+              "Stop": "idle", "Notification": "waiting", "SessionEnd": "ended",
+              "PostModelSwitch": None}
     if event not in states:
         return
     state = states[event]
@@ -102,6 +140,8 @@ def main():
         state = "idle"
 
     prev = load_json(f) if os.path.exists(f) else {}
+    if event == "PostModelSwitch":
+        state = prev.get("state") or "working"  # a model change is not a state change
 
     # Tool calls fire often: skip the write if nothing changed in the last 30s.
     if event == "PreToolUse" and prev:
@@ -152,6 +192,7 @@ def main():
     obj = {"sid": sid, "name": name, "state": state, "event": event, "cwd": cwd,
            "branch": branch, "detail": detail, "last_prompt": prompt, "ts": now,
            "pid": os.getppid()}
+    obj.update(details(inp, event))  # the hub (or sync_sessions) folds these into the session's details
     hid, hname = prev.get("hid") or "", ""
     host = socket.gethostname().split(".")[0]  # not `hostname -s`: Git Bash's hostname has no -s
     token = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
