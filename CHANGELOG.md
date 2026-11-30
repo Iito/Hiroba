@@ -43,6 +43,61 @@ and `hosts/pi/package.json`.
 
 - A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
 - Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
+- Session history, storage only. Each session gets an append-only event log
+  (`.sessions/log/<id>.jsonl`, at most 2,000 events or 256 KB, then the oldest half goes) and a
+  details file (`.sessions/meta/<id>.json`). Both are deleted with the session when it is
+  forgotten (`session_forget_days`). Nothing writes events yet and no page reads them.
+- Findings and report cards, hub side. `findings/` and `reports/` are system folders. A findings
+  card holds `### F<n>. Title` sections, each with its own sha, so editing F2 leaves F1's verdict
+  alone, and the card's status is derived: pending, tracking or closed. A verdict (Fix, Later,
+  Won't fix) is `POST /api/decision` with `item` and the finding's sha, logged as `verdict`; Ask and
+  Undo send `asked` and `reopened` with the same `item`. A report's questions are read from its
+  `## Questions` section only, and Done on a report with none logs `read`. `verdict` and `read`
+  wake the card's owner like any other click.
+- Today has a Findings group and a To read group. Findings lists the cards with an undecided
+  finding, high severity first, then oldest, one compact row per finding with Fix, Later, Won't fix
+  and Ask; a verdict leaves "F2 fix · sent · Undo" and Undo reopens it. Findings that are decided but
+  still open fold into one line. To read lists unread reports with their TL;DR, reading time and
+  questions, which use the same option buttons as a decision card. Five cards of each show, the rest
+  fold. A "findings open" KPI links to the Findings tab, "need you" counts a findings card once and
+  a report only if it asks something, and Recent clicks show "F3: fix".
+- A findings card's page shows each finding with its severity, state, the agent's Fixed / Withdrawn /
+  Tracked line, your verdict, and its own buttons. It has no whole-card Accept or Reject. A report's
+  page shows the TL;DR and the text, with buttons only for the options under `## Questions`.
+  Findings and reports have tabs for their statuses (tracking, closed, read).
+- A platform you had already named `findings` or `reports` keeps its label and color, and its cards
+  stay plain drafts with Accept and Reject; the hub logs one line about it. A new platform can't
+  take those names.
+- `skills/hiroba/SKILL.md` says which card to use: `decisions/` only for a choice the user must make
+  now, `findings/` for bugs, regressions, gaps and risks to track, `reports/` for reading material
+  with optional questions. It gives both file formats, the `verdict`, `read` and per-report `chose`
+  log lines, and what the owning session does on Fix, Later, Won't fix and Ask. The default rule
+  `findings-go-on-a-card` keeps its id and now points at `findings/`; a hub that already seeded it
+  keeps the old wording until the user resets it on the Reference page.
+- `board.py finding fixed|withdrawn|tracked <card> F3 --ref <link>` writes the Fixed, Withdrawn or
+  Tracked line under a finding through a new agent-key call, `POST /api/finding`, inside the hub's
+  lock, so a session on another machine can't overwrite the file. The path must be a card in
+  `findings/` (not a symbolic link), the id `F<n>`, and the ref one line of up to 300 characters,
+  shown escaped. The finding's sha doesn't change, so the user's verdict stays. The call needs
+  `as`, the session writing it, and only the card's owner may (403 otherwise; any session when the
+  card has no owner). Who wrote the line is kept in `.review/findings.jsonl` and the page says
+  "Fixed per <name>"; the click log stays the reviewer's alone.
+- Code fences in a findings card or a report are code: a `# comment` or a `### F2.` inside a ``` or
+  ~~~ block no longer ends or starts a finding, and `## Questions` is read outside fences only. The
+  hub writes a resolution line outside the fence. A file with Windows line endings parses the same
+  and is saved with LF.
+- A second verdict on a finding that already has one for the same text is refused with 409 (undo it
+  first), so a double tap doesn't wake the agent twice, and Today and the card page disable a
+  finding's buttons while a click is on its way. Today's background refresh keeps a visible Undo and
+  the finding rows you opened.
+- A whole-card choice or update request on a findings card that has findings is refused, and so is a
+  choice on a report with no questions or with a pick letter that isn't one of the options.
+- A report's answers are saved in the reference store as `decision/<title>`: the picks, the TL;DR
+  and the questions, not the whole report. Push notifications for a findings card say "Findings"
+  ("Findings · 2 high") and for a report "Report" ("Report · 2 questions").
+- A whole-card Accept or Reject posted to a findings card that has findings is refused with 400:
+  answer each finding. The card pages' keyboard hint lists only the keys that work on a findings
+  card or a report.
 
 ## 0.18.3
 

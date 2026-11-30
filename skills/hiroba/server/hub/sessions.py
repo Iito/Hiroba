@@ -11,6 +11,7 @@ from pathlib import Path
 
 import board
 import ids
+import sessionlog
 from hub.config import BOARD_LOCK, LISTENERS, ROOT
 from hub.messages import MSG_LISTENERS, POLLS, POLLS_LOCK, _higher, _save_polls, fold_merged, msg_state, polls
 from hub.store import OWNERS, OWNERS_LOCK, load_owners
@@ -61,8 +62,8 @@ def _status_file(id_: str) -> Path:
 
 
 def purge_sessions() -> int:
-    """Drop every session with no sign of life for session_forget_days: its record, names, status and
-    read cursors. Its id stays in ids-retired.jsonl, so it is never issued again."""
+    """Drop every session with no sign of life for session_forget_days: its record, names, status, read
+    cursors, event log and details. Its id stays in ids-retired.jsonl, so it is never issued again."""
     before = set(ids.load(ROOT)["sessions"])
     n = ids.sweep(ROOT, forget_days=forget_days())
     if not n:
@@ -79,6 +80,7 @@ def purge_sessions() -> int:
             pass
         LISTENERS.pop(i, None)
         MSG_LISTENERS.pop(i, None)
+    sessionlog.purge(ROOT, gone)  # the session's history goes with it
     return n
 
 
