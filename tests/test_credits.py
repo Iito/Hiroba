@@ -52,6 +52,14 @@ class CreditsTest(unittest.TestCase):
         self.assertNotIn("<a ", out)
         self.assertIn("&lt;script&gt;", out)
 
+    def test_each_theme_has_its_own_colours(self):
+        self.commit("x\n\nModel: Claude Opus 5.5 (claude-opus-5-5)\nAgent: Claude Code 2.1.332")
+        light, dark = credits.svg(credits.data()), credits.svg(credits.data(), "dark")
+        self.assertIn(credits.THEMES["light"]["fg"], light)
+        self.assertIn(credits.THEMES["dark"]["fg"], dark)
+        # No media query: inside an <img> it would follow the OS, not GitHub's theme.
+        self.assertNotIn("prefers-color-scheme", light + dark)
+
     def test_a_long_name_is_cut(self):
         self.commit("x\n\nModel: " + "M" * 300 + "\nAgent: Claude Code 2.1.332")
         name = credits.data()["models"][0]["name"]

@@ -1,6 +1,6 @@
 # On every push to main: count the Model:, Planned-by: and Agent: trailers (tools/credits.py)
-# and publish the README's "Built with" table on the `credits` branch, as credits.svg and
-# credits.json. The branch holds one commit, replaced each time, so it never grows and main
+# and publish the README's "Built with" table on the `credits` branch, as credits.svg (light),
+# credits-dark.svg and credits.json. The branch holds one commit, replaced each time, so it never grows and main
 # never gets a bot commit.
 name: credits
 
@@ -23,13 +23,13 @@ jobs:
         with:
           fetch-depth: 0 # the whole history: every commit is counted
       - name: Count
-        run: python3 tools/credits.py --svg out/credits.svg --json out/credits.json
+        run: python3 tools/credits.py --svg out/credits.svg --svg-dark out/credits-dark.svg --json out/credits.json
       - name: Publish on the credits branch
         working-directory: out
         run: |
           git init -q -b credits
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-            add credits.svg credits.json
+            add credits.svg credits-dark.svg credits.json
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -q -m "Credits as of ${GITHUB_SHA::7}"
           git push -q --force "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" credits

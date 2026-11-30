@@ -165,7 +165,10 @@ What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y
 
 ## Built with
 
-[![Models and agents that built Hiroba](https://raw.githubusercontent.com/Iito/Hiroba/credits/credits.svg)](https://github.com/Iito/Hiroba/blob/credits/credits.json)
+<a href="https://github.com/Iito/Hiroba/blob/credits/credits.json"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Iito/Hiroba/credits/credits-dark.svg">
+  <img alt="Models and agents that built Hiroba" src="https://raw.githubusercontent.com/Iito/Hiroba/credits/credits.svg">
+</picture></a>
 
 Counted from the `Model:`, `Planned-by:` and `Agent:` lines in each commit (see [AGENTS.md](AGENTS.md#attribution-who-built-what)). CI redraws it on every push to `main`.
 
