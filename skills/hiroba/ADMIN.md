@@ -120,11 +120,13 @@ Setup, next to a working hub (every name below is a placeholder; none is shared 
    COMPOSE_PROJECT_NAME=hiroba-dev
    HIROBA_NAME=hiroba-dev
    HIROBA_IMAGE=hiroba-dev:latest
+   HIROBA_DEV=1
    HIROBA_DATA=/home/<you>/drafts-dev
    HIROBA_CONFIG_DIR=/home/<you>/.config/hiroba-dev
    HIROBA_UID=...   HIROBA_GID=...
    ```
-   Without the project name a dev `up` would replace the real container.
+   Without the project name a dev `up` would replace the real container. The updater doesn't take that on trust: in branch mode, before any `docker` call, it reads this file (the updater's own environment wins, as in compose) and refuses the request, touching nothing, unless `COMPOSE_PROJECT_NAME` is not `container`, `HIROBA_NAME` is not `hiroba`, `HIROBA_IMAGE` is not `hiroba:latest`, `HIROBA_DEV` is `1`, `HIROBA_CONFIG_DIR` is not `~/.config/hiroba` and `HIROBA_DATA` is the updater's `HIROBA_DATA`. It also refuses if its deploy folder is the real hub's (`HIROBA_PROD_DEPLOY`, default `~/hiroba-server`) or the drafts folder overlaps it, and it passes `-p <project>` on every compose call. Prod's calls pass `-p` too (its `COMPOSE_PROJECT_NAME` if set, else `container`).
+   Needs Docker Compose v2.3.3 or later (the compose file's top-level `name:`); check `docker compose version`.
 3. Its config, `~/.config/hiroba-dev/config.json` (mode 600), with its own port and no `token`: `{"port": 8791, "host": "0.0.0.0", "dev": true, "hostnames": ["dev.inbox.example.com"], "trusted_proxies": [...same as the real hub], "allowed_ips": [...same], "database_url": "postgresql://hiroba_ro:...@127.0.0.1:5432/hiroba"}`. Make the first copy by hand with the rsync line above (the excludes matter), then start it.
 4. Its updater, as user units (copy the real ones and rename them `hiroba-dev-updater.{path,service}`; the path unit watches `%h/drafts-dev/.review/update/request.json`). The service copies the updater from the real hub's deploy, so the only code that runs on the host outside a container is released code (the cost: an updater change can't be tried on dev):
    ```ini
@@ -139,7 +141,7 @@ Setup, next to a working hub (every name below is a placeholder; none is shared 
 
 Passkeys are per hostname (the passkey's relying party is the name in the address bar), so on the dev name you sign in with the dev passcode once and add a dev passkey in Settings → Passkeys; the phone then holds one per name. Cookies are per host as well, so the real hub's sign-in is never sent to dev.
 
-Every deploy and copy takes the build lock (`HIROBA_BUILD_LOCK`, default `~/.cache/hiroba-build.lock`) that the real updater takes around its tests and builds too, so the two never build at once on a small machine. The updater lists only `refs/heads/*` of the repo (never pull-request refs), checks every branch name again, and fetches only the chosen branch by an explicit refspec. Branch code runs in a host-networked container as the dev user: it can read the dev folder and the read-only database password. Deploy only branches of a repo you trust.
+Every image build (the test image, `compose up --build`) takes the build lock (`HIROBA_BUILD_LOCK`, default `~/.cache/hiroba-build.lock`) that the real updater takes too, so the two never build at once on a small machine. The test runs themselves are outside it, and a rollback waits for it at most `HIROBA_ROLLBACK_LOCK_WAIT` seconds (default 120) and then restores without it. The copy's restart is `up -d --no-build`: it never builds, so if the dev image is missing it fails and says so (deploy a branch instead). Branch deploys are limited to one per `HIROBA_APPLY_INTERVAL` seconds (default 60); a request inside that window is refused with the wait. The copy leaves `polls.json` out, so a click copied from the real hub shows on dev as not picked up. The updater lists only `refs/heads/*` of the repo (never pull-request refs), checks every branch name again, and fetches only the chosen branch by an explicit refspec. Branch code runs in a host-networked container as the dev user: it can read the dev folder and the read-only database password. Deploy only branches of a repo you trust.
 
 Removal: `systemctl --user disable --now hiroba-dev-updater.path`; `docker compose -f container/compose.yml down` in `~/hiroba-dev-server`; `docker rmi hiroba-dev:latest hiroba-dev-test`; delete `~/hiroba-dev-server{,.prev}`, `~/hiroba-dev-src`, `~/drafts-dev`, `~/.config/hiroba-dev`, `~/.cache/hiroba-dev-updater`, the two unit files, the proxy host, DNS record and firewall rule; `DROP OWNED BY hiroba_ro; DROP ROLE hiroba_ro;`. The real hub is untouched.
 

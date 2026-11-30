@@ -3,7 +3,8 @@
 # Replaces the systemd/launchd service: stop and disable that one first, or the port is taken.
 # The compose project name is "container" (the folder of this file) unless COMPOSE_PROJECT_NAME is set in
 # container/.env. A second hub on the same machine must set it, or its `up` replaces the first one's container.
-# Other per-hub settings, all optional in container/.env: HIROBA_NAME, HIROBA_IMAGE, HIROBA_CONFIG_DIR.
+# Other per-hub settings, all optional in container/.env: HIROBA_NAME, HIROBA_IMAGE, HIROBA_CONFIG_DIR, HIROBA_DEV.
+# The updater passes -p <project> itself, so this `name:` only documents the default (it needs Compose v2.3.3+).
 name: ${COMPOSE_PROJECT_NAME:-container}
 services:
   hiroba:
@@ -25,6 +26,8 @@ services:
     environment:
       HIROBA_ROOT: /data
       HIROBA_CONFIG: /config/config.json
+      # "1" on a dev hub (container/.env), so dev mode doesn't hang on the config file alone.
+      HIROBA_DEV: ${HIROBA_DEV:-}
     volumes:
       - ${HIROBA_DATA:-${HOME}/drafts}:/data
       # Read-only: token, allowlist, host/port and database_url. Pairing keeps its state in /data/.review.
