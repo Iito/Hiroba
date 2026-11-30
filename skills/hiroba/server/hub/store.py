@@ -240,7 +240,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             if props.get(rel, {}).get("status") == "pending":
                 props[rel]["status"] = "dropped"
                 _save_props(props)
-    if ref_on() and action in ("accepted", "chose") and rel.startswith("decisions/"):
+    if ref_on() and ((action in ("accepted", "chose") and rel.startswith("decisions/"))
+                     or (action == "chose" and rel.startswith("reports/"))):  # a report's answers; reading one decides nothing
         if config.REF_ASYNC:
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:

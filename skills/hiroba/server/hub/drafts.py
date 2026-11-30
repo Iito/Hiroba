@@ -223,6 +223,38 @@ def find_finding(text: str, item: str):
     return next((f for f in parse_findings(text) if f["id"] == item), None)
 
 
+RESOLUTION_KINDS = ("fixed", "withdrawn", "tracked")
+RESOLUTION_REF_MAX = 300
+
+
+def check_ref(ref) -> str:
+    """The text of a resolution line, or "" when it can't be one: a string of one line, 1 to 300 characters."""
+    if not isinstance(ref, str):
+        return ""
+    if any(ord(c) < 32 or ord(c) == 127 or c in "\x85\u2028\u2029" for c in ref):  # a newline, a tab, any control
+        return ""
+    ref = ref.strip()
+    return ref if ref and len(ref) <= RESOLUTION_REF_MAX else ""
+
+
+def set_resolution(text: str, item: str, kind: str, ref: str):
+    """text with `**Fixed|Withdrawn|Tracked:** <ref>` as the last line of finding `item`, replacing any resolution
+    line it had (the first finding with that id, as in parse_findings); None when the card has no such
+    finding. Resolution lines are left out of a finding's sha, so the finding keeps its verdict."""
+    for m in FINDING_HEAD.finditer(text):
+        if "F" + str(int(m.group(1))) != item:
+            continue
+        end = _FINDING_END.search(text, m.end())
+        stop = end.start() if end else len(text)
+        section = text[m.start():stop]
+        body = re.sub(r"^\*\*(?:Fixed|Withdrawn|Tracked):\*\*.*(?:\n|\Z)", "", section, flags=re.M | re.I)
+        kept = body.rstrip("\n")
+        tail = body[len(kept):]
+        new = f"{kept}\n**{kind.title()}:** {ref}" + (tail if tail else "")
+        return text[:m.start()] + new + text[stop:]
+    return None
+
+
 def finding_states(rel: str, text: str, state: dict) -> list:
     """parse_findings() plus each finding's reviewer state: verdict ("fix", "later", "wontfix" or "" when
     none counts: a verdict only counts for the sha it was made on), closed (Fixed or Withdrawn written
