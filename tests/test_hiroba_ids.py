@@ -660,5 +660,166 @@ class IdsTest(unittest.TestCase):
         self.assertIn(rec["id"], ids.load(self.tmp)["sessions"])
 
 
+class SessionLogTest(unittest.TestCase):
+    """sessionlog.py: the per-session event log and meta file the session pages read."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import sessionlog
+        self.sl = importlib.reload(sessionlog)
+
+    def lines(self, i="k7q2"):
+        return (self.tmp / ".sessions" / "log" / f"{i}.jsonl").read_text().splitlines()
+
+    def test_an_event_is_one_json_line_and_the_tail_reads_it_back_oldest_first(self):
+        sl = self.sl
+        self.assertTrue(sl.append(self.tmp, "k7q2", "task", now=100, text="fix the build"))
+        self.assertTrue(sl.append(self.tmp, "k7q2", "claim", now=101, card="a/b.md"))
+        self.assertEqual(self.lines()[0], '{"t":"task","ts":100,"text":"fix the build"}')
+        self.assertEqual([e["t"] for e in sl.tail(self.tmp, "k7q2")], ["task", "claim"])
+        self.assertEqual([e["t"] for e in sl.tail(self.tmp, "k7q2", limit=1)], ["claim"])
+        self.assertEqual(sl.tail(self.tmp, "p4m8"), [])   # no log, no events, no error
+
+    def test_a_bad_id_or_type_writes_nothing_and_cannot_leave_the_folder(self):
+        sl = self.sl
+        for bad in ("../x", "a/b", "", "K7Q2", "abc", "k7q2k7q2", None, 5):
+            self.assertFalse(sl.append(self.tmp, bad, "task"), bad)
+        self.assertFalse(sl.append(self.tmp, "k7q2", "Bad Type"))
+        self.assertFalse(sl.append(self.tmp, "k7q2", "x" * 17))
+        self.assertFalse((self.tmp / ".sessions").exists())
+
+    def test_a_line_is_capped_and_a_caller_cannot_overwrite_the_type_or_time(self):
+        sl = self.sl
+        sl.append(self.tmp, "k7q2", "task", now=5, ts=999, t="end", text="x" * 5000, other="y" * 5000,
+                  nested={"a": 1}, ok=3)
+        raw = (self.tmp / ".sessions" / "log" / "k7q2.jsonl").read_bytes()
+        self.assertLessEqual(len(raw), sl.MAX_LINE)
+        ev = json.loads(raw)
+        self.assertEqual((ev["t"], ev["ts"], ev["ok"]), ("task", 5, 3))
+        self.assertNotIn("nested", ev)
+        self.assertLessEqual(len(ev["text"]), sl.FIELD_MAX)
+
+    def test_the_tail_skips_a_cut_first_line_and_a_garbled_one(self):
+        sl = self.sl
+        for n in range(300):
+            sl.append(self.tmp, "k7q2", "point", now=n, text="p%03d" % n + "." * 60)
+        p = self.tmp / ".sessions" / "log" / "k7q2.jsonl"
+        with open(p, "ab") as f:
+            f.write(b"not json\n[1]\n")
+        got = sl.tail(self.tmp, "k7q2", max_bytes=4096)
+        self.assertTrue(0 < len(got) < 300)
+        self.assertEqual(got[-1]["text"][:4], "p299")
+        self.assertTrue(all(e["text"].startswith("p") for e in got))   # nothing half-read came through
+
+    def test_the_log_is_trimmed_to_its_newest_half_with_a_trimmed_line_first(self):
+        sl = self.sl
+        for n in range(sl.MAX_EVENTS + 1):
+            sl.append(self.tmp, "k7q2", "point", now=n)
+        rows = [json.loads(r) for r in self.lines()]
+        self.assertEqual(rows[0]["t"], "trimmed")
+        self.assertLessEqual(len(rows), sl.MAX_EVENTS // 2 + 2)
+        self.assertEqual(rows[-1]["ts"], sl.MAX_EVENTS)
+        self.assertEqual(rows[0]["dropped"] + len(rows) - 1, sl.MAX_EVENTS + 1)
+        sl.trim(self.tmp, "k7q2")                       # within the caps: nothing happens
+        self.assertEqual(len(self.lines()), len(rows))
+
+    def test_the_log_is_trimmed_by_size_and_dropped_counts_add_up_across_trims(self):
+        sl = self.sl
+        total = 0
+        for n in range(1200):
+            total += sl.append(self.tmp, "k7q2", "point", now=n, text="z" * 190)
+        p = self.tmp / ".sessions" / "log" / "k7q2.jsonl"
+        self.assertLessEqual(p.stat().st_size, sl.MAX_BYTES)
+        rows = [json.loads(r) for r in self.lines()]
+        self.assertEqual(rows[0]["t"], "trimmed")
+        self.assertEqual(sum(1 for r in rows if r["t"] != "trimmed") + rows[0]["dropped"], total)
+        self.assertEqual(sum(1 for r in rows if r["t"] == "trimmed"), 1)   # an old marker is folded in
+
+    def test_tail_merges_a_session_with_the_ids_folded_into_it_by_time(self):
+        sl = self.sl
+        sl.append(self.tmp, "k7q2", "task", now=10)
+        sl.append(self.tmp, "p4m8", "task", now=5)
+        sl.append(self.tmp, "k7q2", "end", now=20)
+        self.assertEqual([e["ts"] for e in sl.tail(self.tmp, {"k7q2", "p4m8"})], [5, 10, 20])
+
+    def test_clean_keeps_a_short_safe_label_and_nothing_else(self):
+        c = self.sl.clean
+        self.assertEqual(c("claude-fable-5-2", 80), "claude-fable-5-2")
+        self.assertEqual(c("  Darwin   arm64\n", 32), "Darwin arm64")
+        self.assertEqual(c("<img src=x onerror=1>&\"'`${HOME}", 80), "img srcx onerror1HOME")
+        self.assertEqual(c("a\x00b\u202ec\u3042", 80), "abc")
+        self.assertEqual(c("x" * 100, 16), "x" * 16)
+        self.assertEqual(c("ab  ", 2), "ab")
+        for bad in (None, True, ["a"], {"a": 1}, b"x"):
+            self.assertEqual(c(bad, 10), "")
+        self.assertEqual(c(2, 10), "2")
+
+    def test_clean_fields_reads_only_the_named_details_and_drops_empty_ones(self):
+        got = self.sl.clean_fields({"agent": "omp", "model": "m" * 200, "effort": "", "mode": None,
+                                    "via": "root", "last_prompt": "secret", "env": {"A": "b"}, "os": "Darwin arm64"})
+        self.assertEqual(got, {"agent": "omp", "model": "m" * 80, "os": "Darwin arm64"})
+        self.assertEqual(self.sl.clean_fields({"via": "hook"}), {"via": "hook"})
+        self.assertEqual(self.sl.clean_fields("nope"), {})
+
+    def test_meta_merges_details_never_clears_and_writes_only_on_change(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "effort": "high"}, now=1)
+        m = sl.meta_path(self.tmp, "k7q2")
+        stamp = m.stat().st_mtime_ns
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a"}, now=2)
+        self.assertEqual(m.stat().st_mtime_ns, stamp)
+        sl.update_meta(self.tmp, "k7q2", {"model": "", "mode": "never"}, now=3)
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "high", "mode": "never"})
+        self.assertEqual(sl.get_meta(self.tmp, "p4m8"), {})
+        self.assertEqual(sl.update_meta(self.tmp, "../x", {"model": "a"}), {})
+
+    def test_a_model_change_is_an_event_but_the_first_report_is_not(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a"}, now=10)
+        self.assertEqual(sl.tail(self.tmp, "k7q2"), [])
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-b"}, now=20)
+        self.assertEqual(sl.tail(self.tmp, "k7q2"), [{"t": "model", "ts": 20, "from": "claude-a", "to": "claude-b"}])
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-b"}, now=30)
+        self.assertEqual(len(sl.tail(self.tmp, "k7q2")), 1)
+
+    def test_a_self_report_fills_blanks_but_never_replaces_what_a_hook_reported(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
+        sl.update_meta(self.tmp, "k7q2", {"model": "guess", "effort": "low", "via": "self"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "low", "via": "hook"})
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-b", "via": "hook"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-b")
+        self.assertEqual(sl.tail(self.tmp, "k7q2")[-1]["to"], "claude-b")
+
+    def test_counters_accumulate_beside_the_details(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a"})
+        sl.bump(self.tmp, "k7q2", "posted")
+        sl.bump(self.tmp, "k7q2", "posted", 2)
+        sl.bump(self.tmp, "k7q2", "bogus")
+        sl.update_meta(self.tmp, "k7q2", {"effort": "high"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2")["counts"], {"posted": 3})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-a")
+
+    def test_purge_removes_both_files_and_only_for_the_ids_given(self):
+        sl = self.sl
+        for i in ("k7q2", "p4m8"):
+            sl.append(self.tmp, i, "task")
+            sl.update_meta(self.tmp, i, {"model": "m"})
+        self.assertEqual(sl.purge(self.tmp, {"k7q2"}), 2)
+        self.assertEqual((sl.tail(self.tmp, "k7q2"), sl.get_meta(self.tmp, "k7q2")), ([], {}))
+        self.assertEqual(len(sl.tail(self.tmp, "p4m8")), 1)
+        self.assertEqual(sl.purge(self.tmp, ["k7q2", "../x"]), 0)
+
+    def test_the_session_files_stay_out_of_the_heartbeat_glob(self):
+        sl = self.sl
+        sl.append(self.tmp, "k7q2", "task")
+        sl.update_meta(self.tmp, "k7q2", {"model": "m"})
+        self.assertEqual(list((self.tmp / ".sessions").glob("*.json")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
