@@ -33,11 +33,12 @@ from hub.reviewer import (REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_
 from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
-from hub.drafts import (ITEM_ID, STATUS_ORDER, VERDICT_WORDS, drafts, find_finding, fmt_choice, mention_map, parse,
+from hub.drafts import (ITEM_ID, STATUS_ORDER, TLDR, VERDICT_WORDS, drafts, find_finding, fmt_choice, mention_map, parse,
                         parse_decision, parse_report, rebuild, resolved_line, unanswered)
 from hub.settings import (clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
+from hub.pages.cards import findings_view
 from hub.pages.today import (go_line, today_page)
 from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
@@ -1068,6 +1069,11 @@ class Handler(BaseHTTPRequestHandler):
         platform = rel.parts[0] if len(rel.parts) > 1 else ""
         st = load_state().get(relp, {})
         status = status_of(load_state(), relp, data)
+        me = next((d for d in items if d["rel"] == relp), {})
+        fs = me.get("findings") if platform == "findings" else None  # a findings card's status is derived from its findings
+        is_rep = platform == "reports"
+        if fs:
+            status = me["status"]
         mentions = mention_map(info["draft"], info["platform"]) if platform == "slack" else {}
         # the source, escaped; renderMd() in the page turns it into HTML (shown as text without JS)
         md = lambda s: f"<div class='md'><pre class='md-src'>{esc(autolink(s))}</pre></div>"
@@ -1085,6 +1091,8 @@ class Handler(BaseHTTPRequestHandler):
             label = esc(info["dest_label"] or short_url(info["dest_url"]))
             dest = f"<a href='{esc(info['dest_url'])}' target='_blank'>→ {label}</a>" if info["dest_url"] else f"→ {label}"
         reason = f"<div class='reason'>Rejected: {esc(st['note'])}</div>" if status == "rejected" and st.get("note") else ""
+        if status == "read":
+            reason = "<div class='upd'>Marked read</div>"
         if status == "updating":
             reason = "<div class='upd'>Update requested, the agent is re-checking the data" + (f": {esc(st['note'])}" if st.get("note") else "") + "</div>"
 
@@ -1119,6 +1127,15 @@ class Handler(BaseHTTPRequestHandler):
                 f"<div class='slackprev platprev' data-src='{esc(info['platform'])}'></div>"
                 f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
             )
+            editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
+        elif fs:
+            owner = (card_owners().get(relp) or ("",))[0]
+            view = findings_view(relp, text, fs, load_state(), owner, md)
+            editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
+        elif is_rep:  # TL;DR first, then the report; its questions get the decision buttons below
+            rep = parse_report(text)
+            view = (f"<div class='card'><h3>TL;DR · about {rep['minutes']} min</h3><p>{esc(rep['tldr'])}</p></div>" if rep["tldr"] else "")
+            view += f"<div class='card'>{md(TLDR.sub('', text, 1))}</div>"
             editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
         else:
             view = f"<div class='card'>{md(text)}</div>"
@@ -1157,7 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
                              f"<div class='diff'>{''.join(rows)}</div></div>")
         if vers or hist:
             ev = [(v["ts"], f"<b>v{n}</b> {'created' if n == 1 else 'revised'}") for n, v in enumerate(vers, 1)]
-            ev += [(h["ts"], f"you: <b>{esc(h['action'])}</b> on v{vnum.get(h.get('sha'), '?')}" + (f" · {esc(h['note'])}" if h.get("note") else ""))
+            ev += [(h["ts"], f"you: <b>{esc(h['item'] + ' · ' if h.get('item') else '')}{esc(h['action'])}</b> on v{vnum.get(h.get('sha'), '?')}" + (f" · {esc(h['note'])}" if h.get("note") else ""))
                    for h in hist if h.get("action") != "edited"]
             ev += [(h["ts"], f"you edited the text (v{vnum.get(h.get('sha'), '?')})") for h in hist if h.get("action") == "edited"]
             ev.sort(key=lambda e: e[0], reverse=True)
@@ -1168,9 +1185,12 @@ class Handler(BaseHTTPRequestHandler):
 
         crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
+        if is_rep and parse_report(text)["questions"]["groups"]:  # only the Questions section gets buttons
+            dec = parse_report(text)["questions"]
         decide_card = ""
-        resolved = dec is not None and (bool(resolved_line(text)) or status == "dismissed")
-        if dec is not None and resolved and not resolved_line(text):
+        rline = resolved_line(text) if platform == "decisions" else None
+        resolved = dec is not None and (bool(rline) or status == "dismissed")
+        if dec is not None and resolved and not rline:
             parked_note = st.get("note", "")
             decision_bar = (
                 "<div class='bar' id='vbar'><div class='in'>"
@@ -1180,7 +1200,7 @@ class Handler(BaseHTTPRequestHandler):
                 + (f"<button onclick=\"go('{href(nxt)}')\">Next \u2192</button>" if nxt else "")
                 + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
             )
-        elif dec is not None and resolved:
+        elif dec is not None and resolved:  # (decisions only: rline is set)
             decision_bar = (
                 "<div class='bar' id='vbar'><div class='in'>"
                 "<span class='resolved-tag'>\u2713 Resolved \u2014 no action needed</span><span class='sp'></span>"
@@ -1212,7 +1232,8 @@ class Handler(BaseHTTPRequestHandler):
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>" + main
                     + "<button onclick=\"decide('dismissed')\">Not now</button><button onclick='edit(true)'>Edit</button>"
-                    "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
+                    + ("" if is_rep else "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>")
+                    + "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
                     + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
                     + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
                 )
@@ -1236,7 +1257,18 @@ class Handler(BaseHTTPRequestHandler):
         )
         body += ("<div id='goconfirm' class='goconfirm'>\u26a0 <b>Confirm prod go.</b> This authorizes: <code class='gl'></code>"
             "<button class='ok' onclick='confirmGo()'>Confirm prod go</button><button onclick='cancelGo()'>Cancel</button></div>")
-        body += decision_bar if dec is not None else (
+        # A findings card has no whole-card Accept or Reject: each finding has its own buttons. A report with no
+        # questions is read (Done); one with questions is answered above.
+        card_bar = (
+            "<div class='bar' id='vbar'><div class='in'>"
+            + ("<button class='ok' onclick='markRead()'>Done</button><button onclick=\"decide('dismissed')\">Not now</button>" if is_rep else "")
+            + "<button onclick='edit(true)'>Edit</button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button>"
+            "<span class='sp'></span>"
+            + (f"<button onclick=\"go('{href(prv)}')\">← Prev</button>" if prv else "")
+            + (f"<button onclick=\"go('{href(nxt)}')\">Next pending →</button>" if nxt else "")
+            + "<div id='reasonbox'><textarea id='note' rows='2' placeholder='Your question or note'></textarea></div></div></div>"
+        )
+        body += decision_bar if dec is not None else card_bar if (fs or is_rep) else (
             "<div class='bar' id='vbar'><div class='in'>"
             "<button class='ok' onclick=\"decide('accepted')\">Accept</button>"
             "<button class='no' onclick=\"decide('rejected')\">Reject</button>"

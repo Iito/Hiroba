@@ -12,7 +12,18 @@ and `hosts/pi/package.json`.
   Won't fix) is `POST /api/decision` with `item` and the finding's sha, logged as `verdict`; Ask and
   Undo send `asked` and `reopened` with the same `item`. A report's questions are read from its
   `## Questions` section only, and Done on a report with none logs `read`. `verdict` and `read`
-  wake the card's owner like any other click. The pages show these cards as plain drafts for now.
+  wake the card's owner like any other click.
+- Today has a Findings group and a To read group. Findings lists the cards with an undecided
+  finding, high severity first, then oldest, one compact row per finding with Fix, Later, Won't fix
+  and Ask; a verdict leaves "F2 fix · sent · Undo" and Undo reopens it. Findings that are decided but
+  still open fold into one line. To read lists unread reports with their TL;DR, reading time and
+  questions, which use the same option buttons as a decision card. Five cards of each show, the rest
+  fold. A "findings open" KPI links to the Findings tab, "need you" counts a findings card once and
+  a report only if it asks something, and Recent clicks show "F3: fix".
+- A findings card's page shows each finding with its severity, state, the agent's Fixed / Withdrawn /
+  Tracked line, your verdict, and its own buttons. It has no whole-card Accept or Reject. A report's
+  page shows the TL;DR and the text, with buttons only for the options under `## Questions`.
+  Findings and reports have tabs for their statuses (tracking, closed, read).
 - A platform you had already named `findings` or `reports` keeps its label and color; the hub logs
   one line about it. A new platform can't take those names.
 

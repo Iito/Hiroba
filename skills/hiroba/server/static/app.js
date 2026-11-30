@@ -53,6 +53,15 @@ async function decide(action){
   if(await post('/api/decision',{path:B.path,action,note:[q, ($('dnote')&&$('dnote').value.trim())||''].filter(Boolean).join(' / '),sha:B.sha})){
     toast({accepted:'Accepted',rejected:'Rejected',refresh:'Update requested',dismissed:'Set aside'}[action]); setTimeout(()=>go(B.next||'/'),400)}
 }
+async function markRead(){if(await post('/api/decision',{path:B.path,action:'read',note:'',sha:B.sha})){toast('Marked read');setTimeout(()=>go(B.next||'/'),400)}}
+// One finding on a findings card (static/finding.js builds the body). The page reloads to show the new state.
+async function fclick(b){
+  const row=b.closest('[data-item]'),act=b.dataset.fact,n=$('fnote')?$('fnote').value:'';
+  const body=findingBody(B.path,row.dataset.item,row.dataset.fsha,act,n);
+  if(!body){toast('Type your question in the note box first');if($('fnote'))$('fnote').focus();return}
+  if(await post('/api/decision',body)){toast({fix:'Fix',later:'Later',wontfix:"Won't fix",ask:'Question sent',undo:'Reopened'}[act]+' · '+row.dataset.item);setTimeout(()=>go(),400)}
+}
+document.addEventListener('click',e=>{const b=e.target.closest('[data-fact]');if(b)fclick(b)});
 function edit(on){document.body.classList.toggle('editing',on!==false);setTimeout(padBars,0);if(on!==false){($('ed-draft')||$('ed-raw')).focus();preview()}}
 async function save(){
   const d=$('ed-draft'), p=$('ed-plat');
@@ -178,16 +187,18 @@ document.addEventListener('keydown',e=>{
   if(typing||e.metaKey||e.ctrlKey||e.altKey) return;
   if(!B.path && e.key==='j'){const a=document.querySelector('.row');a&&go(a.href)}
   if(!B.path) return;
-  if(B.kind==='decisions'){
+  // decisions, findings and reports have no whole-card Accept or Reject (a findings card or report has no Update either)
+  const CARDWIDE=B.kind==='decisions'||B.kind==='findings'||B.kind==='reports';
+  if(B.kind==='decisions'||(B.kind==='reports'&&B.hasopts==='1')){
     const opts=[...document.querySelectorAll('button.opt')];
     if(/^[1-9]$/.test(e.key) && opts[+e.key-1]){toggleOpt(opts[+e.key-1].dataset.l);return}
     if(e.key==='g'){B.hasopts==='1'?choose(JSON.parse(B.rec||'[]').length?JSON.parse(B.rec):null):choose([]);return}
     if(e.key==='Enter' && !typing){choose();return}
     if(e.key==='n'){decide('dismissed');return}
   }
-  if(e.key==='a' && B.kind!=='decisions') decide('accepted');
-  else if(e.key==='r' && B.kind!=='decisions') decide('rejected');
-  else if(e.key==='u') decide('refresh');
+  if(e.key==='a' && !CARDWIDE) decide('accepted');
+  else if(e.key==='r' && !CARDWIDE) decide('rejected');
+  else if(e.key==='u' && B.kind!=='findings' && B.kind!=='reports') decide('refresh');
   else if(e.key==='e'){e.preventDefault();edit(true)}
   else if(e.key==='j' && B.next) go(B.next);
   else if(e.key==='k' && B.prev) go(B.prev);

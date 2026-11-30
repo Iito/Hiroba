@@ -139,7 +139,7 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
         f"<title>{esc(title)} · Hiroba</title>{_css('app.css')}</head>"
         f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
-        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('app.js')}</body></html>"
+        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('finding.js')}{_js('app.js')}</body></html>"
     ).encode()
 
 
@@ -207,12 +207,25 @@ def autolink(text: str) -> str:
     return "".join(out + [link(text[last:])])
 
 
+def row_meta(d: dict) -> str:
+    """The line a findings or report card shows in a list instead of its first words."""
+    fs = d.get("findings")
+    if fs:
+        left = [f for f in fs if not f["closed"]]
+        high = sum(1 for f in left if f["severity"] == "high")
+        return f"{len(left)} of {len(fs)} open" + (f" · {high} high" if high else "") + (f" · {sum(1 for f in fs if f['undecided'])} to decide" if left else "")
+    rep = d.get("report")
+    if rep:
+        return f"about {rep['minutes']} min" + (f" · {rep['questions']} question{'' if rep['questions'] == 1 else 's'}" if rep["questions"] else "") + (f" · {rep['tldr']}" if rep["tldr"] else "")
+    return ""
+
+
 def row(d: dict) -> str:
     return (
         f"<a class='row' href='{href(d['rel'])}'><div class='top'>{chip(d['platform'])}<span class='ttl'>{esc(d['name'])}</span>"
         f"<span class='status {d['status']}'>{d['status']}</span><span class='meta' style='margin:0'>{ago(d['mtime'])}</span></div>"
         + (f"<div class='meta' style='margin:0 0 4px'>→ {dest_html(d['dest'], links=False)}</div>" if d["dest"] else "")
-        + f"<div class='pv'>{esc(d['preview'])}</div></a>"
+        + f"<div class='pv'>{esc(row_meta(d) or d['preview'])}</div></a>"
     )
 
 
