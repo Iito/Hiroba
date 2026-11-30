@@ -28,6 +28,8 @@ FILTERS = {  # chip name -> the event types it keeps; None keeps all
     "status": ("start", "resume", "end", "rename", "task", "point", "blocker", "unblock", "model", "summary", "trimmed"),
 }
 LABEL = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}
+AGENTS = {"claude": "Claude Code", "claude-code": "Claude Code", "codex": "Codex", "gemini": "Gemini CLI",
+          "vibe": "Mistral Vibe", "pi": "Pi", "omp": "oh-my-pi", "openclaw": "OpenClaw"}
 EMPTY = "<span class='nr'>not reported</span>"
 BODY_MAX = 1200
 
@@ -181,9 +183,31 @@ def listen_line(rec: dict) -> str:
     return f"not listening, last listened {ago(last)}" if last else "never listened"
 
 
+def _n(counts, k) -> int:
+    v = counts.get(k) if isinstance(counts, dict) else 0
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+
 def auto_summary(meta: dict, stat: dict) -> str:
-    """The line shown when the agent wrote no summary ("auto"). S6 builds it from the counters and the status."""
-    return ""
+    """The line shown when the agent wrote no summary ("auto"), plain text from the counters and the
+    status file: "3 cards posted (2 accepted), 5 messages, blocked 40 min on X, last task Y". The hub
+    calls no model. "" when there is nothing to say."""
+    counts = meta.get("counts") if isinstance(meta, dict) else {}
+    stat = stat if isinstance(stat, dict) else {}
+    bits = []
+    posted, accepted = _n(counts, "posted"), _n(counts, "accepted")
+    if posted:
+        bits.append(f"{posted} card{'s' if posted != 1 else ''} posted" + (f" ({accepted} accepted)" if accepted else ""))
+    msgs = _n(counts, "msg_in") + _n(counts, "msg_out")
+    if msgs:
+        bits.append(f"{msgs} message{'s' if msgs != 1 else ''}")
+    if stat.get("blocker"):
+        since = stat.get("blocker_since")
+        mins = int((time.time() - since) // 60) if isinstance(since, (int, float)) and not isinstance(since, bool) and since > 0 else 0
+        bits.append((f"blocked {mins} min on " if mins >= 1 else "blocked on ") + str(stat["blocker"])[:120])
+    if stat.get("task"):
+        bits.append("last task " + str(stat["task"])[:120])
+    return ", ".join(bits)
 
 
 def summary_html(meta: dict, stat: dict) -> str:
@@ -273,7 +297,7 @@ def session_page(rec: dict, query: str = "") -> bytes:
     if cwd and beat.get("branch"):
         cwd += f" @ <code>{esc(beat['branch'])}</code>"
     host = rec.get("host") or beat.get("host") or ""
-    agent = esc(pub["agent"]) + (f" {esc(pub['agent_version'])}" if pub["agent"] and pub["agent_version"] else "")
+    agent = esc(AGENTS.get(str(pub["agent"]).lower(), pub["agent"])) + (f" {esc(pub['agent_version'])}" if pub["agent"] and pub["agent_version"] else "")
     machine = esc(host or "this machine") + (f" · {esc(meta['os'])}" if isinstance(meta.get("os"), str) and meta["os"] else "")
     sid = rec.get("sid") if rec.get("kind") != "name" else ""
     details = "<dl class='kv'>" + "".join((

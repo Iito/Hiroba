@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Session board CLI: what each agent session works on, and leases on cards/tasks.
 
-  board.py status --as NAME --task "..." [--card PATH] [--point "..."]... [--blocker "..."] [--clear-blocker]
+  board.py status --as NAME --task "..." [--card PATH] [--point "..."]... [--blocker "..."] [--clear-blocker] [--summary "..."]
   board.py claim CARD --as NAME [--ttl 2h] [--note "..."]   # exit 1 if someone else holds it
   board.py release CARD --as NAME
   board.py list
@@ -99,7 +99,7 @@ def _survivor(root: Path, who: str) -> str:
 
 def set_status(root: Path, who: str, task: str | None = None, card: str | None = None, points=(),
                blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True,
-               sid: str | None = None, label: str | None = None) -> dict:
+               sid: str | None = None, label: str | None = None, summary: str | None = None) -> dict:
     """Save a session's status. `who` is its hub id: the file is .sessions/by-id/<who>.json."""
     d_ = root / ".sessions" / "by-id"
     d_.mkdir(parents=True, exist_ok=True)
@@ -131,6 +131,8 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         d["sid"] = sid
     d.update(id=who, name=label or who, ts=now)
     write(f, d)
+    if summary:   # meta + the `summary` event, written once here for the hub and the local CLI alike
+        sessionlog.set_summary(root, _survivor(root, who), summary, now=now)
     if evs:
         sid_ = _survivor(root, who)
         for t, text in evs:
@@ -574,12 +576,12 @@ def cmd_status(a, root: Path) -> None:
     if remote()[0]:
         code, d = http("POST", "/api/status", {"as": who["id"], "task": a.task, "card": a.card, "points": a.point or [],
                                                "blocker": a.blocker, "clear_blocker": a.clear_blocker,
-                                               "sid": session_id()})
+                                               "sid": session_id(), "summary": a.summary})
         if code != 200:
             _fail(code, d)
     else:
         set_status(root, who["id"], a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id(),
-                   label=who["name"] or who["id"])
+                   label=who["name"] or who["id"], summary=a.summary)
     print(f"status saved for {_label(who)}")
 
 
@@ -1036,6 +1038,7 @@ def main() -> None:
     s.add_argument("--point", action="append")
     s.add_argument("--blocker")
     s.add_argument("--clear-blocker", action="store_true")
+    s.add_argument("--summary", help="one line on what is done and what is left (600 characters); replaces the last one")
     c = sub.add_parser("claim")
     c.add_argument("card")
     c.add_argument("--as", dest="name")
