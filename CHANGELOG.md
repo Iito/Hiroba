@@ -43,6 +43,16 @@ and `hosts/pi/package.json`.
 
 - A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
 - Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
+- Each session has a page, `/board/<id>`: a summary when the agent wrote one, what it is doing now (task,
+  blocker, last points, card, claims, listening), a details table (agent and version, model, effort, mode,
+  machine, directory, start and last seen, Hiroba client), a box to message it, and its timeline, newest
+  first, 50 rows at a time with All, Cards, Messages and Status filters and an Older link. Every session
+  card on the board links to it, and so do ids in message heads and the owner of a card on Today, the
+  board's tables and the cards. A name or a folded id redirects to the session that holds it, an ended
+  session keeps its page greyed with no compose box, a forgotten id answers 410 and an unknown one 404.
+  The page reads only that session's own files and one seek per message row, never the shared logs. Message
+  text in the timeline shows only to the signed-in reviewer once a passcode is set; without one it is as open
+  as the board.
 - Session history now fills in. Each action writes one short line to the session's own log: a
   `start`, `end` or `resume` (from a heartbeat, `/api/session`, `board.py join` and `leave`, or a heartbeat
   file a hook wrote locally), a `rename`, `task`, `point`, `blocker` and `unblock` from `board.py status`,
