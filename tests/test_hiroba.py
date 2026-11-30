@@ -830,7 +830,7 @@ class HirobaTest(unittest.TestCase):
     def test_today_refresh_keeps_the_reader_in_place(self):
         js = self.s.T_JS
         self.assertIn("document.hidden||Date.now()-lastTouch<4000", js)
-        self.assertIn("n.innerHTML!==o.innerHTML", js)
+        self.assertIn("flat(n.innerHTML)!==flat(o.innerHTML)", js)
         self.assertIn("scrollBy(0,a.getBoundingClientRect().top-anchor.top)", js)
         self.assertIn("focus({preventScroll:true})", js)
         self.assertIn("},15000);", js)
@@ -4356,7 +4356,10 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(card()["status"], "pending")  # F3 still has no verdict (F1 is fixed, F2 decided)
         self.assertEqual(self.verdict(rel, "F3", "later")[0], 200)
         self.assertEqual(card()["status"], "tracking")
-        self.assertEqual(self.verdict(rel, "F2", "wontfix")[0], 200)  # replaces its earlier verdict; closes it
+        self.assertEqual(self.verdict(rel, "F2", "wontfix")[0], 409)  # it has one already: undo first (see the 409 test)
+        self.assertEqual(self.verdict(rel, "F2", "", action="reopened")[0], 200)
+        self.assertEqual(self.verdict(rel, "F3", "", action="reopened")[0], 200)
+        self.assertEqual(self.verdict(rel, "F2", "wontfix")[0], 200)  # closes it
         self.assertEqual(self.verdict(rel, "F3", "wontfix")[0], 200)
         self.assertEqual(card()["status"], "closed")
         self.assertEqual(self.call("GET", quoted)[0], 200)
@@ -4429,6 +4432,8 @@ class HirobaTest(unittest.TestCase):
         n = len(self.log())
         self.assertEqual(self.verdict(rel, "F3", "later")[0], 200)
         self.assertEqual(len(self.agent("GET", f"/api/wait?as={a}&after={n}&timeout=0")[1]["clicks"]), 1)
+        self.assertEqual(self.verdict(rel, "F2", "", action="reopened")[0], 200)  # F2 has a verdict: undo before the next one
+        n += 1
         self.assertEqual(self.s.wait_clicks("anon", n, 0)["lines"], n + 1)
         # An owner that is gone: every listener gets it.
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
@@ -4564,8 +4569,10 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual((body["path"], body["item"], body["sha"]), (rel, "F2", row.group(1)))
             if act != "ask":
                 self.assertEqual(self.call("POST", "/api/decision", body)[0], 200, act)
+                if act != "undo":  # a second verdict needs the first one undone
+                    self.assertEqual(self.call("POST", "/api/decision", self.finding_body(rel, "F2", row.group(1), "undo", ""))[0], 200)
         self.assertIsNone(self.finding_body(rel, "F2", row.group(1), "ask", "  "))  # an Ask needs its question
-        self.assertEqual([(e["item"], e["action"]) for e in self.log()], [("F2", "verdict"), ("F2", "verdict"), ("F2", "verdict"), ("F2", "reopened")])
+        self.assertEqual([(e["item"], e["action"]) for e in self.log()], [("F2", "verdict"), ("F2", "reopened")] * 3 + [("F2", "reopened")])
 
     def read_static(self, name):
         return (SERVER / "static" / name).read_text()
@@ -4687,7 +4694,8 @@ class HirobaTest(unittest.TestCase):
         rel = self.put("findings/Perf.md", text)
         self.s.set_owner(rel, "alpha", owner_id=a)
         page = self.page_of(rel)
-        self.assertIn("Fixed per alpha: PR 12", page)  # what the agent wrote, never shown as your click
+        self.assertIn("Fixed per the agent: PR 12", page)  # nobody recorded it: not credited to the card's owner
+        self.assertNotIn("per alpha", page)
         self.assertIn("Tracked: <a href='/backlog/slow%20query.md'>backlog/slow query.md</a>", page)
 
     def test_a_findings_file_without_finding_sections_stays_a_plain_card(self):
@@ -4722,10 +4730,10 @@ class HirobaTest(unittest.TestCase):
 
     def test_the_card_page_keys_leave_findings_and_reports_without_accept_or_reject(self):
         js = self.read_static("app.js")
-        self.assertIn("const CARDWIDE=B.kind==='decisions'||B.kind==='findings'||B.kind==='reports'", js)
+        self.assertIn("const CARDWIDE=B.kind==='decisions'||B.ctype==='findings'||B.ctype==='reports'", js)
         self.assertIn("e.key==='a' && !CARDWIDE", js)
         self.assertIn("e.key==='r' && !CARDWIDE", js)
-        self.assertIn("B.kind==='reports'&&B.hasopts==='1'", js)  # 1-9 and g only where there are options
+        self.assertIn("B.ctype==='reports'&&B.hasopts==='1'", js)  # 1-9 and g only where there are options
 
     def test_findings_and_reports_have_tabs_with_their_own_statuses(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
@@ -4764,6 +4772,8 @@ class HirobaTest(unittest.TestCase):
 
     def resolve_finding(self, rel, item="F2", kind="fixed", ref="commit abc123", **body):
         self.s.config.TOKEN = "secret-abc"
+        if "as" not in body:
+            body["as"] = self.hub_id("s-fixer", "fixer")  # a session of its own: the cards in these tests have no owner
         return self.agent("POST", "/api/finding", {"path": rel, "item": item, "kind": kind, "ref": ref, **body})
 
     def test_api_finding_writes_the_resolution_line_and_keeps_the_verdict(self):
@@ -4806,7 +4816,7 @@ class HirobaTest(unittest.TestCase):
         rel = self.put("findings/Review.md", self.FINDINGS)
         cookie = self.signed_in()
         self.s.config.TOKEN = "secret-abc"
-        body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "x"}
+        body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "x", "as": self.hub_id("s-fixer", "fixer")}
         self.assertEqual(self.call("POST", "/api/finding", body)[0], 401)
         self.assertEqual(self.call("POST", "/api/finding", body, headers=cookie)[0], 401)  # the reviewer's cookie isn't a key
         self.assertEqual(self.agent("POST", "/api/finding", body, token="wrong")[0], 401)
@@ -4936,13 +4946,302 @@ class HirobaTest(unittest.TestCase):
         orig = board.http
         board.http = lambda method, path, body=None, **kw: (sent.append((method, path, body)) or (200, {"path": "findings/R.md", "item": "F3", "resolution": "fixed", "sha": "ab"}))
         try:
-            ns = board.argparse.Namespace(kind="fixed", card="findings/R.md", item="F3", ref="commit 9")
-            with mock.patch("sys.stdout", io.StringIO()) as out:
+            ns = board.argparse.Namespace(kind="fixed", card="findings/R.md", item="F3", ref="commit 9", name="alpha")
+            with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch.object(board, "me", lambda a, root, files=False: {"id": "k7q2", "name": "alpha"}), \
+                    mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
                 board.cmd_finding(ns, self.tmp)
             self.assertEqual(out.getvalue().strip(), "F3 fixed in findings/R.md")
         finally:
             board.http = orig
-        self.assertEqual(sent, [("POST", "/api/finding", {"path": "findings/R.md", "item": "F3", "kind": "fixed", "ref": "commit 9"})])
+        self.assertEqual(sent, [("POST", "/api/finding", {"path": "findings/R.md", "item": "F3", "kind": "fixed", "ref": "commit 9", "as": "k7q2"})])
+
+    # ---------- review fixes: fenced code, second verdicts, configured platforms, who wrote a line ----------
+
+    FENCED = (
+        "Destination: hiroba hub\n\n"
+        "### F1. Shell snippet\nSeverity: high\nWhere: install.sh.\n```sh\n# a comment, not a heading\n### F2. fake\n**Fixed:** not a resolution\n```\n"
+        "The substance after the fence.\n\n"
+        "### F2. The real second\nWhere: elsewhere.\n\n"
+        "## Notes\n\nTail.\n")
+
+    def test_a_code_fence_is_never_structure_in_a_findings_card(self):
+        fs = self.s.parse_findings(self.FENCED)
+        self.assertEqual([(f["id"], f["title"]) for f in fs], [("F1", "Shell snippet"), ("F2", "The real second")])
+        self.assertIn("The substance after the fence.", fs[0]["body"])  # a "# comment" in the fence didn't end F1
+        self.assertEqual((fs[0]["resolution"], fs[0]["severity"]), ("", "high"))  # a fenced **Fixed:** resolves nothing
+        # The sha covers what follows the comment, so changing it makes the verdict stale.
+        edited = self.s.parse_findings(self.FENCED.replace("The substance after the fence.", "Different substance."))
+        self.assertNotEqual(edited[0]["sha"], fs[0]["sha"])
+        self.assertEqual(edited[1]["sha"], fs[1]["sha"])
+        # ~~~ fences, a longer opener holding a shorter fence line, and an unclosed fence (runs to the end).
+        t = "### F1. a\n~~~\n# c\n### F9. no\n~~~\nafter\n### F2. b\n````\n```\n## Not a section\n````\ntail\n### F3. c\n```\n# open to the end\n### F4. x\n"
+        fs = self.s.parse_findings(t)
+        self.assertEqual([f["id"] for f in fs], ["F1", "F2", "F3"])
+        self.assertIn("after", fs[0]["body"])
+        self.assertIn("tail", fs[1]["body"])
+        self.assertIn("### F4. x", fs[2]["body"])
+        self.assertEqual(self.s.parse_findings("### F1. a\n~~~\n```\n### F2. still code\n~~~\n### F3. c\n")[-1]["id"], "F3")  # ``` doesn't close ~~~
+
+    def test_api_finding_writes_outside_a_code_fence(self):
+        rel = self.put("findings/Fenced.md", self.FENCED)
+        before = {f["id"]: f["sha"] for f in self.s.parse_findings(self.FENCED)}
+        self.assertEqual(self.resolve_finding(rel, "F1", "fixed", "commit 1")[0], 200)
+        text = (self.tmp / rel).read_text()
+        self.assertIn("```\nThe substance after the fence.\n**Fixed:** commit 1\n\n### F2.", text)
+        self.assertEqual(text.count("**Fixed:** not a resolution"), 1)  # the fenced one stays as it was
+        fs = {f["id"]: f for f in self.s.parse_findings(text)}
+        self.assertEqual((fs["F1"]["resolution"], fs["F1"]["resolution_text"]), ("fixed", "commit 1"))
+        self.assertEqual({k: v["sha"] for k, v in fs.items()}, before)
+        # A finding that ends inside a fence that never closes gets its line before that fence.
+        open_ = self.put("findings/Open.md", "### F1. a\nWhere: x.\n```\ncode\n")
+        self.assertEqual(self.resolve_finding(open_, "F1", "tracked", "backlog/x.md")[0], 200)
+        text = (self.tmp / open_).read_text()
+        self.assertEqual(text, "### F1. a\nWhere: x.\n**Tracked:** backlog/x.md\n```\ncode\n")
+        self.assertEqual(self.s.parse_findings(text)[0]["resolution"], "tracked")
+        # Only a fenced line and the real one is added; a second call replaces the real one only.
+        self.assertEqual(self.resolve_finding(rel, "F1", "withdrawn", "not real")[0], 200)
+        text = (self.tmp / rel).read_text()
+        self.assertEqual((text.count("**Fixed:**"), text.count("**Withdrawn:** not real")), (1, 1))
+
+    def test_a_questions_heading_in_a_code_fence_is_ignored(self):
+        fenced = "**TL;DR:** x\n\n## Analysis\n\n```md\n## Questions\n\n- **(a) Yes.** fake\n```\n\nProse.\n"
+        self.assertEqual(self.s.parse_report(fenced)["questions"]["groups"], [])
+        self.assertEqual(importlib.import_module("hub.drafts").questions_section(fenced), "")
+        real = ("**TL;DR:** x\n\n## Questions\n\n**1. Pick.**\n\n```md\n## Not the end\n```\n\n- **(a) Yes.** y\n- **(b) No.** n\n\n## After\n\n- **(a) Prose.** no\n")
+        q = self.s.parse_report(real)["questions"]
+        self.assertEqual([i for i, _ in q["options"]], ["a", "b"])  # the fenced ## didn't end the section; the real one did
+
+    def test_a_second_verdict_for_the_same_finding_text_is_a_409_until_undo(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.assertEqual(self.verdict(rel, "F2", "fix")[0], 200)
+        n = len(self.log())
+        for word in ("fix", "later", "wontfix"):
+            code, out = self.verdict(rel, "F2", word)
+            self.assertEqual(code, 409, word)
+            self.assertIn("already decided: undo first", out)
+        self.assertEqual(len(self.log()), n)  # nothing recorded, nobody woken
+        self.assertEqual(json.loads((self.tmp / ".review" / "state.json").read_text())[rel + "#F2"]["status"], "fix")
+        self.assertEqual(self.verdict(rel, "F3", "later")[0], 200)  # another finding is unaffected
+        self.assertEqual(self.verdict(rel, "F2", "", action="reopened")[0], 200)
+        self.assertEqual(self.verdict(rel, "F2", "later")[0], 200)  # after Undo it takes a new one
+        # A verdict for an older text of the finding is stale (409 "changed"), and a changed finding takes a new verdict.
+        (self.tmp / rel).write_text(self.FINDINGS.replace("Where: pfctl.", "Where: pfctl -sr."))
+        self.assertEqual(self.verdict(rel, "F2", "fix")[0], 200)
+        # Two clicks at once record one.
+        self.assertEqual(self.verdict(rel, "F2", "", action="reopened")[0], 200)
+        codes = []
+        ts = [threading.Thread(target=lambda: codes.append(self.verdict(rel, "F2", "fix")[0])) for _ in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        self.assertEqual(sorted(codes), [200, 409, 409, 409])
+
+    def test_a_finding_row_disables_its_buttons_while_the_click_is_in_flight(self):
+        today, card = self.read_static("today.js"), self.read_static("app.js")
+        self.assertIn("if(row.dataset.busy)return;", today)
+        self.assertIn("lock(row,true)", today)
+        self.assertIn("if(row.dataset.busy)return;", card)
+        self.assertIn("btns.forEach(x=>{x.disabled=true})", card)
+        self.assertIn("else btns.forEach(x=>{x.disabled=false})", card)
+
+    def test_a_user_platform_named_reports_or_findings_keeps_plain_cards(self):
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps(
+            {"platforms": {"reports": {"label": "Reports", "color": "#112233"}, "findings": {"label": "Bugs"}}}))
+        rep = self.put("reports/Weekly.md", "Destination: x\n\n**TL;DR:** my own draft\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+        fnd = self.put("findings/Mine.md", self.FINDINGS)
+        for rel in (rep, fnd):
+            page = self.page_of(rel)
+            self.assertIn("decide('accepted')", page, rel)
+            self.assertIn("decide('rejected')", page, rel)
+            self.assertNotIn("data-fact=", page, rel)
+            self.assertNotIn("markRead()", page, rel)
+            self.assertIn("data-ctype=''", page, rel)
+        today = self.lane()
+        self.assertNotIn("To read", today)
+        self.assertNotIn("class='c findings'", today)
+        self.assertNotIn("class='c report'", today)
+        self.assertEqual({d["rel"]: d["status"] for d in self.s.drafts() if d["platform"] in ("reports", "findings")},
+                         {rep: "pending", fnd: "pending"})
+        self.assertNotIn("findings", next(d for d in self.s.drafts() if d["rel"] == fnd))
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "read", "sha": self.sha(rep)})[0], 400)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": fnd, "item": "F2", "action": "verdict", "note": "fix", "sha": "x"})[0], 400)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "accepted", "sha": self.sha(rep)})[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": fnd, "action": "accepted", "sha": self.sha(fnd)})[0], 200)
+        self.assertEqual(self.resolve_finding(fnd, "F2", "fixed", "x")[0], 404)  # not a findings card here
+        self.assertNotIn("**Fixed:** x", (self.tmp / fnd).read_text())
+        self.assertIn("<kbd>a</kbd> accept", self.call("GET", "/" + urllib.parse.quote(fnd))[1])
+        st = self.ref_on()
+        self.call("POST", "/api/decision", {"path": rep, "action": "chose", "note": "a", "sha": self.sha(rep)})
+        self.assertFalse(st.index()["counts"].get("decision"))  # a chose on a plain draft isn't a report's answers
+
+    def test_api_finding_needs_as_and_only_the_owner_may_write(self):
+        a, b = self.pair_of()
+        rel = self.agent("POST", "/api/draft", {"platform": "findings", "title": "Review", "content": self.FINDINGS, "as": a})[1]["path"]
+        want = (self.tmp / rel).read_text()
+        body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "commit 1"}
+        self.assertEqual(self.agent("POST", "/api/finding", body)[0], 400)  # no as
+        self.assertEqual(self.agent("POST", "/api/finding", {**body, "as": ""})[0], 400)
+        self.assertEqual(self.agent("POST", "/api/finding", {**body, "as": 5})[0], 400)
+        self.assertEqual(self.agent("POST", "/api/finding", {**body, "as": "nobody-here"})[0], 404)  # never minted by this call
+        code, out = self.agent("POST", "/api/finding", {**body, "as": b})
+        self.assertEqual(code, 403)
+        self.assertIn("alpha", out)
+        self.assertEqual(self.agent("POST", "/api/finding", {**body, "as": "beta"})[0], 403)  # by name too
+        self.assertEqual((self.tmp / rel).read_text(), want)
+        self.assertFalse((self.tmp / ".review" / "findings.jsonl").exists())
+        code, out = self.agent("POST", "/api/finding", {**body, "as": a})
+        self.assertEqual((code, out["by"]), (200, "alpha"))
+        line, = [json.loads(l) for l in (self.tmp / ".review" / "findings.jsonl").read_text().splitlines()]
+        self.assertEqual({k: v for k, v in line.items() if k != "ts"},
+                         {"path": rel, "item": "F2", "kind": "fixed", "ref": "commit 1", "by_id": a, "by_name": "alpha"})
+        self.assertRegex(line["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$")
+        self.assertIn("Fixed per alpha: commit 1", self.page_of(rel))
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())  # the reviewer's clicks only
+        # The owner by name works, and a rename keeps the credit to the id.
+        self.assertEqual(self.agent("POST", "/api/finding", {**body, "item": "F3", "kind": "tracked", "ref": "backlog/x.md", "as": "alpha"})[0], 200)
+        self.assertIn("Tracked: <a href='/backlog/x.md'>", self.page_of(rel))
+        # An unowned card takes any known session, and the page names it; a hand-written line has no writer.
+        free = self.put("findings/Free.md", "### F1. a\n### F2. b\n**Fixed:** by hand\n")
+        self.assertEqual(self.agent("POST", "/api/finding", {"path": free, "item": "F1", "kind": "fixed", "ref": "pr 9", "as": b})[0], 200)
+        page = self.page_of(free)
+        self.assertIn("Fixed per beta: pr 9", page)
+        self.assertIn("Fixed per the agent: by hand", page)
+        # A later line by another writer for the same text is the one shown.
+        self.assertEqual(self.agent("POST", "/api/finding", {"path": free, "item": "F1", "kind": "fixed", "ref": "pr 9", "as": a})[0], 200)
+        self.assertIn("Fixed per alpha: pr 9", self.page_of(free))
+
+    def test_api_finding_refuses_a_symbolic_link(self):
+        outside = self.tmp.parent / (self.tmp.name + "-outside.md")
+        outside.write_text("### F1. outside\n")
+        self.addCleanup(lambda: outside.unlink())
+        (self.tmp / "findings").mkdir()
+        (self.tmp / "findings" / "Link.md").symlink_to(outside)
+        (self.tmp / "findings" / "Inner.md").symlink_to(self.tmp / "slack" / "[reply] fix.md")
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        (real / "Deep.md").write_text("### F1. d\n")
+        (self.tmp / "findings" / "dir").symlink_to(real)
+        for rel in ("findings/Link.md", "findings/Inner.md", "findings/dir/Deep.md"):
+            self.assertEqual(self.resolve_finding(rel, "F1", "fixed", "x")[0], 404, rel)
+        self.assertEqual(outside.read_text(), "### F1. outside\n")
+        self.assertEqual((real / "Deep.md").read_text(), "### F1. d\n")
+        self.assertNotIn("Fixed", (self.tmp / "slack" / "[reply] fix.md").read_text())
+
+    def test_save_and_draft_overwrite_take_the_hubs_lock(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.s.config.TOKEN = "secret-abc"
+        text = self.FINDINGS + "\nmore\n"
+        calls = {
+            "save": lambda: self.call("POST", "/api/save", {"path": rel, "sha": self.sha(rel), "content": text})[0],
+            "draft": lambda: self.agent("POST", "/api/draft", {"platform": "findings", "title": "Review", "content": text, "overwrite": True})[0],
+        }
+        for name, go in calls.items():
+            done = []
+            before = (self.tmp / rel).read_text()
+            with self.s.config.LOCK:  # a writer holding the lock keeps the endpoint waiting
+                t = threading.Thread(target=lambda: done.append(go()))
+                t.start()
+                t.join(0.3)
+                self.assertTrue(t.is_alive(), name)
+                self.assertEqual((self.tmp / rel).read_text(), before, name)
+            t.join(5)
+            self.assertEqual(done, [200 if name == "save" else 201], name)
+            self.assertEqual((self.tmp / rel).read_text(), text, name)
+            (self.tmp / rel).write_text(self.FINDINGS)
+
+    def test_save_does_not_overwrite_a_line_written_after_it_read_the_card(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        stale = self.FINDINGS + "\nmore\n"
+        done = []
+        with self.s.config.LOCK:  # the save has passed its sha check and waits for the lock...
+            t = threading.Thread(target=lambda: done.append(self.call("POST", "/api/save", {"path": rel, "sha": self.sha(rel), "content": stale})[0]))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            (self.tmp / rel).write_text(self.FINDINGS.replace("Where: pfctl.", "Where: pfctl.\n**Fixed:** c1"))  # ...while a resolution line lands
+        t.join(5)
+        self.assertEqual(done, [409])
+        self.assertIn("**Fixed:** c1", (self.tmp / rel).read_text())
+        self.assertNotIn("more", (self.tmp / rel).read_text())
+
+    def test_finding_ids_up_to_four_digits_and_titles_are_trimmed(self):
+        fs = self.s.parse_findings("### F1234. big\n### F12345. five digits\n### F7.  \u3000spaced\u3000 \t\n")
+        self.assertEqual([(f["id"], f["title"]) for f in fs], [("F1234", "big"), ("F7", "spaced")])
+        item_id = importlib.import_module("hub.drafts").ITEM_ID
+        self.assertTrue(item_id.match("F1234"))
+        self.assertIsNone(item_id.match("F12345"))
+
+    def test_crlf_cards_parse_hash_and_save_as_lf(self):
+        crlf = self.FINDINGS.replace("\n", "\r\n")
+        a, b = self.s.parse_findings(self.FINDINGS), self.s.parse_findings(crlf)
+        self.assertEqual([(f["id"], f["sha"], f["body"], f["title"]) for f in a], [(f["id"], f["sha"], f["body"], f["title"]) for f in b])
+        self.assertEqual(self.s.parse_report(self.REPORT.replace("\n", "\r\n"))["questions"]["options"], self.s.parse_report(self.REPORT)["questions"]["options"])
+        rel = "findings/Crlf.md"
+        (self.tmp / "findings").mkdir(exist_ok=True)
+        (self.tmp / rel).write_bytes(crlf.encode())
+        self.assertEqual(self.verdict(rel, "F2")[0], 200)  # the sha the page offers is the LF one
+        self.assertEqual(self.resolve_finding(rel, "F2", "fixed", "c1")[0], 200)
+        raw = (self.tmp / rel).read_bytes()
+        self.assertNotIn(b"\r", raw)  # the whole file is written back with LF
+        self.assertIn(b"Where: pfctl.\n**Fixed:** c1\n\n### F3.", raw)
+        self.assertEqual({f["id"]: f["sha"] for f in self.s.parse_findings(raw.decode())}, {f["id"]: f["sha"] for f in a})
+        page = self.page_of(rel)
+        self.assertIn("Fixed per fixer: c1", page)
+        self.assertEqual(page.count("id='F2' data-item='F2'"), 1)
+        lf = self.put("findings/Lf.md", self.FINDINGS)
+        self.assertEqual(page.count("Not part of F3"), self.page_of(lf).count("Not part of F3"))  # the closing section shows as it does for LF
+
+    def test_card_wide_choices_are_checked_against_the_card(self):
+        plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
+        for note in ("a", "1:a", ""):
+            code, out = self.call("POST", "/api/decision", {"path": plain, "action": "chose", "note": note, "sha": self.sha(plain)})
+            self.assertEqual(code, 400, note)
+        self.assertIn("no questions", out)
+        rep = self.put("reports/Why not teams.md", self.REPORT)
+        for note in ("1:z 2:a", "1:a 2:z", "1:a+z 2:a", "1:a 3:a", "1:c 2:a", "2:a", "z"):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "chose", "note": note, "sha": self.sha(rep)})[0], 400, note)
+        one = self.put("reports/One.md", "**TL;DR:** x\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+        for note in ("z", "c | because", ""):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": note, "sha": self.sha(one)})[0], 400, note)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": "b | later", "sha": self.sha(one)})[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "chose", "note": "1:a 2:b+a | x", "sha": self.sha(rep)})[0], 200)
+        self.assertEqual(self.s.unanswered(self.s.parse_report(self.REPORT)["questions"], "1:z 2:a"), ["1"])
+
+    def test_a_findings_card_with_findings_takes_only_not_now_and_ask_card_wide(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        for act in ("chose", "refresh", "accepted", "rejected", "verdict", "read"):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "a", "sha": self.sha(rel)})[0], 400, act)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        for act in ("dismissed", "asked"):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "why?", "sha": self.sha(rel)})[0], 200, act)
+
+    def test_the_resolution_line_is_never_credited_to_the_owner_by_default(self):
+        a, = self.named("alpha")
+        rel = self.put("findings/Perf.md", "### F1. Odd\n**Fixed:** PR 12\n")
+        self.s.set_owner(rel, "alpha", owner_id=a)
+        self.assertIn("Fixed per the agent: PR 12", self.page_of(rel))
+
+    def test_user_text_is_escaped_in_findings_and_reports_everywhere(self):
+        evil = "<img src=x onerror=1>"
+        script = "</script><b id=pwn>"
+        text = (f"Destination: x\n\n### F1. {evil} {script}\nSeverity: high {evil}\nWhere: {script}\n**Tracked:** {evil} {script}\n\n"
+                f"### F2. plain\n**Fixed:** {evil} {script}\n")
+        rel = self.put("findings/Evil.md", text)
+        rep = self.put("reports/Evil.md", f"**TL;DR:** {evil} {script}\n\nbody {evil}\n")
+        pages = {"today": self.call("GET", "/")[1], "card": self.page_of(rel), "report": self.page_of(rep),
+                 "findings tab": self.call("GET", "/findings")[1], "reports tab": self.call("GET", "/reports")[1]}
+        for name, page in pages.items():
+            self.assertNotIn(evil, page, name)
+            self.assertNotIn(script, page, name)
+            self.assertNotIn("<b id=pwn>", page, name)
+        self.assertIn(f"&lt;img src=x onerror=1&gt; &lt;/script&gt;&lt;b id=pwn&gt;", pages["today"].split("<summary>")[1])  # the finding's title on Today
+        self.assertIn("title='&lt;img src=x onerror=1&gt;", pages["today"])  # the Tracked marker's ref
+        self.assertIn("<span class='fid'>F1</span> &lt;img src=x onerror=1&gt; &lt;/script&gt;&lt;b id=pwn&gt;", pages["card"])  # the finding's title
+        self.assertIn("Fixed per the agent: &lt;img src=x onerror=1&gt; &lt;/script&gt;", pages["card"])  # a resolution ref
+        self.assertIn("Tracked: &lt;img src=x onerror=1&gt;", pages["card"])
+        self.assertIn("<p>&lt;img src=x onerror=1&gt; &lt;/script&gt;&lt;b id=pwn&gt;</p>", pages["report"])  # the TL;DR heading card
+        self.assertIn("<div class='tldr'>&lt;img src=x onerror=1&gt; &lt;/script&gt;", pages["today"])  # the TL;DR on Today
+        self.assertIn("&lt;img src=x onerror=1&gt;", pages["reports tab"])
 
 
 NODE = shutil.which("node")

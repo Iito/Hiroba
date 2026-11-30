@@ -84,12 +84,11 @@ def href(rel: str) -> str:
 def keys_hint(active: str, items: list) -> str:
     """The keyboard hint under the menu, with only the keys the card on this page answers to: a findings card has
     no whole-card accept, reject or update, a report only the picks of its questions (see the keydown handler in app.js)."""
-    folder = active.split("/")[0] if "/" in active else ""
+    me = next((d for d in items if d["rel"] == active), {})
     nav = "<kbd>j</kbd>/<kbd>k</kbd> next/prev"
-    if folder == "findings":
+    if me.get("ctype") == "findings" and me.get("findings"):
         return f"<div class='keys'><kbd>e</kbd> edit<br>{nav}<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
-    if folder == "reports":
-        me = next((d for d in items if d["rel"] == active), {})
+    if me.get("ctype") == "reports":
         pick = "<kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>" if (me.get("report") or {}).get("questions") else ""
         return f"<div class='keys'><kbd>e</kbd> edit<br>{pick}{nav}<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
     return (

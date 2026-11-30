@@ -4,7 +4,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import re
 
-from hub.config import ROOT
+from hub.config import LATE_FOLDERS, ROOT
 from hub.store import load_state, sha, snapshot, status_of, visible
 
 # The statuses a card can show, in the order the status tabs list them. "tracking" and "closed" belong to
@@ -172,49 +172,113 @@ def fmt_choice(ids: list, multi: bool) -> str:
 
 # ---------- findings cards (findings/) ----------
 
-FINDING_HEAD = re.compile(r"^### F(\d{1,3})\.[ \t]*(.*?)[ \t]*$", re.M)
+FINDING_HEAD = re.compile(r"^### F(\d{1,4})\.[^\S\n]*(.*?)[^\S\n]*$", re.M)  # [^\S\n]: any blank but a newline, U+3000 included
 # Any heading that ends a finding's section: the next finding, or a ## / # heading after the findings.
-_FINDING_END = re.compile(r"^(?:### F\d{1,3}\.|#{1,2} )", re.M)
+_FINDING_END = re.compile(r"^(?:### F\d{1,4}\.|#{1,2} )", re.M)
 SEVERITY = re.compile(r"^Severity:[ \t]*(high|low|normal)\b", re.M | re.I)
 # A resolution line: written by the agent, left out of the finding's sha so marking a fix keeps the verdict.
 RESOLUTION = re.compile(r"^\*\*(Fixed|Withdrawn|Tracked):\*\*[ \t]*(.*)$", re.M | re.I)
 VERDICT_WORDS = ("fix", "later", "wontfix")
-ITEM_ID = re.compile(r"^F\d{1,3}$")
+ITEM_ID = re.compile(r"^F\d{1,4}$")
+_FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def norm_eol(text: str) -> str:
+    """CRLF to LF: a card edited on Windows parses, hashes and is written back as the same text."""
+    return text.replace("\r\n", "\n")
+
+
+def fence_spans(text: str) -> list:
+    """(start, end, closed) of every fenced code block of a markdown text, the fence lines included: ``` or ~~~
+    (at most 3 spaces in), closed by the same character at least as long as the opener; one that never closes
+    runs to the end. Offsets are into `text`, end is the end of the closing line (no newline)."""
+    spans, pos, cur = [], 0, None
+    for line in text.split("\n"):
+        end = pos + len(line)
+        if cur is None:
+            m = _FENCE_OPEN.match(line)
+            if m and not (m.group(1)[0] == "`" and "`" in m.group(2)):
+                cur = (pos, m.group(1)[0], len(m.group(1)))
+        else:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if m and m.group(1)[0] == cur[1] and len(m.group(1)) >= cur[2]:
+                spans.append((cur[0], end, True))
+                cur = None
+        pos = end + 1
+    if cur is not None:
+        spans.append((cur[0], len(text), False))
+    return spans
+
+
+def mask_fences(text: str) -> str:
+    """`text` with every character inside a fenced code block (fence lines too) turned into a space, newlines and
+    offsets kept: headings, resolution lines and sections are matched on this, so code is never read as structure."""
+    spans = fence_spans(text)
+    if not spans:
+        return text
+    out, last = [], 0
+    for a, b, _ in spans:
+        out += [text[last:a], re.sub(r"[^\n]", " ", text[a:b])]
+        last = b
+    return "".join(out + [text[last:]])
+
+
+def _strip_resolution(section: str) -> str:
+    """The section without its resolution lines (the ones outside a fence), each with its newline."""
+    out, last = [], 0
+    for m in RESOLUTION.finditer(mask_fences(section)):
+        e = m.end() + (1 if section[m.end():m.end() + 1] == "\n" else 0)
+        out.append(section[last:m.start()])
+        last = e
+    return "".join(out + [section[last:]])
 
 
 def finding_sha(section: str) -> str:
     """sha256 of a finding's section minus its resolution lines, blank runs collapsed and the ends trimmed."""
-    body = RESOLUTION.sub("", section)
-    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    body = re.sub(r"\n{3,}", "\n\n", _strip_resolution(norm_eol(section))).strip()
     return sha(body.encode())
 
 
+def _sections(text: str, masked: str):
+    """(match, start, stop) of each `### F<n>.` section of a text, in order; stop is the next finding or ##/# heading."""
+    for m in FINDING_HEAD.finditer(masked):
+        end = _FINDING_END.search(masked, m.end())
+        yield m, m.start(), end.start() if end else len(text)
+
+
+def strip_resolution(section: str) -> str:
+    """A finding's text without its resolution lines, for showing it."""
+    return _strip_resolution(norm_eol(section))
+
+
 def parse_findings(text: str) -> list:
-    """The findings of a findings card, in file order: each `### F<n>. Title` section.
+    """The findings of a findings card, in file order: each `### F<n>. Title` section. Fenced code is never
+    structure: a `# comment` or a `### F2.` inside a ``` block belongs to the finding it is in.
 
     id ("F3"), n, title, severity ("high" / "normal" / "low"), body (the section's text, resolution lines
     included), sha (per finding, resolution lines excluded), resolution ("fixed" / "withdrawn" / "tracked" or
     "") and resolution_text (the last such line's text). A repeated id is skipped: the first one counts.
     """
+    text = norm_eol(text)
+    masked = mask_fences(text)
     out, seen = [], set()
-    for m in FINDING_HEAD.finditer(text):
+    for m, start, stop in _sections(text, masked):
         fid = "F" + str(int(m.group(1)))
-        end = _FINDING_END.search(text, m.end())
-        section = text[m.start() : end.start() if end else len(text)]
         if fid in seen:
             continue
         seen.add(fid)
-        sev = SEVERITY.search(section)
-        res = list(RESOLUTION.finditer(section))
+        section, msec = text[start:stop], masked[start:stop]
+        sev = SEVERITY.search(msec)
+        res = list(RESOLUTION.finditer(msec))
         out.append({
             "id": fid,
             "n": int(m.group(1)),
-            "title": m.group(2),
+            "title": text[m.start(2):m.end(2)],
             "severity": sev.group(1).lower() if sev else "normal",
             "body": section.strip("\n"),
             "sha": finding_sha(section),
             "resolution": res[-1].group(1).lower() if res else "",
-            "resolution_text": res[-1].group(2).strip() if res else "",
+            "resolution_text": section[res[-1].start(2):res[-1].end(2)].strip() if res else "",
         })
     return out
 
@@ -238,20 +302,23 @@ def check_ref(ref) -> str:
 
 
 def set_resolution(text: str, item: str, kind: str, ref: str):
-    """text with `**Fixed|Withdrawn|Tracked:** <ref>` as the last line of finding `item`, replacing any resolution
-    line it had (the first finding with that id, as in parse_findings); None when the card has no such
-    finding. Resolution lines are left out of a finding's sha, so the finding keeps its verdict."""
-    for m in FINDING_HEAD.finditer(text):
+    """text (with LF line endings, whatever it had) with `**Fixed|Withdrawn|Tracked:** <ref>` as the last line of
+    finding `item` outside any code fence, replacing any resolution line it had (the first finding with that id, as in
+    parse_findings); None when the card has no such finding. Resolution lines are left out of a finding's sha, so
+    the finding keeps its verdict. A section whose last fence never closes gets the line before that fence."""
+    text = norm_eol(text)
+    for m, start, stop in _sections(text, mask_fences(text)):
         if "F" + str(int(m.group(1))) != item:
             continue
-        end = _FINDING_END.search(text, m.end())
-        stop = end.start() if end else len(text)
-        section = text[m.start():stop]
-        body = re.sub(r"^\*\*(?:Fixed|Withdrawn|Tracked):\*\*.*(?:\n|\Z)", "", section, flags=re.M | re.I)
+        body = _strip_resolution(text[start:stop])
+        fence = ""
+        spans = fence_spans(body)
+        if spans and not spans[-1][2]:
+            body, fence = body[:spans[-1][0]], body[spans[-1][0]:]
         kept = body.rstrip("\n")
         tail = body[len(kept):]
-        new = f"{kept}\n**{kind.title()}:** {ref}" + (tail if tail else "")
-        return text[:m.start()] + new + text[stop:]
+        new = f"{kept}\n**{kind.title()}:** {ref}" + (tail if tail else ("\n" if fence else "")) + fence
+        return text[:start] + new + text[stop:]
     return None
 
 
@@ -283,17 +350,20 @@ TLDR = re.compile(r"^\*\*TL;DR:\*\*[ \t]*(.*?)(?:\n[ \t]*\n|\Z)", re.M | re.S | 
 
 
 def questions_section(text: str) -> str:
-    """The body of a report's `## Questions` section, "" when it has none."""
-    m = QUESTIONS_HEAD.search(text)
+    """The body of a report's `## Questions` section, "" when it has none. Headings inside a code fence don't count."""
+    text = norm_eol(text)
+    masked = mask_fences(text)
+    m = QUESTIONS_HEAD.search(masked)
     if not m:
         return ""
-    nxt = SECTION.search(text, m.end())
+    nxt = SECTION.search(masked, m.end())
     return text[m.end() : nxt.start() if nxt else len(text)]
 
 
 def parse_report(text: str) -> dict:
     """tldr, questions (parse_decision of the Questions section only, so option-like bullets in the
     prose get no buttons) and minutes (reading time at 200 words a minute, at least 1)."""
+    text = norm_eol(text)
     tl = TLDR.search(text)
     sec = questions_section(text)
     dec = parse_decision(sec) if sec else {"groups": [], "multi": False, "options": [], "recommended": [], "rec_text": ""}
@@ -305,18 +375,26 @@ def parse_report(text: str) -> dict:
 
 
 def unanswered(dec: dict, note: str) -> list:
-    """The question numbers (or "1" for a lone question) a `chose` note leaves without a pick. The pick
-    part is what comes before the first "|": "1:a 2:b | conditions", or "a" for one question."""
+    """The question numbers (or "1" for a lone question) a `chose` note leaves without a valid pick: none, or a
+    letter that isn't one of that question's options. The pick part is what comes before the first "|":
+    "1:a 2:b+c | conditions", or "a" for one question."""
     picks = note.split("|", 1)[0]
-    if dec["multi"]:
-        got = set(re.findall(r"(\d+):[a-z]", picks))
-        return [g["q"] for g in dec["groups"] if g["q"] not in got]
-    return [] if re.search(r"(?:^|[\s+:])[a-z]\b", picks) else [dec["groups"][0]["q"] or "1"]
+    left = []
+    for g in dec["groups"]:
+        have = {l for l, _ in g["options"]}
+        if dec["multi"]:
+            got = [x for m in re.finditer(rf"(?<!\d){g['q']}:([a-z](?:\+[a-z])*)", picks) for x in m.group(1).split("+")]
+        else:
+            got = re.findall(r"(?:^|[\s+:])([a-z])\b", picks)
+        if not got or not set(got) <= have:
+            left.append(g["q"] or "1")
+    return left
 
 
 def drafts() -> list:
     state = load_state()
     items = []
+    types = {k: card_type(k) for k in LATE_FOLDERS}  # once per listing: reads the settings
     for f in ROOT.rglob("*.md"):
         if not visible(f):
             continue
@@ -328,12 +406,13 @@ def drafts() -> list:
         platform = f.relative_to(ROOT).parts[0] if len(f.relative_to(ROOT).parts) > 1 else ""
         status = status_of(state, rel, data)
         extra = {}
-        if platform == "findings":
+        ctype = types.get(platform, "")
+        if ctype == "findings":
             fs = finding_states(rel, text, state)
             if fs:  # a card with no "### F<n>." section stays a plain card
                 status = card_status(fs)
                 extra = {"findings": fs}
-        elif platform == "reports":
+        elif ctype == "reports":
             rep = parse_report(text)
             extra = {"report": {"tldr": rep["tldr"], "minutes": rep["minutes"], "questions": len(rep["questions"]["groups"])}}
         items.append(
@@ -342,6 +421,7 @@ def drafts() -> list:
                 "rel": rel,
                 "name": f.stem,
                 "platform": platform,
+                "ctype": ctype,
                 "mtime": f.stat().st_mtime,
                 "status": status,
                 "revised": bool(state.get(rel)) and state[rel].get("sha") != sha(data),
@@ -360,3 +440,6 @@ def resolved_line(text: str):
     """The card's own outcome line, read only from the lead (before the first ## section),
     so an "**Outcome:**" inside a sub-check section doesn't mark a live card resolved."""
     return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
+
+
+from hub.settings import card_type  # noqa: E402  (settings is above drafts: bound at the end, used at run time)

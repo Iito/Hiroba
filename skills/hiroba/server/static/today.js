@@ -25,22 +25,27 @@ function note(card){const i=card.querySelector('input.nt');return i?i.value.trim
 // One finding on a findings card: Fix / Later / Won't fix / Ask (static/finding.js builds the body).
 // A verdict collapses the row to "F2 fix · sent · Undo"; Undo sends reopened and brings the row back.
 const FWORD={fix:'fix',later:'later',wontfix:"won't fix"};
+function lock(row,on){row.querySelectorAll('button').forEach(x=>{x.disabled=on})}
 async function fact(b){
   const row=b.closest('.fr'),card=b.closest('.c'),act=b.dataset.fact,i=card.querySelector('input.nt');
+  if(row.dataset.busy)return;  // one POST per row at a time: a second click would record a second verdict
   const body=findingBody(card.dataset.path,row.dataset.item,row.dataset.fsha,act,i?i.value:'');
   if(!body){if(i){i.placeholder='Type your question, then Ask again';i.focus()}return}
-  busy=true;
-  const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  busy=false;
-  if(!r.ok){toast(r.status===409?'This finding changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
+  busy=true;row.dataset.busy='1';lock(row,true);
+  let r;
+  try{r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})}
+  catch(e){busy=false;delete row.dataset.busy;lock(row,false);toast('Error: '+e.message);return}
+  busy=false;delete row.dataset.busy;lock(row,false);
+  if(!r.ok){const t=await r.text();toast(r.status===409?(t.startsWith('already decided')?'Already decided: undo first':'This finding changed. Reloading'):'Error: '+t);if(r.status===409)setTimeout(()=>location.reload(),900);return}
   if(act==='ask'){if(i){i.value='';i.placeholder='Question sent ✓'}toast('Question sent, the finding stays open');return}
-  if(act==='undo'){row.replaceChildren(...row._orig);row.classList.remove('sent');toast('Reopened');return}
+  if(act==='undo'){clearTimeout(row._t);row.replaceChildren(...row._orig);row.classList.remove('sent');toast('Reopened');return}
   row._orig=[...row.childNodes];row.classList.add('sent');
   const t=document.createElement('span'),id=document.createElement('b'),u=document.createElement('button');
   id.textContent=row.dataset.item;t.className='fsent';t.append(id,' '+FWORD[act]+' · sent');
   u.className='b sm';u.dataset.fact='undo';u.textContent='Undo';
   row.replaceChildren(t,u);if(i)i.value='';
-  setTimeout(()=>row.classList.remove('sent'),60000);toast('Sent: '+row.dataset.item+' '+FWORD[act])}
+  // The refresh waits while Undo shows. When it expires the button goes too, so a refresh never drops a visible Undo.
+  clearTimeout(row._t);row._t=setTimeout(()=>{u.remove();row.classList.remove('sent')},60000);toast('Sent: '+row.dataset.item+' '+FWORD[act])}
 document.addEventListener('click',e=>{
   const fb=e.target.closest('[data-fact]');if(fb){fact(fb);return}
   const o=e.target.closest('.opt');const card=e.target.closest('.c');if(!card)return;
@@ -100,8 +105,13 @@ setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.n
   const vis=[...document.querySelectorAll('.c[data-path]')].find(c=>c.getBoundingClientRect().bottom>0);
   const anchor=vis&&{path:vis.dataset.path,top:vis.getBoundingClientRect().top}, y=scrollY;
   let changed=false;
-  ['#lane','#rail'].forEach(s=>{const n=d.querySelector(s),o=document.querySelector(s);if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);changed=true}});
+  // A <details> the reader opened stays open: compare without the open attribute, and open the same ones again after the swap.
+  const dk=e=>(e.closest('.c')?.dataset.path||'')+'|'+(e.closest('.fr')?.dataset.item||'')+'|'+(e.classList.contains('more')?e.querySelector('summary').textContent:'');
+  const opened=[...document.querySelectorAll('details[open]')].map(dk);
+  const flat=h=>h.replace(/ open=""/g,'');
+  ['#lane','#rail'].forEach(s=>{const n=d.querySelector(s),o=document.querySelector(s);if(n&&o&&flat(n.innerHTML)!==flat(o.innerHTML)){o.replaceWith(n);changed=true}});
   if(!changed)return;
+  if(opened.length)document.querySelectorAll('details').forEach(e=>{if(opened.includes(dk(e)))e.open=true});
   if(keep){document.querySelector(`.c[data-path="${CSS.escape(keep)}"]`)?.focus({preventScroll:true})}
   const a=anchor&&document.querySelector(`.c[data-path="${CSS.escape(anchor.path)}"]`);
   if(a)scrollBy(0,a.getBoundingClientRect().top-anchor.top);else scrollTo(0,y)})},15000);
