@@ -4242,6 +4242,25 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["error"], {c["id"] for c in d["candidates"]}), (409, "ambiguous", {x, y}))
         self.assertEqual({tuple(c["names"][:2]) for c in d["candidates"]}, {("xray", "gamma"), ("yankee", "gamma")})
 
+    def test_forgetting_a_session_deletes_its_event_log_and_details_but_not_anyone_elses(self):
+        self.s.config.TOKEN = "secret-abc"
+        c, keep = self.hub_id("s-c", "gamma"), self.hub_id("s-keep", "kept")
+        sl = self.s.sessions.sessionlog
+        for i in (c, keep):
+            sl.append(self.tmp, i, "task", text="x")
+            sl.update_meta(self.tmp, i, {"model": "claude-a"})
+        self.backdate(c, 5)
+        f = self.tmp / ".sessions" / "s-c.json"
+        beat = json.loads(f.read_text())
+        beat["ts"] -= 5 * 86400
+        f.write_text(json.dumps(beat))
+        self.assertEqual(self.s.purge_sessions(), 1)
+        self.assertEqual((sl.tail(self.tmp, c), sl.get_meta(self.tmp, c)), ([], {}))
+        self.assertFalse((self.tmp / ".sessions" / "log" / f"{c}.jsonl").exists())
+        self.assertFalse((self.tmp / ".sessions" / "meta" / f"{c}.json").exists())
+        self.assertEqual(len(sl.tail(self.tmp, keep)), 1)
+        self.assertEqual(sl.get_meta(self.tmp, keep)["model"], "claude-a")
+
     def test_a_session_silent_past_the_window_is_forgotten_and_its_id_never_comes_back(self):
         self.s.config.TOKEN = "secret-abc"
         c = self.hub_id("s-c", "gamma")
