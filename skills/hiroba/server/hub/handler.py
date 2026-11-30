@@ -19,6 +19,7 @@ import passkey  # passkey.py next to serve.py: WebAuthn checks for the reviewer 
 import webpush  # webpush.py next to serve.py: notifications to the reviewer's devices
 import board  # board.py next to serve.py: the session-board core, shared with the CLI
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
+import sessionlog  # sessionlog.py next to serve.py: per-session details and history
 from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
 from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
@@ -964,6 +965,7 @@ class Handler(BaseHTTPRequestHandler):
             rec = self.actor(body.get("as"), str(body.get("sid") or ""), str(body.get("host") or "")[:200] or None)
             if rec is None:
                 return
+            sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
             return self.send_json(200, ids.public(ROOT, rec, forget_days=fd))
         try:
             rec, events = ids.ensure(ROOT, str(body.get("sid") or ""), host=str(body.get("host") or "")[:200],
@@ -972,6 +974,7 @@ class Handler(BaseHTTPRequestHandler):
                                      born=sessions.BORN, forget_days=fd)
         except ids.IdError as e:
             return self.id_error(e)
+        sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
         fold_merged()
         self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events})
 
@@ -1074,6 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.id_error(e)
             SESSIONS.mkdir(parents=True, exist_ok=True)
             board.write(SESSIONS / f"{sid}.json", beat)
+            sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))  # optional details, never the prompt
             fold_merged()
             return self.send_json(200, {"ok": True, "id": rec["id"], "name": rec.get("name", "")})
         if path == "/api/status":

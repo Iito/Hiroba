@@ -359,15 +359,15 @@ POST /api/draft
 
 ### API reference
 
-Every call sends `Authorization: Bearer <key>`, the machine's paired key or the shared token (in the header, never a query string: request paths are logged). Two gates apply: the caller must be allowed (`403`: on the allowlist, or holding a paired key) **and** present a valid key (`401`). Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call takes `as`, `from` or `to`, it accepts a session id or a name. A refusal about a session is JSON `{error, message, candidates?}`.
+Every call sends `Authorization: Bearer <key>`, the machine's paired key or the shared token (in the header, never a query string: request paths are logged). Two gates apply: the caller must be allowed (`403`: on the allowlist, or holding a paired key) **and** present a valid key (`401`). Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call takes `as`, `from` or `to`, it accepts a session id or a name. A refusal about a session is JSON `{error, message, candidates?}`. The details are optional, plain text, at most 32 characters each (`model` 80, `effort` and `client` 16, `via` 8); the hub keeps only letters, digits and ` ._:/@+()[]-`. A missing or empty one means "no change", never "clear". Never send prompt text, environment variables, tokens or paths in them.
 
 | Call | Body or query | Replies |
 |---|---|---|
 | `POST /api/status` | `as` (id or name), optional `sid`, `task`, `card`, `points` (list), `blocker`, `clear_blocker` | `200` the saved status, with `id` |
 | `POST /api/claim` | `as`, `card` (root-relative path), optional `ttl` (`30m`, `2h`), `note` | `200 {claimed: true, claim}`, `409 {claimed: false, claim}` with the holder; a claim carries `owner` and `owner_id` |
 | `POST /api/release` | `as`, `card` | `200 {result: released \| not_claimed}`, `409` held by someone else |
-| `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host` | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
-| `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session | `200 {id, name, names, kind, host, state, created}` |
+| `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host`, and the details `agent`, `agent_version`, `model`, `effort`, `mode`, `client`, `os`, `via` (`hook` or `self`) | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
+| `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session; the first two forms also take the details above | `200 {id, name, names, kind, host, state, created, agent, agent_version, model, effort, mode, client}` |
 | `GET /api/session` | `?sid=<host session id>[&host=]` or `?as=<id or name>`; never registers | `200` the same record, `404 {error: "unknown"}` |
 | `POST /api/message` | `from`, `to` (an id, a name or `*`; optional with `re`, which answers that message's sender), `body` (1-8000 chars), optional `re` (an id), `urgent` | `201 {id, to: {id, name, state, listening} or "*", note?}` (`note` is `was <name>` when an old name was used); `404 unknown`, `409 ambiguous`, `410 ended` |
 | `GET /api/inbox` | `?as=<id or name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages, me}`: pass `lines` back as `after` next time; each message has `from_id` and `to_id` |

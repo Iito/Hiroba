@@ -129,6 +129,9 @@ def sync_sessions() -> dict:
                 continue
             host, name = str(d.get("host") or ""), sender_name(d.get("name"))
             rec = ids.by_sid(ROOT, sid, host)
+            fields = sessionlog.clean_fields(d)  # a local heartbeat carries the same optional details as /api/beat
+            if rec is not None and fields:
+                sessionlog.update_meta(ROOT, rec["id"], fields)
             if rec is not None and (not name or name == rec.get("name")):
                 continue
             try:
@@ -138,6 +141,8 @@ def sync_sessions() -> dict:
                 if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
                     raise
                 continue
+            if rec is None and fields:
+                sessionlog.update_meta(ROOT, ids.by_sid(ROOT, sid)["id"], fields)
             out["sessions"] += rec is None
         for f in sorted((SESSIONS / "by-name").glob("*.json")):
             d = _read_json(f)
@@ -318,7 +323,8 @@ def board_api() -> dict:
                      "state": s["state"], "was": s["was"], "aka": s["aka"],
                      "listening": msg_state(ids.get(ROOT, id_))["listening"],
                      "task": st.get("task", ""), "card": st.get("card", ""), "blocker": st.get("blocker", ""),
-                     "ts": b.get("ts") or st.get("ts") or 0, "beat_ts": b.get("ts") or 0})
+                     "ts": b.get("ts") or st.get("ts") or 0, "beat_ts": b.get("ts") or 0,
+                     **{k: s[k] for k in ("agent", "agent_version", "model", "effort", "mode", "client")}})
     if not feature("prompts"):
         for b in beats.values():
             b.pop("last_prompt", None)

@@ -647,6 +647,24 @@ class IdsTest(unittest.TestCase):
         (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": "x"}))
         self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
 
+    def test_public_carries_the_reported_details_and_defaults_the_agent_to_the_host_kind(self):
+        import sessionlog
+        ids = self.ids
+        rec = self.live("s1", "alpha", kind="codex")
+        pub = ids.public(self.tmp, rec)
+        self.assertEqual((pub["agent"], pub["model"], pub["effort"], pub["mode"], pub["agent_version"], pub["client"]),
+                         ("codex", "", "", "", "", ""))
+        sessionlog.update_meta(self.tmp, rec["id"], {"agent": "omp", "model": "m", "os": "Darwin", "via": "hook"})
+        pub = ids.public(self.tmp, rec)
+        self.assertEqual((pub["agent"], pub["model"]), ("omp", "m"))
+        self.assertNotIn("os", pub)
+        self.assertNotIn("via", pub)
+        named = ids.actor(self.tmp, "solo", caller="local")
+        self.assertEqual(ids.public(self.tmp, named)["agent"], "")   # a named session has no host kind
+        (self.tmp / ".sessions" / "meta" / f"{rec['id']}.json").write_text('{"model": ["x"], "agent": 5}')
+        pub = ids.public(self.tmp, rec)
+        self.assertEqual((pub["agent"], pub["model"]), ("codex", ""))   # a hand-edited file cannot break the record
+
     def test_the_self_update_gate_runs_these_tests_too(self):
         text = (SERVER / "updater" / "updater.py").read_text()
         self.assertRegex(text, r'(?m)^TESTS = \[[^\]]*"tests/test_hiroba_ids\.py"')

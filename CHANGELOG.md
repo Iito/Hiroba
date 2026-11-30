@@ -47,6 +47,12 @@ and `hosts/pi/package.json`.
   (`.sessions/log/<id>.jsonl`, at most 2,000 events or 256 KB, then the oldest half goes) and a
   details file (`.sessions/meta/<id>.json`). Both are deleted with the session when it is
   forgotten (`session_forget_days`). Nothing writes events yet and no page reads them.
+- `POST /api/beat` and `POST /api/session` accept optional details about the session: `agent`,
+  `agent_version`, `model`, `effort`, `mode`, `client`, `os` and `via` (`hook` or `self`). The hub cuts
+  each to 8 to 80 characters, keeps only letters, digits and ` ._:/@+()[]-`, stores them per session,
+  and `GET /api/session` and `/api/board` return all but `os` and `via`. Empty or missing means no
+  change. A self-reported value never replaces one a hook reported, and a changed model is logged
+  as an event. An older hub ignores the fields and an older client leaves them out.
 - Findings and report cards, hub side. `findings/` and `reports/` are system folders. A findings
   card holds `### F<n>. Title` sections, each with its own sha, so editing F2 leaves F1's verdict
   alone, and the card's status is derived: pending, tracking or closed. A verdict (Fix, Later,
