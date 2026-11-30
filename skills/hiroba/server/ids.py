@@ -20,6 +20,8 @@ import threading
 import time
 from pathlib import Path
 
+import sessionlog   # sessionlog.py next to this file: the per-session meta that public() reads
+
 ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 LETTERS = "abcdefghjkmnpqrstuvwxyz"
 FORGET_DAYS = 3             # default for the hub's session_forget_days setting (1 to 365)
@@ -420,11 +422,18 @@ def may_act(rec, caller: str, devices=None) -> bool:
 
 
 def public(root: Path, rec, now=None, forget_days=None) -> dict:
+    meta = sessionlog.get_meta(root, rec.get("id", ""))
+    kind = rec.get("kind", "")
+    # the agent label a host reported, else the host kind ("cli" and named sessions have none)
+    agent = meta.get("agent") if isinstance(meta.get("agent"), str) else ""
+    detail = {k: meta[k] if isinstance(meta.get(k), str) else ""
+              for k in ("agent_version", "model", "effort", "mode", "client")}
     return {"id": rec.get("id", ""), "name": rec.get("name", ""),
             "names": [e.get("name", "") for e in rec.get("names", []) if isinstance(e, dict)],
             "kind": rec.get("kind", ""), "host": rec.get("host", ""),
             "state": state_of(root, rec, now, forget_days), "was": was(rec, now), "aka": aka(rec),
-            "created": rec.get("created", 0)}
+            "created": rec.get("created", 0),
+            "agent": agent or (kind if kind in HOST_KINDS and kind != "cli" else ""), **detail}
 
 
 # ---- writing records --------------------------------------------------------------------------
