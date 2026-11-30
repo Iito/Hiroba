@@ -204,3 +204,5 @@ main,.tw{margin-left:0!important}
 .fnd .sevtag{font-size:12px;font-weight:700;color:var(--no)}.fnd.closed{opacity:.7}
 .fnd .fres{font-size:13px;color:var(--muted);margin:6px 0}.fnd .fbtn{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 #fnote{width:100%;box-sizing:border-box}
+/* Pull to refresh in the Home Screen app (static/standalone.js) */
+#ptr{position:fixed;top:env(safe-area-inset-top,0px);left:50%;transform:translate(-50%,-40px);opacity:0;z-index:40;pointer-events:none;background:var(--card);color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 14px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.15);transition:opacity .15s}

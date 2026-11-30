@@ -152,7 +152,7 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
         f"<title>{esc(title)} · Hiroba</title>{_css('app.css')}</head>"
         f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
-        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('finding.js')}{_js('app.js')}</body></html>"
+        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('finding.js')}{_js('app.js')}{_js('standalone.js')}</body></html>"
     ).encode()
 
 
