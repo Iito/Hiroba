@@ -23,7 +23,7 @@ from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read
 from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, mac_of, own_addresses)
-from hub.store import (SAFE_SEG, TITLE_SEG, card_owners, finding_writers, history, jsonl_lines, load_state, record, sanitize_seg,
+from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve,
@@ -1091,10 +1091,11 @@ class Handler(BaseHTTPRequestHandler):
         content = body.get("content")
         # Reject rather than mangle: a leading dot (.review, ..) or any residue that isn't a clean
         # segment is a caller mistake, not something to silently coerce into a junk folder.
-        if not isinstance(content, str) or raw_platform.startswith(".") or raw_title.startswith(".") \
-                or ".." in platform or ".." in title \
-                or not SAFE_SEG.match(platform) or not TITLE_SEG.match(title):
+        if not isinstance(content, str) or raw_platform.startswith(".") or ".." in platform \
+                or not SAFE_SEG.match(platform):
             return self.send(400, b"bad request", "text/plain")
+        if raw_title.startswith(".") or ".." in title or not TITLE_SEG.match(title):
+            return self.send(400, title_problem(title).encode(), "text/plain")
         # Who the card belongs to: optional, so older clients keep working. Kept in owners.json.
         sid = str(body.get("sid") or "")
         rec = None

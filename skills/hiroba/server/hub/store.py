@@ -31,8 +31,29 @@ def sanitize_seg(s: str) -> str:
 # A clean segment after sanitizing: starts alphanumeric, no "..". Anything else is rejected (400)
 # rather than mangled into a junk folder like "-..-etc".
 SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
-# A card title may also start with the kind tag SKILL.md names cards by: [go], [done] or [decision].
-TITLE_SEG = re.compile(r"^(?:\[(?:go|done|decision)\] ?)?[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$", re.I)
+# A card title may also start with a kind tag SKILL.md names cards by, and may hold commas and
+# apostrophes: every place a title is used escapes it (URL quote, HTML esc, dataset, CSS.escape,
+# JSON), and none puts it in a shell or an inline JS string.
+TITLE_TAGS = ("go", "done", "decision", "reply", "comment", "approval", "requests")
+TITLE_BODY_CHARS = "A-Za-z0-9 ._+#&(),'-"
+TITLE_SEG = re.compile(r"^(?:\[(?:" + "|".join(TITLE_TAGS) + r")\] ?)?[A-Za-z0-9][" + TITLE_BODY_CHARS + "]*$", re.I)
+TITLE_ALLOWED = "letters, digits, space and . _ + # & ( ) , ' -; an optional leading [go], [done], [decision], [reply], [comment], [approval] or [requests]"
+
+
+def title_problem(title: str) -> str:
+    """Why a card title is refused, naming the characters, or a general reason."""
+    rest = re.sub(r"^\[(?:" + "|".join(TITLE_TAGS) + r")\] ?", "", title, flags=re.I)
+    bad = []
+    for c in rest:
+        if not re.match("[" + TITLE_BODY_CHARS + "]", c) and c not in bad:
+            bad.append(c)
+    if not title:
+        return "title is empty"
+    if bad:
+        return f"title has characters that are not allowed: {' '.join(repr(c) for c in bad)}. Allowed: {TITLE_ALLOWED}"
+    if title.startswith(".") or ".." in title:
+        return "title must not start with a dot or contain '..'"
+    return "title must start with a letter or digit (after an optional tag)"
 
 
 def visible(p: Path) -> bool:
