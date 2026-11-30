@@ -86,6 +86,11 @@ class HeartbeatNoJqTest(unittest.TestCase):
     def ctx_of(self, p):
         return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
 
+    def test_session_start_tells_the_agent_to_keep_a_summary(self):
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
+                                         "cwd": "/tmp", "session_title": "My Task"}))
+        self.assertRegex(ctx, r'status --as "[^"]+" --summary "<what is done, what is left>"')
+
     def test_session_start_tells_the_agent_its_id_and_uses_it_in_every_command(self):
         import re
         ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",

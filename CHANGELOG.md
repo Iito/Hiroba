@@ -43,6 +43,13 @@ and `hosts/pi/package.json`.
 
 - A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
 - Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
+- `board.py status --summary "<text>"` (600 characters) sets the one-line summary a session's page shows, with
+  "updated ... ago", and logs a `summary` event. With none, the page shows a line built from the session's
+  counters and status, marked "auto"; the hub calls no model. The Claude Code SessionStart note and SKILL.md
+  tell agents to keep it current.
+- A session page's timeline is always sorted by time, so events from a session and the ids folded into it
+  never come out of order. Its Agent row shows a name (Claude Code, Codex, Gemini CLI, ...) and the version,
+  and long unbroken text (a blocker, a card path, a model id) wraps instead of widening the page on a phone.
 - Each session has a page, `/board/<id>`: a summary when the agent wrote one, what it is doing now (task,
   blocker, last points, card, claims, listening), a details table (agent and version, model, effort, mode,
   machine, directory, start and last seen, Hiroba client), a box to message it, and its timeline, newest

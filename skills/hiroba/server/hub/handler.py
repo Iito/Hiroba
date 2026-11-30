@@ -1112,7 +1112,8 @@ class Handler(BaseHTTPRequestHandler):
             opt = lambda k: str(body[k]) if body.get(k) is not None else None
             d = board.set_status(ROOT, rec["id"], opt("task"), opt("card"), pts[:5], opt("blocker"),
                                  bool(body.get("clear_blocker")), from_cwd=False,
-                                 sid=rec["sid"] if rec["kind"] != "name" else None, label=label)
+                                 sid=rec["sid"] if rec["kind"] != "name" else None, label=label,
+                                 summary=opt("summary"))
             return self.send_json(200, d)
         # Serialized: taking over an expired claim is read-then-write, not atomic on its own.
         with BOARD_LOCK:
