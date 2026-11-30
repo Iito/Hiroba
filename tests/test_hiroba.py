@@ -5303,11 +5303,220 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;img src=x onerror=1&gt;", pages["reports tab"])
 
 
+    # ----- dev hub (config "dev": true / HIROBA_DEV=1): security-sensitive, see the design in docs -----
+
+    AGENT_CALLS = (("POST", "/api/draft", {"platform": "slack", "name": "x", "draft": "d"}),
+                   ("POST", "/api/status", {"as": "alpha", "task": "t"}),
+                   ("POST", "/api/claim", {"as": "alpha", "what": "w"}),
+                   ("POST", "/api/beat", {"sid": "s1", "state": "idle", "name": "alpha"}),
+                   ("POST", "/api/message", {"from": "alpha", "to": "*", "body": "hi"}),
+                   ("POST", "/api/session", {"sid": "s1", "name": "alpha"}),
+                   ("POST", "/api/finding", {"path": "findings/x.md", "item": "F1", "kind": "fixed", "ref": "c", "as": "alpha"}),
+                   ("GET", "/api/inbox?as=alpha", None),
+                   ("GET", "/api/signal?as=alpha", None),
+                   ("GET", "/api/session?as=alpha", None),
+                   ("GET", "/api/ref?q=x", None),
+                   ("POST", "/api/ref/rule", {"title": "t", "body": "b"}))
+
+    def agent_codes(self, headers=None, ip="127.0.0.1"):
+        return {f"{m} {p}": self.call(m, p, b, ip=ip, headers=headers) for m, p, b in self.AGENT_CALLS}
+
+    def test_dev_is_off_unless_the_config_or_the_environment_turns_it_on(self):
+        self.assertFalse(self.s.config.DEV)
+        for v, want in (("1", True), ("true", True), ("YES", True), ("on", True), ("0", False), ("false", False), ("", False)):
+            self.assertEqual(self.s.config._flag(v), want, v)
+        self.assertTrue(self.s.config._flag(True))
+        self.assertFalse(self.s.config._flag(False))
+
+        def fresh(env=None, cfg=None):
+            conf = self.tmp / "dev-config.json"
+            conf.write_text(json.dumps(cfg or {}))
+            old = {k: os.environ.get(k) for k in ("HIROBA_DEV", "HIROBA_CONFIG")}
+            os.environ["HIROBA_CONFIG"] = str(conf)
+            os.environ.pop("HIROBA_DEV", None)
+            if env is not None:
+                os.environ["HIROBA_DEV"] = env
+            try:
+                for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
+                    del sys.modules[m]
+                import serve
+                return serve.config.DEV
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertFalse(fresh())
+        self.assertTrue(fresh(cfg={"dev": True}))
+        self.assertFalse(fresh(cfg={"dev": False}))
+        self.assertTrue(fresh(env="1"))
+        self.assertTrue(fresh(env="1", cfg={"dev": False}))  # the environment wins, as for every setting
+
+    def test_a_dev_hub_refuses_the_agent_api_even_with_the_token_a_paired_key_or_no_token_at_all(self):
+        self.s.config.DEV = True
+        auth = {"Authorization": "Bearer secret-abc"}
+        # Same machine, no token, no pairing: the rule that keys any local process is ignored.
+        for what, (code, out) in self.agent_codes().items():
+            self.assertEqual(code, 403, what)
+            self.assertIn("dev hub: agents talk to prod", out, what)
+        # A shared token set on the hub (a misconfigured dev config) opens nothing either.
+        self.s.config.TOKEN = "secret-abc"
+        for what, (code, out) in self.agent_codes(headers=auth).items():
+            self.assertEqual(code, 403, what)
+            self.assertIn("dev hub: agents talk to prod", out, what)
+        # A paired machine (devices.json copied or planted) is not keyed from its own address nor from another.
+        key = "k" * 64
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(key.encode()), "ip": "10.0.0.9"}])
+        pk = {"Authorization": f"Bearer {key}"}
+        for ip in ("10.0.0.9", "10.0.0.50", "127.0.0.1"):
+            for what, (code, out) in self.agent_codes(headers=pk, ip=ip).items():
+                self.assertEqual(code, 403, f"{what} from {ip}")
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.50")[0], 403)  # a paired address is no allowlist entry here
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.9")[0], 403)
+        self.assertEqual(list((self.tmp / "slack").glob("x*.md")), [])  # no draft was written
+
+    def test_a_dev_hub_still_serves_the_reviewer_pages(self):
+        self.s.config.DEV = True
+        for path in ("/", "/settings", "/board", "/login", "/slack", "/decisions/%5Bdecision%5D%20pr%207.md"):
+            self.assertEqual(self.call("GET", path)[0], 200, path)
+        self.assertEqual(self.call("GET", "/api/board")[0], 200)  # the board page's own poll: no key needed
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+
+    def test_without_dev_the_agent_api_works_as_before(self):
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # one machine, no token: keyed
+        self.s.config.TOKEN = "secret-abc"
+        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": "Bearer secret-abc"})[0], 201)
+        # A paired key still opens the agent API from another address.
+        d = self.pair()
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[0], 200)
+        token = self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.9")[1]["token"]
+        self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.50", headers={"Authorization": f"Bearer {token}"})[0], 201)
+        self.assertNotIn("devstrip", self.call("GET", "/")[1])
+        self.assertIn("· Hiroba</title>", self.call("GET", "/")[1])
+        self.assertNotIn("Hiroba DEV", self.call("GET", "/manifest.webmanifest")[1])
+
+    def test_a_dev_hub_has_no_pairing(self):
+        self.s.config.DEV = True
+        ck = self.signed_in()
+        for method, path, body in (("POST", "/api/pair/start", {"name": "laptop"}),
+                                   ("GET", "/api/pair/poll?id=abcd&timeout=0", None),
+                                   ("POST", "/api/pair/approve", {"pin": "123-456"}),
+                                   ("POST", "/api/pair/deny", {"id": "abcd"}),
+                                   ("POST", "/api/pair/revoke", {"id": "abcd"})):
+            for ip, h in (("10.0.0.5", None), ("10.0.0.9", None), ("127.0.0.1", ck)):  # allowed, stranger, signed in
+                code, out = self.call(method, path, body, ip=ip, headers=h)
+                self.assertEqual(code, 403, f"{path} from {ip}")
+                self.assertIn("dev hub: pairing is off", out)
+        self.assertEqual(self.s.pending_pairs(), [])
+        self.assertFalse((self.tmp / ".review" / "devices.json").exists())
+        page = self.call("GET", "/settings", headers=ck)[1]
+        self.assertIn("This is a dev hub: agents talk to the real inbox", page)
+        self.assertNotIn("id='pair-pin'", page)  # no PIN box
+        self.assertNotIn("board.py pair", page)
+
+    def test_a_dev_hub_has_no_push_and_never_makes_a_vapid_key(self):
+        self.s.config.DEV = True
+        ck = self.signed_in()
+        vapid = self.tmp / ".review" / "vapid.json"
+        for method, path, body in (("GET", "/api/push/key", None),
+                                   ("POST", "/api/push/subscribe", {"subscription": self.PUSH_SUB}),
+                                   ("POST", "/api/push/test", {"id": "x"}),
+                                   ("POST", "/api/push/remove", {"id": "x"})):
+            code, out = self.call(method, path, body, headers={**ck, "User-Agent": "Mozilla/5.0 (iPhone) Safari/604.1"})
+            self.assertEqual(code, 403, path)
+            self.assertIn("dev hub: notifications are off", out)
+        self.assertFalse(vapid.exists())
+        self.assertFalse((self.tmp / ".review" / "push.json").exists())
+        with self.assertRaises(RuntimeError):
+            self.s.push_keys()
+        self.assertFalse(vapid.exists())
+        self.assertEqual(self.s.push_send({"title": "x"}), {"sent": 0, "gone": 0, "failed": 0})
+        self.assertFalse(vapid.exists())
+        self.assertIn("This is a dev hub: it sends no notifications", self.call("GET", "/settings", headers=ck)[1])
+
+    def test_a_dev_hubs_push_watcher_does_nothing_and_never_starts(self):
+        sent = self.fake_push()
+        # As if push.json had been copied over from the real hub.
+        (self.tmp / ".review" / "push.json").write_text(json.dumps({"subs": [{"id": "ab", "label": "x", **self.PUSH_SUB}], "seen": []}))
+        self.s.config.DEV = True
+        (self.tmp / "slack" / "new one.md").write_text("## Draft\nhi\n")
+        self.assertEqual(self.s.push_watch_once(), [])
+        t = threading.Thread(target=self.s.push_watcher, daemon=True)
+        t.start()
+        t.join(2)
+        self.assertFalse(t.is_alive())  # returned at once instead of looping
+        self.assertEqual(sent, [])
+        # serve.main() doesn't start the watcher thread on a dev hub, and does on a normal one.
+        for dev, want in ((True, []), (False, [self.s.push_watcher])):
+            self.s.config.DEV = dev
+            started = []
+
+            class Srv:
+                def __init__(self, *a, **k): pass
+                def serve_forever(self): pass
+
+            class Th:
+                def __init__(self, target=None, **k): started.append(target)
+                def start(self): pass
+            with mock.patch.object(self.s, "ThreadingHTTPServer", Srv), mock.patch.object(self.s.threading, "Thread", Th), \
+                    mock.patch.object(self.s.webpush, "available", return_value=True), mock.patch.object(self.s, "start_migration"), \
+                    mock.patch.object(self.s, "_load_versions"), mock.patch.object(self.s, "handed_socket", return_value=None), \
+                    mock.patch.object(self.s.signal, "signal"):
+                self.s.main()
+            self.assertEqual(started, want, dev)
+
+    def test_every_page_of_a_dev_hub_carries_the_orange_strip_and_the_dev_title(self):
+        self.s.config.DEV = True
+        for path in ("/", "/settings", "/board", "/login", "/slack", "/decisions/%5Bdecision%5D%20pr%207.md"):
+            code, out = self.call("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("<div id='devstrip' role='note'>DEV</div>", out, path)
+            self.assertRegex(out, r"<title>[^<]*· Hiroba DEV</title>", path)
+            self.assertNotRegex(out, r"· Hiroba</title>", path)
+            self.assertIn("/_static/favicon-dev.svg", out, path)
+            self.assertIn("/_static/apple-touch-icon-dev.png", out, path)
+            self.assertIn("name='theme-color' content='#f97316'", out, path)
+        self.assertIn("Today (", self.call("GET", "/")[1])
+
+    def test_the_dev_strip_names_the_branch_and_commit_from_the_updater_status(self):
+        self.s.config.DEV = True
+        upd = self.tmp / ".review" / "update"
+        upd.mkdir()
+        (upd / "status.json").write_text(json.dumps({"branch": "feat/<b>x", "running": {"sha": "abcdef1234567890"}}))
+        out = self.call("GET", "/settings")[1]
+        self.assertIn("<div id='devstrip' role='note'>DEV · feat/&lt;b&gt;x @ abcdef1</div>", out)
+        self.assertNotIn("feat/<b>x", out)  # escaped
+        (upd / "status.json").write_text(json.dumps({"running": {"sha": "abcdef1234567890"}}))
+        self.assertIn("role='note'>DEV · abcdef1</div>", self.call("GET", "/")[1])
+        (upd / "status.json").write_text("not json")
+        self.assertIn("role='note'>DEV</div>", self.call("GET", "/")[1])
+
+    def test_a_dev_hub_has_its_own_manifest_and_icons(self):
+        self.s.config.DEV = True
+        m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
+        self.assertEqual((m["name"], m["short_name"], m["theme_color"]), ("Hiroba DEV", "Hiroba DEV", "#f97316"))
+        self.assertEqual([i["src"] for i in m["icons"]], ["/_static/apple-touch-icon-dev.png", "/_static/favicon-dev.svg"])
+        for src in [i["src"] for i in m["icons"]]:
+            self.assertEqual(self.call("GET", src)[0], 200, src)
+        png = (SERVER / "static" / "apple-touch-icon-dev.png").read_bytes()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(png[16:24], (180).to_bytes(4, "big") * 1 + (180).to_bytes(4, "big"))
+        self.assertNotEqual(png, (SERVER / "static" / "apple-touch-icon.png").read_bytes())
+        svg = (SERVER / "static" / "favicon-dev.svg").read_text()
+        self.assertIn("#f97316", svg)
+        self.assertNotIn("#f4efe6", svg)
+        self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
+        self.s.config.DEV = False
+        m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
+        self.assertEqual((m["name"], m["theme_color"]), ("Hiroba", "#f6f7f9"))
+        self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
+
+
 NODE = shutil.which("node")
 
 
 @unittest.skipUnless(NODE, "node not installed")
-
 
 
 class PreviewJsTest(unittest.TestCase):

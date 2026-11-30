@@ -15,7 +15,7 @@ from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
 from hub.store import card_owners, jsonl_lines, sha, stats_of
-from hub.pages.base import (ICON_LINKS, _asset, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sidebar,
+from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state
 
@@ -400,7 +400,7 @@ def today_page() -> bytes:
         + side + "</div></div>"
     )
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
-        f"<title>Today ({need}) · Hiroba</title>{_css('app.css', 'today.css')}</head>"
-        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('standalone.js')}</body></html>"
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + icon_links() +
+        f"<title>{esc(site_title(f'Today ({need})'))}</title>{_css('app.css', 'today.css')}</head>"
+        f"<body>{dev_strip()}{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('standalone.js')}</body></html>"
     ).encode()

@@ -9,11 +9,13 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
+from hub import config
 from hub.config import ROOT, SYSTEM_FOLDERS, _req
 from hub.drafts import drafts
 from hub.pairing import listening
 from hub.refs import ref_on
 from hub.settings import feature, pinfo, platform_table
+from hub.update import update_status
 
 HERE = Path(__file__).resolve().parent.parent.parent  # the server folder
 
@@ -56,6 +58,47 @@ MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope":
             "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
             "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
                       {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
+
+# A dev hub looks different everywhere: orange strip, "Hiroba DEV" in titles and on the Home Screen, orange icons.
+DEV_ORANGE = "#f97316"
+DEV_ICON_LINKS = ICON_LINKS.replace("favicon.svg", "favicon-dev.svg").replace("apple-touch-icon.png", "apple-touch-icon-dev.png") \
+    + f"<meta name='theme-color' content='{DEV_ORANGE}'>"
+DEV_MANIFEST = {**MANIFEST, "name": "Hiroba DEV", "short_name": "Hiroba DEV", "theme_color": DEV_ORANGE,
+                "icons": [{"src": "/_static/apple-touch-icon-dev.png", "sizes": "180x180", "type": "image/png"},
+                          {"src": "/_static/favicon-dev.svg", "sizes": "any", "type": "image/svg+xml"}]}
+
+
+def manifest() -> dict:
+    return DEV_MANIFEST if config.DEV else MANIFEST
+
+
+def icon_links() -> str:
+    return DEV_ICON_LINKS if config.DEV else ICON_LINKS
+
+
+def site_title(title: str) -> str:
+    return f"{title} · Hiroba DEV" if config.DEV else f"{title} · Hiroba"
+
+
+def dev_label() -> str:
+    """"DEV · <branch> @ <sha>" from the updater's status when it knows them, else "DEV"."""
+    st = update_status()
+    run = st.get("running") if isinstance(st.get("running"), dict) else {}
+    branch = str(st.get("branch") or "")[:100]
+    sha_ = str(run.get("sha") or st.get("sha") or "")[:7]
+    where = " @ ".join(x for x in (branch, sha_) if x)
+    return "DEV · " + where if where else "DEV"
+
+
+def dev_strip() -> str:
+    """The fixed orange strip every page of a dev hub carries, with the room it takes."""
+    if not config.DEV:
+        return ""
+    return (f"<style>html{{padding-top:22px}}.side{{top:22px!important}}#topbar{{top:22px}}"
+            f"#devstrip{{position:fixed;top:0;left:0;right:0;height:22px;line-height:22px;z-index:2147483647;background:{DEV_ORANGE};"
+            "color:#1a1100;font:700 12px/22px system-ui,sans-serif;letter-spacing:.06em;text-align:center;pointer-events:none;"
+            "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}</style>"
+            f"<div id='devstrip' role='note'>{esc(dev_label())}</div>")
 
 
 CSS = _asset("app.css")
@@ -149,9 +192,9 @@ def sidebar(active: str, items: list) -> str:
 def page(title: str, body: str, active: str = "", attrs: str = "", items: list | None = None, banner: bool = True) -> bytes:
     items = drafts() if items is None else items
     return (
-        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
-        f"<title>{esc(title)} · Hiroba</title>{_css('app.css')}</head>"
-        f"<body {attrs}>{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
+        "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + icon_links() +
+        f"<title>{esc(site_title(title))}</title>{_css('app.css')}</head>"
+        f"<body {attrs}>{dev_strip()}{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
         f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('finding.js')}{_js('app.js')}{_js('standalone.js')}</body></html>"
     ).encode()
 
