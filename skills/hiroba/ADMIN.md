@@ -134,9 +134,9 @@ Setup, next to a working hub (every name below is a placeholder; none is shared 
    ExecStart=/usr/bin/python3 %h/.cache/hiroba-dev-updater.py
    Environment=HIROBA_SRC=%h/hiroba-dev-src HIROBA_DEPLOY=%h/hiroba-dev-server HIROBA_DATA=%h/drafts-dev
    Environment=HIROBA_TRACK=branch HIROBA_HEALTH=http://127.0.0.1:8791/login HIROBA_COPY_FROM=%h/drafts
-   Environment=HIROBA_MIN_BASE=v0.19.0 HIROBA_UPDATER_STATE=%h/.cache/hiroba-dev-updater HIROBA_TEST_IMAGE=hiroba-dev-test
+   Environment=HIROBA_MIN_BASE=v0.20.0 HIROBA_UPDATER_STATE=%h/.cache/hiroba-dev-updater HIROBA_TEST_IMAGE=hiroba-dev-test
    ```
-   `HIROBA_MIN_BASE` is the first release that has the dev channel (v0.19.0 here): a branch that doesn't contain it (so has the old fixed container name) is refused. Enable the path unit and run the updater once with `--init`.
+   `HIROBA_MIN_BASE` is the first release that has the dev channel (v0.20.0): a branch that doesn't contain it (so has the old fixed container name) is refused. Enable the path unit and run the updater once with `--init`.
 5. A name, a proxy host and a certificate for the dev hub, the way the real hub's were made; a firewall rule only for the proxy. Then set its own passcode: `docker exec -it hiroba-dev python3 /app/serve.py set-passcode`. `reviewer.json` is never copied, because dev runs code you haven't released yet.
 
 Passkeys are per hostname (the passkey's relying party is the name in the address bar), so on the dev name you sign in with the dev passcode once and add a dev passkey in Settings → Passkeys; the phone then holds one per name. Cookies are per host as well, so the real hub's sign-in is never sent to dev.
