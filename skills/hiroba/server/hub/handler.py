@@ -45,6 +45,7 @@ from hub.pages.cards import findings_view
 from hub.pages.today import (go_line, today_page)
 from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
+from hub.pages.session import route as session_route
 from hub.pages.settings import (settings_page)
 from hub.pages.login import (login_page)
 from hub.pages.base import (HERE, MANIFEST, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
@@ -296,6 +297,13 @@ class Handler(BaseHTTPRequestHandler):
             if not feature("board"):
                 return self.send(404, page("Not found", "<div class='empty'>The Sessions board is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
             return self.send(200, board_page())
+        if url.path.startswith("/board/") and len(url.path) > 7:   # one session's page; see hub/pages/session.py
+            if not feature("board"):
+                return self.send(404, page("Not found", "<div class='empty'>The Sessions board is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
+            code, body, where = session_route(url.path[7:], url.query)
+            if code == 302:
+                return self.send(302, b"", "text/plain", {"Location": where})
+            return self.send(code, body)
         if url.path == "/api/board":
             if not feature("board"):
                 return self.send(404, b"board is off", "text/plain")

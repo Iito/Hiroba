@@ -56,3 +56,4 @@ a.b{text-decoration:none;display:inline-block}
 .fa{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
 .fr.sent{display:flex;gap:10px;align-items:center;justify-content:space-between;color:var(--muted);font-size:13px}
 .more{margin-top:8px}.more summary{cursor:pointer;font-size:13px;color:var(--acc);margin-bottom:8px}
+.c a.own{text-decoration:none}.c a.own:hover{border-color:var(--acc);color:var(--fg)}
