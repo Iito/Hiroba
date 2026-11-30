@@ -666,7 +666,7 @@ class HirobaTest(unittest.TestCase):
         self.wake_hook("codex", "session-start", inp=inp, env=env)
         meta = lambda: self.s.sessions.sessionlog.get_meta(self.tmp, self.wake_id(sid))
         m = meta()
-        self.assertEqual((m["agent_version"], m["model"], m["effort"], m["mode"], m["via"]),
+        self.assertEqual((m["agent_version"], m["model"], m["effort"], m["mode"], m["via_model"]),
                          ("0.169.0", "gpt-5.4-xhigh", "medium", "never", "hook"))
         self.assertRegex(m["client"], r"^\d+\.\d+\.\d+")
         self.assertIn(platform_system(), m["os"])
@@ -690,7 +690,7 @@ class HirobaTest(unittest.TestCase):
             self.wake_hook(host, "session-start", inp={"session_id": sid, "model": "claimed-model"}, env=env)
             m = self.s.sessions.sessionlog.get_meta(self.tmp, self.wake_id(sid))
             self.assertEqual({k for k in m if k in ("agent_version", "model", "effort", "mode")}, set(), host)
-            self.assertEqual((m["via"], bool(m["client"]), bool(m["os"])), ("hook", True, True), host)
+            self.assertEqual((m["via_client"], bool(m["client"]), bool(m["os"])), ("hook", True, True), host)
 
     def test_wake_hook_watch_can_say_what_agent_and_model_it_watches(self):
         self.s.config.TOKEN = "secret-abc"
@@ -699,7 +699,7 @@ class HirobaTest(unittest.TestCase):
         self.s.post_message("alpha", hid, "wake up")  # so the one wait returns at once
         self.wake_hook("watch", "--as", hid, "--once", "--agent", "openclaw", "--model", "claude-example-1<b>", "--", "true", env=env)
         m = self.s.sessions.sessionlog.get_meta(self.tmp, hid)
-        self.assertEqual((m["agent"], m["model"], m["via"]), ("openclaw", "claude-example-1b", "self"))
+        self.assertEqual((m["agent"], m["model"], m["via_model"]), ("openclaw", "claude-example-1b", "self"))
         self.assertNotIn("effort", m)
 
     def test_wake_hook_installs_into_each_hosts_own_config_and_out_again(self):
@@ -4328,7 +4328,7 @@ class HirobaTest(unittest.TestCase):
         board = self.api("/api/board")["sessions"]
         self.assertEqual({k: next(x for x in board if x["id"] == a)[k] for k in want}, want)
         meta = json.loads((self.tmp / ".sessions" / "meta" / f"{a}.json").read_text())
-        self.assertEqual((meta["os"], meta["via"]), ("Darwin arm64", "hook"))
+        self.assertEqual((meta["os"], meta["via_os"]), ("Darwin arm64", "hook"))
         self.assertNotIn("os", got)   # kept in the meta file for the page, not in the public record
 
     def test_a_beat_without_details_changes_nothing_and_a_session_without_any_reads_blank(self):
@@ -4367,7 +4367,7 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(leak, blob)
 
     def sl_meta(self, i):
-        return {k: v for k, v in self.s.sessions.sessionlog.get_meta(self.tmp, i).items() if k != "life"}  # life: see the S2 tests
+        return {k: v for k, v in self.s.sessions.sessionlog.get_meta(self.tmp, i).items() if k != "life" and not k.startswith("via_")}  # life: see the S2 tests; via_*: per-field provenance
 
     # ---------- session history: the events each action leaves in the session's log ----------
 
@@ -4757,6 +4757,111 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("class='older'", cards)
         self.assertEqual(self.sp(a, query="?f=nope&before=zz")[0], 200)
         self.assertIn("history since", html)
+
+    def walk_older(self, a, query="", during=None):
+        """Every point-NNNN on the session page and the pages Older leads to, in order; `during(n)` runs
+        after page n is read, before the next link is followed."""
+        seen, html, n = [], self.sp(a, query=query)[1], 0
+        while True:
+            seen += re.findall(r"point-\d{4}", html)
+            link = re.search(r"class='older' href='([^']+)'", html)
+            if not link:
+                return seen
+            n += 1
+            if during:
+                during(n)
+            html = self.call("GET", link.group(1).replace("&amp;", "&").split("#")[0])[1]
+
+    def test_older_neither_skips_nor_repeats_rows_while_events_arrive_and_reads_past_the_tail_window(self):
+        a, _b = self.pair_of()
+        sl = self.s.sessions.sessionlog
+        t0 = int(time.time()) + 10_000
+        for n in range(400):   # three to a second, and long enough that 400 of them pass the 64 KB tail
+            sl.append(self.tmp, a, "point", text=f"point-{n:04d}" + "." * 150, now=t0 + n // 3)
+        self.assertGreater(sl.log_bytes(self.tmp, a), sl.TAIL_BYTES)
+        late = iter(range(1000, 1100))
+
+        def arrive(n):   # newer events land between two page views
+            for _ in range(7):
+                sl.append(self.tmp, a, "point", text=f"point-{next(late):04d}", now=t0 + 5000)
+
+        got = self.walk_older(a, during=arrive)
+        old = [g for g in got if int(g[6:]) < 1000]
+        self.assertEqual(old, [f"point-{n:04d}" for n in reversed(range(400))])   # none skipped, none twice
+        self.assertEqual(len(got), len(set(got)))
+
+    def test_older_with_a_filter_still_finds_rare_rows_further_back_than_the_tail_window(self):
+        a, _b = self.pair_of()
+        sl = self.s.sessions.sessionlog
+        t0 = int(time.time()) + 10_000
+        sl.append(self.tmp, a, "post", card="decisions/[decision] pr 7.md", now=t0)
+        for n in range(500):
+            sl.append(self.tmp, a, "point", text=f"point-{n:04d}" + "." * 150, now=t0 + 1 + n)
+        self.assertGreater(sl.log_bytes(self.tmp, a), sl.TAIL_BYTES)
+        self.assertIn("pr 7</a>", self.sp(a, query="?f=cards")[1])
+        self.assertEqual(self.sp(a, query="?before=zz")[0], 200)
+
+    def test_read_message_requires_the_line_to_involve_this_session(self):
+        import hub.pages.session as sp
+        a, b = self.pair_of()
+        log = self.tmp / "msgs.jsonl"
+        log.write_text(json.dumps({"id": 1, "from_id": "zzzz", "to_id": "yyyy", "body": "not yours"}) + "\n"
+                       + json.dumps({"id": 2, "from_id": b, "to_id": a, "body": "yours"}) + "\n")
+        second = len(log.read_text().splitlines(True)[0].encode())
+        with open(log, "rb") as f:
+            self.assertIsNone(sp.read_message(f, {"off": 0, "msg": 1}, {a}))
+            self.assertEqual(sp.read_message(f, {"off": 0, "msg": 1}, {"yyyy"})["body"], "not yours")
+            self.assertEqual(sp.read_message(f, {"off": second, "msg": 2}, {a})["body"], "yours")
+            self.assertIsNone(sp.read_message(f, {"off": second, "msg": 3}, {a}))   # the id must match too
+            self.assertIsNone(sp.read_message(f, {"off": True, "msg": 2}, {a}))
+
+    def test_card_link_links_only_a_card_inside_a_folder_of_the_root(self):
+        import hub.pages.session as sp
+        (self.tmp / "decisions").mkdir(exist_ok=True)
+        (self.tmp / "decisions" / "x.md").write_text("hi")
+        (self.tmp / "top.md").write_text("hi")
+        with mock.patch.object(sp, "ROOT", self.tmp):
+            self.assertIn("<a href=", sp.card_link("decisions/x.md"))
+            for bad in ("top.md", "../" + self.tmp.name + "/decisions/x.md", "decisions/../decisions/x.md",
+                        str(self.tmp / "decisions" / "x.md"), "/etc/hosts", "", None):
+                self.assertNotIn("<a ", sp.card_link(bad), bad)
+
+    def test_a_folded_ids_counters_add_to_the_survivors_summary_line(self):
+        a, b = self.pair_of()
+        sl = self.s.sessions.sessionlog
+        sl.bump(self.tmp, a, "posted", 2)
+        sl.bump(self.tmp, b, "posted", 3)
+        sl.bump(self.tmp, b, "msg_in", 4)
+        with mock.patch.object(self.s.ids, "ids_of", return_value={a, b}):
+            html = self.sp(a)[1]
+        self.assertIn("5 cards posted", html)
+        self.assertIn("4 messages", html)
+
+    def test_a_status_or_claim_for_a_forgotten_or_unknown_id_recreates_no_log(self):
+        a, _b = self.pair_of()
+        gone = self.named("gone")[0]
+        self.s.sessions.sessionlog.purge(self.tmp, {gone})
+        with mock.patch.object(self.s.board.ids, "get", return_value=None):   # the registry no longer knows it
+            self.s.board.set_status(self.tmp, gone, task="late", summary="late words")
+            self.s.board.claim(self.tmp, "decisions/[decision] pr 9.md", gone, from_cwd=False)
+            self.s.board.release(self.tmp, "decisions/[decision] pr 9.md", gone, from_cwd=False)
+        self.s.board.set_status(self.tmp, "zzzz", task="never registered")
+        for i in (gone, "zzzz"):
+            self.assertFalse((self.tmp / ".sessions" / "log" / f"{i}.jsonl").exists(), i)
+            self.assertFalse((self.tmp / ".sessions" / "meta" / f"{i}.json").exists(), i)
+        self.s.board.set_status(self.tmp, a, task="alive")   # a known id still logs
+        self.assertIn("task", [e["t"] for e in self.s.sessions.sessionlog.tail(self.tmp, a)])
+
+    def test_a_self_report_after_a_hook_report_keeps_the_page_tag_per_field(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", model="claude-a", via="hook")
+        self.hub_id("s-a", "alpha", effort="low")        # no via: the agent's own
+        self.hub_id("s-a", "alpha", model="guess")       # no via: never replaces the hook's
+        html = self.sp(a)[1]
+        self.assertIn("claude-a</dd>", html)
+        self.assertNotIn("guess", html)
+        self.assertRegex(html, r"<dt>Effort</dt><dd>low <span class='tag'>self-reported</span></dd>")
+        self.assertNotRegex(html, r"<dt>Model</dt><dd>[^<]*<[^>]*>[^<]*self-reported")
 
     def test_session_page_never_scans_a_shared_log(self):
         a, b = self.pair_of()

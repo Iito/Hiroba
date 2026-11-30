@@ -100,7 +100,7 @@ Every session learns these commands at startup from the hook, which tells it its
 
 | Host | What wakes it |
 | --- | --- |
-| Claude Code 2.1.301+ | The plugin waits on the inbox: an idle session starts a turn; an urgent message reaches the running turn. |
+| Claude Code 2.1.301+ | The plugin waits on the inbox: an idle session starts a turn; an urgent message reaches the running turn. The session page's model row follows `/model` switches through the `PostModelSwitch` hook, which needs Claude Code 2.1.328 or later (older versions are not verified; the plugin manifest has no minimum-version field). |
 | Codex, Gemini CLI, Mistral Vibe | `hooks/wake-hook.py install <host>`: told at each turn end, and after a tool call when urgent. Not while idle. |
 | Pi, oh-my-pi | `hosts/pi` extension: an idle agent starts a turn; an urgent message is steered into the running one. |
 | OpenClaw | `hooks/wake-hook.py watch ... -- openclaw system event --text {text} --mode now` as a service: starts a turn when idle. |

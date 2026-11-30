@@ -11,8 +11,9 @@ history is a record of the work, never a reason for the work to fail.
 
 Caps: a line is at most MAX_LINE bytes (written with one O_APPEND write); a log holds at most
 MAX_EVENTS events or MAX_BYTES bytes, then the oldest half is dropped and a `trimmed` line leads.
-Two processes trimming the same log at the same instant can lose the lines appended in between;
-appends alone never lose anything.
+Inside one process (the hub's threads) an append and a trim never interleave, so nothing is lost. Two
+processes (the hub and a local board.py) trimming the same log at the same instant can still lose the
+lines appended in between; appends alone never lose anything.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ MAX_LINE = 1024             # a whole event line, newline included
 FIELD_MAX = 200             # one string field of an event
 TAIL_BYTES = 64 * 1024      # what a page view reads at most
 _COUNT_AT = 36000           # 2000 shortest lines: below this size the event cap cannot be hit
+_COUNTS: dict = {}          # log path -> events believed to be in it; set by one count, then kept by append
 
 # The details a client may report, each with its length cap. See clean() for what is let through.
 FIELDS = {"agent": 32, "agent_version": 32, "model": 80, "effort": 16, "mode": 32,
@@ -122,18 +124,33 @@ def append(root, id_, t: str, /, now=None, **fields) -> bool:
     if line is None:
         return False
     p = log_path(root, id_)
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(p), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    with _LOCK:   # a trim rewrites the file: an append between its read and its replace would be lost
         try:
-            os.write(fd, line)
-            size = os.fstat(fd).st_size
-        finally:
-            os.close(fd)
-    except OSError:
-        return False
-    if size > _COUNT_AT:   # only a log this big can hold more than MAX_EVENTS lines or MAX_BYTES
-        trim(root, id_, now=ts)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(p), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try:
+                os.write(fd, line)
+                size = os.fstat(fd).st_size
+            finally:
+                os.close(fd)
+        except OSError:
+            return False
+        key = str(p)
+        if size > MAX_BYTES:
+            trim(root, id_, now=ts)
+        elif size > _COUNT_AT or key in _COUNTS:
+            # Below _COUNT_AT the event cap cannot be hit. Above it the lines are counted once (the
+            # first time this process sees the log that big) and then by adding one per append, so a
+            # normal append reads nothing. A count gone stale (another process, a purge) is put right by
+            # the next trim, which counts the real lines.
+            n = _COUNTS.get(key)
+            if n is None:
+                n = len(_rows(p))
+            else:
+                n += 1
+            _COUNTS[key] = n
+            if n > MAX_EVENTS:
+                trim(root, id_, now=ts)
     return True
 
 
@@ -155,6 +172,7 @@ def trim(root, id_, now=None) -> int:
     ts = int(time.time()) if now is None else int(now)
     with _LOCK:
         rows = _rows(p)
+        _COUNTS[str(p)] = len(rows)
         if len(rows) <= MAX_EVENTS and sum(len(r) + 1 for r in rows) <= MAX_BYTES:
             return 0
         keep = rows[len(rows) // 2:]
@@ -173,6 +191,7 @@ def trim(root, id_, now=None) -> int:
         try:
             tmp.write_bytes(head + b"\n".join(keep) + b"\n")
             os.replace(tmp, p)
+            _COUNTS[str(p)] = len(keep) + 1
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()
@@ -201,6 +220,17 @@ def _tail_one(p: Path, max_bytes: int) -> list:
         if isinstance(ev, dict) and isinstance(ev.get("t"), str):
             out.append(ev)
     return out
+
+
+def log_bytes(root, ids) -> int:
+    """The size of the logs of one hub id or several together (0 for a missing one)."""
+    n = 0
+    for i in ([ids] if isinstance(ids, str) else ids):
+        try:
+            n += log_path(root, i).stat().st_size if _ok(i) else 0
+        except OSError:
+            pass
+    return n
 
 
 def tail(root, ids, limit: int | None = None, max_bytes: int = TAIL_BYTES) -> list:
@@ -245,30 +275,40 @@ def _save_meta(root, id_, d: dict) -> bool:
     return True
 
 
+def field_via(meta: dict, key: str) -> str:
+    """Who reported `key`: "hook", "self" or "" (never reported). Per field (meta["via_<key>"]); a meta
+    file written before that has one `via` for the whole record, which is read for the fields with none."""
+    v = meta.get("via_" + key) if isinstance(meta, dict) else None
+    if v not in VIA:
+        v = meta.get("via") if isinstance(meta, dict) and meta.get(key) else ""
+    return v if v in VIA else ""
+
+
 def update_meta(root, id_, fields: dict, now=None) -> dict:
     """Fold reported details (already cleaned: see clean_fields) into the meta file. Empty values
-    change nothing. A self-reported value (via "self") never replaces one a hook reported, but may
-    fill a blank. A changed model, when one was known before, appends a `model` event
-    {from, to}. Writes only when something changed. Returns the meta as it is now."""
+    change nothing. Each detail remembers who reported it (meta["via_<name>"]): a report with a `via`
+    of "hook" is a hook's, and a report with none or an unknown one counts as the agent's own ("self").
+    A self-reported value never replaces one a hook reported, but may fill a blank. A changed model,
+    when one was known before, appends a `model` event {from, to}. Writes only when something changed.
+    Returns the meta as it is now. `via` is the client's own label: it says what the client claims, not
+    what the hub has verified."""
     if not _ok(id_) or not isinstance(fields, dict):
         return {}
     ts = int(time.time()) if now is None else int(now)
     with _LOCK:
         meta = get_meta(root, id_)
         new = dict(meta)
-        hooked = meta.get("via") == "hook"
-        selfish = fields.get("via") == "self"
+        via = clean(fields.get("via"), FIELDS["via"])
+        via = via if via in VIA else "self"
         old_model = meta.get("model", "")
         for k, cap in FIELDS.items():
             v = clean(fields.get(k), cap)
             if k == "via" or not v:
                 continue
-            if selfish and hooked and meta.get(k):
+            if via == "self" and meta.get(k) and field_via(meta, k) == "hook":
                 continue
             new[k] = v
-        via = clean(fields.get("via"), FIELDS["via"])
-        if via in VIA and not (selfish and hooked):
-            new["via"] = via
+            new["via_" + k] = via
         if new != meta:
             _save_meta(root, id_, new)
             if old_model and new.get("model") and new["model"] != old_model:
@@ -360,4 +400,5 @@ def purge(root, ids) -> int:
                 n += 1
             except OSError:
                 pass
+        _COUNTS.pop(str(log_path(root, i)), None)
     return n
