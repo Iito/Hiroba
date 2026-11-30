@@ -29,7 +29,8 @@ PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
-               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session"}
+               "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session",
+               "/api/finding"}
 _dev_cache: tuple = (None, [])
 
 

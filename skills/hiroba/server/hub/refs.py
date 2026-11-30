@@ -120,9 +120,12 @@ RECORD_CARD = re.compile(r"^\s*(?:\[(?:done|fyi)\]|(?:done|fyi)\b)", re.I)
 
 
 def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
-    """After the user accepts a card in decisions/: write the proposal it carries, or record the
-    card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
-    if action not in ("accepted", "chose") or not rel.startswith("decisions/"):
+    """After the user accepts a card in decisions/ (or answers a report's questions): write the proposal it
+    carries, or record the card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
+    report = rel.startswith("reports/")
+    if report and action != "chose":
+        return  # a report is recorded for the answers to its questions only
+    if action not in ("accepted", "chose") or not (report or rel.startswith("decisions/")):
         return
     st = ref_store()
     if st is None:
@@ -152,11 +155,16 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
             return
         text = data.decode("utf-8", errors="replace")
         stem = Path(rel).stem
-        if RECORD_CARD.match(stem) or resolved_line(text):
+        if not report and (RECORD_CARD.match(stem) or resolved_line(text)):
             return  # a heads-up or a done record: acknowledging it decides nothing
         title = re.sub(r"^(?:\[(?:go|decision)\]\s*|GO\s*-\s*)", "", stem, flags=re.I).strip() or stem
         dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
         picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
+        if report:  # the picks, the TL;DR and the questions: not the whole report
+            rep = parse_report(text)
+            qs = questions_section(text).strip()
+            keep = (f"**TL;DR:** {rep['tldr']}\n\n" if rep["tldr"] else "") + (f"## Questions\n\n{qs}" if qs else "")
+            text = keep.strip() or text[:2000]
         body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"[:refmod.MAX_BODY]
         # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
         # and never force-overwrite a different card already parked at this id: append the sha instead.
@@ -187,5 +195,5 @@ def ref_index_text(limit: int = 15) -> str:
 
 
 # Upward names (refs is below drafts/sessions): bound at the end so the import cycle resolves, only called at run time.
-from hub.drafts import resolved_line  # noqa: E402
+from hub.drafts import parse_report, questions_section, resolved_line  # noqa: E402
 from hub.sessions import agent_name  # noqa: E402

@@ -2806,7 +2806,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("a rule comes only from the user", cli("set", "rule/x", "--as", "a", "--title", "t").stderr)
         r = cli("propose", "rule/title-format", "--as", "coordinator", "--title", "Start titles with a letter", "--body", "GO - <title>.")
         self.assertIn("decisions/GO - rule title-format.md", r.stdout)
-        self.assertEqual(cli("search", "nothing-like-this").stdout.strip(), "nothing found")
+        self.assertEqual(cli("search", "zqxjv").stdout.strip(), "nothing found")
 
     def test_claude_memory_import_sends_work_facts_only(self):
         st = self.ref_on()
@@ -4458,7 +4458,7 @@ class HirobaTest(unittest.TestCase):
         # An older hub keeps state under the card's own key; the finding keys sit beside it and are
         # only read by key, so a state file with both loads the same everywhere.
         self.verdict(rel, "F2")
-        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        self.s.record(rel, "accepted", "", (self.tmp / rel).read_bytes())  # what an older hub's Accept left (this hub refuses the click)
         state = json.loads((self.tmp / ".review" / "state.json").read_text())
         self.assertEqual({k: v["status"] for k, v in state.items()}, {rel + "#F2": "fix", rel: "accepted"})
         self.assertEqual(self.s.status_of(state, rel, (self.tmp / rel).read_bytes()), "accepted")
@@ -4760,11 +4760,198 @@ class HirobaTest(unittest.TestCase):
             for u in urls:
                 self.assertEqual(self.call("GET", u)[0], 200, f"{path}: {u}")
 
+    # ---------- findings and reports: resolution lines, report answers, push labels, key hints ----------
+
+    def resolve_finding(self, rel, item="F2", kind="fixed", ref="commit abc123", **body):
+        self.s.config.TOKEN = "secret-abc"
+        return self.agent("POST", "/api/finding", {"path": rel, "item": item, "kind": kind, "ref": ref, **body})
+
+    def test_api_finding_writes_the_resolution_line_and_keeps_the_verdict(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        before = {f["id"]: f["sha"] for f in self.s.parse_findings(self.FINDINGS)}
+        self.assertEqual(self.verdict(rel, "F2")[0], 200)
+        code, out = self.resolve_finding(rel, "F2", "fixed", "commit abc123")
+        self.assertEqual((code, out["resolution"], out["sha"]), (200, "fixed", before["F2"]))
+        text = (self.tmp / rel).read_text()
+        self.assertIn("Where: pfctl.\n**Fixed:** commit abc123\n\n### F3.", text)  # last line of F2, before the blank and F3
+        self.assertEqual({f["id"]: f["sha"] for f in self.s.parse_findings(text)}, before)  # no sha changed
+        state = json.loads((self.tmp / ".review" / "state.json").read_text())
+        fs = {f["id"]: f for f in self.s.finding_states(rel, text, state)}
+        self.assertEqual((fs["F2"]["verdict"], fs["F2"]["resolution"], fs["F2"]["closed"]), ("fix", "fixed", True))
+        self.assertEqual(importlib.import_module("hub.drafts").card_status(list(fs.values())), "pending")  # F3 is still undecided
+        self.assertIn("Fixed per", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        # A second call replaces the line instead of stacking another.
+        self.assertEqual(self.resolve_finding(rel, "F2", "tracked", "backlog/firewall.md")[0], 200)
+        text = (self.tmp / rel).read_text()
+        self.assertEqual((text.count("**Fixed:**"), text.count("**Tracked:** backlog/firewall.md")), (1, 1))  # F1's own line stays
+        self.assertNotIn("abc123", text)
+        # The last finding of a file with no trailing newline, and one before a "## Notes" section.
+        self.assertEqual(self.resolve_finding(rel, "F3", "withdrawn", "not a bug")[0], 200)
+        self.assertIn("Where: docs.\n**Withdrawn:** not a bug\n\n## Notes", (self.tmp / rel).read_text())
+        bare = self.put("findings/Bare.md", "### F1. only\nWhere: x.")
+        self.assertEqual(self.resolve_finding(bare, "F1", "fixed", "pr 4")[0], 200)
+        self.assertEqual((self.tmp / bare).read_text(), "### F1. only\nWhere: x.\n**Fixed:** pr 4")
+
+    def test_api_finding_moves_the_card_to_tracking_and_closed(self):
+        rel = self.put("findings/Two.md", "### F1. a\n\n### F2. b\n")
+        self.verdict(rel, "F1")
+        self.verdict(rel, "F2", "later")
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "tracking")
+        self.resolve_finding(rel, "F1", "fixed", "c1")
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "tracking")  # F2 is tracked, not closed
+        self.resolve_finding(rel, "F2", "withdrawn", "not real")
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "closed")
+
+    def test_api_finding_needs_an_agent_key_not_a_reviewer_cookie(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        cookie = self.signed_in()
+        self.s.config.TOKEN = "secret-abc"
+        body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "x"}
+        self.assertEqual(self.call("POST", "/api/finding", body)[0], 401)
+        self.assertEqual(self.call("POST", "/api/finding", body, headers=cookie)[0], 401)  # the reviewer's cookie isn't a key
+        self.assertEqual(self.agent("POST", "/api/finding", body, token="wrong")[0], 401)
+        self.assertNotIn("Fixed:** x", (self.tmp / rel).read_text())
+        self.assertEqual(self.agent("POST", "/api/finding", body)[0], 200)  # a key works with the passcode set
+        self.assertNotIn("/api/finding", self.s.REVIEWER_PATHS)
+        self.assertIn("/api/finding", self.s.AGENT_PATHS)
+
+    def test_api_finding_refuses_bad_paths_ids_kinds_and_refs(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.put("findings/sub/Deep.md", "### F1. d\n")
+        (self.tmp / ".review" / "x.md").write_text("### F1. hidden\n")
+        want = (self.tmp / rel).read_text()
+        for path, code in ((rel, 200), ("findings/Nope.md", 404), ("../x.md", 404), ("findings/../slack/[reply] fix.md", 404),
+                           ("/etc/passwd", 404), ("findings", 404), ("findings/", 404), (".review/x.md", 404),
+                           ("slack/[reply] fix.md", 404), ("decisions/[decision] pr 7.md", 404), ("reports/R.md", 404), (7, 400), (None, 400)):
+            self.assertEqual(self.resolve_finding(path, ref="ok")[0], code, path)
+            want = (self.tmp / rel).read_text()
+        self.assertNotIn("Fixed:", (self.tmp / "slack" / "[reply] fix.md").read_text())
+        for patch in ({"item": "F9"}, {"item": "f2"}, {"item": "F2\nF3"}, {"item": "F1234"}, {"item": 2}, {"item": ""}, {"item": None},
+                      {"kind": "done"}, {"kind": "Fixed"}, {"kind": ""}, {"kind": None},
+                      {"ref": ""}, {"ref": "   "}, {"ref": None}, {"ref": 5}, {"ref": "a\nb"}, {"ref": "a\r\nb"}, {"ref": "a\u2028b"},
+                      {"ref": "tab\there"}, {"ref": "x" * 301}):
+            body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "ok", **patch}
+            self.assertEqual(self.resolve_finding(**{"rel": body["path"], "item": body["item"], "kind": body["kind"], "ref": body["ref"]})[0], 400, patch)
+            self.assertEqual((self.tmp / rel).read_text(), want, patch)  # nothing written
+        self.assertEqual(self.resolve_finding(rel, "F2", "fixed", "x" * 300)[0], 200)  # the cap is inclusive
+        self.assertEqual(self.agent("POST", "/api/finding", {"item": "F2", "kind": "fixed", "ref": "x"})[0], 400)  # no path
+
+    def test_api_finding_shows_the_ref_escaped_and_never_as_the_reviewers_click(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.resolve_finding(rel, "F3", "fixed", "<img src=x onerror=alert(1)> **bold**")
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())  # the agent's word is not a reviewer click
+
+    def test_api_finding_writes_under_the_hubs_lock(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        handler = importlib.import_module("hub.handler")
+        self.assertIs(handler.LOCK, self.s.config.LOCK)
+        done = []
+        with self.s.config.LOCK:  # a writer holding the lock keeps the endpoint waiting
+            t = threading.Thread(target=lambda: done.append(self.resolve_finding(rel, "F2", "fixed", "x")[0]))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            self.assertNotIn("**Fixed:** x", (self.tmp / rel).read_text())
+        t.join(5)
+        self.assertEqual(done, [200])
+
+    def test_a_whole_card_accept_or_reject_on_a_findings_card_with_findings_is_refused(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        for act in ("accepted", "rejected"):
+            code, out = self.call("POST", "/api/decision", {"path": rel, "action": act, "sha": self.sha(rel)})
+            self.assertEqual(code, 400, act)
+            self.assertIn("no whole-card Accept or Reject", out)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "why?", "sha": self.sha(rel)})[0], 200)
+        # A findings file with no "### F<n>." section is a plain card, and keeps Accept.
+        plain = self.put("findings/Notes.md", "Destination: x\n\nJust notes.\n")
+        self.assertEqual(self.call("POST", "/api/decision", {"path": plain, "action": "accepted", "sha": self.sha(plain)})[0], 200)
+
+    def test_card_page_key_hints_list_only_the_keys_that_work(self):
+        fnd = self.call("GET", "/" + urllib.parse.quote(self.put("findings/Review.md", self.FINDINGS)))[1]
+        keys = fnd[fnd.index("<div class='keys'>"):]
+        keys = keys[:keys.index("</div>")]
+        for k in ("<kbd>a</kbd>", "<kbd>r</kbd>", "<kbd>u</kbd>", "<kbd>g</kbd>", "<kbd>c</kbd>"):
+            self.assertNotIn(k, keys, k)
+        self.assertIn("<kbd>e</kbd> edit", keys)
+        self.assertIn("<kbd>j</kbd>/<kbd>k</kbd>", keys)
+        ask = self.call("GET", "/" + urllib.parse.quote(self.put("reports/Why not teams.md", self.REPORT)))[1]
+        keys = ask[ask.index("<div class='keys'>"):]
+        keys = keys[:keys.index("</div>")]
+        self.assertIn("<kbd>1</kbd>-<kbd>9</kbd> pick", keys)
+        self.assertIn("<kbd>n</kbd> not now", keys)
+        for k in ("<kbd>a</kbd>", "<kbd>r</kbd>", "<kbd>u</kbd>"):
+            self.assertNotIn(k, keys, k)
+        plain = self.call("GET", "/" + urllib.parse.quote(self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")))[1]
+        keys = plain[plain.index("<div class='keys'>"):]
+        keys = keys[:keys.index("</div>")]
+        self.assertNotIn("<kbd>1</kbd>", keys)
+        self.assertNotIn("<kbd>a</kbd>", keys)
+        # Other cards keep the full line.
+        self.assertIn("<kbd>a</kbd> accept", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.assertIn("<kbd>a</kbd> accept", self.call("GET", "/")[1])
+
+    def test_a_reports_answers_are_recorded_as_a_decision_without_the_whole_report(self):
+        st = self.ref_on()
+        text = self.REPORT.replace("## Analysis\n\n", "## Analysis\n\nLONG ANALYSIS PROSE.\n\n")
+        rel = self.put("reports/Why not teams.md", text)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "1:a 2:b | later", "sha": self.sha(rel)})[0], 200)
+        d = st.get("decision", "why-not-teams")
+        self.assertEqual((d["title"], d["fields"]["picks"], d["fields"]["card"]), ("Why not teams", "1:a 2:b | later", rel))
+        self.assertIn("Picked: 1:a 2:b | later", d["body"])
+        self.assertIn("**TL;DR:** Teams doubles the auth surface.", d["body"])
+        self.assertIn("## Questions", d["body"])
+        self.assertIn("**1. Drop teams.**", d["body"])
+        self.assertNotIn("LONG ANALYSIS PROSE", d["body"])
+        self.assertEqual(d["fields"]["destination"], "roadmap")
+        # Reading a report with no questions, or a finding verdict, records nothing.
+        plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
+        self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
+        fr = self.put("findings/Review.md", self.FINDINGS)
+        self.verdict(fr, "F2")
+        self.assertEqual(st.index()["counts"].get("decision"), 1)  # only the report with questions
+
+    def test_push_labels_say_findings_and_report_with_their_counts(self):
+        push = importlib.import_module("hub.push")
+        f = self.put("findings/Review.md", self.FINDINGS)
+        self.assertEqual(push.card_notice([f])["title"], "Hiroba · Findings · 1 high")
+        none = self.put("findings/Calm.md", "### F1. a\n### F2. b\n")
+        self.assertEqual(push.card_notice([none])["title"], "Hiroba · Findings")
+        r = self.put("reports/Why not teams.md", self.REPORT)
+        self.assertEqual(push.card_notice([r])["title"], "Hiroba · Report · 2 questions")
+        one = self.put("reports/One.md", "**TL;DR:** x\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+        self.assertEqual(push.card_notice([one])["title"], "Hiroba · Report · 1 question")
+        plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
+        self.assertEqual(push.card_notice([plain])["title"], "Hiroba · Report")
+        self.assertEqual(push.card_notice([r])["body"], "Why not teams")
+        self.assertEqual(push.card_notice([f, r])["title"], "Hiroba · 2 new cards")
+
+    def test_board_py_finding_calls_the_hub(self):
+        sys.path.insert(0, str(SERVER))
+        import board
+        sent = []
+        orig = board.http
+        board.http = lambda method, path, body=None, **kw: (sent.append((method, path, body)) or (200, {"path": "findings/R.md", "item": "F3", "resolution": "fixed", "sha": "ab"}))
+        try:
+            ns = board.argparse.Namespace(kind="fixed", card="findings/R.md", item="F3", ref="commit 9")
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                board.cmd_finding(ns, self.tmp)
+            self.assertEqual(out.getvalue().strip(), "F3 fixed in findings/R.md")
+        finally:
+            board.http = orig
+        self.assertEqual(sent, [("POST", "/api/finding", {"path": "findings/R.md", "item": "F3", "kind": "fixed", "ref": "commit 9"})])
+
 
 NODE = shutil.which("node")
 
 
 @unittest.skipUnless(NODE, "node not installed")
+
+
+
 class PreviewJsTest(unittest.TestCase):
     def render(self, fn, *args):
         js = (f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
