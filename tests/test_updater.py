@@ -401,6 +401,35 @@ class BuildLockTest(UpdaterTest):
         st = json.loads((self.dir / "status.json").read_text())
         self.assertEqual(st["state"], "done", st.get("log"))
 
+    def test_only_the_builds_hold_the_lock_not_the_test_runs(self):
+        # The fake docker tries the lock itself on every call and notes whether it was free.
+        probe = ('python3 -c "import fcntl,os,sys\n'
+                 'f=open(os.environ[\'HIROBA_BUILD_LOCK\'],\'w\')\n'
+                 'try:\n fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB); print(\'free\')\n'
+                 'except OSError: print(\'held\')" ')
+        (self.t / "bin" / "docker").write_text(FAKE_DOCKER.replace(
+            'echo "$*" >> "$FAKE_LOG"', 'echo "$* => $(' + probe + ')" >> "$FAKE_LOG"'))
+        two = self.push("v2")
+        self.assertEqual(self.ask("apply", two)["state"], "done")
+        calls = [l.split(" => ") for l in (self.t / "docker.log").read_text().splitlines()]
+        state = {c[0].split(" ")[0] + (" --build" if "--build" in c[0] else ""): c[1] for c in calls}
+        self.assertEqual(state["build"], "held")
+        self.assertEqual(state["run"], "free")  # the test runs (up to 2 x 30 min) don't hold up prod's rollback
+        self.assertEqual(state["compose --build"], "held")
+
+    def test_a_rollback_goes_on_when_another_updater_holds_the_lock(self):
+        import fcntl
+        two = self.push("v2")
+        self.assertEqual(self.ask("apply", two)["state"], "done")
+        self.env["HIROBA_ROLLBACK_LOCK_WAIT"] = "1"
+        with open(self.t / "build.lock", "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)  # the dev updater is building, for a long time
+            st = self.ask("rollback")
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertTrue(any("restoring without it" in l for l in st["log"]), st["log"])
+        self.assertIn("up -d --build", (self.t / "docker.log").read_text().splitlines()[-1])
+
     def test_the_test_image_is_named_by_the_environment(self):
         self.env["HIROBA_TEST_IMAGE"] = "hiroba-dev-test"
         two = self.push("v2")
@@ -408,6 +437,17 @@ class BuildLockTest(UpdaterTest):
         log = (self.t / "docker.log").read_text()
         self.assertIn("build -q -t hiroba-dev-test", log)
         self.assertIn("-w /src hiroba-dev-test python3", log)
+
+    def test_prod_compose_calls_name_the_project_and_are_otherwise_unchanged(self):
+        two = self.push("v2")
+        self.assertEqual(self.ask("apply", two)["state"], "done")
+        calls = [l for l in (self.t / "docker.log").read_text().splitlines() if l.startswith("compose")]
+        self.assertEqual(calls, ["compose -p container -f container/compose.yml up -d --build"])
+        # A project name the real hub already sets in its .env is the one passed, as compose would have used it.
+        (self.deploy / "container" / ".env").write_text("HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=\"mine\"\n")
+        (self.t / "docker.log").unlink()
+        self.assertEqual(self.ask("rollback")["state"], "done")
+        self.assertIn("compose -p mine -f container/compose.yml up -d --build\n", (self.t / "docker.log").read_text())
 
     def test_the_default_channel_has_no_branch_requests(self):
         for action in ("branches", "copy"):
@@ -440,11 +480,20 @@ class BranchTrackTest(UpdaterTest):
         (bin_ / "git").chmod(0o755)
         # The fake docker also notes whether the cards had been copied when the hub was stopped or started.
         (bin_ / "docker").write_text(FAKE_DOCKER.replace(
+            "  compose*) ", '  compose*) case "$*" in *--no-build*) [ -f "$FAKE_DIR/no-image" ] && { echo "no such image"; exit 1; } ;; esac; ', 1).replace(
             "  compose*) ", '  compose*) echo "$* | card=$(cat "$HIROBA_DATA/card.md" 2>/dev/null)" >> "$FAKE_DIR/events"; '))
-        (self.deploy / "container" / ".env").write_text("HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=hiroba-dev\n")
+        self.env["HIROBA_APPLY_INTERVAL"] = "0"
+        self.write_env()
         self.make_prod()
 
     # -- fixtures
+    def write_env(self, **override):
+        """The dev hub's hand-written container/.env; a value of None leaves the line out."""
+        vals = {"HIROBA_GID": "1003", "COMPOSE_PROJECT_NAME": "hiroba-dev", "HIROBA_NAME": "hiroba-dev",
+                "HIROBA_IMAGE": "hiroba-dev:latest", "HIROBA_DEV": "1", "HIROBA_DATA": str(self.t / "drafts"),
+                "HIROBA_CONFIG_DIR": str(self.t / "cfg-dev"), **override}
+        (self.deploy / "container" / ".env").write_text("".join(f"{k}={v}\n" for k, v in vals.items() if v is not None))
+
     def make_prod(self):
         prod = self.t / "prod"
         (prod / ".review" / "update").mkdir(parents=True)
@@ -530,7 +579,7 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
         self.assertEqual((self.deploy / "container" / ".env").read_text().split()[0], "HIROBA_GID=1003")
         self.assertEqual((st["branch"], st["running"]["sha"], st["previous"]["sha"]), ("feature/x", fx, self.first))
-        self.assertEqual(json.loads((self.t / "state" / "branch.json").read_text()), {"branch": "feature/x", "sha": fx})
+        self.assertEqual(json.loads((self.t / "state" / "branch.json").read_text()), {"branch": "feature/x", "sha": fx})  # v1's branch isn't known
         fetch = [l for l in self.git_log() if l.startswith("-C") and " fetch " in l]
         self.assertEqual(len(fetch), 1)
         self.assertTrue(fetch[0].endswith("fetch --quiet --no-tags --force origin +refs/heads/feature/x:refs/remotes/origin/feature/x"), fetch)
@@ -586,7 +635,7 @@ class BranchTrackTest(UpdaterTest):
         self.assertNotIn("compose", self.docker_log())
 
     HOSTILE = ["../x", "a/../b", "a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.hidden", ".hidden", "-x", "--upload-pack=touch /tmp/pwn",
-               "a b", "a@{b", "@{-1}", "main\n", "main;id", "$(id)", "`id`", "a\\b", "é", "a" * 101, "feature.", "", None, 5, ["main"], {"a": 1}]
+               "a b", "a@{b", "@{-1}", "HEAD", "a/b.", "main\n", "main;id", "$(id)", "`id`", "a\\b", "é", "a" * 101, "feature.", "", None, 5, ["main"], {"a": 1}]
 
     def test_hostile_branch_names_stop_before_git(self):
         fx = self.branch("feature/x")
@@ -716,9 +765,9 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual((self.t / "drafts" / "card.md").read_text(), "newer prod card\n")
         self.assertFalse((self.t / "drafts" / "dev-only.md").exists())
         log = self.docker_log()
-        self.assertIn("compose -f container/compose.yml stop", log)
-        self.assertIn("compose -f container/compose.yml up -d\n", log)
-        self.assertNotIn("--build", log)
+        self.assertIn("compose -p hiroba-dev -f container/compose.yml stop", log)
+        self.assertIn("compose -p hiroba-dev -f container/compose.yml up -d --no-build\n", log)
+        self.assertNotIn(" --build", log)
         self.assertNotIn("run --rm", log)  # no tests for a copy
         self.assertEqual((self.prod / "card.md").read_text(), "newer prod card\n")
 
@@ -743,6 +792,140 @@ class BranchTrackTest(UpdaterTest):
         fx = self.branch("feature/x")
         self.assertEqual(self.ask_b("apply", "feature/x", fx)["state"], "done")
         self.assertTrue((self.t / "drafts" / "old.md").exists())
+
+    # -- the dev hub's .env is checked before anything is run
+    def refused_everywhere(self, why):
+        fx = self.branch("feature/x")
+        (self.t / "drafts" / "keep.md").write_text("mine\n")
+        for action in ("apply", "copy", "rollback"):
+            st = self.ask_b(action, "feature/x", fx) if action == "apply" else self.ask_b(action)
+            self.assertEqual(st["state"], "failed", (why, action, st.get("log")))
+            self.assertIn("refusing", st["message"], (why, action))
+        self.assertEqual(self.docker_log(), "", why)  # no docker call of any kind: no stop, up, build, run or prune
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        self.assertEqual([l for l in self.git_log() if " fetch " in l or "ls-remote" in l], [], why)
+        self.assertEqual((self.t / "drafts" / "keep.md").read_text(), "mine\n")
+        self.assertTrue((self.t / "drafts" / "old.md").exists())  # no rsync --delete ran
+
+    def test_a_dev_env_that_could_reach_the_real_hub_refuses_before_any_docker_call(self):
+        home = Path.home()
+        link = self.t / "link"
+        link.symlink_to(home / ".config" / "hiroba")
+        bad = {"COMPOSE_PROJECT_NAME": [None, "container", "Container", ""], "HIROBA_NAME": [None, "hiroba"],
+               "HIROBA_IMAGE": [None, "hiroba:latest", "hiroba"], "HIROBA_DEV": [None, "0", ""],
+               "HIROBA_CONFIG_DIR": [None, "~/.config/hiroba", str(home / ".config" / "hiroba"), "${HOME}/.config/hiroba",
+                                     str(home / ".config" / "hiroba") + "/", str(link)],
+               }
+        for key, values in bad.items():
+            for v in values:
+                with self.subTest(key=key, value=v):
+                    self.write_env(**{key: v})
+                    if self.docker_log():
+                        (self.t / "docker.log").unlink()
+                    self.refused_everywhere(f"{key}={v}")
+        self.write_env()
+        st = self.ask_b("copy")  # a correct .env goes through
+        self.assertEqual(st["state"], "done", st.get("log"))
+
+    def test_the_mounted_drafts_folder_must_be_the_dev_one(self):
+        # Compose lets the updater's own HIROBA_DATA beat the .env, so this is checked in-process, without it.
+        u = load_updater()
+        for k in [k for k in os.environ if k.startswith(("HIROBA_", "COMPOSE_"))]:
+            self.addCleanup(os.environ.__setitem__, k, os.environ[k])
+            del os.environ[k]
+        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("HIROBA_DATA",)])
+        u.DEPLOY, u.DATA = self.deploy, self.t / "drafts"
+        for data in (None, str(Path.home() / "drafts"), str(self.prod), str(self.t / "elsewhere"), "~/drafts"):
+            self.write_env(HIROBA_DATA=data)
+            with self.assertRaises(RuntimeError, msg=data) as cm:
+                u.dev_guard()
+            self.assertIn("HIROBA_DATA", str(cm.exception))
+        self.write_env()
+        self.assertEqual(u.dev_guard(), "hiroba-dev")
+
+    def test_the_process_environment_overrides_the_env_file_as_compose_does(self):
+        self.env["HIROBA_NAME"] = "hiroba"
+        self.refused_everywhere("HIROBA_NAME in the updater's own environment")
+
+    def test_the_dev_updater_refuses_the_real_hubs_server_folder(self):
+        self.env["HIROBA_PROD_DEPLOY"] = str(self.deploy)
+        self.refused_everywhere("DEPLOY is prod's")
+        self.env["HIROBA_PROD_DEPLOY"] = str(self.t)  # prod's folder around the dev drafts
+        self.refused_everywhere("drafts overlap prod's deploy")
+
+    def test_every_dev_compose_call_names_the_project(self):
+        fx = self.branch("feature/x")
+        self.assertEqual(self.ask_b("apply", "feature/x", fx)["state"], "done")
+        self.assertEqual(self.ask_b("copy")["state"], "done")
+        self.assertEqual(self.ask_b("rollback")["state"], "done")
+        calls = [l for l in self.docker_log().splitlines() if l.startswith("compose")]
+        self.assertGreaterEqual(len(calls), 5)
+        for c in calls:
+            self.assertTrue(c.startswith("compose -p hiroba-dev -f container/compose.yml "), c)
+
+    def test_a_copy_does_not_build_and_says_so_when_the_image_is_missing(self):
+        fx = self.branch("feature/x")
+        self.ask_b("apply", "feature/x", fx)
+        (self.fake / "no-image").write_text("")
+        (self.t / "docker.log").unlink()
+        st = self.ask_b("copy")
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("without a build", st["message"])
+        self.assertIn("up -d --no-build", self.docker_log())
+        self.assertNotIn(" --build", self.docker_log())
+
+    def test_branch_deploys_are_rate_limited(self):
+        self.env["HIROBA_APPLY_INTERVAL"] = "60"
+        fx = self.branch("feature/x")
+        fy = self.branch("feature/y")
+        self.assertEqual(self.ask_b("apply", "feature/x", fx)["state"], "done")
+        runs = self.docker_log().count("run --rm")
+        st = self.ask_b("apply", "feature/y", fy)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("wait", st["message"])
+        self.assertEqual(self.docker_log().count("run --rm"), runs)  # refused before the tests
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+        (self.t / "state" / "last-apply").write_text(str(__import__("time").time() - 61))
+        self.assertEqual(self.ask_b("apply", "feature/y", fy)["state"], "done")
+
+    def test_branch_json_keeps_the_last_two_so_a_rollback_still_names_the_branch(self):
+        fx = self.branch("feature/x")
+        fy = self.branch("feature/y")
+        self.ask_b("apply", "feature/x", fx)
+        st = self.ask_b("apply", "feature/y", fy)
+        self.assertEqual(json.loads((self.t / "state" / "branch.json").read_text()),
+                         {"branch": "feature/y", "sha": fy, "previous": {"branch": "feature/x", "sha": fx}})
+        st = self.ask_b("rollback")
+        self.assertEqual((st["state"], st["branch"], st["running"]["sha"]), ("done", "feature/x", fx))
+        self.assertEqual(self.ask_b("check")["branch"], "feature/x")
+        st = self.ask_b("rollback")  # and forward again
+        self.assertEqual((st["branch"], st["running"]["sha"]), ("feature/y", fy))
+
+    def test_the_hub_and_the_updater_refuse_the_same_hostile_names(self):
+        sys.path.insert(0, str(UPDATER.parent.parent))
+        self.addCleanup(sys.path.remove, str(UPDATER.parent.parent))
+        hub_update = __import__("hub.update", fromlist=["valid_branch"])
+        u = load_updater()
+        for name in self.HOSTILE + ["a/b.", "feature.", "HEAD", "main", "feature/x-1.2", "a./b", "fix_1/ok"]:
+            self.assertEqual(hub_update.valid_branch(name), u.valid_branch(name), repr(name))
+        for name in ("a/b.", "feature.", "HEAD"):
+            self.assertFalse(hub_update.valid_branch(name), name)
+
+    def test_the_rollback_error_names_the_configured_container(self):
+        u = load_updater()
+        (self.t / "d" / "container").mkdir(parents=True)
+        (self.t / "d" / "container" / ".env").write_text("HIROBA_NAME=hiroba-dev-x\n")
+        u.DEPLOY, u.PREV = self.t / "d", self.t / "d.prev"
+        u.copy_tree = lambda *a, **k: None
+        u.compose_up = lambda *a, **k: None
+        u.healthy = lambda: False
+        with self.assertRaises(RuntimeError) as cm:
+            u.restore()
+        self.assertIn("docker logs hiroba-dev-x", str(cm.exception))
+        (self.t / "d" / "container" / ".env").unlink()
+        with self.assertRaises(RuntimeError) as cm:
+            u.restore()
+        self.assertIn("docker logs hiroba`", str(cm.exception))
 
     # The inherited tests drive the main channel; this class has its own.
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:

@@ -30,8 +30,11 @@ folder the container mounts), HIROBA_TRACK ("releases", the default: the newest 
 main; "main": the tip of main, every push; "branch": a dev hub, any branch of the repo chosen on the page, see
 above). Branch channel only: HIROBA_MIN_BASE (a tag the branch must contain), HIROBA_COPY_FROM (the real
 hub's drafts folder, copied into HIROBA_DATA on every deploy), HIROBA_TEST_IMAGE (the test image's name).
-HIROBA_BUILD_LOCK (default ~/.cache/hiroba-build.lock) is shared by every updater on the machine: tests
-and builds never run at once.
+HIROBA_BUILD_LOCK (default ~/.cache/hiroba-build.lock) is shared by every updater on the machine: image
+builds (the test image, `compose up --build`) never run at once. The test runs themselves are outside it, and a
+rollback waits for it at most HIROBA_ROLLBACK_LOCK_WAIT seconds (default 120) before building anyway.
+Branch channel: HIROBA_PROD_DEPLOY (the real hub's server folder, default ~/hiroba-server) is never deployed to,
+HIROBA_APPLY_INTERVAL (default 60 s) is the least time between two branch deploys.
 """
 from __future__ import annotations
 
@@ -64,13 +67,17 @@ MIN_BASE = os.environ.get("HIROBA_MIN_BASE", "")
 COPY_FROM = os.environ.get("HIROBA_COPY_FROM", "")
 TEST_IMAGE = os.environ.get("HIROBA_TEST_IMAGE", "hiroba-test")
 BUILD_LOCK = Path(os.environ.get("HIROBA_BUILD_LOCK", HOME / ".cache" / "hiroba-build.lock"))
+ROLLBACK_LOCK_WAIT = float(os.environ.get("HIROBA_ROLLBACK_LOCK_WAIT", "120"))
+APPLY_INTERVAL = float(os.environ.get("HIROBA_APPLY_INTERVAL", "60"))
+PROD_DEPLOY = Path(os.environ.get("HIROBA_PROD_DEPLOY", HOME / "hiroba-server"))
 HEALTH = os.environ.get("HIROBA_HEALTH", "http://127.0.0.1:8790/login")
 HEALTH_WAIT = int(os.environ.get("HIROBA_HEALTH_WAIT", "90"))
 KEEP = ["container/.env"]  # host-only files that stay put across versions
 MARK = ".deployed"  # the commit a server folder holds, written by this script
 
 LOCK = Path(os.environ.get("HIROBA_UPDATER_STATE", HOME / ".cache" / "hiroba-updater")) / "lock"
-BRANCH_FILE = LOCK.parent / "branch.json"  # host-only: the branch and commit the dev hub runs
+BRANCH_FILE = LOCK.parent / "branch.json"  # host-only: the branch and commit the dev hub runs (and the one before)
+APPLY_FILE = LOCK.parent / "last-apply"  # host-only: when the last branch deploy started
 
 status: dict = {}
 _dir_fd = -1
@@ -255,7 +262,7 @@ def valid_branch(name) -> bool:
     fails), none of git's special sequences, then git's own check-ref-format."""
     if not isinstance(name, str) or not BRANCH_RE.fullmatch(name):
         return False
-    if ".." in name or "//" in name or "@{" in name or name.endswith("/") or name.endswith(".lock"):
+    if ".." in name or "//" in name or "@{" in name or name.endswith(("/", ".", ".lock")) or name == "HEAD":
         return False
     if any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")):
         return False
@@ -287,24 +294,51 @@ def check_branches() -> str:
 
 
 def running_branch(run_sha: str) -> str:
-    """The branch the running commit was deployed from, from the host-only state file ("" if it isn't known)."""
+    """The branch the running commit was deployed from, from the host-only state file ("" if it isn't known).
+    The file keeps the last two deploys, so a rollback can still name the branch it went back to."""
     try:
         d = json.loads(BRANCH_FILE.read_text())
     except (OSError, ValueError):
         return ""
-    ok = isinstance(d, dict) and d.get("sha") == run_sha and run_sha and isinstance(d.get("branch"), str)
-    return d["branch"] if ok and valid_branch(d["branch"]) else ""
+    for e in (d, d.get("previous")) if isinstance(d, dict) else ():
+        if isinstance(e, dict) and run_sha and e.get("sha") == run_sha and isinstance(e.get("branch"), str):
+            return e["branch"] if valid_branch(e["branch"]) else ""
+    return ""
 
 
-def record_branch(branch: str, sha: str) -> None:
+def record_branch(branch: str, sha: str, before: dict | None = None) -> None:
+    """Note what runs now; `before` is what ran until this deploy (kept as "previous" when its branch is known)."""
     status["branch"] = branch
+    entry = {"branch": branch, "sha": sha}
+    if before is None:  # the same commit again (a no-op deploy): keep what the file already says
+        try:
+            old = json.loads(BRANCH_FILE.read_text())
+            before = old.get("previous") if isinstance(old, dict) and old.get("sha") == sha else None
+        except (OSError, ValueError):
+            before = None
+    if isinstance(before, dict) and before.get("branch") and before.get("sha") and before.get("sha") != sha:
+        entry["previous"] = {"branch": before["branch"], "sha": before["sha"]}
     BRANCH_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = BRANCH_FILE.with_name(BRANCH_FILE.name + ".tmp")
-    tmp.write_text(json.dumps({"branch": branch, "sha": sha}))
+    tmp.write_text(json.dumps(entry))
     os.replace(tmp, BRANCH_FILE)
 
 
+def rate_limit() -> None:
+    """At most one branch deploy per APPLY_INTERVAL: refused (not queued) inside the window, with the wait."""
+    try:
+        last = float(APPLY_FILE.read_text())
+    except (OSError, ValueError):
+        last = 0.0
+    wait = last + APPLY_INTERVAL - time.time()
+    if wait > 0:
+        raise RuntimeError(f"a branch was deployed a moment ago: wait {int(wait) + 1} s and deploy again")
+    APPLY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    APPLY_FILE.write_text(str(time.time()))
+
+
 def apply_branch(branch, want) -> None:
+    dev_guard()
     if not valid_branch(branch):
         raise RuntimeError("that isn't a branch name this updater will deploy")
     want = want if isinstance(want, str) else ""
@@ -321,11 +355,95 @@ def apply_branch(branch, want) -> None:
         record_branch(branch, tip)
         step("idle", "already running that version")
         return
+    rate_limit()
+    old_sha = deployed(DEPLOY)
+    before = {"branch": running_branch(old_sha), "sha": old_sha}
     deploy(tip)
     if status.get("state") == "done":
-        record_branch(branch, tip)
+        record_branch(branch, tip, before)
         status["running"] = commit(tip)
         step("done", f"running {branch} at {tip[:7]}")
+
+
+# ---------- what keeps the dev hub off the real one ----------
+# The dev hub's isolation (container, image, project, config folder, data folder) lives in its hand-written
+# container/.env. A missing line would make a dev `stop` stop the real hub, a dev `up` replace its container, or
+# mount the real config folder into dev. So in branch mode every compose call is preceded by this check.
+
+def read_env(folder: Path) -> dict:
+    """container/.env as compose reads it (KEY=VALUE lines, optional quotes), the process environment on top."""
+    out: dict = {}
+    try:
+        text = (folder / "container" / ".env").read_text()
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if m:
+            v = m.group(2)
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            out[m.group(1)] = v
+    for k in ("COMPOSE_PROJECT_NAME", "HIROBA_NAME", "HIROBA_IMAGE", "HIROBA_DEV", "HIROBA_CONFIG_DIR", "HIROBA_DATA"):
+        if os.environ.get(k):
+            out[k] = os.environ[k]
+    return out
+
+
+def real_path(value: str, base: Path) -> Path:
+    value = value.replace("${HOME}", str(HOME)).replace("$HOME", str(HOME))
+    p = Path(value).expanduser()
+    return (p if p.is_absolute() else base / p).resolve()
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def dev_guard() -> str:
+    """Refuse (raise) unless this dev folder cannot touch the real hub; returns the compose project name.
+    Nothing has been run or changed when it raises."""
+    env = read_env(DEPLOY)
+    bad = []
+    project = env.get("COMPOSE_PROJECT_NAME", "")
+    if not project or project == "container" or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", project):
+        bad.append("COMPOSE_PROJECT_NAME must be set to the dev project's own name (not 'container')")
+    if env.get("HIROBA_NAME", "") in ("", "hiroba"):
+        bad.append("HIROBA_NAME must be set to the dev container's own name (not 'hiroba')")
+    if env.get("HIROBA_IMAGE", "") in ("", "hiroba", "hiroba:latest"):
+        bad.append("HIROBA_IMAGE must be set to the dev image's own name (not 'hiroba:latest')")
+    if env.get("HIROBA_DEV", "").lower() not in ("1", "true", "yes", "on"):
+        bad.append("HIROBA_DEV=1 must be set")
+    cfg = env.get("HIROBA_CONFIG_DIR", "")
+    if not cfg or real_path(cfg, DEPLOY / "container") == real_path("~/.config/hiroba", HOME):
+        bad.append("HIROBA_CONFIG_DIR must be set to the dev hub's own config folder (not ~/.config/hiroba)")
+    data = env.get("HIROBA_DATA", "")
+    if not data or real_path(data, DEPLOY / "container") != DATA.resolve() or DATA.resolve() == real_path("~/drafts", HOME):
+        bad.append(f"HIROBA_DATA must be set to the dev drafts folder {DATA} (never the real hub's)")
+    prod = PROD_DEPLOY.expanduser().resolve()
+    here = DEPLOY.resolve()
+    if here in (prod, prod.with_name(prod.name + ".prev")):
+        bad.append(f"the deploy folder {DEPLOY} is the real hub's")
+    if overlaps(DATA.resolve(), prod) or overlaps(DATA.resolve(), here):
+        bad.append("the dev drafts folder overlaps a server folder")
+    if bad:
+        raise RuntimeError("refusing: container/.env of the dev hub isn't isolated from the real hub: " + "; ".join(bad))
+    return project
+
+
+def prod_project() -> str:
+    """The compose project of the real hub: what compose would pick itself (the environment, container/.env,
+    else the folder name `container`), passed explicitly so the file's `name:` isn't what decides it."""
+    return read_env(DEPLOY).get("COMPOSE_PROJECT_NAME") or "container"
+
+
+def container_name() -> str:
+    return read_env(DEPLOY).get("HIROBA_NAME") or "hiroba"
+
+
+def compose(folder: Path, *args, timeout: int = 1200) -> str:
+    project = dev_guard() if TRACK == "branch" else prod_project()
+    return run(["docker", "compose", "-p", project, "-f", "container/compose.yml", *args], cwd=folder, timeout=timeout)
 
 
 def check_min_base(tip: str) -> None:
@@ -360,18 +478,22 @@ def sync_cards() -> None:
     if src == dst or src in dst.parents or dst in src.parents:
         raise RuntimeError("the folder to copy from and the dev folder are the same or inside each other: refusing")
     step("copying", f"copying the cards from {src}")
-    run(["docker", "compose", "-f", "container/compose.yml", "stop"], cwd=DEPLOY, timeout=300)
+    compose(DEPLOY, "stop", timeout=300)
     excl = [a for e in COPY_EXCLUDES for a in ("--exclude", e)]
     run(["rsync", "-a", "--delete", "--safe-links", *excl, f"{src}/", f"{dst}/"], timeout=1800)
 
 
 def copy_cards() -> None:
+    dev_guard()
     if not COPY_FROM:
         raise RuntimeError("HIROBA_COPY_FROM isn't set: there is nothing to copy from")
     if not (DEPLOY / "container" / "compose.yml").is_file():
         raise RuntimeError("no dev hub deployed yet")
     sync_cards()
-    compose_up(DEPLOY, build=False)
+    try:
+        compose_up(DEPLOY, build=False)
+    except RuntimeError:
+        raise RuntimeError("the dev hub didn't start without a build: its image may be missing; deploy a branch instead")
     step("health", "waiting for the hub to answer")
     if not healthy():
         raise RuntimeError(f"the hub didn't answer within {HEALTH_WAIT} s after the copy")
@@ -380,13 +502,8 @@ def copy_cards() -> None:
 
 def prune_images() -> None:
     """Drop the dangling images this project's builds leave behind (never anything the real hub owns)."""
-    try:
-        env = (DEPLOY / "container" / ".env").read_text()
-    except OSError:
-        return
-    m = re.search(r"^COMPOSE_PROJECT_NAME=([A-Za-z0-9_-]+)\s*$", env, re.M)
-    if m:
-        run(["docker", "image", "prune", "-f", "--filter", f"label=com.docker.compose.project={m.group(1)}"], check=False)
+    project = dev_guard()
+    run(["docker", "image", "prune", "-f", "--filter", f"label=com.docker.compose.project={project}"], check=False)
 
 
 def healthy() -> bool:
@@ -403,18 +520,38 @@ def healthy() -> bool:
 
 
 @contextlib.contextmanager
-def build_lock():
-    """One test or build at a time on the machine: prod's and dev's updaters share this blocking lock."""
+def build_lock(wait: float | None = None):
+    """One image build at a time on the machine: prod's and dev's updaters share this lock. Blocks, or with
+    `wait` gives up after that many seconds and yields False (the caller goes on without it)."""
     BUILD_LOCK.parent.mkdir(parents=True, exist_ok=True)
     with open(BUILD_LOCK, "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+        got = True
+        if wait is None:
+            fcntl.flock(f, fcntl.LOCK_EX)
+        else:
+            end = time.time() + wait
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.time() >= end:
+                        got = False
+                        break
+                    time.sleep(min(0.2, max(0.01, end - time.time())))
+        yield got
 
 
-def compose_up(folder: Path, build: bool = True) -> None:
-    with build_lock() if build else contextlib.nullcontext():
-        run(["docker", "compose", "-f", "container/compose.yml", "up", "-d", *(["--build"] if build else [])],
-            cwd=folder, timeout=1200)
+def compose_up(folder: Path, build: bool = True, lock_wait: float | None = None) -> None:
+    """`up -d --build` under the build lock; `build=False` is `up -d --no-build` (it fails if the image is
+    missing rather than building unlocked). A rollback passes lock_wait: it goes on without the lock after that."""
+    if not build:
+        compose(folder, "up", "-d", "--no-build")
+        return
+    with build_lock(lock_wait) as got:
+        if not got:
+            log(f"the build lock is still held after {lock_wait:g} s; restoring without it (the previous version matters more)")
+        compose(folder, "up", "-d", "--build")
 
 
 def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
@@ -437,13 +574,14 @@ def tests_for(tree: Path) -> list:
 
 def test(tip: str) -> None:
     step("testing", f"running the tests for {tip[:7]} in a throwaway container")
-    with build_lock(), tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
         tree = Path(tmp) / "src"
         tree.mkdir()
         arch = subprocess.run(["git", "-C", str(SRC), "archive", tip], capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
-        run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
-            timeout=1200)
+        with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
+            run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
+                timeout=1200)
         cmd = ["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
                "-w", "/src", TEST_IMAGE, "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in tests_for(tree)]]
         try:
@@ -514,12 +652,14 @@ def restore() -> None:
     copy_tree(PREV, DEPLOY, keep_host_files=True)
     if prev_sha:
         (DEPLOY / MARK).write_text(prev_sha + "\n")
-    compose_up(DEPLOY)
+    compose_up(DEPLOY, lock_wait=ROLLBACK_LOCK_WAIT)
     if not healthy():
-        raise RuntimeError("the previous version didn't answer either: look at `docker logs hiroba`")
+        raise RuntimeError(f"the previous version didn't answer either: look at `docker logs {container_name()}`")
 
 
 def rollback() -> None:
+    if TRACK == "branch":
+        dev_guard()
     if not PREV.exists():
         raise RuntimeError("no previous version kept")
     step("rolling-back", f"going back to {deployed(PREV)[:7] or 'the previous version'}")

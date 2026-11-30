@@ -27,7 +27,7 @@ BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 
 def valid_branch(name) -> bool:
     return (isinstance(name, str) and bool(BRANCH_RE.fullmatch(name)) and ".." not in name and "//" not in name
-            and "@{" not in name and not name.endswith("/") and not name.endswith(".lock")
+            and "@{" not in name and not name.endswith(("/", ".", ".lock")) and name != "HEAD"
             and not any(p.startswith(".") or p.endswith(".lock") for p in name.split("/")))
 
 
