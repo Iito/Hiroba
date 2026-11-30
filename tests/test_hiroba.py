@@ -4467,6 +4467,71 @@ class HirobaTest(unittest.TestCase):
         code, out = self.call("GET", f"/board/{i}{query}", headers=cookie)
         return code, out.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in out else out
 
+    def test_status_summary_sets_the_session_summary_once_for_the_hub_path(self):
+        a, _ = self.pair_of()
+        code, _ = self.agent("POST", "/api/status", {"as": a, "summary": "Moved the checks.\x01 Left: CI."})
+        self.assertEqual(code, 200)
+        self.assertEqual(self.sl_meta(a)["summary"], "Moved the checks. Left: CI.")
+        self.assertEqual([e["text"] for e in self.s.sessions.sessionlog.tail(self.tmp, a) if e["t"] == "summary"],
+                         ["Moved the checks. Left: CI."])   # one event, though the hub also saves the status
+        self.agent("POST", "/api/status", {"as": a, "task": "t2"})   # no summary: the old one stays
+        self.assertEqual(self.sl_meta(a)["summary"], "Moved the checks. Left: CI.")
+        code, html = self.sp(a)
+        self.assertIn("Moved the checks. Left: CI.", html)
+        self.assertNotIn("<span class='meta'>auto</span>", html)
+
+    def test_the_local_board_status_summary_writes_the_same_meta_and_event(self):
+        a, _ = self.pair_of()
+        self.s.board.set_status(self.tmp, a, summary="Done: the page. Left: tests.", from_cwd=False, label="alpha")
+        self.assertEqual(self.sl_meta(a)["summary"], "Done: the page. Left: tests.")
+        self.assertEqual(len([e for e in self.s.sessions.sessionlog.tail(self.tmp, a) if e["t"] == "summary"]), 1)
+
+    def test_a_session_without_a_summary_shows_an_auto_line_from_its_counters_and_status(self):
+        import hub.pages.session as ps
+        self.assertEqual(ps.auto_summary({}, {}), "")
+        self.assertEqual(ps.auto_summary({"counts": {"posted": 3, "accepted": 2, "msg_in": 2, "msg_out": 3}},
+                                         {"task": "fix <b>x</b>", "blocker": "the key", "blocker_since": time.time() - 2400}),
+                         "3 cards posted (2 accepted), 5 messages, blocked 40 min on the key, last task fix <b>x</b>")
+        self.assertEqual(ps.auto_summary({"counts": {"posted": 1}}, {}), "1 card posted")
+        a, _ = self.pair_of()
+        self.s.board.set_status(self.tmp, a, task="build <i>it</i>", from_cwd=False, label="alpha")
+        code, html = self.sp(a)
+        self.assertIn("last task build &lt;i&gt;it&lt;/i&gt;</p><span class='meta'>auto</span>", html)
+
+    def test_the_agent_row_names_known_agents_and_shows_unknown_ones_as_given(self):
+        self.s.config.TOKEN = "secret-abc"
+        for sid, agent, want in (("s-a", "claude", "Claude Code 2.1.3"), ("s-b", "omp", "oh-my-pi 2.1.3"),
+                                 ("s-c", "gemini", "Gemini CLI 2.1.3"), ("s-d", "vibe", "Mistral Vibe 2.1.3"),
+                                 ("s-e", "codex", "Codex 2.1.3"), ("s-f", "openclaw", "OpenClaw 2.1.3"),
+                                 ("s-g", "pi", "<dd>Pi 2.1.3"), ("s-h", "newagent", "<dd>newagent 2.1.3")):
+            i = self.hub_id(sid, sid, agent=agent, agent_version="2.1.3", via="hook")
+            html = self.sp(i)[1]
+            self.assertIn(want, html)
+            if agent == "claude":
+                self.assertNotIn("claude 2.1.3", html)
+
+    def test_the_session_page_css_wraps_long_text_and_lets_grid_columns_shrink(self):
+        css = (SERVER / "static" / "session.css").read_text()
+        self.assertIn(".sp{max-width:760px;margin:0 auto;min-width:0;overflow-wrap:anywhere}", css)
+        self.assertIn("minmax(90px,max-content) minmax(0,1fr)", css)
+        self.assertNotIn("grid-template-columns:1fr", css)   # a bare 1fr will not shrink below its content
+
+    def test_the_timeline_is_newest_first_across_folded_ids_with_no_repeats_and_one_model_event(self):
+        sl = self.s.sessions.sessionlog
+        a, b = self.pair_of()
+        now = int(time.time())
+        sl.update_meta(self.tmp, a, {"model": "m-one", "via": "hook"}, now=now - 5000)
+        sl.update_meta(self.tmp, a, {"model": "m-two", "via": "hook"}, now=now - 3000)   # logs the one model event
+        sl.append(self.tmp, b, "task", now=now - 4000, text="from the folded id")
+        sl.append(self.tmp, a, "task", now=now - 2000, text="from the survivor")
+        sl.append(self.tmp, b, "point", now=now - 1000, text="folded again")
+        with mock.patch.object(self.s.ids, "ids_of", return_value={a, b}):
+            code, html = self.sp(a)
+        self.assertEqual(code, 200)
+        order = [m for m in re.findall(r"from the folded id|from the survivor|folded again|model <b>m-one</b>", html)]
+        self.assertEqual(order, ["folded again", "from the survivor", "model <b>m-one</b>", "from the folded id"])
+        self.assertEqual(html.count("model <b>m-one</b>"), 1)
+
     def test_session_page_renders_a_live_session_with_its_details_state_and_timeline(self):
         a, b = self.pair_of()
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha", "cwd": "/w/x", "branch": "feat",
@@ -4598,9 +4663,10 @@ class HirobaTest(unittest.TestCase):
     def test_session_page_pages_the_timeline_and_filters_it(self):
         a, _b = self.pair_of()
         sl = self.s.sessions.sessionlog
+        t0 = int(time.time()) + 10_000   # after the session's own `start`, which the timeline now orders by time
         for n in range(120):
-            sl.append(self.tmp, a, "point", text=f"point-{n:03d}", now=1_700_000_000 + n)
-        sl.append(self.tmp, a, "post", card="decisions/[decision] pr 7.md", now=1_700_000_500)
+            sl.append(self.tmp, a, "point", text=f"point-{n:03d}", now=t0 + n)
+        sl.append(self.tmp, a, "post", card="decisions/[decision] pr 7.md", now=t0 + 500)
         html = self.sp(a)[1]
         self.assertEqual(html.count("<li class='ev "), 50)
         self.assertIn("point-119", html)

@@ -212,8 +212,9 @@ def tail(root, ids, limit: int | None = None, max_bytes: int = TAIL_BYTES) -> li
     for i in ids:
         if _ok(i):
             evs.extend(_tail_one(log_path(root, i), max_bytes))
-    if len(ids) > 1:
-        evs.sort(key=lambda e: e["ts"] if isinstance(e.get("ts"), (int, float)) else 0)
+    # Always by time (stable, so equal seconds keep file order): a line appended late, or the logs of
+    # several ids, must not come out of order.
+    evs.sort(key=lambda e: e["ts"] if isinstance(e.get("ts"), (int, float)) and not isinstance(e.get("ts"), bool) else 0)
     return evs[-limit:] if limit else evs
 
 
@@ -273,6 +274,35 @@ def update_meta(root, id_, fields: dict, now=None) -> dict:
             if old_model and new.get("model") and new["model"] != old_model:
                 append(root, id_, "model", now=ts, **{"from": old_model, "to": new["model"]})
         return new
+
+
+SUMMARY_MAX = 600
+
+
+def clean_summary(raw) -> str:
+    """The summary as stored: text, control characters dropped, whitespace folded, cut to SUMMARY_MAX.
+    Unicode stays; the page escapes it and links it through linkify."""
+    if not isinstance(raw, str):
+        return ""
+    return _SPACE.sub(" ", "".join(c if c.isprintable() or c in "\n\t" else " " for c in raw)).strip()[:SUMMARY_MAX].strip()
+
+
+def set_summary(root, id_, text, now=None) -> bool:
+    """Replace the agent-written summary (meta["summary"], summary_ts) and log a `summary` event. A text
+    equal to the current one changes nothing. Returns whether it was written."""
+    text = clean_summary(text)
+    if not _ok(id_) or not text:
+        return False
+    ts = int(time.time()) if now is None else int(now)
+    with _LOCK:
+        meta = get_meta(root, id_)
+        if meta.get("summary") == text:
+            return False
+        meta["summary"], meta["summary_ts"] = text, ts
+        if not _save_meta(root, id_, meta):
+            return False
+    append(root, id_, "summary", now=ts, text=text)
+    return True
 
 
 def bump(root, id_, key: str, n: int = 1) -> None:

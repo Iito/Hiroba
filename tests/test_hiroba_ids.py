@@ -701,6 +701,39 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual([e["t"] for e in sl.tail(self.tmp, "k7q2", limit=1)], ["claim"])
         self.assertEqual(sl.tail(self.tmp, "p4m8"), [])   # no log, no events, no error
 
+    def test_the_tail_is_by_time_across_folded_ids_and_within_one_log_with_no_repeats(self):
+        sl = self.sl
+        for ts, t in ((10, "start"), (30, "task"), (50, "point")):
+            sl.append(self.tmp, "k7q2", t, now=ts)
+        for ts, t in ((20, "start"), (40, "claim"), (60, "end")):
+            sl.append(self.tmp, "p4m8", t, now=ts)
+        sl.append(self.tmp, "k7q2", "blocker", now=5)   # written late, stamped early
+        got = sl.tail(self.tmp, ["p4m8", "k7q2"])
+        self.assertEqual([e["ts"] for e in got], [5, 10, 20, 30, 40, 50, 60])
+        self.assertEqual(len({json.dumps(e, sort_keys=True) for e in got}), len(got))
+        self.assertEqual([e["ts"] for e in sl.tail(self.tmp, "k7q2")], [5, 10, 30, 50])   # one id too
+        self.assertEqual([e["ts"] for e in sl.tail(self.tmp, ["k7q2", "p4m8"], limit=2)], [50, 60])
+
+    def test_a_model_change_is_logged_once_by_the_meta_update(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "a", "via": "hook"}, now=10)
+        sl.update_meta(self.tmp, "k7q2", {"model": "b", "via": "hook"}, now=20)
+        sl.update_meta(self.tmp, "k7q2", {"model": "b", "via": "hook"}, now=30)   # same again: nothing
+        ev, = [e for e in sl.tail(self.tmp, "k7q2") if e["t"] == "model"]
+        self.assertEqual((ev["from"], ev["to"], ev["ts"]), ("a", "b", 20))
+
+    def test_a_summary_replaces_the_last_logs_one_event_and_is_capped(self):
+        sl = self.sl
+        self.assertTrue(sl.set_summary(self.tmp, "k7q2", "first\x00 one", now=10))
+        self.assertFalse(sl.set_summary(self.tmp, "k7q2", "first  one", now=11))   # unchanged: no event, no new time
+        self.assertTrue(sl.set_summary(self.tmp, "k7q2", "é" + "x" * 900, now=20))
+        self.assertFalse(sl.set_summary(self.tmp, "k7q2", "   ", now=21))
+        self.assertFalse(sl.set_summary(self.tmp, "../x", "t"))
+        m = sl.get_meta(self.tmp, "k7q2")
+        self.assertEqual((len(m["summary"]), m["summary_ts"]), (sl.SUMMARY_MAX, 20))
+        self.assertTrue(m["summary"].startswith("éx"))
+        self.assertEqual([e["t"] for e in sl.tail(self.tmp, "k7q2")], ["summary", "summary"])
+
     def test_a_bad_id_or_type_writes_nothing_and_cannot_leave_the_folder(self):
         sl = self.sl
         for bad in ("../x", "a/b", "", "K7Q2", "abc", "k7q2k7q2", None, 5):
