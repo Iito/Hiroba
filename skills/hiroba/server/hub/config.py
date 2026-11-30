@@ -57,6 +57,13 @@ HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _s
 # say DEV everywhere. A hub with its copy of someone's cards must never answer for the real one.
 DEV = _flag(_setting("dev", False))
 DEV_AGENT_MSG = "dev hub: agents talk to prod"
+# The reference store is only read: no schema setup, no seeding, every write refused with a 403. For a database
+# reached with a SELECT-only role. Implied by dev. A function, not a constant: tests and callers turn DEV on later.
+DB_READ_ONLY = _flag(_setting("database_read_only", False))
+
+
+def read_only() -> bool:
+    return DEV or DB_READ_ONLY
 
 BOARD_LOCK = threading.Lock()
 # Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.

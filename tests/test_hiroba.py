@@ -5512,6 +5512,156 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((m["name"], m["theme_color"]), ("Hiroba", "#f6f7f9"))
         self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
 
+    # ----- read-only reference ("database_read_only": true, implied by dev) -----
+
+    RO_MSG = "The reference is read-only on this hub."
+
+    def ro_hub(self, **flags):
+        """A SQLite reference with two facts and a rule in it, opened by a hub that may only read it."""
+        import ref as refmod
+        path = self.tmp / "ref.sqlite3"
+        rw = refmod.SqliteStore(path)
+        rw.put("fact", "build-box", "Heavy jobs run on the M4 Pro", "Use it.")
+        rw.put("fact", "other", "Other")
+        rw.link("fact/build-box", "see", "fact/other")
+        rw.put("rule", "keep-me", "A rule", "body")
+        rw.put("decision", "pr-9", "Decided", "We chose.")
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = f"sqlite:{path}"
+        self.s.config.REF_ASYNC = False
+        self.s._ref.update(store=None, err="", tried=0.0)
+        for k, v in flags.items():
+            setattr(self.s.config, k, v)
+        return rw, path
+
+    def test_a_read_only_hub_reads_the_reference_and_refuses_every_write(self):
+        rw, path = self.ro_hub(DB_READ_ONLY=True)
+        before = path.read_bytes()
+        self.assertEqual(self.agent("GET", "/api/ref?q=heavy")[1][0]["ref"], "fact/build-box")
+        self.assertTrue(self.s.ref_store().read_only)
+        # Not seeded: the default rules are never even attempted (a read-only store would only refuse them).
+        self.assertIsNone(rw.get("rule", "findings-go-on-a-card"))
+        self.s._ref.update(store=None, err="", tried=0.0)
+        with mock.patch.object(importlib.import_module("hub.refs"), "_seed_default_rules") as seed:
+            self.s.ref_store()
+            seed.assert_not_called()
+        self.s.config.DB_READ_ONLY = False
+        self.s._ref.update(store=None, err="", tried=0.0)
+        with mock.patch.object(importlib.import_module("hub.refs"), "_seed_default_rules") as seed:
+            self.s.ref_store()
+            seed.assert_called_once()
+        self.s.config.DB_READ_ONLY = True
+        self.s._ref.update(store=None, err="", tried=0.0)
+        writes = [("POST", "/api/ref/fact/new", {"as": "a", "title": "t"}),
+                  ("POST", "/api/ref/fact/build-box/verify", {"as": "a"}),
+                  ("POST", "/api/ref/link", {"as": "a", "from": "fact/build-box", "rel": "see", "to": "fact/other"}),
+                  ("POST", "/api/ref/unlink", {"as": "a", "from": "fact/build-box", "rel": "see", "to": "fact/other"}),
+                  ("POST", "/api/ref/propose", {"as": "a", "ref": "rule/x", "title": "t", "body": "b"})]
+        for m, path_, body in writes:
+            code, out = self.agent(m, path_, body)
+            self.assertEqual((code, out), (403, self.RO_MSG), path_)
+        for path_, body in (("/api/refui/save", {"ref": "rule/x", "title": "t", "body": "b"}),
+                            ("/api/refui/save", {"ref": "fact/build-box", "title": "t", "version": 1}),
+                            ("/api/refui/restore", {"ref": "rule/keep-me", "version": 1}),
+                            ("/api/refui/unlink", {"ref": "fact/build-box", "from": "fact/build-box", "rel": "see", "to": "fact/other"})):
+            code, out = self.call("POST", path_, body)
+            self.assertEqual(code, 403, path_)
+            self.assertIn(self.RO_MSG, out)
+        self.assertEqual(list((self.tmp / "decisions").glob("GO - *")), [])  # no proposal card was written
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(rw.get("fact", "build-box")["version"], 1)
+
+    def test_a_read_only_hub_says_so_on_the_reference_pages_and_hides_the_save_buttons(self):
+        self.ro_hub(DB_READ_ONLY=True)
+        for url in ("/ref", "/ref?q=heavy", "/ref/fact/build-box", "/ref/rule/keep-me", "/ref/decision/pr-9"):
+            out = self.call("GET", url)[1]
+            self.assertIn("This hub's reference is read-only", out, url)
+            for gone in ("id='rf-new'", "id='rf-edit'", "<button>Save", "refRestore(", "refUnlink(", "Make it a rule", ">Edit<"):
+                self.assertNotIn(gone, out, f"{gone} on {url}")
+        self.assertIn("Heavy jobs run on the M4 Pro", self.call("GET", "/ref?q=heavy")[1])  # still browsable
+        self.assertIn("Use it.", self.call("GET", "/ref/fact/build-box")[1])
+        # The same data on a hub that may write keeps its buttons.
+        self.s.config.DB_READ_ONLY = False
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.assertNotIn("read-only", self.call("GET", "/ref/fact/build-box")[1])
+        self.assertIn("Make it a rule", self.call("GET", "/ref/decision/pr-9")[1])
+        for have in ("id='rf-edit'", "refUnlink(", "Edit</summary>"):
+            self.assertIn(have, self.call("GET", "/ref/fact/build-box")[1])
+        self.assertIn("id='rf-new'", self.call("GET", "/ref")[1])
+
+    def test_dev_implies_a_read_only_reference(self):
+        rw, path = self.ro_hub(DEV=True)
+        self.assertTrue(self.s.config.read_only())
+        self.assertFalse(self.s.config.DB_READ_ONLY)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"})[0], 403)
+        self.assertIn("This hub's reference is read-only", self.call("GET", "/ref")[1])
+        self.assertTrue(self.s.ref_store().read_only)
+        self.assertIsNone(rw.get("rule", "findings-go-on-a-card"))
+
+    def test_database_read_only_comes_from_the_config_file_or_the_environment(self):
+        def fresh(env=None, cfg=None):
+            conf = self.tmp / "ro-config.json"
+            conf.write_text(json.dumps(cfg or {}))
+            old = {k: os.environ.get(k) for k in ("HIROBA_DATABASE_READ_ONLY", "HIROBA_CONFIG")}
+            os.environ["HIROBA_CONFIG"] = str(conf)
+            os.environ.pop("HIROBA_DATABASE_READ_ONLY", None)
+            if env is not None:
+                os.environ["HIROBA_DATABASE_READ_ONLY"] = env
+            try:
+                for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
+                    del sys.modules[m]
+                import serve
+                return serve.config.read_only()
+            finally:
+                for k, v in old.items():
+                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+        self.assertFalse(fresh())
+        self.assertTrue(fresh(cfg={"database_read_only": True}))
+        self.assertTrue(fresh(env="1"))
+        self.assertFalse(fresh(cfg={"database_read_only": False}))
+
+    def test_accepting_a_card_on_a_read_only_hub_records_the_click_and_logs_that_the_reference_was_not_written(self):
+        import contextlib
+        rw, path = self.ro_hub(DB_READ_ONLY=True)
+        before = path.read_bytes()
+        rel = "decisions/[decision] pr 7.md"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertIn('"accepted"', (self.tmp / ".review" / "decisions.jsonl").read_text())  # the click is recorded
+        self.assertIn("not written to the reference", out.getvalue())
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(rw.index()["counts"].get("decision"), 1)  # only the one the test seeded
+
+    def test_the_databases_own_read_only_errors_answer_403_and_keep_the_connection(self):
+        # A role without privileges (42501) or a read-only transaction (25006): not an outage, so no reconnect.
+        self.ref_on()
+        st = self.s.ref_store()
+
+        class Denied(Exception):
+            def __init__(e, state): e.sqlstate = state
+
+        for state in ("42501", "25006"):
+            with mock.patch.object(st, "put", side_effect=Denied(state)):
+                code, out = self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})
+            self.assertEqual((code, out), (403, self.RO_MSG), state)
+            self.assertIs(self.s._ref["store"], st)  # the store stays open: nothing to reconnect
+        with mock.patch.object(st, "put", side_effect=Denied("08006")):  # connection failure: still 503 and a reconnect
+            code, out = self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})
+        self.assertEqual(code, 503)
+        self.assertIsNone(self.s._ref["store"])
+        with mock.patch.object(st, "put", side_effect=RuntimeError("boom")):
+            self.s._ref.update(store=st)
+            self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
+
+    def test_a_hub_that_may_write_is_unchanged(self):
+        rw, path = self.ro_hub()
+        self.assertFalse(self.s.config.read_only())
+        self.assertFalse(self.s.ref_store().read_only)
+        self.assertEqual(rw.get("rule", "findings-go-on-a-card")["source"]["by"], "hiroba")  # defaults seeded
+        self.assertEqual(self.agent("POST", "/api/ref/fact/new", {"as": "a", "title": "t"})[0], 200)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t", "body": "b"})[0], 200)
+
 
 NODE = shutil.which("node")
 
