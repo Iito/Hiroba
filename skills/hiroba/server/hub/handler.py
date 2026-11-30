@@ -975,6 +975,7 @@ class Handler(BaseHTTPRequestHandler):
         except ids.IdError as e:
             return self.id_error(e)
         sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
+        sessionlog.life(ROOT, rec["id"], True, new="new" in events)   # "reopened" after a leave is a resume
         fold_merged()
         self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events})
 
@@ -1071,13 +1072,16 @@ class Handler(BaseHTTPRequestHandler):
             # Registered before anything is written: a heartbeat for an id that belongs to another
             # machine is refused, and leaves nothing behind.
             try:
-                rec, _events = ids.ensure(ROOT, sid, host=beat["host"], kind="claude", name=name, caller=self.caller(),
+                rec, events = ids.ensure(ROOT, sid, host=beat["host"], kind="claude", name=name, caller=self.caller(),
                                           devices=self.devices(), born=sessions.BORN, forget_days=forget_days())
             except ids.IdError as e:
                 return self.id_error(e)
             SESSIONS.mkdir(parents=True, exist_ok=True)
             board.write(SESSIONS / f"{sid}.json", beat)
             sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))  # optional details, never the prompt
+            sessionlog.life(ROOT, rec["id"], state != "ended", new="new" in events)
+            if beat["event"] == "UserPromptSubmit":
+                sessionlog.bump(ROOT, rec["id"], "turns")
             fold_merged()
             return self.send_json(200, {"ok": True, "id": rec["id"], "name": rec.get("name", "")})
         if path == "/api/status":

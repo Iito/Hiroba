@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 
 import ids
+import sessionlog
 from hub import config
 from hub.config import CLICK, CLICKS, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
 
@@ -100,6 +101,11 @@ def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "") -> None:
         tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
         os.replace(tmp, OWNERS)
+    if owner_id:   # history: the card was posted by this session (the survivor, if it was folded)
+        rec = ids.get(ROOT, owner_id)
+        if rec is not None:
+            sessionlog.append(ROOT, rec["id"], "post", card=rel)
+            sessionlog.bump(ROOT, rec["id"], "posted")
 
 
 # ---------- who wrote a finding's resolution line ----------
@@ -306,6 +312,10 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             threading.Thread(target=ref_on_click, args=(rel, action, note, data), daemon=True).start()
         else:
             ref_on_click(rel, action, note, data)
+    if owner_rec is not None:   # history, after the click is safe: card, finding and verb, never the note
+        sessionlog.append(ROOT, owner_rec["id"], "click", rel=rel, action=action, **({"item": item} if item else {}))
+        if action in ("accepted", "rejected"):
+            sessionlog.bump(ROOT, owner_rec["id"], action)
     return True
 
 

@@ -484,6 +484,7 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
     host = clean_host(host)
     name, alias = _clean_name(name), _clean_name(alias)
     events: list = []
+    was_name = ""
     with _txn(root) as data:
         found = [r for r in data["sessions"].values()
                  if r.get("kind") != "name" and not r.get("merged") and r.get("sid") == sid]
@@ -506,6 +507,7 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
                 events.append("reopened")
             if name and name != rec.get("name", ""):
                 had_title = bool(_titles(rec))
+                was_name = rec.get("name", "")
                 names = [e for e in rec.get("names", []) if e.get("name") != name]
                 names.insert(0, {"name": name, "ts": now, "how": "title"})
                 rec["names"], rec["name"] = names[:MAX_NAMES], name
@@ -523,6 +525,11 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
                 _fold_named(data, rec, n, caller, devices, root, now, events, forget_days)
         if now - _num(rec.get("seen")) > SEEN_EVERY:
             rec["seen"] = now
+    # History, after the registry lock is gone and never in the way of the registration itself.
+    if "new" in events:
+        sessionlog.life(root, rec["id"], True, new=True, now=now)
+    if "renamed" in events:
+        sessionlog.append(root, rec["id"], "rename", now=now, **{"from": was_name, "to": rec.get("name", "")})
     return rec, events
 
 
@@ -695,8 +702,13 @@ def end(root: Path, id_, now=None) -> None:
             if get(root, id_) is not None:
                 return
             raise IdError(404, "unknown", f"no session has the id {_key(id_)}")
-        if not r.get("ended"):
+        fresh = not r.get("ended")
+        if fresh:
             r["ended"] = now
+        folded = bool(r.get("merged"))
+        rid = r["id"]
+    if fresh and not folded:   # a folded id's own end says nothing about its survivor
+        sessionlog.life(root, rid, False, now=now)
 
 
 def sweep(root: Path, now=None, forget_days=None) -> int:

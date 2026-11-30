@@ -287,6 +287,35 @@ def bump(root, id_, key: str, n: int = 1) -> None:
         _save_meta(root, id_, meta)
 
 
+def life(root, id_, alive: bool, new: bool = False, now=None) -> str:
+    """Note that a session is running (alive) or has ended, writing `start`, `resume` or `end` once per
+    change. meta["life"] is "on" or "off" and is what makes a repeated call a no-op, so any path that
+    sees the session (a heartbeat, /api/session, a local sync) may call it every time. The first
+    sighting writes `start` only when `new` (the registry just minted the id): a session that existed
+    before history began is recorded silently. Returns the event written, or "". One meta read per
+    call; a write only on a change."""
+    if not _ok(id_):
+        return ""
+    ts = int(time.time()) if now is None else int(now)
+    with _LOCK:
+        meta = get_meta(root, id_)
+        prev = meta.get("life")
+        if alive:
+            if prev == "on":
+                return ""
+            ev = "resume" if prev == "off" else ("start" if new else "")
+        else:
+            if prev == "off":
+                return ""
+            ev = "end"
+        meta["life"] = "on" if alive else "off"
+        if not _save_meta(root, id_, meta):
+            return ""
+        if ev:
+            append(root, id_, ev, now=ts)
+        return ev
+
+
 # ---- retention --------------------------------------------------------------------------------
 
 def purge(root, ids) -> int:
