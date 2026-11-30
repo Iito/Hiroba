@@ -4,6 +4,18 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- Findings and report cards, hub side. `findings/` and `reports/` are system folders. A findings
+  card holds `### F<n>. Title` sections, each with its own sha, so editing F2 leaves F1's verdict
+  alone, and the card's status is derived: pending, tracking or closed. A verdict (Fix, Later,
+  Won't fix) is `POST /api/decision` with `item` and the finding's sha, logged as `verdict`; Ask and
+  Undo send `asked` and `reopened` with the same `item`. A report's questions are read from its
+  `## Questions` section only, and Done on a report with none logs `read`. `verdict` and `read`
+  wake the card's owner like any other click. The pages show these cards as plain drafts for now.
+- A platform you had already named `findings` or `reports` keeps its label and color; the hub logs
+  one line about it. A new platform can't take those names.
+
 ## 0.18.3
 
 - Settings → Hub version links each released version to its release notes

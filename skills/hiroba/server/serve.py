@@ -72,7 +72,8 @@ from hub.refs import (RECORD_CARD, REF_PROPOSALS, REL_RE, _load_props, _ref, _re
         ref_index_text, ref_on, ref_on_click, ref_parse, ref_propose, ref_store)  # noqa: F401
 from hub import sessions  # BORN is rebound by hub.sessions.migrate_ids: read it as sessions.BORN, one shared binding.
 from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, RESOLVED, SECTION, drafts,  # noqa: F401
-        fmt_choice, mention_map, parse, parse_decision, rebuild, resolved_line)
+        finding_states, fmt_choice, mention_map, parse, parse_decision, parse_findings, parse_report, rebuild,
+        resolved_line, unanswered)
 from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platform, _forget_days_of,  # noqa: F401
         auto_color, clean_settings, default_settings, feature, forget_days, load_settings, pinfo, platform_table,
         save_settings, settings_api)

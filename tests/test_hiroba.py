@@ -4276,6 +4276,229 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["to"]["id"]), (201, b))
         self.assertEqual(reply(4)[0], 404)  # resolved like a normal recipient
 
+    # ---------- findings and report cards ----------
+
+    FINDINGS = (
+        "Destination: hiroba hub\n\nFound while testing.\n\n"
+        "### F1. 400 names the wrong field\nSeverity: low\nWhere: handler.\n**Fixed:** commit 3f2a9c1\n\n"
+        "### F2. Unknown firewall rule\nSeverity: high\nWhere: pfctl.\n\n"
+        "### F3. Typo in ADMIN\nWhere: docs.\n\n"
+        "## Notes\n\nNot part of F3.\n")
+    REPORT = (
+        "Destination: roadmap\n\n**TL;DR:** Teams doubles the auth surface.\n\n"
+        "## Analysis\n\n- **(a) Looks like an option.** But it is prose.\n\n"
+        "## Questions\n\n**1. Drop teams.**\n\n- **(a) Drop.** Close it.\n- **(b) Keep.** Later.\n\n**Recommendation: (a).**\n\n"
+        "**2. Ship the note.**\n\n- **(a) Yes.** Now.\n- **(b) No.** Never.\n")
+
+    def put(self, rel, text):
+        (self.tmp / rel).parent.mkdir(exist_ok=True)
+        (self.tmp / rel).write_text(text)
+        return rel
+
+    def verdict(self, rel, item, word="fix", action="verdict", sha=None, **kw):
+        fin = next(f for f in self.s.parse_findings((self.tmp / rel).read_text()) if f["id"] == item)
+        return self.call("POST", "/api/decision", {"path": rel, "item": item, "action": action, "note": word,
+                                                   "sha": fin["sha"] if sha is None else sha}, **kw)
+
+    def test_findings_and_reports_are_system_folders(self):
+        for k in ("findings", "reports"):
+            self.assertIn(k, self.s.SYSTEM_FOLDERS)
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"reports": {"label": "x"}}})[0], 400)
+
+    def test_a_user_platform_named_like_a_new_system_folder_keeps_its_look(self):
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps(
+            {"platforms": {"findings": {"label": "Bugs", "color": "#112233"}}}))
+        self.assertEqual(self.s.pinfo("findings"), ("Bugs", "#112233"))
+        self.assertTrue(self.s.platform_table()["findings"]["system"])
+        self.assertEqual(self.s.pinfo("reports")[0], "Reports")  # no platform of that name: the system look
+        # It can still be edited (it is not new), but a new one is refused.
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"findings": {"label": "Defects"}}})[0], 200)
+        self.assertEqual(self.s.pinfo("findings")[0], "Defects")
+        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"reports": {"label": "x"}}})[0], 400)
+
+    def test_parse_findings(self):
+        fs = self.s.parse_findings(self.FINDINGS)
+        self.assertEqual([(f["id"], f["title"], f["severity"], f["resolution"]) for f in fs],
+                         [("F1", "400 names the wrong field", "low", "fixed"), ("F2", "Unknown firewall rule", "high", ""),
+                          ("F3", "Typo in ADMIN", "normal", "")])
+        self.assertEqual(fs[0]["resolution_text"], "commit 3f2a9c1")
+        self.assertNotIn("Not part of F3", fs[2]["body"])  # a later ## section isn't part of the last finding
+        self.assertEqual(self.s.parse_findings("### F1. a\n### F1. again\n### F2. b\n")[0]["title"], "a")  # a repeated id is skipped
+        self.assertEqual([f["id"] for f in self.s.parse_findings("### F1. a\n### F1. again\n### F2. b\n")], ["F1", "F2"])
+        self.assertEqual(self.s.parse_findings("Just prose\n## F1. no\n"), [])
+        w = self.s.parse_findings("### F4. t\n**Withdrawn:** not real\n**Tracked:** backlog/x.md\n")[0]
+        self.assertEqual((w["resolution"], w["resolution_text"]), ("tracked", "backlog/x.md"))  # the last resolution line wins
+
+    def test_a_finding_sha_ignores_other_findings_and_resolution_lines(self):
+        a = {f["id"]: f["sha"] for f in self.s.parse_findings(self.FINDINGS)}
+        edited = self.FINDINGS.replace("Where: pfctl.", "Where: pfctl -sr.")
+        b = {f["id"]: f["sha"] for f in self.s.parse_findings(edited)}
+        self.assertEqual((a["F1"], a["F3"]), (b["F1"], b["F3"]))
+        self.assertNotEqual(a["F2"], b["F2"])
+        fixed = self.FINDINGS.replace("Where: pfctl.\n", "Where: pfctl.\n**Fixed:** PR 9\n")
+        self.assertEqual({f["id"]: f["sha"] for f in self.s.parse_findings(fixed)}, a)  # marking a fix keeps the verdict
+        without = self.FINDINGS.replace("**Fixed:** commit 3f2a9c1\n", "")
+        self.assertEqual(self.s.parse_findings(without)[0]["sha"], a["F1"])
+
+    def test_a_verdict_is_logged_per_finding_and_derives_the_card_status(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        quoted = "/" + urllib.parse.quote(rel)
+        card = lambda: next(d for d in self.s.drafts() if d["rel"] == rel)
+        self.assertEqual(card()["status"], "pending")
+        self.assertEqual(self.verdict(rel, "F2", "fix | only the message text")[0], 200)
+        line = self.log()[-1]
+        self.assertEqual((line["path"], line["item"], line["action"], line["note"]), (rel, "F2", "verdict", "fix | only the message text"))
+        self.assertEqual(line["sha"], next(f["sha"] for f in self.s.parse_findings(self.FINDINGS) if f["id"] == "F2"))
+        state = json.loads((self.tmp / ".review" / "state.json").read_text())
+        self.assertEqual(state[rel + "#F2"]["status"], "fix")
+        self.assertNotIn(rel, state)  # the card itself has no state of its own
+        self.assertEqual(card()["status"], "pending")  # F3 still has no verdict (F1 is fixed, F2 decided)
+        self.assertEqual(self.verdict(rel, "F3", "later")[0], 200)
+        self.assertEqual(card()["status"], "tracking")
+        self.assertEqual(self.verdict(rel, "F2", "wontfix")[0], 200)  # replaces its earlier verdict; closes it
+        self.assertEqual(self.verdict(rel, "F3", "wontfix")[0], 200)
+        self.assertEqual(card()["status"], "closed")
+        self.assertEqual(self.call("GET", quoted)[0], 200)
+        self.assertEqual(self.call("GET", "/findings?show=closed")[0], 200)
+        self.assertIn("Closed 1", self.call("GET", "/findings?show=closed")[1])
+        # Undo is "reopened" with the item: it drops the finding's verdict only.
+        self.assertEqual(self.verdict(rel, "F3", "", action="reopened")[0], 200)
+        self.assertEqual(self.log()[-1]["item"], "F3")
+        self.assertEqual(card()["status"], "pending")
+        # Ask leaves the state alone.
+        self.assertEqual(self.verdict(rel, "F3", "why?", action="asked")[0], 200)
+        self.assertEqual(card()["status"], "pending")
+
+    def test_a_finding_edit_leaves_the_others_verdicts_and_makes_a_stale_click_409(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        old_f2 = next(f["sha"] for f in self.s.parse_findings(self.FINDINGS) if f["id"] == "F2")
+        self.assertEqual(self.verdict(rel, "F3", "fix")[0], 200)
+        self.assertEqual(self.verdict(rel, "F2", "later")[0], 200)
+        (self.tmp / rel).write_text(self.FINDINGS.replace("Where: pfctl.", "Where: pfctl -sr."))
+        fs = {f["id"]: f for f in self.s.finding_states(rel, (self.tmp / rel).read_text(), self.s.load_state())}
+        self.assertEqual((fs["F3"]["verdict"], fs["F2"]["verdict"], fs["F2"]["undecided"]), ("fix", "", True))
+        n = len(self.log())
+        code, out = self.verdict(rel, "F2", "fix", sha=old_f2)
+        self.assertEqual(code, 409)
+        self.assertIn("Reload", out)
+        self.assertEqual(len(self.log()), n)  # nothing recorded
+        # A whole-card click on a findings card is still checked against the whole card.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": old_f2})[0], 409)
+        self.assertEqual(self.verdict(rel, "F1", "later")[0], 200)  # F1 is untouched by the edit: its sha still holds
+
+    def test_a_bad_item_or_verdict_is_a_400(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        good = next(f["sha"] for f in self.s.parse_findings(self.FINDINGS) if f["id"] == "F2")
+        base = {"path": rel, "item": "F2", "action": "verdict", "note": "fix", "sha": good}
+        for patch in ({"item": "F9"}, {"item": "f2"}, {"item": "F2; x"}, {"item": "F1234"}, {"item": 2}, {"item": ""},
+                      {"note": "yes"}, {"note": ""}, {"note": "FIXED"}, {"action": "chose"}, {"action": "accepted"},
+                      {"path": "slack/[reply] fix.md"}, {"path": "decisions/[decision] pr 7.md"}):
+            self.assertEqual(self.call("POST", "/api/decision", {**base, **patch})[0], 400, patch)
+        no_item = {**{k: v for k, v in base.items() if k != "item"}, "sha": self.sha(rel)}
+        self.assertEqual(self.call("POST", "/api/decision", no_item)[0], 400)  # a verdict belongs to a finding
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        self.assertEqual(self.call("POST", "/api/decision", {**base, "note": "Fix | now"})[0], 200)  # case doesn't matter
+
+    def test_a_verdict_needs_the_reviewer_once_a_passcode_is_set(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        cookie = self.signed_in()
+        self.s.config.TOKEN = "secret-abc"
+        self.assertEqual(self.verdict(rel, "F2")[0], 401)
+        self.assertEqual(self.verdict(rel, "F2", headers={"Authorization": "Bearer secret-abc"})[0], 401)
+        self.assertEqual(self.verdict(rel, "F2", action="asked")[0], 401)
+        self.assertEqual(self.verdict(rel, "F2", action="reopened")[0], 401)
+        rep = self.put("reports/R.md", "**TL;DR:** x\n\nbody\n")
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "read", "sha": self.sha(rep)})[0], 401)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        self.assertEqual(self.verdict(rel, "F2", headers=cookie)[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "read", "sha": self.sha(rep)}, headers=cookie)[0], 200)
+
+    def test_a_verdict_reaches_the_owning_sessions_click_stream(self):
+        a, b = self.pair_of()
+        rel = self.agent("POST", "/api/draft", {"platform": "findings", "title": "Review", "content": self.FINDINGS, "as": a})[1]["path"]
+        self.assertEqual(rel, "findings/Review.md")
+        self.assertEqual(self.verdict(rel, "F2", "fix | only the text")[0], 200)
+        line = self.log()[-1]
+        self.assertEqual((line["owner_id"], line["item"], line["action"]), (a, "F2", "verdict"))
+        got = self.agent("GET", f"/api/wait?as={a}&after=0&timeout=0")[1]
+        self.assertEqual((len(got["clicks"]), got["waking"]), (1, 1))
+        self.assertEqual(json.loads(got["clicks"][0])["item"], "F2")
+        self.assertEqual(self.agent("GET", f"/api/wait?as={b}&after=0&timeout=0")[1]["clicks"], [])
+        # The same with the blocking wait (the path watch.sh and the wake hook use).
+        n = len(self.log())
+        self.assertEqual(self.verdict(rel, "F3", "later")[0], 200)
+        self.assertEqual(len(self.agent("GET", f"/api/wait?as={a}&after={n}&timeout=0")[1]["clicks"]), 1)
+        self.assertEqual(self.s.wait_clicks("anon", n, 0)["lines"], n + 1)
+        # An owner that is gone: every listener gets it.
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
+        self.assertEqual(self.verdict(rel, "F2", "later")[0], 200)
+        self.assertEqual(self.log()[-1]["owner_was"], "alpha")
+        self.assertEqual(len(self.agent("GET", f"/api/wait?as={b}&after={n + 1}&timeout=0")[1]["clicks"]), 1)
+
+    def test_board_py_wakes_on_verdict_and_read(self):
+        sys.path.insert(0, str(SERVER))
+        import board
+        self.assertEqual(board.SIGNAL, tuple(self.s.SIGNAL))
+        self.assertIn("verdict", board.SIGNAL)
+        self.assertIn("read", board.SIGNAL)
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.verdict(rel, "F2")
+        n, clicks = board.local_clicks(self.tmp, None, 0)
+        self.assertEqual((n, json.loads(clicks[0])["action"]), (1, "verdict"))
+
+    def test_a_findings_card_is_plain_markdown_to_an_older_hub(self):
+        text = self.FINDINGS
+        info = self.s.parse(text)  # the reader every hub has: header, destination, no sections it needs
+        self.assertEqual(info["dest_label"], "hiroba hub")
+        self.assertFalse(info["structured"])
+        rel = self.put("findings/Review.md", text)
+        self.assertEqual(self.call("GET", "/" + urllib.parse.quote(rel))[0], 200)
+        self.assertEqual(self.agent_draft_ok(), 201)
+        # An older hub keeps state under the card's own key; the finding keys sit beside it and are
+        # only read by key, so a state file with both loads the same everywhere.
+        self.verdict(rel, "F2")
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        state = json.loads((self.tmp / ".review" / "state.json").read_text())
+        self.assertEqual({k: v["status"] for k, v in state.items()}, {rel + "#F2": "fix", rel: "accepted"})
+        self.assertEqual(self.s.status_of(state, rel, (self.tmp / rel).read_bytes()), "accepted")
+        old = [json.loads(l) for l in (self.tmp / ".review" / "decisions.jsonl").read_text().splitlines()]
+        self.assertEqual([("item" in e) for e in old], [True, False])  # lines without an item are exactly as before
+
+    def agent_draft_ok(self):
+        self.s.config.TOKEN = "secret-abc"
+        return self.agent("POST", "/api/draft", {"platform": "reports", "title": "Why not teams", "content": self.REPORT})[0]
+
+    def test_a_report_scopes_questions_to_its_questions_section(self):
+        rep = self.s.parse_report(self.REPORT)
+        self.assertEqual(rep["tldr"], "Teams doubles the auth surface.")
+        q = rep["questions"]
+        self.assertEqual([g["q"] for g in q["groups"]], ["1", "2"])
+        self.assertEqual([i for i, _ in q["options"]], ["1a", "1b", "2a", "2b"])  # the Analysis bullet got no button
+        self.assertEqual(q["recommended"], ["1a"])
+        self.assertEqual(self.s.parse_decision(self.REPORT)["options"][0][1], "Looks like an option")  # the whole file would
+        none = self.s.parse_report("**TL;DR:** x\n\n- **(a) Prose.** nope\n")
+        self.assertEqual(none["questions"]["groups"], [])
+        self.assertEqual(self.s.unanswered(q, "1:a | later"), ["2"])
+        self.assertEqual(self.s.unanswered(q, "1:a 2:b | later"), [])
+
+    def test_reports_are_read_or_answered_and_questions_must_all_have_a_pick(self):
+        plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\nbody\n")
+        asks = self.put("reports/Why not teams.md", self.REPORT)
+        post = lambda rel, action, note="": self.call("POST", "/api/decision", {"path": rel, "action": action, "note": note, "sha": self.sha(rel)})
+        self.assertEqual(post(asks, "read")[0], 400)  # it has questions: answer them
+        self.assertEqual(post(asks, "chose", "1:a | x")[0], 400)  # question 2 has no pick
+        self.assertEqual(post(asks, "chose", "| 1:a 2:b")[0], 400)  # picks are only what comes before the bar
+        self.assertEqual(post(asks, "chose", "1:a 2:b | x")[0], 200)
+        self.assertEqual(post(plain, "read")[0], 200)
+        self.assertEqual(self.log()[-1]["action"], "read")
+        status = {d["rel"]: d["status"] for d in self.s.drafts()}
+        self.assertEqual((status[plain], status[asks]), ("read", "decided"))
+        self.assertEqual(self.call("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "read", "sha": self.sha("slack/[reply] fix.md")})[0], 400)
+        info = next(d for d in self.s.drafts() if d["rel"] == asks)["report"]
+        self.assertEqual((info["questions"], info["tldr"]), (2, "Teams doubles the auth surface."))
+        self.assertIn("Read 1", self.call("GET", "/reports?show=read")[1])
+        self.assertEqual(self.call("GET", "/" + urllib.parse.quote(asks))[0], 200)
+
 
 NODE = shutil.which("node")
 

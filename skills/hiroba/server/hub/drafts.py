@@ -7,6 +7,10 @@ import re
 from hub.config import ROOT
 from hub.store import load_state, sha, snapshot, status_of, visible
 
+# The statuses a card can show, in the order the status tabs list them. "tracking" and "closed" belong to
+# findings cards (derived, see card_status); "read" to a report marked read.
+STATUS_ORDER = ("pending", "updating", "tracking", "decided", "read", "accepted", "dismissed", "rejected", "closed")
+
 # ---------- draft parsing ----------
 
 SECTION = re.compile(r"^## (.+)$", re.M)
@@ -166,6 +170,118 @@ def fmt_choice(ids: list, multi: bool) -> str:
     return " ".join(f"{q}:{'+'.join(sorted(v))}" for q, v in sorted(per.items(), key=lambda kv: int(kv[0])))
 
 
+# ---------- findings cards (findings/) ----------
+
+FINDING_HEAD = re.compile(r"^### F(\d{1,3})\.[ \t]*(.*?)[ \t]*$", re.M)
+# Any heading that ends a finding's section: the next finding, or a ## / # heading after the findings.
+_FINDING_END = re.compile(r"^(?:### F\d{1,3}\.|#{1,2} )", re.M)
+SEVERITY = re.compile(r"^Severity:[ \t]*(high|low|normal)\b", re.M | re.I)
+# A resolution line: written by the agent, left out of the finding's sha so marking a fix keeps the verdict.
+RESOLUTION = re.compile(r"^\*\*(Fixed|Withdrawn|Tracked):\*\*[ \t]*(.*)$", re.M | re.I)
+VERDICT_WORDS = ("fix", "later", "wontfix")
+ITEM_ID = re.compile(r"^F\d{1,3}$")
+
+
+def finding_sha(section: str) -> str:
+    """sha256 of a finding's section minus its resolution lines, blank runs collapsed and the ends trimmed."""
+    body = RESOLUTION.sub("", section)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return sha(body.encode())
+
+
+def parse_findings(text: str) -> list:
+    """The findings of a findings card, in file order: each `### F<n>. Title` section.
+
+    id ("F3"), n, title, severity ("high" / "normal" / "low"), body (the section's text, resolution lines
+    included), sha (per finding, resolution lines excluded), resolution ("fixed" / "withdrawn" / "tracked" or
+    "") and resolution_text (the last such line's text). A repeated id is skipped: the first one counts.
+    """
+    out, seen = [], set()
+    for m in FINDING_HEAD.finditer(text):
+        fid = "F" + str(int(m.group(1)))
+        end = _FINDING_END.search(text, m.end())
+        section = text[m.start() : end.start() if end else len(text)]
+        if fid in seen:
+            continue
+        seen.add(fid)
+        sev = SEVERITY.search(section)
+        res = list(RESOLUTION.finditer(section))
+        out.append({
+            "id": fid,
+            "n": int(m.group(1)),
+            "title": m.group(2),
+            "severity": sev.group(1).lower() if sev else "normal",
+            "body": section.strip("\n"),
+            "sha": finding_sha(section),
+            "resolution": res[-1].group(1).lower() if res else "",
+            "resolution_text": res[-1].group(2).strip() if res else "",
+        })
+    return out
+
+
+def find_finding(text: str, item: str):
+    return next((f for f in parse_findings(text) if f["id"] == item), None)
+
+
+def finding_states(rel: str, text: str, state: dict) -> list:
+    """parse_findings() plus each finding's reviewer state: verdict ("fix", "later", "wontfix" or "" when
+    none counts: a verdict only counts for the sha it was made on), closed (Fixed or Withdrawn written
+    by the agent, or Won't fix), undecided (no verdict and not closed)."""
+    out = []
+    for f in parse_findings(text):
+        s = state.get(f"{rel}#{f['id']}") or {}
+        verdict = s.get("status", "") if s.get("sha") == f["sha"] and s.get("status") in VERDICT_WORDS else ""
+        closed = f["resolution"] in ("fixed", "withdrawn") or verdict == "wontfix"
+        out.append({**f, "verdict": verdict, "closed": closed, "undecided": not verdict and not closed})
+    return out
+
+
+def card_status(findings: list) -> str:
+    """pending: some finding has no verdict and isn't closed; tracking: all have one, some still open;
+    closed: nothing left open."""
+    if any(f["undecided"] for f in findings):
+        return "pending"
+    return "tracking" if any(not f["closed"] for f in findings) else "closed"
+
+
+# ---------- reports (reports/) ----------
+
+QUESTIONS_HEAD = re.compile(r"^## Questions[ \t]*$", re.M | re.I)
+TLDR = re.compile(r"^\*\*TL;DR:\*\*[ \t]*(.*?)(?:\n[ \t]*\n|\Z)", re.M | re.S | re.I)
+
+
+def questions_section(text: str) -> str:
+    """The body of a report's `## Questions` section, "" when it has none."""
+    m = QUESTIONS_HEAD.search(text)
+    if not m:
+        return ""
+    nxt = SECTION.search(text, m.end())
+    return text[m.end() : nxt.start() if nxt else len(text)]
+
+
+def parse_report(text: str) -> dict:
+    """tldr, questions (parse_decision of the Questions section only, so option-like bullets in the
+    prose get no buttons) and minutes (reading time at 200 words a minute, at least 1)."""
+    tl = TLDR.search(text)
+    sec = questions_section(text)
+    dec = parse_decision(sec) if sec else {"groups": [], "multi": False, "options": [], "recommended": [], "rec_text": ""}
+    return {
+        "tldr": re.sub(r"\s+", " ", tl.group(1)).strip() if tl else "",
+        "questions": dec,
+        "minutes": max(1, round(len(text.split()) / 200)),
+    }
+
+
+def unanswered(dec: dict, note: str) -> list:
+    """The question numbers (or "1" for a lone question) a `chose` note leaves without a pick. The pick
+    part is what comes before the first "|": "1:a 2:b | conditions", or "a" for one question."""
+    picks = note.split("|", 1)[0]
+    if dec["multi"]:
+        got = set(re.findall(r"(\d+):[a-z]", picks))
+        return [g["q"] for g in dec["groups"] if g["q"] not in got]
+    return [] if re.search(r"(?:^|[\s+:])[a-z]\b", picks) else [dec["groups"][0]["q"] or "1"]
+
+
 def drafts() -> list:
     state = load_state()
     items = []
@@ -175,14 +291,27 @@ def drafts() -> list:
         rel = f.relative_to(ROOT).as_posix()
         data = f.read_bytes()
         snapshot(rel, data)
-        info = parse(data.decode("utf-8", errors="replace"))
+        text = data.decode("utf-8", errors="replace")
+        info = parse(text)
+        platform = f.relative_to(ROOT).parts[0] if len(f.relative_to(ROOT).parts) > 1 else ""
+        status = status_of(state, rel, data)
+        extra = {}
+        if platform == "findings":
+            fs = finding_states(rel, text, state)
+            if fs:  # a card with no "### F<n>." section stays a plain card
+                status = card_status(fs)
+                extra = {"findings": fs}
+        elif platform == "reports":
+            rep = parse_report(text)
+            extra = {"report": {"tldr": rep["tldr"], "minutes": rep["minutes"], "questions": len(rep["questions"]["groups"])}}
         items.append(
             {
+                **extra,
                 "rel": rel,
                 "name": f.stem,
-                "platform": f.relative_to(ROOT).parts[0] if len(f.relative_to(ROOT).parts) > 1 else "",
+                "platform": platform,
                 "mtime": f.stat().st_mtime,
-                "status": status_of(state, rel, data),
+                "status": status,
                 "revised": bool(state.get(rel)) and state[rel].get("sha") != sha(data),
                 "dest": info["dest_line"] or info["dest_label"] or info["dest_url"],
                 "preview": re.sub(r"\s+", " ", info["draft"] or info["header"])[:220],
