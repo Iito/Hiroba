@@ -2387,6 +2387,14 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(gone, page)
         self.assertIn("Check for updates", page)
 
+    def test_a_branch_name_that_is_not_valid_is_not_shown_and_does_not_break_the_page(self):
+        for bad in (5, ["x"], {"a": 1}, True, "a<b>", "x.lock", "a/b.", ""):
+            self.branch_ready(branch=bad)
+            code, page = self.call("GET", "/settings")
+            self.assertEqual(code, 200, bad)
+            self.assertIn("Running <b class='uv'>a branch</b>", page, bad)
+            self.assertNotIn("a&lt;b&gt;", page)
+
     def test_a_branch_hub_with_no_list_yet_offers_to_list(self):
         self.branch_ready(branches=[])
         page = self.call("GET", "/settings")[1]

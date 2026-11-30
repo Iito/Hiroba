@@ -89,7 +89,10 @@ def update_html() -> str:
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
     busy = update_busy(st)
     on_branch = st.get("track") == "branch"
-    running = (f"<b class='uv'>{esc(st.get('branch') or 'a branch')}</b> <span class='us'>({esc((run.get('sha') or '')[:7])})</span>"
+    # The name comes from status.json, which the updater writes; show it only if the hub would accept it.
+    shown_branch = st.get("branch") if valid_branch(st.get("branch")) else ""
+    shown_branch = shown_branch or "a branch"
+    running = (f"<b class='uv'>{esc(shown_branch)}</b> <span class='us'>({esc((run.get('sha') or '')[:7])})</span>"
                if on_branch else _ver_badge(run, st.get("repo")))
     rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {running}</div>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
