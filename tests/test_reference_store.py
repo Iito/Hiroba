@@ -9,8 +9,10 @@ import shutil
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SERVER = Path(__file__).resolve().parents[1] / "skills" / "hiroba" / "server"
 sys.path.insert(0, str(SERVER))
@@ -181,6 +183,113 @@ class SqliteStoreTest(StoreContract, unittest.TestCase):
         self.assertIsNone(ref.open_store("", self.dir))
 
 
+READ_ONLY = "The reference is read-only on this hub."
+
+
+class ReadOnlyStoreTest(unittest.TestCase):
+    """database_read_only: reads work, every write is refused with a 403 before the database is touched, and
+    opening the store never creates a file, a schema or a default rule."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def seeded(self):
+        rw = ref.open_store("sqlite", self.dir)
+        rw.put("fact", "build-box", "Heavy jobs run on the M4 Pro", "Use it.")
+        rw.put("fact", "other", "Other")
+        return rw, Path(self.dir) / ".review" / "reference.sqlite3"
+
+    def refused(self, st):
+        for call in (lambda: st.put("fact", "new", "t"), lambda: st.put("fact", "build-box", "t", force=True),
+                     lambda: st.verify("fact", "build-box"), lambda: st.link("fact/build-box", "see", "fact/other"),
+                     lambda: st.unlink("fact/build-box", "see", "fact/other")):
+            with self.assertRaises(ref.RefError) as cm:
+                call()
+            self.assertEqual((cm.exception.code, str(cm.exception)), (403, READ_ONLY))
+
+    def test_sqlite_reads_work_and_every_write_is_refused_without_touching_the_file(self):
+        rw, path = self.seeded()
+        before = path.read_bytes()
+        mtime = path.stat().st_mtime_ns
+        st = ref.open_store("sqlite", self.dir, read_only=True)
+        self.assertEqual(st.get("fact", "build-box")["title"], "Heavy jobs run on the M4 Pro")
+        self.assertEqual(st.search("heavy")[0]["ref"], "fact/build-box")
+        self.assertEqual(st.index()["counts"], {"fact": 2})
+        self.assertEqual(st.versions("fact", "build-box"), [])
+        self.refused(st)
+        self.assertEqual((path.read_bytes(), path.stat().st_mtime_ns), (before, mtime))
+        # The SELECT-only connection is the second barrier: even a write that got past the check can't land.
+        with self.assertRaises(Exception):
+            with st._conn() as c:
+                c.execute("DELETE FROM ref_entries")
+        self.assertEqual(rw.get("fact", "other")["title"], "Other")
+
+    def test_opening_read_only_creates_nothing_and_seeds_nothing(self):
+        path = Path(self.dir) / "sub" / ".review" / "reference.sqlite3"
+        with self.assertRaises(Exception):
+            ref.open_store(f"sqlite:{path}", self.dir, read_only=True)
+        self.assertFalse(path.exists())
+        self.assertFalse(path.parent.exists())
+        # A hub's seeding is a write, so the hub skips it; the store refuses it too.
+        rw, _ = self.seeded()
+        st = ref.open_store("sqlite", self.dir, read_only=True)
+        with self.assertRaises(ref.RefError) as cm:
+            ref.seed_defaults(st, json.loads(DEFAULTS.read_text(encoding="utf-8")))
+        self.assertEqual(cm.exception.code, 403)
+        self.assertIsNone(rw.get("rule", "findings-go-on-a-card"))
+
+    def test_memory_store_refuses_writes_too(self):
+        st = ref.open_store("memory:", read_only=True)
+        self.refused(st)
+        self.assertEqual(st.index()["counts"], {})
+        ref.MemoryStore().put("fact", "ok", "t")  # not read-only unless asked
+
+    def fake_psycopg(self, trgm: bool):
+        log = []
+
+        class Cur:
+            def __init__(c, sql): c.sql = sql
+            def fetchone(c):
+                return {"?column?": 1} if "pg_extension" in c.sql and trgm else None
+
+        class Conn:
+            def __enter__(c): return c
+            def __exit__(c, *a): return False
+            def execute(c, sql, *a):
+                log.append(sql)
+                return Cur(sql)
+
+        mod = types.ModuleType("psycopg")
+        mod.connect = lambda *a, **k: Conn()
+        mod.Error = Exception
+        rows, js = types.ModuleType("psycopg.rows"), types.ModuleType("psycopg.types.json")
+        rows.dict_row, js.Jsonb = object(), lambda v: v
+        mods = {"psycopg": mod, "psycopg.rows": rows, "psycopg.types": types.ModuleType("psycopg.types"), "psycopg.types.json": js}
+        return mods, log
+
+    def test_postgres_read_only_runs_no_ddl_no_seeding_and_asks_the_catalog_for_pg_trgm(self):
+        for trgm in (True, False):
+            mods, log = self.fake_psycopg(trgm)
+            with mock.patch.dict(sys.modules, mods):
+                st = ref.open_store("postgresql://ro@127.0.0.1/db", read_only=True)
+                self.assertEqual(st.trgm, trgm)
+                self.assertEqual(len(log), 1)
+                self.assertIn("pg_extension", log[0])
+                self.assertEqual([q for q in log if any(w in q for w in ("CREATE", "INSERT", "UPDATE", "DELETE"))], [])
+                self.refused(st)  # raised before a connection was made: nothing was added to the log
+                self.assertEqual(len(log), 1)
+        # Not read-only: the schema and the extension are set up as before.
+        mods, log = self.fake_psycopg(True)
+        with mock.patch.dict(sys.modules, mods):
+            ref.PgStore("postgresql://x/db")
+        self.assertTrue(any("CREATE TABLE" in q for q in log) and any("CREATE EXTENSION" in q for q in log))
+
+    def test_the_read_only_message_and_sqlstates_are_the_ones_the_hub_maps(self):
+        self.assertEqual(ref.READ_ONLY_MSG, READ_ONLY)
+        self.assertEqual(sorted(ref.READ_ONLY_SQLSTATES), ["25006", "42501"])
+
+
 @unittest.skipUnless(PG_URL, "set HIROBA_TEST_DATABASE_URL to a throwaway database to run these")
 class PgStoreTest(StoreContract, unittest.TestCase):
     def store(self):
@@ -194,6 +303,16 @@ class PgStoreTest(StoreContract, unittest.TestCase):
     def test_fuzzy_ids(self):
         self.st.put("machine", "m4-pro", "M4 Pro")
         self.assertEqual(self.st.search("m4pro")[0]["ref"], "machine/m4-pro")
+
+    def test_read_only_over_an_existing_schema(self):
+        self.st.put("machine", "m4-pro", "M4 Pro")
+        ro = ref.PgStore(PG_URL, read_only=True)
+        self.assertTrue(ro.trgm)
+        self.assertEqual(ro.search("m4pro")[0]["ref"], "machine/m4-pro")
+        with self.assertRaises(ref.RefError) as cm:
+            ro.put("fact", "x", "t")
+        self.assertEqual(cm.exception.code, 403)
+        self.assertIsNone(self.st.get("fact", "x"))
 
     def test_schema_setup_is_repeatable(self):
         self.st.put("fact", "kept", "Kept")
