@@ -2350,6 +2350,135 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
         self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")  # unchanged
 
+    # ---------- the dev channel: pick a branch on Settings ----------
+
+    def branch_ready(self, **st):
+        shas = {"feature/x": "c" * 40, "main": "d" * 40, "fix/<b>": "e" * 40, "evil'><script>": "f" * 40, "badsha": "short"}
+        base = {"track": "branch", "branch": "feature/x", "running": {"sha": "c" * 40, "subject": "work in progress"}, "latest": None,
+                "branches": [{"name": n, "sha": v} for n, v in shas.items()]}
+        return self.updater_ready(**{**base, **st})
+
+    def reviewer(self):
+        self.s.set_passcode("correct horse")
+        return self.cookie_for("correct horse")
+
+    def test_settings_shows_the_running_branch_and_the_branch_picker(self):
+        self.branch_ready()
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("Running <b class='uv'>feature/x</b> <span class='us'>(ccccccc)</span>", page)
+        self.assertIn("List branches", page)
+        self.assertIn("<option value='feature/x' data-sha='" + "c" * 40 + "' selected>feature/x (ccccccc)</option>", page)
+        self.assertIn("<option value='main' data-sha='" + "d" * 40 + "'>main (ddddddd)</option>", page)
+        self.assertIn(">Deploy feature/x</button>", page)
+        self.assertIn("Copy prod's cards again", page)
+        self.assertNotIn("Check for updates", page)
+        # A name the updater would refuse is never offered, whatever status.json says.
+        self.assertNotIn("script>", page[page.index("id='upbr'"):page.index("</select>")])
+        self.assertNotIn("fix/&lt;b&gt;", page)
+        self.assertNotIn("badsha", page)  # a sha that isn't 40 hex can't be sent back, so it isn't offered
+        # The script puts the chosen branch into the request the page posts.
+        js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
+        self.assertIn("if(upBranch)b.branch=upBranch;", js)
+        self.assertIn("updShow('apply',o.getAttribute('data-sha'),'Deploy '+o.value,o.value)", js)
+        # The picker is for a dev hub only.
+        self.updater_ready(track="releases")
+        page = self.call("GET", "/settings")[1]
+        for gone in ("List branches", "id='upbr'", "Copy prod's cards again"):
+            self.assertNotIn(gone, page)
+        self.assertIn("Check for updates", page)
+
+    def test_a_branch_hub_with_no_list_yet_offers_to_list(self):
+        self.branch_ready(branches=[])
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("List branches", page)
+        self.assertNotIn("id='upbr'", page)
+        self.assertNotIn("Deploy ", page)
+
+    def test_listing_branches_needs_the_session_only(self):
+        d = self.branch_ready()
+        self.assertEqual(self.call("POST", "/api/update/branches", {})[0], 202)  # no passcode set yet: like check
+        (d / "request.json").unlink()
+        cookie = self.reviewer()
+        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5")[0], 401)  # not signed in
+        self.assertFalse((d / "request.json").exists())
+        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 202)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "branches")
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")  # like check: nothing queued
+
+    def test_deploying_a_branch_needs_the_passcode_and_a_clean_name_and_sha(self):
+        d = self.branch_ready()
+        cookie = self.reviewer()
+        post = lambda body: self.call("POST", "/api/update/apply", body, ip="10.0.0.5", headers=cookie)[0]
+        good = {"branch": "feature/x", "sha": "c" * 40}
+        self.assertEqual(post(good), 401)
+        self.assertEqual(post({**good, "passcode": "nope"}), 401)
+        for name in ("../x", "a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.b", ".x", "-x", "--upload-pack=x", "a b", "a@{b",
+                     "main\n", "$(id)", "a;b", "é", "a" * 101, "", None, 5, ["main"]):
+            self.assertEqual(post({**good, "branch": name, "passcode": "correct horse"}), 400, name)
+        self.assertEqual(post({"sha": "c" * 40, "passcode": "correct horse"}), 400)           # no branch
+        for sha in ("c" * 7, "C" * 40, "", "c" * 41, "z" * 40):
+            self.assertEqual(post({**good, "sha": sha, "passcode": "correct horse"}), 400, sha)  # a branch deploy names the whole sha
+        self.assertFalse((d / "request.json").exists())
+        code, out = self.call("POST", "/api/update/apply", {**good, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)
+        self.assertEqual(code, 202, out)
+        req = json.loads((d / "request.json").read_text())
+        self.assertEqual((req["action"], req["branch"], req["sha"]), ("apply", "feature/x", "c" * 40))
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "queued")
+
+    def test_copying_the_cards_again_needs_the_passcode(self):
+        d = self.branch_ready()
+        cookie = self.reviewer()
+        post = lambda body: self.call("POST", "/api/update/copy", body, ip="10.0.0.5", headers=cookie)[0]
+        self.assertEqual(post({}), 401)
+        self.assertEqual(post({"passcode": "nope"}), 401)
+        self.assertEqual(self.call("POST", "/api/update/copy", {"passcode": "correct horse"}, ip="10.0.0.5")[0], 401)  # no session
+        self.assertFalse((d / "request.json").exists())
+        self.assertEqual(post({"passcode": "correct horse"}), 202)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "copy")
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "queued")
+        # Copying counts as busy: a second click, or a deploy, is refused meanwhile.
+        self.branch_ready(state="copying", message="copying the cards")
+        self.assertEqual(post({"passcode": "correct horse"}), 409)
+        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 409)
+
+    def test_branch_requests_are_refused_on_a_hub_that_follows_releases(self):
+        d = self.updater_ready(track="releases")
+        cookie = self.reviewer()
+        for path, body in (("branches", {}), ("copy", {"passcode": "correct horse"})):
+            self.assertEqual(self.call("POST", "/api/update/" + path, body, ip="10.0.0.5", headers=cookie)[0], 409, path)
+        # An update there still takes a sha alone, as before.
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 7, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 202)
+        self.assertNotIn("branch", json.loads((d / "request.json").read_text()))
+
+    def test_an_agent_cannot_use_the_branch_paths(self):
+        d = self.branch_ready()
+        self.s.config.TOKEN = "secret-abc"
+        self.reviewer()  # a passcode is set: the reviewer paths want a signed-in browser, not a key
+        for path in ("branches", "copy", "apply"):
+            code = self.agent("POST", "/api/update/" + path, {"branch": "main", "sha": "d" * 40})[0]
+            self.assertIn(code, (401, 403, 404), path)
+        self.assertFalse((d / "request.json").exists())
+
+    def test_the_hub_refuses_to_write_a_branch_name_the_updater_would_refuse(self):
+        upd = importlib.import_module("hub.update")
+        for good in ("main", "feature/x-1.2", "a" * 100):
+            self.assertTrue(upd.valid_branch(good), good)
+        for bad in ("a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.b", "a@{b", "-x", "a b", "a\n", "", None, 3):
+            self.assertFalse(upd.valid_branch(bad), bad)
+            if isinstance(bad, str) and bad:
+                with self.assertRaises(ValueError):
+                    upd.update_request("apply", "c" * 40, "me", bad)
+        # Each rule of its own, with the pattern opened up: "@{" and a ".lock" name are not left to the pattern alone.
+        real = upd.BRANCH_RE
+        upd.BRANCH_RE = re.compile(r".*", re.S)
+        try:
+            for bad in ("a@{b", "x.lock", "a.lock/b", "a/", "a..b", "a//b", "a/.b"):
+                self.assertFalse(upd.valid_branch(bad), bad)
+        finally:
+            upd.BRANCH_RE = real
+        self.assertEqual(upd.update_request("apply", "c" * 40, "me", "main")["branch"], "main")
+        self.assertNotIn("branch", upd.update_request("check"))
+
     def test_proposal_cards_offer_save_and_drop(self):
         st = self.ref_on()
         code, d = self.agent("POST", "/api/ref/propose", {"as": "coordinator", "ref": "rule/x", "title": "X", "body": "Do x."})
