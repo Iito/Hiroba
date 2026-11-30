@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 
 import ids
+import sessionlog
 from hub.config import CLICK, DECISIONS, LISTENERS, REVIEW, ROOT, STOPPING, WAKE
 from hub.store import _from_end, _rec, _scope, clicks_for, jsonl_lines
 
@@ -68,10 +69,17 @@ def post_message(frm, to, body: str, re_: int | None = None, verified: bool = Fa
         if urgent and (m["to"] != "*" or verified):
             m["urgent"] = True
         with MSGLOG.open("a") as f:
+            at = os.fstat(f.fileno()).st_size   # where this line starts: the session page seeks here
             f.write(json.dumps(m, ensure_ascii=False) + "\n")
         MSG.notify_all()
     with WAKE:
         WAKE.notify_all()
+    if to["id"] != "*":   # history, direct messages only: ids and where the line sits, never the body
+        extra = {"re": re_} if re_ else {}
+        for mine, t, other in ((frm["id"], "msg_out", to["id"]), (to["id"], "msg_in", frm["id"])):
+            if mine and mine != "user":
+                sessionlog.append(ROOT, mine, t, msg=n + 1, peer=other, off=at, **extra)
+                sessionlog.bump(ROOT, mine, t)
     return n + 1
 
 

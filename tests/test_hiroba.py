@@ -4293,7 +4293,228 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(leak, blob)
 
     def sl_meta(self, i):
-        return self.s.sessions.sessionlog.get_meta(self.tmp, i)
+        return {k: v for k, v in self.s.sessions.sessionlog.get_meta(self.tmp, i).items() if k != "life"}  # life: see the S2 tests
+
+    # ---------- session history: the events each action leaves in the session's log ----------
+
+    def evs(self, i, *types):
+        """The events in a session's log (and in those folded into it), oldest first, of the given types."""
+        rec = self.s.ids.get(self.tmp, i)
+        got = self.s.sessions.sessionlog.tail(self.tmp, self.s.ids.ids_of(self.tmp, rec))
+        return [e for e in got if not types or e["t"] in types]
+
+    def counts(self, i):
+        return self.s.sessions.sessionlog.get_meta(self.tmp, i).get("counts", {})
+
+    def card_of(self, owner_id, title="Mine"):
+        text = "Destination: PR #5\n\n## Draft\n\nhi"
+        code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": title, "content": text, "as": owner_id})
+        self.assertEqual(code, 201, d)
+        return d["path"]
+
+    def test_history_a_beat_starts_a_session_once_and_resume_follows_an_end(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha")
+        self.hub_id("s-a", "alpha")
+        self.assertEqual([e["t"] for e in self.evs(a)], ["start"])
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha"})
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "idle", "name": "alpha"})
+        self.assertEqual([e["t"] for e in self.evs(a)], ["start", "end", "resume"])
+
+    def test_history_a_session_that_existed_before_history_is_not_given_a_start(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha")
+        (self.tmp / ".sessions" / "log" / f"{a}.jsonl").unlink()
+        (self.tmp / ".sessions" / "meta" / f"{a}.json").unlink()
+        self.hub_id("s-a", "alpha")
+        self.assertEqual(self.evs(a), [])   # no backfill: history begins at the upgrade
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
+        self.assertEqual([e["t"] for e in self.evs(a)], ["end"])
+
+    def test_history_the_session_call_starts_ends_and_resumes_a_hand_registered_session(self):
+        self.s.config.TOKEN = "secret-abc"
+        code, d = self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "hand"})
+        i = d["id"]
+        self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "hand"})
+        self.assertEqual(self.agent("POST", "/api/session", {"as": i, "end": True})[0], 200)
+        self.agent("POST", "/api/session", {"as": i, "end": True})
+        self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "hand"})
+        self.assertEqual([e["t"] for e in self.evs(i)], ["start", "end", "resume"])
+
+    def test_history_a_prompt_counts_a_turn_and_a_rename_is_an_event(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha", event="UserPromptSubmit")
+        self.hub_id("s-a", "alpha", event="PreToolUse")
+        self.hub_id("s-a", "alpha", event="UserPromptSubmit")
+        self.assertEqual(self.counts(a), {"turns": 2})
+        self.hub_id("s-a", "alpha")
+        self.hub_id("s-a", "alpha-two")
+        ev, = self.evs(a, "rename")
+        self.assertEqual((ev["from"], ev["to"]), ("alpha", "alpha-two"))
+        self.assertEqual(len(self.evs(a, "rename")), 1)
+
+    def test_history_status_logs_what_changed_and_not_what_was_repeated(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", "alpha")
+        st = lambda **b: self.assertEqual(self.agent("POST", "/api/status", {"as": a, **b})[0], 200)
+        st(task="fix the thing", points=["found it", "x" * 500])
+        st(task="fix the thing", blocker="waiting on review")
+        st(blocker="waiting on review")
+        st(clear_blocker=True)
+        st(clear_blocker=True)
+        got = [(e["t"], e.get("text")) for e in self.evs(a, "task", "point", "blocker", "unblock")]
+        self.assertEqual(got, [("task", "fix the thing"), ("point", "found it"), ("point", "x" * 200),
+                               ("blocker", "waiting on review"), ("unblock", None)])
+
+    def test_history_a_claim_and_a_release_land_in_the_holders_log_only(self):
+        a, b = self.pair_of()
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.agent("POST", "/api/claim", {"as": a, "card": rel})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/claim", {"as": a, "card": rel})[0], 200)   # a renewal is not news
+        self.assertEqual(self.agent("POST", "/api/claim", {"as": b, "card": rel})[0], 409)   # refused: nothing to log
+        self.assertEqual(self.agent("POST", "/api/release", {"as": b, "card": rel})[0], 409)
+        self.assertEqual(self.agent("POST", "/api/release", {"as": a, "card": rel})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/release", {"as": a, "card": rel})[0], 200)  # not claimed: nothing
+        got = [(e["t"], e["card"]) for e in self.evs(a, "claim", "release")]
+        self.assertEqual(got, [("claim", rel), ("release", rel)])
+        self.assertEqual(self.evs(b, "claim", "release"), [])
+
+    def test_history_a_posted_card_and_its_clicks_go_to_the_owner_without_the_note(self):
+        a, b = self.pair_of()
+        rel = self.card_of(a)
+        self.assertEqual([(e["t"], e["card"]) for e in self.evs(a, "post")], [("post", rel)])
+        sha = self.sha(rel)
+        for action, note in (("asked", "SECRET-NOTE-1"), ("rejected", "SECRET-NOTE-2"), ("accepted", "")):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": action, "note": note, "sha": sha})[0], 200)
+        got = [(e["rel"], e["action"]) for e in self.evs(a, "click")]
+        self.assertEqual(got, [(rel, "asked"), (rel, "rejected"), (rel, "accepted")])
+        self.assertEqual(self.counts(a), {"posted": 1, "accepted": 1, "rejected": 1})
+        self.assertEqual(self.evs(b, "click", "post"), [])
+        raw = (self.tmp / ".sessions" / "log" / f"{a}.jsonl").read_text() + (self.tmp / ".sessions" / "meta" / f"{a}.json").read_text()
+        self.assertNotIn("SECRET-NOTE", raw)
+
+    def test_history_a_click_on_a_finding_names_the_finding_and_a_refused_click_logs_nothing(self):
+        a, _b = self.pair_of()
+        rel = self.card_of(a)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": "stale"})[0], 409)
+        self.assertEqual(self.evs(a, "click"), [])
+        self.s.record(rel, "verdict", "fix | SECRET", (self.tmp / rel).read_bytes(), item="F2", item_sha="abc")
+        self.s.record(rel, "verdict", "fix | SECRET", (self.tmp / rel).read_bytes(), item="F2", item_sha="abc", once=True)  # dropped
+        ev, = self.evs(a, "click")
+        self.assertEqual((ev["rel"], ev["item"], ev["action"]), (rel, "F2", "verdict"))
+        self.assertNotIn("SECRET", json.dumps(ev))
+
+    def test_history_a_click_on_a_card_nobody_owns_logs_nothing(self):
+        a, _b = self.pair_of()
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertFalse((self.tmp / ".sessions" / "log").exists() and
+                         [e for p in (self.tmp / ".sessions" / "log").glob("*.jsonl")
+                          for e in p.read_text().splitlines() if '"click"' in e])
+
+    def test_history_a_direct_message_is_logged_at_both_ends_with_its_offset_and_no_body(self):
+        a, b = self.pair_of()
+        self.assertEqual(self.agent("POST", "/api/message", {"from": a, "to": b, "body": "first SECRET-BODY"})[0], 201)
+        self.assertEqual(self.agent("POST", "/api/message", {"from": b, "to": a, "body": "second SECRET-BODY", "re": 1})[0], 201)
+        out, = self.evs(a, "msg_out")
+        inn, = self.evs(b, "msg_in")
+        self.assertEqual((out["msg"], out["peer"], out["off"]), (1, b, 0))
+        self.assertEqual((inn["msg"], inn["peer"], inn["off"]), (1, a, 0))
+        back, = self.evs(b, "msg_out")
+        self.assertEqual((back["msg"], back["re"]), (2, 1))
+        log = self.tmp / ".messages" / "log.jsonl"
+        lines = log.read_bytes().split(b"\n")
+        self.assertEqual(back["off"], len(lines[0]) + 1)   # the byte where message 2 begins
+        self.assertTrue(log.read_bytes()[back["off"]:].startswith(b'{"id": 2'))
+        self.assertEqual((self.counts(a), self.counts(b)), ({"msg_out": 1, "msg_in": 1}, {"msg_in": 1, "msg_out": 1}))
+        for i in (a, b):
+            self.assertNotIn("SECRET-BODY", (self.tmp / ".sessions" / "log" / f"{i}.jsonl").read_text())
+            self.assertNotIn("SECRET-BODY", (self.tmp / ".sessions" / "meta" / f"{i}.json").read_text())
+
+    def test_history_a_broadcast_and_the_reviewers_message_log_only_what_the_design_says(self):
+        a, b = self.pair_of()
+        self.s.post_message({"id": a, "name": "alpha"}, {"id": "*", "name": "*"}, "to all")
+        self.assertEqual(self.evs(a, "msg_out"), [])
+        self.s.post_message({"id": "user", "name": "user"}, {"id": b, "name": "beta"}, "from you", verified=True)
+        self.assertEqual([(e["peer"]) for e in self.evs(b, "msg_in")], ["user"])
+        self.s.post_message({"id": b, "name": "beta"}, {"id": "user", "name": "user"}, "to you")
+        self.assertEqual(len(self.evs(b, "msg_out")), 1)
+        self.assertFalse(list((self.tmp / ".sessions" / "log").glob("user*")))
+
+    def test_history_a_folded_sessions_events_go_to_the_survivor(self):
+        self.s.config.TOKEN = "secret-abc"
+        old, = self.named("gamma")           # a name session, folded into the host session that takes the name
+        a = self.hub_id("s-g", "gamma")
+        self.assertEqual(self.s.ids.get(self.tmp, old)["id"], a)
+        self.assertNotEqual(old, a)
+        self.s.board.set_status(self.tmp, old, task="old id task")
+        self.s.board.claim(self.tmp, "decisions/[decision] pr 7.md", old, from_cwd=False)
+        self.s.post_message({"id": "user", "name": "user"}, old, "to the old id")
+        rel = self.card_of(a)
+        self.s.set_owner(rel, "gamma", owner_id=old)
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        self.assertEqual(sorted({e["t"] for e in self.evs(a)}), ["claim", "click", "msg_in", "post", "start", "task"])
+        self.assertFalse((self.tmp / ".sessions" / "log" / f"{old}.jsonl").exists())
+        self.assertEqual(self.counts(a).get("accepted"), 1)
+
+    def test_history_local_mode_writes_the_same_events_without_a_hub(self):
+        cli = [sys.executable, str(SERVER / "board.py")]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(self.tmp / "none.json"), XDG_STATE_HOME=str(self.tmp / "st"))
+        run = lambda *a: subprocess.run(cli + list(a), env=env, capture_output=True, text=True, timeout=30)
+        out = run("join", "--name", "loc", "--json")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        i = json.loads(out.stdout)["id"]
+        card = str(self.tmp / "decisions" / "[decision] pr 7.md")
+        for args in (("status", "--task", "local task", "--point", "p1", "--blocker", "b"), ("status", "--clear-blocker"),
+                     ("claim", card), ("release", card), ("leave",)):
+            r = run(*args, "--as", i)
+            self.assertEqual(r.returncode, 0, (args, r.stdout, r.stderr))
+        got = [(e["t"], e.get("text") or e.get("card")) for e in self.evs(i)]
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(got, [("start", None), ("task", "local task"), ("point", "p1"), ("blocker", "b"), ("unblock", None),
+                               ("claim", rel), ("release", rel), ("end", None)])
+
+    def test_history_a_local_heartbeat_file_starts_ends_and_resumes_through_the_sync(self):
+        self.beat("alpha")
+        self.s.sync_sessions()
+        self.s.sync_sessions()
+        i = self.id_of("alpha")
+        self.assertEqual([e["t"] for e in self.evs(i)], ["start"])
+        f = self.tmp / ".sessions" / "alpha.json"
+        d = json.loads(f.read_text())
+        f.write_text(json.dumps({**d, "state": "ended"}))
+        self.s.sync_sessions()
+        self.s.sync_sessions()
+        f.write_text(json.dumps({**d, "state": "working"}))
+        self.s.sync_sessions()
+        self.assertEqual([e["t"] for e in self.evs(i)], ["start", "end", "resume"])
+
+    def test_history_events_stay_small_and_a_burst_of_clicks_costs_about_what_it_did(self):
+        a, _b = self.pair_of()
+        rel = self.card_of(a)
+        data = (self.tmp / rel).read_bytes()
+        store = importlib.import_module("hub.store")
+        sl = store.sessionlog
+        burst = lambda: [self.s.record(rel, "asked", "n" * 300, data) for _ in range(200)]
+        burst()   # warm up
+        t0 = time.perf_counter()
+        with mock.patch.object(store, "sessionlog", mock.Mock()):   # what a click cost before history
+            burst()
+        before = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        burst()
+        after = time.perf_counter() - t0
+        # Measured at 1.1x to 1.4x on a laptop; the bound is loose so a busy machine does not flake it, and
+        # tight enough to catch a scan of a log, a registry write or a per-click trim.
+        self.assertLess(after, before * 3 + 0.5, (before, after))
+        evs = [e for e in sl.tail(self.tmp, a) if e["t"] == "click"]
+        self.assertEqual(len(evs), 400)
+        lines = (self.tmp / ".sessions" / "log" / f"{a}.jsonl").read_bytes().split(b"\n")
+        self.assertLess(max(len(l) for l in lines), 1024)
+        self.assertNotIn("nnnn", (self.tmp / ".sessions" / "log" / f"{a}.jsonl").read_text())
 
     def test_a_prompt_never_lands_in_the_details(self):
         self.s.config.TOKEN = "secret-abc"
@@ -4307,7 +4528,7 @@ class HirobaTest(unittest.TestCase):
         self.hub_id("s-a", "alpha", model="claude-b", via="hook")
         self.hub_id("s-a", "alpha", model="guess", via="self")
         self.assertEqual(self.agent("GET", f"/api/session?as={a}")[1]["model"], "claude-b")
-        ev, = self.s.sessions.sessionlog.tail(self.tmp, a)
+        ev, = [e for e in self.s.sessions.sessionlog.tail(self.tmp, a) if e["t"] == "model"]
         self.assertEqual((ev["t"], ev["from"], ev["to"]), ("model", "claude-a", "claude-b"))
 
     def test_a_refused_beat_leaves_no_details_behind(self):
@@ -4341,7 +4562,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((sl.tail(self.tmp, c), sl.get_meta(self.tmp, c)), ([], {}))
         self.assertFalse((self.tmp / ".sessions" / "log" / f"{c}.jsonl").exists())
         self.assertFalse((self.tmp / ".sessions" / "meta" / f"{c}.json").exists())
-        self.assertEqual(len(sl.tail(self.tmp, keep)), 1)
+        self.assertEqual(len([e for e in sl.tail(self.tmp, keep) if e["t"] == "task"]), 1)
         self.assertEqual(sl.get_meta(self.tmp, keep)["model"], "claude-a")
 
     def test_a_session_silent_past_the_window_is_forgotten_and_its_id_never_comes_back(self):

@@ -43,6 +43,15 @@ and `hosts/pi/package.json`.
 
 - A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
 - Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
+- Session history now fills in. Each action writes one short line to the session's own log: a
+  `start`, `end` or `resume` (from a heartbeat, `/api/session`, `board.py join` and `leave`, or a heartbeat
+  file a hook wrote locally), a `rename`, `task`, `point`, `blocker` and `unblock` from `board.py status`,
+  `claim` and `release`, `post` when a card is posted, `click` when the reviewer acts on one of its cards,
+  and `msg_out` and `msg_in` for direct messages. Counters for cards posted, accepted and rejected,
+  messages in and out, and turns are kept beside them. A click records the card, the action and the
+  finding, never the reviewer's note; a message records its id and where it sits in the message log, never its
+  text. Events of a folded session go to the one it was folded into. Each is one append and
+  clicks and messages do no extra reads. Nothing shows them yet.
 - Session history, storage only. Each session gets an append-only event log
   (`.sessions/log/<id>.jsonl`, at most 2,000 events or 256 KB, then the oldest half goes) and a
   details file (`.sessions/meta/<id>.json`). Both are deleted with the session when it is
