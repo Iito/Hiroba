@@ -32,7 +32,7 @@ from hub.reviewer import (REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
                           passkey_login_options, passkey_register_options, passkey_remove, reauth, reviewer_drop,
                           reviewer_login, reviewer_required, reviewer_session)
-from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued)
+from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued, valid_branch)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse,
@@ -91,7 +91,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(409, b"Self-update isn't set up on this server.", "text/plain")
         if update_busy(update_status()):
             return self.send(409, b"An update is already running.", "text/plain")
-        if action != "check":
+        track = update_status().get("track")
+        if action in ("branches", "copy") and track != "branch":
+            return self.send(409, b"This hub follows releases, not branches.", "text/plain")
+        if action != "check" and action != "branches":  # listing, like checking, only reads the repo: the session is enough
             st, why = reauth(body, self.headers.get("Host", ""), ip)
             if st == "wait":
                 return self.send(429, f"Too many failed tries. Try again in {why} s.".encode(), "text/plain",
@@ -99,16 +102,21 @@ class Handler(BaseHTTPRequestHandler):
             if st != "ok":
                 return self.send(409 if st == "unset" else 401, str(why).encode(), "text/plain")
         sha_ = str(body.get("sha") or "")
-        if action == "apply" and not re.fullmatch(r"[0-9a-f]{7,40}", sha_):
+        branch = ""
+        if action == "apply" and track == "branch":
+            branch = body.get("branch")
+            if not valid_branch(branch) or not re.fullmatch(r"[0-9a-f]{40}", sha_):
+                return self.send(400, b"bad request: branch", "text/plain")
+        elif action == "apply" and not re.fullmatch(r"[0-9a-f]{7,40}", sha_):
             return self.send(400, b"bad request: sha", "text/plain")
         sess = reviewer_session(self.headers.get("Cookie", "")) or {}
         label = sess.get("label") or "the reviewer"
-        req = update_request(action, sha_, label)
+        req = update_request(action, sha_, label, branch)
         # Flip the status to "queued" at once (guarded) so update_busy() is true before the host updater
         # wakes and the page's poller has something to show. Never for "check", which only fetches.
-        if action in ("apply", "rollback"):
+        if action in ("apply", "rollback", "copy"):
             update_write_queued(label)
-        print(f"update requested: {action} {sha_[:12]} from {ip}", flush=True)
+        print(f"update requested: {action} {branch} {sha_[:12]} from {ip}", flush=True)
         return self.send_json(202, req)
 
     def push_post(self, path: str, body: dict) -> None:
@@ -440,7 +448,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, {"id": k["id"], "label": k["label"]})
             if path == "/api/passkey/remove":
                 return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
-        if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback"):
+        if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy"):
             return self.update_post(path, body, ip)
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
             return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")

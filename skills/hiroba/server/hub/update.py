@@ -4,6 +4,7 @@ from __future__ import annotations  # "dict | None" hints on Python 3.9
 
 import json
 import os
+import re
 import secrets
 import time
 
@@ -18,10 +19,19 @@ from hub.config import REVIEW
 # main it fetched itself, so a request can't name arbitrary code.
 
 UPDATE_DIR = REVIEW / "update"
-UPDATE_ACTIONS = ("check", "apply", "rollback")
+UPDATE_ACTIONS = ("check", "apply", "rollback", "branches", "copy")
+# The branch channel (a dev hub): the branch name goes into request.json, which the host updater reads. It checks
+# the name again and asks git; this is the same pattern, so a name that can't pass there is never written here.
+BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 
 
-UPDATE_BUSY_STATES = ("queued", "checking", "testing", "switching", "health", "rolling-back")
+def valid_branch(name) -> bool:
+    return (isinstance(name, str) and bool(BRANCH_RE.fullmatch(name)) and ".." not in name and "//" not in name
+            and "@{" not in name and not name.endswith("/") and not name.endswith(".lock")
+            and not any(p.startswith(".") or p.endswith(".lock") for p in name.split("/")))
+
+
+UPDATE_BUSY_STATES = ("queued", "checking", "testing", "switching", "health", "rolling-back", "copying")
 # A busy status older than this means the updater was killed mid-run and won't finish: don't wedge the
 # buttons at "testing"/"switching" forever. Longer than the health wait, so a real run isn't cut off.
 UPDATE_BUSY_TTL = 3600
@@ -45,10 +55,14 @@ def update_busy(st: dict) -> bool:
     return not updated or time.time() - updated < UPDATE_BUSY_TTL
 
 
-def update_request(action: str, sha_: str = "", by: str = "") -> dict:
+def update_request(action: str, sha_: str = "", by: str = "", branch: str = "") -> dict:
     if action not in UPDATE_ACTIONS:
         raise ValueError("unknown update action")
     req = {"id": secrets.token_hex(4), "action": action, "sha": sha_[:40], "ts": int(time.time()), "by": by[:80]}
+    if branch:
+        if not valid_branch(branch):
+            raise ValueError("bad branch name")
+        req["branch"] = branch
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = UPDATE_DIR / f".request.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(req))

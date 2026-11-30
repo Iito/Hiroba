@@ -13,7 +13,7 @@ from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import _login_seen, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
-from hub.update import update_busy, update_status
+from hub.update import update_busy, update_status, valid_branch
 from hub.pages.base import _asset, _css, _js, ago, esc, page, tabs_js
 
 
@@ -63,6 +63,22 @@ def _ver_label(obj: dict) -> str:
     return f"v{ver}" if ver else (obj.get("sha") or "")[:7]
 
 
+def _branch_controls(st: dict) -> str:
+    """A dev hub: list the repo's branches, pick one, deploy it, or copy the real hub's cards again."""
+    names = [b for b in (st.get("branches") or []) if isinstance(b, dict) and valid_branch(b.get("name"))
+             and re.fullmatch(r"[0-9a-f]{40}", str(b.get("sha") or ""))]
+    cur = st.get("branch") or ""
+    first = next((b["name"] for b in names if b["name"] == cur), names[0]["name"] if names else "")
+    out = "<button class='sm' onclick=\"updAct('branches')\">List branches</button>"
+    if names:
+        opts = "".join(f"<option value='{esc(b['name'])}' data-sha='{esc(b['sha'])}'{' selected' if b['name'] == first else ''}>"
+                       f"{esc(b['name'])} ({esc(b['sha'][:7])})</option>" for b in names)
+        out += (f"<select id='upbr' onchange='updBr()' aria-label='Branch'>{opts}</select>"
+                f"<button class='sm pri' id='updeploy' onclick='updDeploy()'>Deploy {esc(first)}</button>")
+    out += "<button class='sm' onclick=\"updShow('copy','','Copy the cards from prod again')\">Copy prod's cards again</button>"
+    return out
+
+
 def update_html() -> str:
     """Settings → Hub version."""
     st = update_status()
@@ -72,7 +88,10 @@ def update_html() -> str:
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
     busy = update_busy(st)
-    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {_ver_badge(run, st.get('repo'))}</div>"
+    on_branch = st.get("track") == "branch"
+    running = (f"<b class='uv'>{esc(st.get('branch') or 'a branch')}</b> <span class='us'>({esc((run.get('sha') or '')[:7])})</span>"
+               if on_branch else _ver_badge(run, st.get("repo")))
+    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {running}</div>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
     newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
     if lat:
@@ -106,10 +125,13 @@ def update_html() -> str:
     # Action row: "Check" needs no auth (plain inline button); apply/rollback open the confirm overlay.
     # The update itself leads when there is one; checking again is the fallback.
     btns = ""
-    if newer and lat.get("fast_forward", True):
+    if on_branch:
+        btns += _branch_controls(st)
+    elif newer and lat.get("fast_forward", True):
         lbl = esc(_ver_label(lat))
         btns += f"<button class='sm pri' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
-    btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    if not on_branch:
+        btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
     if prev.get("sha"):
         lbl = esc(_ver_label(prev))
         btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
