@@ -11,7 +11,7 @@
   },
   {
     "id": "findings-go-on-a-card",
-    "title": "Put findings on a card, not only in chat",
-    "body": "When you find something the user may want to act on later (a bug, a regression, a gap in tests or docs, a risk), don't leave it only in the chat, where it scrolls away. Put it on an inbox card (decisions/) with what you found, where, how to reproduce or check it, and what you'd do about it, so it can be checked and decided later. Group small related findings on one card."
+    "title": "Put findings on a findings card, not only in chat",
+    "body": "When you find something the user may want to act on later (a bug, a regression, a gap in tests or docs, a risk), put it on a card in `findings/`: one `### F<n>. Title` section per finding, with what you found, where, how to check it, and what you'd do. Group related findings on one card. Don't use a decision card for this: `decisions/` is only for a choice the user must make now. When a finding is fixed, add `**Fixed:** <commit or link>` under it; never delete an open finding."
   }
 ]

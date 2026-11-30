@@ -31,6 +31,11 @@ class DefaultRulesTest(unittest.TestCase):
             ref.check_entry("rule", r["title"], r["body"], {})
             self.assertIn(r["body"], skill, r["id"])
             self.assertIn(f"rule/{r['id']}", skill)
+        # The findings rule sends findings to findings/, and keeps decisions/ for a choice made now.
+        body = next(r["body"] for r in rules if r["id"] == "findings-go-on-a-card")
+        self.assertIn("a card in `findings/`", body)
+        self.assertIn("`decisions/` is only for a choice the user must make now", body)
+        self.assertNotIn("inbox card (decisions/)", body)
 
 
 class StoreContract:

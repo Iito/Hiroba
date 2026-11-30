@@ -66,7 +66,7 @@ The hub can sit behind a reverse proxy such as Nginx Proxy Manager on an HTTPS n
 
 ### Notifications
 
-The hub can tell the reviewer's phone or computer that a new card is waiting, with Web Push. In Settings → Notifications, a signed-in browser taps **Turn on here**. From then on, a card that lands in the inbox (any folder but `backlog/`) sends one notification, and several close together go out as one ("3 new cards"). Tapping it opens the card.
+The hub can tell the reviewer's phone or computer that a new card is waiting, with Web Push. In Settings → Notifications, a signed-in browser taps **Turn on here**. From then on, a card that lands in the inbox (any folder but `backlog/`) sends one notification, and several close together go out as one ("3 new cards"). Tapping it opens the card. A findings card says "Findings" ("Findings · 2 high" when some are high severity) and a report says "Report" ("Report · 2 questions"). Verdicts and fixes send nothing.
 
 - Needs a secure origin: the HTTPS name above (or the page opened as `localhost`), plus the `cryptography` package (the container has it). On iPhone and iPad, add the inbox to the Home Screen first (Share → Add to Home Screen) and turn notifications on from there; iOS gives Web Push only to Home Screen apps.
 - The message is encrypted for the device that subscribed (RFC 8291), so the push service (Apple, Google, Mozilla, Microsoft) carries only ciphertext. It holds the card's title, never its text.
