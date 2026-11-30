@@ -9,7 +9,7 @@ async function send(card,action,note,confirmed){
   busy=false;
   if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
   card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
-  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Cleared'}[action]||'Done');
+  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Cleared',read:'Marked read'}[action]||'Done');
   setTimeout(()=>{card.remove();next()},700)
 }
 function fmt(card){const multi=card.dataset.multi==='1';const per={};
@@ -22,7 +22,27 @@ function fmt(card){const multi=card.dataset.multi==='1';const per={};
 function paint(card){const v=fmt(card);const b=card.querySelector('.sendsel');if(!b)return;
   b.disabled=!v||v.startsWith('MISSING');b.textContent=!v?'Pick an option':v.startsWith('MISSING')?'Answer question '+v.slice(8):(card.classList.contains('go')?'Authorize ':'Send ')+v}
 function note(card){const i=card.querySelector('input.nt');return i?i.value.trim():''}
+// One finding on a findings card: Fix / Later / Won't fix / Ask (static/finding.js builds the body).
+// A verdict collapses the row to "F2 fix · sent · Undo"; Undo sends reopened and brings the row back.
+const FWORD={fix:'fix',later:'later',wontfix:"won't fix"};
+async function fact(b){
+  const row=b.closest('.fr'),card=b.closest('.c'),act=b.dataset.fact,i=card.querySelector('input.nt');
+  const body=findingBody(card.dataset.path,row.dataset.item,row.dataset.fsha,act,i?i.value:'');
+  if(!body){if(i){i.placeholder='Type your question, then Ask again';i.focus()}return}
+  busy=true;
+  const r=await fetch('/api/decision',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  busy=false;
+  if(!r.ok){toast(r.status===409?'This finding changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
+  if(act==='ask'){if(i){i.value='';i.placeholder='Question sent ✓'}toast('Question sent, the finding stays open');return}
+  if(act==='undo'){row.replaceChildren(...row._orig);row.classList.remove('sent');toast('Reopened');return}
+  row._orig=[...row.childNodes];row.classList.add('sent');
+  const t=document.createElement('span'),id=document.createElement('b'),u=document.createElement('button');
+  id.textContent=row.dataset.item;t.className='fsent';t.append(id,' '+FWORD[act]+' · sent');
+  u.className='b sm';u.dataset.fact='undo';u.textContent='Undo';
+  row.replaceChildren(t,u);if(i)i.value='';
+  setTimeout(()=>row.classList.remove('sent'),60000);toast('Sent: '+row.dataset.item+' '+FWORD[act])}
 document.addEventListener('click',e=>{
+  const fb=e.target.closest('[data-fact]');if(fb){fact(fb);return}
   const o=e.target.closest('.opt');const card=e.target.closest('.c');if(!card)return;
   if(o){const q=o.dataset.q,comb=o.dataset.combine==='1';
     if(!o.classList.contains('sel')&&!comb&&q){card.querySelectorAll('.opt[data-q="'+q+'"]').forEach(b=>b.classList.remove('sel'))}
@@ -66,14 +86,14 @@ document.addEventListener('keydown',e=>{
   if(/^[1-9]$/.test(e.key)){const b=card.querySelectorAll('.opt')[+e.key-1];b?.click();return}
   const map={g:'[data-act=rec]',a:'[data-act=accepted]',s:'[data-act=sendsel]',x:'[data-act=dismissed]',u:'[data-act=refresh]'};
   if(map[e.key]){card.querySelector(map[e.key])?.click();return}
-  if(e.key==='r'){const i=card.querySelector('input.nt');if(i&&!i.value){i.placeholder='Why reject? Then press r again';i.focus();return}card.querySelector('[data-act=rejected]')?.click();return}
+  if(e.key==='r'){if(!card.querySelector('[data-act=rejected]'))return;const i=card.querySelector('input.nt');if(i&&!i.value){i.placeholder='Why reject? Then press r again';i.focus();return}card.querySelector('[data-act=rejected]')?.click();return}
   if(e.key==='n'){card.querySelector('input.nt')?.focus();e.preventDefault();return}
   if(e.key==='o'){const l=card.querySelector('.t a');if(l)location.href=l.href}
 });
 // Background refresh. It must never move the reader: skip while they scroll or touch, swap only
 // what changed, and pin the first visible card to the same screen position afterwards.
 let lastTouch=0;['scroll','touchstart','touchmove','wheel'].forEach(t=>addEventListener(t,()=>{lastTouch=Date.now()},{passive:true}));
-setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.now()-lastTouch<4000||$$('.opt.sel').length||(f&&f.matches('input')&&f.value))return;
+setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.now()-lastTouch<4000||$$('.opt.sel,.fr.sent').length||(f&&f.matches('input')&&f.value))return;
   fetch(location.href).then(r=>r.text()).then(h=>{if(Date.now()-lastTouch<4000)return;
   const d=new DOMParser().parseFromString(h,'text/html');
   const keep=f&&f.closest?.('.c')?.dataset.path;

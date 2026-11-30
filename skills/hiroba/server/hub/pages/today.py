@@ -4,11 +4,12 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 import ids
 import json
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
-from hub.drafts import drafts, fmt_choice, parse, parse_decision, resolved_line
+from hub.drafts import drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
@@ -50,10 +51,34 @@ def _kind(d: dict) -> str:
         return "rec"
     if d["platform"] == "decisions":
         return "decision"
+    if d["platform"] == "reports":
+        return "report"
+    if d["platform"] == "findings" and d.get("findings"):  # a findings file with no "### F<n>." section is a plain card
+        return "findings"
     return "draft"
 
 
+def _questions(dec: dict) -> tuple:
+    """The question blocks of a decision (or of a report's Questions section) with their option buttons, and
+    the question numbers; today.js reads the buttons' data-q / data-l / data-combine."""
+    html, qs = "", []
+    for g in dec["groups"]:
+        qs.append(g["q"] or "1")
+        opts = "".join(
+            f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'><span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
+            for i, l, t in g["ids"]
+        )
+        hint = "<span class='qhint2'>choose any that apply</span>" if g["combinable"] else ""
+        qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
+        html += f"<div class='q'>{qt}<div class='opts'>{opts}</div></div>"
+    return html, qs
+
+
 def _card(d: dict, owner: tuple | None = None) -> str:
+    if _kind(d) == "findings":
+        return _findings_card(d, owner)
+    if _kind(d) == "report":
+        return _report_card(d, owner)
     target = ROOT / d["rel"]
     raw = target.read_bytes()
     text = raw.decode("utf-8", errors="replace")
@@ -84,16 +109,8 @@ def _card(d: dict, owner: tuple | None = None) -> str:
             if gl:
                 body += f"<div class='goline'><code>{esc(gl)}</code><button class='b' data-act='copy' data-v='{esc(gl)}'>Copy</button></div>"
             attrs += f" data-goline='{esc(gl)}'"
-        qs = []
-        for g in dec["groups"]:
-            qs.append(g["q"] or "1")
-            opts = "".join(
-                f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'><span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
-                for i, l, t in g["ids"]
-            )
-            hint = "<span class='qhint2'>choose any that apply</span>" if g["combinable"] else ""
-            qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
-            body += f"<div class='q'>{qt}<div class='opts'>{opts}</div></div>"
+        qhtml, qs = _questions(dec)
+        body += qhtml
         rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
         attrs += f" data-multi='{'1' if dec['multi'] else '0'}' data-qs='{esc(json.dumps(qs))}' data-rec='{esc(rec)}'"
         if dec["options"]:
@@ -126,6 +143,112 @@ def _card(d: dict, owner: tuple | None = None) -> str:
     return f"<article class='c {k}' tabindex='0' {attrs}>{head}{body}<div class='acts'>{nt}{acts}</div></article>"
 
 
+# How much of each group Today shows before it folds the rest, so a long review can't bury the page.
+FIND_CARDS = 5  # findings cards in the group
+FIND_ROWS = 6  # undecided findings on one card
+READ_CARDS = 5  # reports in To read
+
+
+def _own_chip(owner: tuple | None) -> str:
+    if not owner:
+        return ""
+    how = {"posted": "posted by", "claimed": "claimed by", "working": "status card of"}.get(owner[1], "owner")
+    return f"<span class='own' title='{how} {esc(owner[0])}{' · ' + esc(owner[2]) if owner[2] else ''}'>{esc(owner[0])}</span>"
+
+
+def _days(ts: float) -> str:
+    n = int((time.time() - ts) // 86400)
+    return "today" if n < 1 else f"{n}d"
+
+
+def _finding_row(d: dict, f: dict) -> str:
+    """One undecided finding: id, a dot when high, its title (tap to unfold the text), and its buttons.
+    static/finding.js turns data-fact into the click's body; data-fsha is the finding's own sha."""
+    lines = f["body"].split("\n", 1)
+    text = lines[1].strip() if len(lines) > 1 else ""
+    sev = "<span class='sev high' title='high severity'></span>" if f["severity"] == "high" else ""
+    trk = f" <span class='trk' title='{esc(f['resolution_text'])}'>tracked</span>" if f["resolution"] == "tracked" else ""
+    return (
+        f"<div class='fr' data-item='{f['id']}' data-fsha='{f['sha']}'>"
+        f"<div class='fh'><b class='fid'>{f['id']}</b>{sev}<details class='ft'><summary>{esc(f['title'] or f['id'])}{trk}</summary>"
+        f"<div class='bubble'>{linkify(text)}</div></details></div>"
+        "<div class='fa'><button class='b sm' data-fact='fix'>Fix</button><button class='b sm' data-fact='later'>Later</button>"
+        "<button class='b sm' data-fact='wontfix'>Won&#39;t fix</button><button class='b sm' data-fact='ask'>Ask</button></div></div>"
+    )
+
+
+def _findings_card(d: dict, owner: tuple | None) -> str:
+    fs = d["findings"]
+    raw = (ROOT / d["rel"]).read_bytes()
+    und = sorted((f for f in fs if f["undecided"]), key=lambda f: (f["severity"] != "high", f["n"]))
+    opened = sum(1 for f in fs if not f["closed"])
+    # decided but still open (a fix being made, a backlog item): one line, not a row each
+    fixing = sum(1 for f in fs if f["verdict"] == "fix" and not f["closed"])
+    later = sum(1 for f in fs if f["verdict"] == "later" and not f["closed"])
+    parts = ([f"{fixing} being fixed"] if fixing else []) + ([f"{later} in backlog"] if later else [])
+    head = (
+        f"<div class='hd'><span class='kind'>FINDINGS</span>{_own_chip(owner)}<span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+        f"<span class='age'>{opened} of {len(fs)} open · {ago(d['mtime'])}</span></div>"
+    )
+    if d.get("dest"):
+        head += f"<div class='dest'>→ {dest_html(d['dest'], links=False)}</div>"
+    rows = "".join(_finding_row(d, f) for f in und[:FIND_ROWS])
+    if len(und) > FIND_ROWS:
+        rows += (f"<details class='more'><summary>{len(und) - FIND_ROWS} more to decide</summary>"
+                 + "".join(_finding_row(d, f) for f in und[FIND_ROWS:]) + "</details>")
+    fold = f"<div class='dest'>{' · '.join(parts)}</div>" if parts else ""
+    nt = "<input class='nt' placeholder='Conditions for Fix or Later, or a question then Ask'>"
+    return (f"<article class='c findings' tabindex='0' data-path='{esc(d['rel'])}' data-sha='{sha(raw)}'>{head}{rows}{fold}"
+            f"<div class='acts'>{nt}</div></article>")
+
+
+def _report_card(d: dict, owner: tuple | None) -> str:
+    raw = (ROOT / d["rel"]).read_bytes()
+    rep = parse_report(raw.decode("utf-8", errors="replace"))
+    dec = rep["questions"]
+    nq = len(dec["groups"])
+    meta = f"about {rep['minutes']} min" + (f" · {nq} question{'' if nq == 1 else 's'}" if nq else "")
+    head = (
+        f"<div class='hd'><span class='kind'>REPORT</span>{_own_chip(owner)}<span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+        f"<span class='age'>{'revised · ' if d.get('revised') else ''}{ago(d['mtime'])}</span></div><div class='dest'>{esc(meta)}</div>"
+    )
+    body = f"<div class='tldr'>{linkify(rep['tldr'])}</div>" if rep["tldr"] else ""
+    qhtml, qs = _questions(dec)
+    rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
+    attrs = f"data-path='{esc(d['rel'])}' data-sha='{sha(raw)}' data-multi='{'1' if dec['multi'] else '0'}' data-qs='{esc(json.dumps(qs))}' data-rec='{esc(rec)}'"
+    done = ((f"<button class='b pri' data-act='rec'>★ Recommended ({esc(rec)})</button>" if rec else "")
+            + "<button class='b sendsel' data-act='sendsel' disabled>Pick an option</button>") if nq else "<button class='b pri' data-act='read'>Done</button>"
+    acts = (f"<a class='b' href='{href(d['rel'])}'>Open</a>" + done
+            + "<button class='b' data-act='asked'>Ask</button><button class='b' data-act='dismissed'>Not now</button>")
+    nt = "<input class='nt' placeholder='Note, or a question then Ask (n)'>"
+    return f"<article class='c report' tabindex='0' {attrs}>{head}{body}{qhtml}<div class='acts'>{nt}{acts}</div></article>"
+
+
+def _findings_group(cards: list, who: dict, total_open: int, high: int, oldest: float) -> str:
+    """Findings (7 open · 1 high · oldest 3d): the cards with something undecided, high first, then oldest.
+    Only FIND_CARDS show; the rest fold into one line."""
+    if not cards:
+        return ""
+    cards = sorted(cards, key=lambda d: (not any(f["undecided"] and f["severity"] == "high" for f in d["findings"]), d["mtime"]))
+    head = f"<h2>Findings ({total_open} open" + (f" · {high} high" if high else "") + f" · oldest {_days(oldest)})</h2>"
+    out = "".join(_findings_card(d, who.get(d["rel"])) for d in cards[:FIND_CARDS])
+    if len(cards) > FIND_CARDS:
+        out += (f"<details class='more'><summary>{len(cards) - FIND_CARDS} more findings cards</summary>"
+                + "".join(_findings_card(d, who.get(d["rel"])) for d in cards[FIND_CARDS:]) + "</details>")
+    return head + out
+
+
+def _read_group(reps: list, who: dict) -> str:
+    """To read (n): reports not yet read, newest first; READ_CARDS show, the rest fold."""
+    if not reps:
+        return ""
+    out = "".join(_report_card(d, who.get(d["rel"])) for d in reps[:READ_CARDS])
+    if len(reps) > READ_CARDS:
+        out += (f"<details class='more'><summary>{len(reps) - READ_CARDS} more reports</summary>"
+                + "".join(_report_card(d, who.get(d["rel"])) for d in reps[READ_CARDS:]) + "</details>")
+    return f"<h2>To read ({len(reps)})</h2>" + out
+
+
 def _feed() -> str:
     try:
         lines = jsonl_lines(DECISIONS)
@@ -148,6 +271,8 @@ def _feed() -> str:
         # Cursors are kept by id; a click logged before ids names its owner only.
         ok = n <= cursor or n <= (seen.get(e.get("owner_id") or owner, 0) if owner else anyone)
         what = e["action"] + (f" {e['note'].split(' | ')[0]}" if e["action"] == "chose" and e.get("note") else "")
+        if e.get("item"):  # a click on one finding: "F3: fix", "F3: asked"
+            what = f"{e['item']}: " + (e.get("note", "").split("|")[0].strip() if e["action"] == "verdict" else e["action"])
         name = re.sub(r"^\[(go|done|decision)\]\s*", "", Path(e["path"]).stem, flags=re.I)
         out.append(
             f"<div title='{esc(e.get('note', ''))}'><span class='{'ok' if ok else 'q'}'>{'✓' if ok else '…'}</span>"
@@ -179,7 +304,16 @@ def stuck(sessions: list, now: float) -> list:
 
 def today_page() -> bytes:
     items = drafts()
-    pend = [d for d in items if d["status"] in ("pending",)]
+    pending = [d for d in items if d["status"] in ("pending",)]
+    # Findings and reports have their own groups: they skip the "Older, still pending" fold, because a review
+    # waits for you however old it is. A findings card counts once in "need you" (not once per finding), and
+    # a report only if it asks something.
+    fcards = [d for d in pending if _kind(d) == "findings"]
+    reps = [d for d in pending if _kind(d) == "report"]
+    pend = [d for d in pending if _kind(d) not in ("findings", "report")]
+    open_cards = [d for d in items if d.get("findings") and any(not f["closed"] for f in d["findings"])]
+    open_n = sum(1 for d in open_cards for f in d["findings"] if not f["closed"])
+    open_high = sum(1 for d in open_cards for f in d["findings"] if not f["closed"] and f["severity"] == "high")
     rank = {"go": 0, "decision": 1, "draft": 2, "rec": 3, "resolved": 4}
     pend.sort(key=lambda d: (rank[_kind(d)], -d["mtime"]))
     bd = board_data()
@@ -217,9 +351,13 @@ def today_page() -> bytes:
     older = [d for d in pend if d["mtime"] < midnight and _kind(d) != "resolved"]
     groups = [("go", "Prod gos"), ("decision", "Decisions"), ("draft", "Messages to send"), ("rec", "Records to acknowledge")]
     for k, label in groups:
+        if k == "rec":
+            lane += _read_group(reps, who)
         mine = [d for d in pend if _kind(d) == k and d["mtime"] >= midnight]
         if mine:
             lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d, who.get(d["rel"])) for d in mine)
+        if k == "draft":
+            lane += _findings_group(fcards, who, open_n, open_high, min((d["mtime"] for d in open_cards), default=time.time()))
     if older:
         lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
                  "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
@@ -228,7 +366,8 @@ def today_page() -> bytes:
     if done:
         lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
     pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
-    if not pend and not waiting and not stk:
+    need = len(pend) + len(fcards) + sum(1 for d in reps if d["report"]["questions"])
+    if not pend and not waiting and not stk and not fcards and not reps:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
@@ -244,7 +383,8 @@ def today_page() -> bytes:
     ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
     def kpi(n: int, label: str, hot: bool = False) -> str:
         return f"<span class='kpi{' hot' if hot else ''}{' zero' if not n else ''}'><b>{n}</b> <span>{label}</span></span>"
-    kpis = ("<div class='kpis'>" + kpi(len(pend), "need you", bool(pend))
+    kpis = ("<div class='kpis'>" + kpi(need, "need you", bool(need))
+            + (f"<a class='kpi' href='/findings'><b>{open_n}</b> <span>findings open</span></a>" if open_n else "")
             + (kpi(len(older), "older") if older else "")
             + kpi(working, "working") + kpi(idle, "idle") + kpi(len(waiting), "waiting in a tab") + "</div>")
     f = load_settings()["features"]
@@ -261,6 +401,6 @@ def today_page() -> bytes:
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
-        f"<title>Today ({len(pend)}) · Hiroba</title>{_css('app.css', 'today.css')}</head>"
-        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div>{_js('today.js')}</body></html>"
+        f"<title>Today ({need}) · Hiroba</title>{_css('app.css', 'today.css')}</head>"
+        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}</body></html>"
     ).encode()
