@@ -46,7 +46,7 @@ from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
 from hub.pages.settings import (settings_page)
 from hub.pages.login import (login_page)
-from hub.pages.base import (HERE, MANIFEST, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
+from hub.pages.base import (HERE, MANIFEST, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
                             row, short_url)
 
 
@@ -112,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(202, req)
 
     def push_post(self, path: str, body: dict) -> None:
+        if config.DEV:
+            return self.send(403, b"dev hub: notifications are off", "text/plain")
         if not webpush.available():
             return self.send(503, b"notifications need the cryptography package on the server (the container has it)", "text/plain")
         if path == "/api/push/subscribe":
@@ -194,11 +196,11 @@ class Handler(BaseHTTPRequestHandler):
             return True
         mac = mac_of(ip)
         self.mac = mac
-        if mac in ALLOWED_MACS or ip in ALLOWED_IPS or ip in device_ips():
+        if mac in ALLOWED_MACS or ip in ALLOWED_IPS or (ip in device_ips() and not config.DEV):
             return True
         # A paired machine's key opens the agent API from any address (its lease changed, say);
-        # never the pages or the approvals.
-        if is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
+        # never the pages or the approvals. A dev hub has no paired machines.
+        if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
             return True
         self.send(403, b"forbidden", "text/plain")
         return False
@@ -236,6 +238,8 @@ class Handler(BaseHTTPRequestHandler):
         # the same for GET, so the inbox answers only to an IP, a local name, or a configured hostname.
         if not local_host(self.headers.get("Host", "")):
             return self.send(403, b"forbidden: unexpected host", "text/plain")
+        if url.path.startswith("/api/pair/") and config.DEV:
+            return self.send(403, b"dev hub: pairing is off", "text/plain")
         if url.path == "/api/pair/poll":  # the asking machine isn't allowlisted yet; see pairing above
             return self.pair_poll_req(url.query)
         if not self.allowed():
@@ -262,13 +266,15 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/sw.js":  # at the root, so the worker's scope is the whole inbox
             return self.send(200, (HERE / "static" / "sw.js").read_bytes(), "text/javascript; charset=utf-8")
         if url.path == "/manifest.webmanifest":  # lets a phone add the inbox to its Home Screen (iOS push needs that)
-            return self.send(200, json.dumps(MANIFEST).encode(), "application/manifest+json")
+            return self.send(200, json.dumps(manifest()).encode(), "application/manifest+json")
         if url.path == "/api/push/key":
+            if config.DEV:
+                return self.send(403, b"dev hub: notifications are off", "text/plain")
             if not webpush.available():
                 return self.send(503, b"notifications need the cryptography package on the server (the container has it)", "text/plain")
             return self.send_json(200, {"key": push_keys()["public"]})
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
-            return self.send(200, (HERE / STATIC["favicon.svg"]).read_bytes(), "image/svg+xml")
+            return self.send(200, (HERE / STATIC["favicon-dev.svg" if config.DEV else "favicon.svg"]).read_bytes(), "image/svg+xml")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
             return self.send(200, today_page())
         if url.path in ("/settings", "/settings/"):
@@ -369,6 +375,8 @@ class Handler(BaseHTTPRequestHandler):
         _req.refresh = ""  # set per GET; a kept-alive thread mustn't carry it into a POST's reply
         if not self.same_site():
             return
+        if path.startswith("/api/pair/") and config.DEV:
+            return self.send(403, b"dev hub: pairing is off", "text/plain")
         if path == "/api/pair/start":  # the asking machine isn't allowlisted yet; see pairing above
             return self.pair_start_req()
         if not self.allowed():
@@ -612,6 +620,8 @@ class Handler(BaseHTTPRequestHandler):
     def has_key(self) -> bool:
         """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
         a machine's own key from pairing. Sends nothing, so a caller can serve less instead of refusing."""
+        if config.DEV:  # no token, paired key or same-machine rule: a dev hub answers no agent
+            return False
         sent = self.bearer()
         # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
         # the connection. A non-ASCII token can't match the hex TOKEN anyway.
@@ -641,7 +651,7 @@ class Handler(BaseHTTPRequestHandler):
     def caller(self) -> str:
         """Who is asking, for the binding of a session id to a machine: "dev:<id>" for a paired
         machine's key, "local" for this machine, else "shared" (the shared token, or a bare address)."""
-        dev = device_for_token(self.bearer())
+        dev = None if config.DEV else device_for_token(self.bearer())
         if dev:
             return "dev:" + dev["id"]
         return "local" if self.is_local() else "shared"
@@ -653,6 +663,9 @@ class Handler(BaseHTTPRequestHandler):
         # The agent API (drafts, presence, claims, messages) needs a key. Fail closed: without one, 401.
         if self.has_key():
             return True
+        if config.DEV:
+            self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+            return False
         self.send(401, b"unauthorized", "text/plain")
         return False
 

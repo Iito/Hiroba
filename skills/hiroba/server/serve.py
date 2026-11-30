@@ -164,7 +164,7 @@ def main() -> None:
         threading.Thread(target=srv.shutdown, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    if webpush.available():
+    if webpush.available() and not config.DEV:
         threading.Thread(target=push_watcher, daemon=True).start()
     srv.serve_forever()
     end = time.time() + 3
