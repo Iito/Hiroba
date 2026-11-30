@@ -89,12 +89,13 @@ def write(p: Path, d: dict) -> None:
 
 
 def _survivor(root: Path, who: str) -> str:
-    """The id whose log gets the event: `who`, or the session it was folded into."""
+    """The id whose log gets the event: `who`, or the session it was folded into. "" for an id the
+    registry does not know (forgotten, purged): nothing is written for it, so a log is never recreated."""
     try:
         rec = ids.get(root, who)
     except ids.IdError:
         rec = None
-    return rec["id"] if rec else who
+    return rec["id"] if rec else ""
 
 
 def set_status(root: Path, who: str, task: str | None = None, card: str | None = None, points=(),

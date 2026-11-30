@@ -6,6 +6,7 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -157,6 +158,124 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.run_hook({"session_id": "b7", "hook_event_name": "PreToolUse", "tool_name": "Bash"})
         self.assertEqual(self.state("b7")["state"], "working")
         self.assertFalse((self.root / ".review" / "ids.json").exists())
+
+
+def load_wake_hook():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("wake_hook_under_test", DI_HOOKS / "wake-hook.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class WakeHookGuardsTest(unittest.TestCase):
+    """wake-hook.py's details and report paths: a hub that is down, and a rollout file that is not what it
+    should be, never cost a turn more than a moment."""
+
+    SID = "01a229b2-fc0f-7f23-80ea-5eb37ba05b7f"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.wh = load_wake_hook()
+        env = {"XDG_STATE_HOME": str(self.tmp / "state"), "HIROBA_CONFIG": str(self.tmp / "none.json"),
+               "HIROBA_URL": "http://127.0.0.1:9", "HIROBA_TOKEN": "t", "CODEX_HOME": str(self.tmp / "codex")}
+        p = unittest.mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def rollout(self, *lines, sid=None):
+        d = self.tmp / "codex" / "sessions" / "2026" / "11" / "30"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / ("rollout-2026-11-30T08-45-25-%s.jsonl" % (sid or self.SID))
+        f.write_text("".join(l + "\n" for l in lines))
+        return f
+
+    def calls_with_hub_down(self):
+        calls = []
+
+        def refuse(req, timeout=None):
+            calls.append(req.full_url.split("?")[0].rsplit("/", 1)[-1])
+            raise OSError("down")
+
+        return calls, unittest.mock.patch.object(self.wh.urllib.request, "urlopen", refuse)
+
+    def seed(self, sid="s-1", **extra):
+        sf = self.wh._state_file("codex", sid)
+        self.wh.save(sf, {"id": "k7q2", "name": "alpha", **extra})
+        return sf
+
+    def test_a_quiet_hub_is_not_asked_to_take_a_report(self):
+        self.seed(quiet_until=2000)
+        calls, patch = self.calls_with_hub_down()
+        with patch:
+            self.wh.run("codex", "prompt", {"session_id": "s-1"}, 1000)
+            self.wh.run("codex", "stop", {"session_id": "s-1"}, 1001)
+        self.assertEqual(calls, [])
+
+    def test_a_failed_report_is_not_retried_at_every_prompt_and_stop(self):
+        sf = self.seed()
+        calls, patch = self.calls_with_hub_down()
+        with patch:
+            self.wh.run("codex", "prompt", {"session_id": "s-1"}, 1000)
+            self.assertEqual(calls.count("session"), 1)
+            for n, kind in enumerate(("stop", "prompt", "stop")):
+                st = self.wh.load(sf)
+                st.pop("quiet_until", None)   # only the report's own back-off is under test
+                self.wh.save(sf, st)
+                self.wh.run("codex", kind, {"session_id": "s-1"}, 1010 + n)
+            self.assertEqual(calls.count("session"), 1)
+            st = self.wh.load(sf)
+            st.pop("quiet_until", None)
+            self.wh.save(sf, st)
+            self.wh.run("codex", "prompt", {"session_id": "s-1"}, 1000 + self.wh.BACKOFF + 1)   # a minute on: one more try
+            self.assertEqual(calls.count("session"), 2)
+
+    def test_a_garbled_rollout_costs_the_details_and_never_the_wake_check(self):
+        for lines in (["[1,2]"], ["null"], ['"text"', "7"], ['{"type":"session_meta","payload":[1]}', "[]", "null", '{"type":"turn_con'],
+                      ['{"type":"session_meta","payload":{"cli_version":"0.1.0"}}', '[1]\n{"type":"turn_context","x":', '["turn_context"]',
+                       'null "turn_context"', '{"type":"turn_context","payload":"x"}'], ["\x00\x01 not json"]):
+            f = self.rollout(*lines)
+            got = self.wh.codex_details(self.SID)
+            self.assertIsInstance(got, dict, lines)
+            self.assertLessEqual(set(got), {"agent_version", "model", "effort", "mode"})
+            d = self.wh.details("codex", self.SID)
+            self.assertEqual(d["via"], "hook")
+            f.unlink()
+        self.rollout("[1]")
+        self.seed(self.SID)
+        calls, patch = self.calls_with_hub_down()
+        with patch:
+            self.wh.run("codex", "prompt", {"session_id": self.SID}, 1000)
+        self.assertIn("signal", calls)   # the wake check ran
+
+    def test_details_returns_the_bare_label_when_the_rollout_reader_raises(self):
+        with unittest.mock.patch.object(self.wh, "codex_details", side_effect=AttributeError("list")):
+            self.assertEqual(self.wh.details("codex", self.SID), {"via": "hook"})
+        sf = self.wh._state_file("codex", self.SID)
+        self.wh.save(sf, {"id": "k7q2", "name": "alpha"})
+        calls, patch = self.calls_with_hub_down()
+        with patch, unittest.mock.patch.object(self.wh, "codex_details", side_effect=AttributeError("list")):
+            self.wh.run("codex", "stop", {"session_id": self.SID}, 1000)
+        self.assertIn("signal", calls)
+        self.assertTrue(sf.exists())   # and the state was saved
+
+    def test_only_a_uuid_session_id_inside_the_sessions_folder_names_a_rollout(self):
+        f = self.rollout('{"type":"session_meta","payload":{"cli_version":"0.1.0"}}')
+        self.assertEqual(self.wh._rollout(self.SID), f)
+        self.assertEqual(self.wh.codex_details(self.SID), {"agent_version": "0.1.0"})
+        for bad in ("*", "01a229b2", self.SID[:-1], self.SID + "0", "..", self.SID.replace("-", "?"), "s-1"):
+            self.assertIsNone(self.wh._rollout(bad), bad)
+        loose = self.rollout("{}", sid="abcd1234")   # a file for an id that is not a UUID is not read
+        self.assertIsNone(self.wh._rollout("abcd1234"))
+        loose.unlink()
+        f.unlink()
+        outside = self.tmp / "elsewhere.jsonl"
+        outside.write_text('{"type":"session_meta","payload":{"cli_version":"6.6.6"}}\n')
+        link = f.parent / f.name
+        link.symlink_to(outside)
+        self.assertIsNone(self.wh._rollout(self.SID))
+        self.assertEqual(self.wh.codex_details(self.SID), {})
 
 
 if __name__ == "__main__":

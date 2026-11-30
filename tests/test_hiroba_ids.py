@@ -577,6 +577,23 @@ class IdsTest(unittest.TestCase):
         self.assertIn("coordinator", ids.names_of(ids.get(self.tmp, host["id"])))
         self.assertEqual(ids.load(self.tmp)["sessions"][named["id"]]["merged"], host["id"])
 
+    def test_ending_a_folded_id_logs_no_end_for_its_survivor(self):
+        import sessionlog
+        ids = self.ids
+        host = self.live("s1", "alpha")
+        named = ids.actor(self.tmp, "coordinator")
+        ids.actor(self.tmp, "coordinator", sid="s1")
+        reg = json.loads((self.tmp / ".review" / "ids.json").read_text())
+        self.assertEqual(reg["sessions"][named["id"]]["merged"], host["id"])
+        reg["sessions"][named["id"]].pop("ended", None)   # folded, and not itself marked ended
+        (self.tmp / ".review" / "ids.json").write_text(json.dumps(reg))
+        ids.end(self.tmp, named["id"], now=100)
+        self.assertEqual([e for e in sessionlog.tail(self.tmp, {host["id"], named["id"]}) if e["t"] == "end"], [])
+        self.assertFalse((self.tmp / ".sessions" / "log" / f"{named['id']}.jsonl").exists())
+        ids.end(self.tmp, host["id"], now=200)   # the survivor's own end is still written, once
+        ids.end(self.tmp, host["id"], now=300)
+        self.assertEqual([e["ts"] for e in sessionlog.tail(self.tmp, {host["id"]}) if e["t"] == "end"], [200])
+
     def test_a_folded_record_is_not_purged_while_its_survivor_is_live(self):
         ids = self.ids
         now = int(time.time())
@@ -789,6 +806,46 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(sum(1 for r in rows if r["t"] != "trimmed") + rows[0]["dropped"], total)
         self.assertEqual(sum(1 for r in rows if r["t"] == "trimmed"), 1)   # an old marker is folded in
 
+    def test_an_event_field_loses_its_unprintable_characters(self):
+        sl = self.sl
+        sl.append(self.tmp, "k7q2", "task", now=1, text="a\x00b\u202ec\x1b[31md\ne\u3042")
+        self.assertEqual(sl.tail(self.tmp, "k7q2")[0]["text"], "abc[31mde\u3042")
+
+    def test_an_append_that_meets_a_trim_in_another_thread_is_not_lost(self):
+        sl = self.sl
+        p = sl.log_path(self.tmp, "k7q2")
+        p.parent.mkdir(parents=True)
+        p.write_bytes(b"".join(b'{"t":"point","ts":%d}\n' % n for n in range(sl.MAX_EVENTS + 500)))
+        real, started = sl._rows, []
+
+        def rows_then_an_append(path):
+            got = real(path)
+            if not started:   # the moment a trim has read the log and not yet replaced it
+                t = threading.Thread(target=sl.append, args=(self.tmp, "k7q2", "task"), kwargs={"now": 99999, "text": "late"})
+                started.append(t)
+                t.start()
+                t.join(0.5)   # with the lock the append waits here; without it, it is done by now
+            return got
+
+        with unittest.mock.patch.object(sl, "_rows", rows_then_an_append):
+            self.assertGreater(sl.trim(self.tmp, "k7q2"), 0)
+        started[0].join(5)
+        self.assertIn("late", [e.get("text") for e in sl.tail(self.tmp, "k7q2")])
+
+    def test_a_normal_append_reads_nothing_before_the_log_needs_a_trim(self):
+        sl = self.sl
+        reads = []
+        real = sl._rows
+        sl._COUNTS.clear()
+        with unittest.mock.patch.object(sl, "_rows", lambda path: reads.append(path) or real(path)):
+            for n in range(3 * sl.MAX_EVENTS):
+                sl.append(self.tmp, "k7q2", "point", now=n)
+        self.assertLessEqual(len(reads), 6)   # one count when the log passes _COUNT_AT, one read per trim
+        rows = [json.loads(r) for r in self.lines()]
+        self.assertLessEqual(len(rows), sl.MAX_EVENTS)
+        self.assertEqual(rows[-1]["ts"], 3 * sl.MAX_EVENTS - 1)
+        self.assertEqual(rows[0]["t"], "trimmed")
+
     def test_tail_merges_a_session_with_the_ids_folded_into_it_by_time(self):
         sl = self.sl
         sl.append(self.tmp, "k7q2", "task", now=10)
@@ -823,7 +880,7 @@ class SessionLogTest(unittest.TestCase):
         sl.update_meta(self.tmp, "k7q2", {"model": "claude-a"}, now=2)
         self.assertEqual(m.stat().st_mtime_ns, stamp)
         sl.update_meta(self.tmp, "k7q2", {"model": "", "mode": "never"}, now=3)
-        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "high", "mode": "never"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "high", "mode": "never", "via_model": "self", "via_effort": "self", "via_mode": "self"})
         self.assertEqual(sl.get_meta(self.tmp, "p4m8"), {})
         self.assertEqual(sl.update_meta(self.tmp, "../x", {"model": "a"}), {})
 
@@ -840,10 +897,34 @@ class SessionLogTest(unittest.TestCase):
         sl = self.sl
         sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
         sl.update_meta(self.tmp, "k7q2", {"model": "guess", "effort": "low", "via": "self"})
-        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "low", "via": "hook"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "low", "via_model": "hook", "via_effort": "self"})
         sl.update_meta(self.tmp, "k7q2", {"model": "claude-b", "via": "hook"})
         self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-b")
         self.assertEqual(sl.tail(self.tmp, "k7q2")[-1]["to"], "claude-b")
+
+    def test_a_report_with_no_or_an_unknown_via_counts_as_self_and_never_beats_a_hook(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
+        for body in ({"model": "guess"}, {"model": "guess", "via": "root"}, {"model": "guess", "via": ""}):
+            sl.update_meta(self.tmp, "k7q2", body)
+            self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-a", body)
+        sl.update_meta(self.tmp, "k7q2", {"effort": "low"})            # a blank is filled, and tagged self
+        self.assertEqual((sl.field_via(sl.get_meta(self.tmp, "k7q2"), "effort"), sl.field_via(sl.get_meta(self.tmp, "k7q2"), "model")),
+                         ("self", "hook"))
+
+    def test_provenance_is_kept_per_field_and_the_old_single_via_is_still_read(self):
+        sl = self.sl
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
+        sl.update_meta(self.tmp, "k7q2", {"effort": "low", "via": "self"})   # a self-filled field after a hook report
+        m = sl.get_meta(self.tmp, "k7q2")
+        self.assertEqual([sl.field_via(m, k) for k in ("model", "effort", "mode")], ["hook", "self", ""])
+        old = {"model": "m", "effort": "e", "via": "self"}                   # written before per-field provenance
+        self.assertEqual([sl.field_via(old, k) for k in ("model", "effort", "mode")], ["self", "self", ""])
+        sl.meta_path(self.tmp, "p4m8").parent.mkdir(parents=True, exist_ok=True)
+        sl.meta_path(self.tmp, "p4m8").write_text(json.dumps({"model": "from-hook", "via": "hook"}))
+        sl.update_meta(self.tmp, "p4m8", {"model": "guess", "effort": "x", "via": "self"})
+        m = sl.get_meta(self.tmp, "p4m8")
+        self.assertEqual((m["model"], m["effort"], sl.field_via(m, "effort")), ("from-hook", "x", "self"))
 
     def test_counters_accumulate_beside_the_details(self):
         sl = self.sl

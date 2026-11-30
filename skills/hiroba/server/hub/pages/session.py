@@ -6,6 +6,7 @@ row on the page. It never scans decisions.jsonl or the message log."""
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import json
+import re
 import time
 import urllib.parse
 from datetime import datetime
@@ -230,16 +231,59 @@ def row(label: str, value: str) -> str:
     return f"<dt>{esc(label)}</dt><dd>{value or EMPTY}</dd>"
 
 
+def merged_counts(id_list) -> dict:
+    """The counters of a session and of the ids folded into it, summed."""
+    total: dict = {}
+    for i in id_list:
+        c = sessionlog.get_meta(ROOT, i).get("counts")
+        for k, v in (c.items() if isinstance(c, dict) else ()):
+            if k in sessionlog.COUNTS and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                total[k] = total.get(k, 0) + v
+    return total
+
+
+def parse_cursor(raw):
+    """A `before` value, "<ts>" or "<ts>.<n>": (ts, n) or None. n counts, among the events of that second,
+    which one it is (see _events), so rows that share a second are not skipped or repeated."""
+    m = re.fullmatch(r"(\d{1,12})(?:\.(\d{1,6}))?", str(raw or ""))
+    return (int(m.group(1)), int(m.group(2) or 0)) if m else None
+
+
+def cursor_str(c) -> str:
+    return f"{c[0]}.{c[1]}"
+
+
+def _events(id_list, cur: str, before) -> list:
+    """[(cursor, event)], oldest first. The cursor is (ts, n): the event's second and its place among the
+    events of that second. It does not depend on how far back the read went, so a page that opens
+    while events arrive never skips or repeats a row. The newest 64 KB of each log is read; when that
+    cannot fill a page of what the filter keeps, or an Older link points further back, the whole log
+    (at most MAX_BYTES) is read."""
+    keep = FILTERS[cur]
+
+    def build(max_bytes):
+        out, seen = [], {}
+        for e in sessionlog.tail(ROOT, id_list, max_bytes=max_bytes):
+            ts = e.get("ts") if isinstance(e.get("ts"), int) and not isinstance(e.get("ts"), bool) else 0
+            n = seen.get(ts, 0)
+            seen[ts] = n + 1
+            out.append(((ts, n), e))
+        return out
+
+    evs = build(sessionlog.TAIL_BYTES)
+    want = [c for c, e in evs if (keep is None or e["t"] in keep) and (before is None or c < before)]
+    if len(want) <= PAGE and sessionlog.log_bytes(ROOT, id_list) > sessionlog.TAIL_BYTES:
+        evs = build(sessionlog.MAX_BYTES + sessionlog.MAX_LINE)
+    return evs
+
+
 # ---- the page ---------------------------------------------------------------------------------
 
 def session_page(rec: dict, query: str = "") -> bytes:
     q = urllib.parse.parse_qs(query or "")
     cur = q.get("f", ["all"])[0]
     cur = cur if cur in FILTERS else "all"
-    try:
-        before = int(q.get("before", [""])[0])
-    except ValueError:
-        before = None
+    before = parse_cursor(q.get("before", [""])[0])
     now, fd = time.time(), forget_days()
     rid = rec["id"]
     sessions = ids.load(ROOT)["sessions"]
@@ -250,6 +294,7 @@ def session_page(rec: dict, query: str = "") -> bytes:
         beat = {}
     stat = _read_json(_status_file(rid))
     meta = sessionlog.get_meta(ROOT, rid)
+    meta = {**meta, "counts": merged_counts(sorted(mine))}   # a folded id's own counters add to the survivor's
     st = pub["state"]
     if st != "ended":
         st = session_state(beat, stat, now) if beat else st
@@ -287,10 +332,10 @@ def session_page(rec: dict, query: str = "") -> bytes:
     ))
 
     # details
-    tag = lambda: " <span class='tag'>self-reported</span>" if meta.get("via") == "self" else ""  # noqa: E731
-    events = sessionlog.tail(ROOT, sorted(mine))   # the one read of the log: details, timeline
-    changed = sum(1 for e in events if e.get("t") == "model")
-    model = esc(pub["model"]) + (tag() if pub["model"] else "")
+    tag = lambda k: " <span class='tag'>self-reported</span>" if sessionlog.field_via(meta, k) == "self" else ""  # noqa: E731
+    events = _events(sorted(mine), cur, before)    # the one read of the log: details, timeline
+    changed = sum(1 for _, e in events if e.get("t") == "model")
+    model = esc(pub["model"]) + (tag("model") if pub["model"] else "")
     if changed:
         model += f" <a class='meta' href='{sess_href(rid)}?f=status#timeline'>changed {changed}×</a>"
     cwd = esc((beat.get("cwd") or "").replace(str(Path.home()), "~"))
@@ -301,8 +346,9 @@ def session_page(rec: dict, query: str = "") -> bytes:
     machine = esc(host or "this machine") + (f" · {esc(meta['os'])}" if isinstance(meta.get("os"), str) and meta["os"] else "")
     sid = rec.get("sid") if rec.get("kind") != "name" else ""
     details = "<dl class='kv'>" + "".join((
-        row("Agent", agent + (tag() if pub["agent"] and meta.get("via") == "self" else "")),
-        row("Model", model), row("Effort", esc(pub["effort"])), row("Mode", esc(pub["mode"])),
+        row("Agent", agent + (tag("agent") if pub["agent"] else "")),
+        row("Model", model), row("Effort", esc(pub["effort"]) + (tag("effort") if pub["effort"] else "")),
+        row("Mode", esc(pub["mode"]) + (tag("mode") if pub["mode"] else "")),
         row("Machine", machine), row("Directory", cwd),
         row("Started", when(rec.get("created"))), row("Last seen", when(beat.get("ts") or rec.get("seen"))),
         row("Hiroba client", esc(pub["client"])),
@@ -319,8 +365,8 @@ def session_page(rec: dict, query: str = "") -> bytes:
 
     # timeline
     keep = FILTERS[cur]
-    shown = [(i, e) for i, e in reversed(list(enumerate(events)))
-             if (keep is None or e["t"] in keep) and (before is None or i < before)]
+    shown = [(c, e) for c, e in reversed(events)
+             if (keep is None or e["t"] in keep) and (before is None or c < before)]
     more = len(shown) > PAGE
     shown = shown[:PAGE]
     by_id = sessions
@@ -335,9 +381,9 @@ def session_page(rec: dict, query: str = "") -> bytes:
     finally:
         if fh is not None:
             fh.close()
-    older = (f"<a class='older' href='{sess_href(rid)}?{'f=' + cur + '&' if cur != 'all' else ''}before={shown[-1][0]}#timeline'>Older</a>"
+    older = (f"<a class='older' href='{sess_href(rid)}?{'f=' + cur + '&' if cur != 'all' else ''}before={cursor_str(shown[-1][0])}#timeline'>Older</a>"
              if more else "")
-    first = events[0].get("ts") if events else 0
+    first = events[0][1].get("ts") if events else 0
     since_note = f"<div class='meta'>history since {esc(datetime.fromtimestamp(first).strftime('%Y-%m-%d'))}</div>" if first else ""
     gate = ("" if bodies_visible() else
             "<div class='meta'>Message text is shown to the signed-in reviewer only. <a href='/login'>Sign in</a>.</div>")
