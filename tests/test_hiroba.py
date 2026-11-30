@@ -2258,6 +2258,20 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Newer release: <b class='uv'>v0.18.0</b>", page)
         self.assertIn("Update to v0.18.0", page)
 
+    def test_a_tagged_version_links_to_its_release(self):
+        repo = "https://github.com/Iito/Hiroba"
+        self.updater_ready(track="releases", repo=repo,
+                           running={"sha": "a" * 40, "subject": "hiroba 0.18.1: x", "tag": "v0.18.1"},
+                           latest={"sha": "b" * 40, "subject": "README: x", "tag": "v0.18.2", "checked": time.time(),
+                                   "fast_forward": True, "commits": [{"sha": "b" * 40, "subject": "README: x"}]})
+        page = self.call("GET", "/settings")[1]
+        self.assertIn(f"href='{repo}/releases/tag/v0.18.1'", page)
+        self.assertIn(f"href='{repo}/releases/tag/v0.18.2'", page)
+        # No link without a release tag, or for a repo address that isn't a plain https page.
+        self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": ""}, repo), "")
+        self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": "v1.2.3"}, "javascript:alert(1)//a/b"), "")
+        self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": "v1.2.3'><x"}, repo), "")
+
     def test_hub_version_leads_with_the_version_and_keeps_the_short_sha(self):
         self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
         page = self.call("GET", "/settings")[1]

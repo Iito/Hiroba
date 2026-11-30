@@ -31,12 +31,30 @@ def _ver_of(subject: str, tag: str = "") -> str:
     return m.group(1) if m else ""
 
 
-def _ver_badge(obj: dict) -> str:
+_REPO_RE = re.compile(r"^https://[\w.-]+/[\w.-]+/[\w.-]+$")
+_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
+
+
+def _release_url(obj: dict, repo: str = "") -> str:
+    """The release page of a tagged version (repo/releases/tag/vX.Y.Z, as GitHub and Gitea name it),
+    or "" when the updater reported no repo or the version has no release tag."""
+    tag = str(obj.get("tag") or "")
+    repo = str(repo or "")
+    return f"{repo}/releases/tag/{tag}" if _REPO_RE.match(repo) and _TAG_RE.match(tag) else ""
+
+
+def _ver_badge(obj: dict, repo: str = "") -> str:
     """vX.Y.Z big and bold with the short sha muted beside it, or the short sha alone when no version
-    parses from the subject. obj is a status.json running/latest/previous dict."""
+    parses from the subject. A tagged release links to its release page. obj is a status.json
+    running/latest/previous dict; repo is status.json's repo."""
     sha7 = esc((obj.get("sha") or "")[:7])
     ver = _ver_of(obj.get("subject") or "", obj.get("tag") or "")
-    return f"<b class='uv'>v{esc(ver)}</b> <span class='us'>({sha7})</span>" if ver else f"<span class='us'>{sha7}</span>"
+    if not ver:
+        return f"<span class='us'>{sha7}</span>"
+    url = _release_url(obj, repo)
+    v = (f"<a href='{esc(url)}' target='_blank' rel='noopener' title='Release notes'>v{esc(ver)}</a>"
+         if url else f"v{esc(ver)}")
+    return f"<b class='uv'>{v}</b> <span class='us'>({sha7})</span>"
 
 
 def _ver_label(obj: dict) -> str:
@@ -54,7 +72,7 @@ def update_html() -> str:
                 "</div></div></div>")
     run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
     busy = update_busy(st)
-    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {_ver_badge(run)}</div>"
+    rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {_ver_badge(run, st.get('repo'))}</div>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
     newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
     if lat:
@@ -66,7 +84,7 @@ def update_html() -> str:
             cs += f"<div class='uc'>{head} — {esc(c.get('subject') or '')}</div>"
         rel = st.get("track") == "releases"
         if newer:
-            head = ("Newer release: " if rel else "Newer on main: ") + _ver_badge(lat)
+            head = ("Newer release: " if rel else "Newer on main: ") + _ver_badge(lat, st.get('repo'))
         elif lat.get("ahead"):
             head = f"Ahead of the latest release ({esc(lat.get('tag') or '')})"
         elif rel and not lat.get("tag"):

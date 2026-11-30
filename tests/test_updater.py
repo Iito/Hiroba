@@ -265,6 +265,16 @@ class ReleaseTrackTest(UpdaterTest):
         self.assertEqual((st["running"]["tag"], st["latest"]["tag"]), ("v0.10.0", "v0.10.0"))
         self.assertEqual(self.ask("check")["running"]["tag"], "v0.10.0")
 
+    def test_the_repo_page_is_reported_without_credentials(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("updater_mod", UPDATER)
+        u = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(u)
+        self.assertEqual(u.web_url("https://x-access-token:abc@github.com/Iito/Hiroba.git"), "https://github.com/Iito/Hiroba")
+        self.assertEqual(u.web_url("git@github.com:Iito/Hiroba.git"), "https://github.com/Iito/Hiroba")
+        self.assertEqual(u.web_url("/home/iito/repo"), "")
+        self.assertEqual(u.web_url('https://evil.example/a/b"><x'), "")
+
     def test_a_tag_off_main_is_ignored(self):
         self.g("checkout", "-q", "-b", "side")
         side = self.commit("side")

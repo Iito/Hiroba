@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import fcntl
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -141,6 +142,22 @@ def commit(sha: str) -> dict:
     return {"sha": sha, "subject": subject, "tag": release_tag(sha)}
 
 
+def repo_url() -> str:
+    """The clone's remote as a plain https page address (https://github.com/owner/repo), for the
+    Settings page to link a version to its release. "" for anything else: an ssh remote is turned
+    into https, and a user name or token in the URL is never passed on."""
+    try:
+        return web_url(git("config", "--get", "remote.origin.url", check=False).strip())
+    except Exception:
+        return ""
+
+
+def web_url(url: str) -> str:
+    m = re.match(r"^git@([\w.-]+):([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url) or \
+        re.match(r"^(?:https|ssh)://(?:[^@/]*@)?([\w.-]+)(?::\d+)?/([\w.-]+/[\w.-]+?)(?:\.git)?/?$", url)
+    return f"https://{m.group(1)}/{m.group(2)}" if m else ""
+
+
 def release_tag(sha: str) -> str:
     """The highest vX.Y.Z tag on this exact commit, or "". The Settings page names a version by it:
     a release tagged on a commit whose subject carries no version would otherwise show as a bare sha."""
@@ -179,6 +196,7 @@ def check() -> str:
     else:
         tag, tip = newest_release()
     status["track"] = TRACK
+    status["repo"] = repo_url()
     status["running"] = commit(run_sha)
     status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
     # Running something newer than the latest release (deployed by hand, or from main before): nothing
