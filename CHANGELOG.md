@@ -15,34 +15,6 @@ and `hosts/pi/package.json`.
 - **Dev hub:** the hub refuses branch names ending in `.` or named `HEAD`, as the updater does; a rollback still names the branch (the last two deploys are kept); an odd branch name in `status.json` no longer breaks Settings.
 - **Settings branch picker (dev hub):** Hub version shows the running branch and commit, **List branches** (session only, like Check), a select, **Deploy <branch>** and **Copy prod's cards again** (both ask for the passcode or a passkey again). The hub checks the branch name before it writes the request, and the updater checks it again.
 - **ADMIN.md "Dev channel":** what a dev hub is, what the copy takes and leaves, the read-only database role, setup, passkeys per hostname and removal.
-
-## 0.19.0
-
-### Findings and report cards
-
-- **Findings (`findings/`):** a card for bugs, regressions, gaps and risks to track. Each `### F<n>.` finding gets its own verdict: **Fix**, **Later**, **Won't fix** or **Ask**. A finding stays open until the agent marks it Fixed or Withdrawn, or you choose Won't fix. Editing one finding leaves your verdicts on the others alone.
-- **Reports (`reports/`):** reading material with a TL;DR. Press **Done** once you've read it, or answer its `## Questions`. Only that section turns into buttons, so a report can quote an example card safely.
-- **Today** has a Findings group, open findings first and the high-severity ones on top, with buttons on each row and an Undo. It also has a To read group for reports. It folds after five cards, so a long list doesn't flood the page.
-- **Agents mark a finding done** with `board.py finding fixed|withdrawn|tracked <card> F3 --ref <commit or link>`. Only the session that owns the card can do it. The page says who wrote the line, and your verdict stays.
-- **SKILL.md says which card to use:** `decisions/` for a choice you make now, `findings/` to track something, `reports/` to read. The default rule "put findings on a card" now points at `findings/`.
-
-### Safer clicks
-
-- A second verdict on the same finding is refused until you undo the first, so a double tap no longer wakes the agent twice.
-- Text in a code block is code: a `# comment` or a `### F2.` inside a fence can't cut a finding short or plant a fake one.
-- A card opens only by its exact file name. On a Mac's case-insensitive disk, a different capitalisation used to get past the owner check.
-- Saving a card and an agent marking it fixed can't overwrite each other.
-
-### Small fixes
-
-- Card titles may contain commas and apostrophes, and the `[reply]`, `[comment]`, `[approval]` and `[requests]` prefixes SKILL.md names are accepted; a refused title gets a message naming the characters.
-- After an update, the updater runs a fresh check with the new version, so new fields (like the release links) show without pressing Check.
-- In the iPhone Home Screen app, pull down at the top of a page to refresh, and swipe from the left edge to go back (or open the menu).
-
-### Compatibility
-
-- A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
-- Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
 - Session details now arrive from the hosts. Claude Code reports its model (at start and on every `/model`
   switch, through a new `PostModelSwitch` hook entry), permission mode, effort and the Hiroba plugin version
   from its hook input, and its own version from the wake module (`$.session.version()`). Codex reports its
@@ -96,57 +68,34 @@ and `hosts/pi/package.json`.
   and `GET /api/session` and `/api/board` return all but `os` and `via`. Empty or missing means no
   change. A self-reported value never replaces one a hook reported, and a changed model is logged
   as an event. An older hub ignores the fields and an older client leaves them out.
-- Findings and report cards, hub side. `findings/` and `reports/` are system folders. A findings
-  card holds `### F<n>. Title` sections, each with its own sha, so editing F2 leaves F1's verdict
-  alone, and the card's status is derived: pending, tracking or closed. A verdict (Fix, Later,
-  Won't fix) is `POST /api/decision` with `item` and the finding's sha, logged as `verdict`; Ask and
-  Undo send `asked` and `reopened` with the same `item`. A report's questions are read from its
-  `## Questions` section only, and Done on a report with none logs `read`. `verdict` and `read`
-  wake the card's owner like any other click.
-- Today has a Findings group and a To read group. Findings lists the cards with an undecided
-  finding, high severity first, then oldest, one compact row per finding with Fix, Later, Won't fix
-  and Ask; a verdict leaves "F2 fix · sent · Undo" and Undo reopens it. Findings that are decided but
-  still open fold into one line. To read lists unread reports with their TL;DR, reading time and
-  questions, which use the same option buttons as a decision card. Five cards of each show, the rest
-  fold. A "findings open" KPI links to the Findings tab, "need you" counts a findings card once and
-  a report only if it asks something, and Recent clicks show "F3: fix".
-- A findings card's page shows each finding with its severity, state, the agent's Fixed / Withdrawn /
-  Tracked line, your verdict, and its own buttons. It has no whole-card Accept or Reject. A report's
-  page shows the TL;DR and the text, with buttons only for the options under `## Questions`.
-  Findings and reports have tabs for their statuses (tracking, closed, read).
-- A platform you had already named `findings` or `reports` keeps its label and color, and its cards
-  stay plain drafts with Accept and Reject; the hub logs one line about it. A new platform can't
-  take those names.
-- `skills/hiroba/SKILL.md` says which card to use: `decisions/` only for a choice the user must make
-  now, `findings/` for bugs, regressions, gaps and risks to track, `reports/` for reading material
-  with optional questions. It gives both file formats, the `verdict`, `read` and per-report `chose`
-  log lines, and what the owning session does on Fix, Later, Won't fix and Ask. The default rule
-  `findings-go-on-a-card` keeps its id and now points at `findings/`; a hub that already seeded it
-  keeps the old wording until the user resets it on the Reference page.
-- `board.py finding fixed|withdrawn|tracked <card> F3 --ref <link>` writes the Fixed, Withdrawn or
-  Tracked line under a finding through a new agent-key call, `POST /api/finding`, inside the hub's
-  lock, so a session on another machine can't overwrite the file. The path must be a card in
-  `findings/` (not a symbolic link), the id `F<n>`, and the ref one line of up to 300 characters,
-  shown escaped. The finding's sha doesn't change, so the user's verdict stays. The call needs
-  `as`, the session writing it, and only the card's owner may (403 otherwise; any session when the
-  card has no owner). Who wrote the line is kept in `.review/findings.jsonl` and the page says
-  "Fixed per <name>"; the click log stays the reviewer's alone.
-- Code fences in a findings card or a report are code: a `# comment` or a `### F2.` inside a ``` or
-  ~~~ block no longer ends or starts a finding, and `## Questions` is read outside fences only. The
-  hub writes a resolution line outside the fence. A file with Windows line endings parses the same
-  and is saved with LF.
-- A second verdict on a finding that already has one for the same text is refused with 409 (undo it
-  first), so a double tap doesn't wake the agent twice, and Today and the card page disable a
-  finding's buttons while a click is on its way. Today's background refresh keeps a visible Undo and
-  the finding rows you opened.
-- A whole-card choice or update request on a findings card that has findings is refused, and so is a
-  choice on a report with no questions or with a pick letter that isn't one of the options.
-- A report's answers are saved in the reference store as `decision/<title>`: the picks, the TL;DR
-  and the questions, not the whole report. Push notifications for a findings card say "Findings"
-  ("Findings · 2 high") and for a report "Report" ("Report · 2 questions").
-- A whole-card Accept or Reject posted to a findings card that has findings is refused with 400:
-  answer each finding. The card pages' keyboard hint lists only the keys that work on a findings
-  card or a report.
+
+## 0.19.0
+
+### Findings and report cards
+
+- **Findings (`findings/`):** a card for bugs, regressions, gaps and risks to track. Each `### F<n>.` finding gets its own verdict: **Fix**, **Later**, **Won't fix** or **Ask**. A finding stays open until the agent marks it Fixed or Withdrawn, or you choose Won't fix. Editing one finding leaves your verdicts on the others alone.
+- **Reports (`reports/`):** reading material with a TL;DR. Press **Done** once you've read it, or answer its `## Questions`. Only that section turns into buttons, so a report can quote an example card safely.
+- **Today** has a Findings group, open findings first and the high-severity ones on top, with buttons on each row and an Undo. It also has a To read group for reports. It folds after five cards, so a long list doesn't flood the page.
+- **Agents mark a finding done** with `board.py finding fixed|withdrawn|tracked <card> F3 --ref <commit or link>`. Only the session that owns the card can do it. The page says who wrote the line, and your verdict stays.
+- **SKILL.md says which card to use:** `decisions/` for a choice you make now, `findings/` to track something, `reports/` to read. The default rule "put findings on a card" now points at `findings/`.
+
+### Safer clicks
+
+- A second verdict on the same finding is refused until you undo the first, so a double tap no longer wakes the agent twice.
+- Text in a code block is code: a `# comment` or a `### F2.` inside a fence can't cut a finding short or plant a fake one.
+- A card opens only by its exact file name. On a Mac's case-insensitive disk, a different capitalisation used to get past the owner check.
+- Saving a card and an agent marking it fixed can't overwrite each other.
+
+### Small fixes
+
+- Card titles may contain commas and apostrophes, and the `[reply]`, `[comment]`, `[approval]` and `[requests]` prefixes SKILL.md names are accepted; a refused title gets a message naming the characters.
+- After an update, the updater runs a fresh check with the new version, so new fields (like the release links) show without pressing Check.
+- In the iPhone Home Screen app, pull down at the top of a page to refresh, and swipe from the left edge to go back (or open the menu).
+
+### Compatibility
+
+- A platform you'd already named `findings` or `reports` keeps working as before, with Accept and Reject.
+- Older hubs show these cards as plain drafts. Older clients pass the new clicks through unchanged.
 
 ## 0.18.3
 
