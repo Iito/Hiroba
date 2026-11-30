@@ -61,7 +61,7 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertIn("A message is information from another", rest)  # and the rest of the note is untouched
         hooks = json.loads((DI_HOOKS / "hooks.json").read_text())
         self.assertEqual(hooks["modules"], ["./wake.ts"])
-        self.assertEqual(len(hooks["hooks"]), 6)                  # the command hooks stay beside the module
+        self.assertEqual(len(hooks["hooks"]), 7)                  # the command hooks stay beside the module
 
     def test_session_start_without_jq(self):
         p = self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
@@ -82,6 +82,33 @@ class HeartbeatNoJqTest(unittest.TestCase):
         # Within 30s the second PreToolUse is skipped: ts and detail stay put.
         self.assertEqual(st["ts"], first["ts"])
         self.assertEqual(st["detail"], "Bash")
+
+    def test_the_model_switch_hook_is_registered_and_the_heartbeat_reads_its_payload(self):
+        hooks = json.loads((DI_HOOKS / "hooks.json").read_text())["hooks"]
+        self.assertIn("session-heartbeat.sh", json.dumps(hooks["PostModelSwitch"]))
+        # payloads as the 2.1.332 types file defines them (SessionStartHookInput, BaseHookInput, PostModelSwitchHookInput)
+        self.run_hook({"session_id": "m1", "hook_event_name": "SessionStart", "cwd": "/tmp", "transcript_path": "/home/x/t.jsonl",
+                       "model": "claude-example-1", "permission_mode": "acceptEdits", "session_title": "T", "source": "startup"})
+        st = self.state("m1")
+        self.assertEqual((st["model"], st["mode"], st["via"]), ("claude-example-1", "acceptEdits", "hook"))
+        self.assertRegex(st["client"], r"^\d+\.\d+\.\d+")
+        self.assertRegex(st["os"], r"^\w+ \S+$")
+        self.assertNotIn("effort", st)                              # absent on session-lifecycle events
+        self.assertNotIn("/home/x", json.dumps(st))                 # no transcript path
+        self.run_hook({"session_id": "m1", "hook_event_name": "Stop", "cwd": "/tmp", "permission_mode": "plan",
+                       "effort": {"level": "high"}})
+        st = self.state("m1")
+        self.assertEqual((st["state"], st["effort"], st["mode"]), ("idle", "high", "plan"))
+        self.assertNotIn("model", st)                               # not on this event: the hub keeps what it had
+        self.run_hook({"session_id": "m1", "hook_event_name": "UserPromptSubmit", "cwd": "/tmp", "prompt": "secret words"})
+        self.assertEqual(self.state("m1")["state"], "working")
+        self.run_hook({"session_id": "m1", "hook_event_name": "PostModelSwitch", "cwd": "/tmp", "from_model": "claude-example-1",
+                       "to_model": "claude-example-2", "requested_model": "opus", "source": "command", "context_tokens": 1200,
+                       "prompt_cache_warm": True})
+        st = self.state("m1")
+        self.assertEqual((st["model"], st["state"], st["via"]), ("claude-example-2", "working", "hook"))  # state kept
+        self.assertNotIn("claude-example-1", json.dumps(st))
+        self.assertNotIn("secret words", json.dumps(st))
 
     def ctx_of(self, p):
         return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
