@@ -6,6 +6,10 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- After an update or a rollback, the updater runs the newly deployed `updater.py` once with `--refresh`,
+  so Settings shows the new version's own status fields (such as release links) without another
+  click on "Check for updates". The refresh is one check: it doesn't start another, keeps the state
+  the switch ended with, and an older copy that doesn't know it just does nothing.
 - `POST /api/draft` accepts the `[reply]`, `[comment]`, `[approval]` and `[requests]` title prefixes that
   SKILL.md names, and commas and apostrophes in a title. A refused title now gets a 400 that names
   the refused characters and the allowed set, not a bare "bad request".

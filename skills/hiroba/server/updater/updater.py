@@ -11,6 +11,12 @@ The hub's Settings page writes <drafts>/.review/update/request.json; a systemd p
             switch, wait for the hub to answer, and put the copy back if it doesn't
   rollback  swap the running server folder with the kept copy
 
+After a switch or a rollback it runs the NEWLY deployed copy of this script once with --refresh, so
+status.json carries whatever fields that version's check adds, without waiting for another click on
+"Check for updates". The refresh is a plain check: it doesn't read requests and never starts another
+refresh, and it keeps the state and message the switch ended with. A copy too old to know --refresh
+just finds no request and exits.
+
 It writes <drafts>/.review/update/status.json for the page. Stdlib only, like the hub.
 
 Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
@@ -343,20 +349,60 @@ def rollback() -> None:
     step("done", f"rolled back; running {deployed(DEPLOY)[:7] or 'the previous version'}")
 
 
+def load_status() -> dict:
+    try:
+        st = json.loads(read_file("status.json") or "{}")
+    except ValueError:
+        return {}
+    return st if isinstance(st, dict) else {}
+
+
+def refresh_with_deployed() -> None:
+    """Run a check with the copy that was just deployed, so the page shows what that version reports.
+    The child runs under our lock (HIROBA_UPDATER_LOCK_HELD) and we wait for it, so requests that arrive
+    meanwhile are still picked up by our loop. A missing, older or broken copy changes nothing."""
+    global status
+    new = DEPLOY / "updater" / "updater.py"
+    if not new.is_file():
+        return
+    keep = {k: status.get(k) for k in ("state", "message")}
+    log(f"asking the deployed updater ({deployed(DEPLOY)[:7] or 'this version'}) to check")
+    try:
+        r = subprocess.run([sys.executable, str(new), "--refresh"], capture_output=True, text=True, timeout=300,
+                           env={**os.environ, "HIROBA_UPDATER_LOCK_HELD": "1"})
+        if r.returncode:
+            log(f"the deployed updater's check exited {r.returncode}")
+    except Exception as e:
+        log(f"the deployed updater's check didn't run: {type(e).__name__}")
+    status = load_status() or status  # the child wrote status.json; don't overwrite it with our copy
+    status.update(keep)  # whatever the child's check ended on, the page keeps how the switch ended
+    save()
+
+
+def refresh() -> None:
+    """--refresh: one check, then put back the state and message the switch ended with."""
+    keep = {k: status.get(k) for k in ("state", "message")}
+    try:
+        check()
+    except Exception as e:
+        log(f"refresh check failed: {e}")
+    status.update(keep)
+    save()
+
+
 def main() -> None:
     global status, _dir_fd
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     lock = open(LOCK, "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.environ.get("HIROBA_UPDATER_LOCK_HELD") != "1" or sys.argv[1:] != ["--refresh"]:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # another run is going; it picks up the new request when it's done
     _dir_fd = open_dir()
-    try:
-        status = json.loads(read_file("status.json") or "{}")
-        status = status if isinstance(status, dict) else {}
-    except ValueError:
-        status = {}
+    status = load_status()
+    if sys.argv[1:] == ["--refresh"]:
+        return refresh()
     if sys.argv[1:] == ["--init"]:  # first setup: record what runs and fetch main once
         check()
         return
@@ -380,6 +426,9 @@ def main() -> None:
              "rollback": rollback}.get(req.get("action"), lambda: step("failed", "unknown request"))()
         except Exception as e:
             step("failed", str(e))
+        # A switch or rollback that ended: the page should show the new version's own status fields.
+        if req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back"):
+            refresh_with_deployed()
 
 
 if __name__ == "__main__":
