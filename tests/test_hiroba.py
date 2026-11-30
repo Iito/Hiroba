@@ -909,6 +909,14 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("'['", out)
         self.assertFalse((self.tmp / "slack" / "[evil] x.md").exists())
 
+    def test_every_page_loads_the_home_screen_gestures(self):
+        self.put("slack/Some card.md", "Destination: x\n\n## Draft\n\nhi")
+        for path in ("/", "/settings", "/board", "/slack/Some%20card.md"):
+            code, html = self.call("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertRegex(html, r"<script src='/_static/standalone\.js\?v=[0-9a-f]{10}'></script>", path)
+        self.assertEqual(self.call("GET", "/_static/standalone.js")[0], 200)
+
     def test_go_line_ignores_kubectl_type_flags(self):
         rel = "decisions/[go] mesh mode.md"
         (self.tmp / rel).write_text("Destination: prd\n\n## Commands\n\n```\nkubectl patch cm config-network --type merge -p '{\"mesh-compatibility-mode\":\"disabled\"}'\n```\n")
@@ -5346,6 +5354,93 @@ class PreviewJsTest(unittest.TestCase):
         self.assertIn("<b>hi</b> <i>there</i>", h)
         self.assertIn('<span class="wa-mono">mono</span>', h)
         self.assertEqual(self.render("platformRender", "text", "<b>x</b>", {}), '<pre class="txt">&lt;b&gt;x&lt;/b&gt;</pre>')
+
+
+@unittest.skipUnless(NODE, "node not installed")
+class StandaloneJsTest(unittest.TestCase):
+    """static/standalone.js: pull to refresh and the left-edge back swipe, only in the Home Screen app."""
+    SRC = (SERVER / "static" / "standalone.js").read_text()
+
+    def run_js(self, steps, standalone=True, touch=True, ui=None):
+        """Run the script against a stub page, replay `steps` ([event, x, y, ...]) and report what it did."""
+        harness = """
+const vm=require('vm'),fs=require('fs');
+const cfg=JSON.parse(process.argv[2]);const log=[];const H={};
+const classes=new Set(cfg.ui.classes||[]);
+const ho={click(){log.push('menu')}};
+const bar={style:{},dataset:{},setAttribute(){},};
+const body={classList:{contains:c=>classes.has(c)},appendChild(){}};
+const sel=cfg.ui.selectors||{};
+const doc={body,documentElement:{scrollTop:0},scrollingElement:{scrollTop:cfg.ui.scrollTop||0},
+  activeElement:cfg.ui.typing?{tagName:'TEXTAREA'}:{tagName:'BODY'},
+  addEventListener(t,f,o){H[t]=f;log.push('listen:'+t+':'+(o&&o.passive===true?'passive':'active'))},
+  createElement:()=>bar,getElementById:id=>id==='ho'?ho:null,
+  querySelector:s=>sel[s]?{}:null,querySelectorAll:()=>cfg.ui.fields||[]};
+const win=cfg.touch?{ontouchstart:null}:{};
+const ctx={window:win,document:doc,navigator:{standalone:cfg.standalone,maxTouchPoints:0},
+  matchMedia:q=>({matches:false}),history:{length:cfg.ui.history===undefined?3:cfg.ui.history,back(){log.push('back')}},
+  location:{reload(){log.push('reload')}}};
+vm.createContext(ctx);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ctx);
+const tp=(x,y)=>({clientX:x,clientY:y});
+for(const [ev,x,y,n] of cfg.steps){const f=H[ev];if(!f)continue;
+  const t=ev==='touchend'?[]:Array.from({length:n||1},()=>tp(x,y));
+  f({touches:t,target:{parentElement:null}})}
+process.stdout.write(JSON.stringify(log.filter(l=>!l.startsWith('listen:')||cfg.listen)));
+"""
+        cfg = {"steps": steps, "standalone": standalone, "touch": touch, "ui": ui or {}, "listen": not steps}
+        out = subprocess.run([NODE, "-e", harness, str(SERVER / "static" / "standalone.js"), json.dumps(cfg)],
+                             capture_output=True, text=True, check=True).stdout
+        return json.loads(out)
+
+    def swipe(self, x0, y0, x1, y1):
+        return [["touchstart", x0, y0], ["touchmove", (x0 + x1) // 2, (y0 + y1) // 2], ["touchmove", x1, y1], ["touchend", x1, y1]]
+
+    def test_the_script_parses_and_is_strict_about_its_thresholds(self):
+        subprocess.run([NODE, "--check", str(SERVER / "static" / "standalone.js")], check=True)
+        for needle in ("(display-mode: standalone)", "navigator.standalone", "var PULL = 70", "var EDGE = 20", "var SWIPE = 80",
+                       "{ passive: true }", "history.back()", "nav-open", "'.mz'", "typing()"):
+            self.assertIn(needle, self.SRC)
+        self.assertNotIn("preventDefault", self.SRC)  # never takes the page's own scrolling away
+        self.assertNotRegex(self.SRC, r"\bon[a-z]+\s*=\s*['\"]")  # no inline handlers: the page CSP and style stay as they are
+
+    def test_nothing_is_registered_outside_the_home_screen_app_or_without_touch(self):
+        for standalone, touch in ((False, True), (True, False), (False, False)):
+            self.assertEqual(self.run_js([], standalone=standalone, touch=touch), [], (standalone, touch))
+        on = self.run_js([])
+        self.assertEqual(sorted(on), sorted(f"listen:{t}:passive" for t in ("touchstart", "touchmove", "touchend", "touchcancel")))
+        # and a pull in Safari's tab does nothing even if the events arrive
+        self.assertEqual(self.run_js(self.swipe(200, 100, 200, 260), standalone=False), [])
+
+    def test_a_pull_down_from_the_top_reloads_past_70px_only(self):
+        self.assertEqual(self.run_js(self.swipe(200, 100, 200, 190)), ["reload"])
+        self.assertEqual(self.run_js(self.swipe(200, 100, 200, 160)), [])  # 60 px: not enough
+        self.assertEqual(self.run_js(self.swipe(200, 100, 200, 260)), ["reload"])
+
+    def test_a_pull_is_ignored_when_it_would_lose_something_or_is_not_a_pull(self):
+        down = self.swipe(200, 100, 200, 260)
+        self.assertEqual(self.run_js(down, ui={"scrollTop": 40}), [])  # not at the top
+        self.assertEqual(self.run_js(down, ui={"typing": True}), [])  # a text field has focus
+        self.assertEqual(self.run_js(down, ui={"classes": ["nav-open"]}), [])  # the menu is open
+        self.assertEqual(self.run_js(down, ui={"classes": ["editing"]}), [])
+        self.assertEqual(self.run_js(down, ui={"selectors": {".mz": 1}}), [])  # the diagram viewer
+        self.assertEqual(self.run_js(down, ui={"selectors": {".opt.sel,.fr.sent": 1}}), [])  # a picked option
+        self.assertEqual(self.run_js(down, ui={"fields": [{"value": "half a note", "defaultValue": ""}]}), [])
+        self.assertEqual(self.run_js(self.swipe(200, 100, 330, 190)), [])  # mostly sideways
+        self.assertEqual(self.run_js(self.swipe(200, 100, 200, 20)), [])  # upward
+        two = [["touchstart", 200, 100], ["touchmove", 200, 190, 2], ["touchend", 200, 190]]
+        self.assertEqual(self.run_js(two), [])  # a pinch
+        self.assertEqual(self.run_js(down[:3] + [["touchcancel", 0, 0]] + down[3:]), [])
+
+    def test_a_swipe_from_the_left_edge_goes_back_or_opens_the_menu(self):
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320)), ["back"])
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), ui={"history": 1}), ["menu"])
+        self.assertEqual(self.run_js(self.swipe(5, 300, 70, 300)), [])  # 65 px: short of 80
+        self.assertEqual(self.run_js(self.swipe(40, 300, 160, 300)), [])  # started 40 px in
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 365)), [])  # too diagonal
+        self.assertEqual(self.run_js(self.swipe(110, 300, 5, 300)), [])  # leftwards
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), ui={"classes": ["nav-open"]}), [])
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), ui={"selectors": {".mz": 1}}), [])
+        self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), standalone=False), [])
 
 
 class BoardMsgTextTest(unittest.TestCase):

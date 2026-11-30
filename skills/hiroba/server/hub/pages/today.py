@@ -402,5 +402,5 @@ def today_page() -> bytes:
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" + ICON_LINKS +
         f"<title>Today ({need}) · Hiroba</title>{_css('app.css', 'today.css')}</head>"
-        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}</body></html>"
+        f"<body>{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('standalone.js')}</body></html>"
     ).encode()
