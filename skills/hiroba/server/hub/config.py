@@ -63,9 +63,10 @@ REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
 LOCK = threading.Lock()
-CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed")
+CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed", "verdict", "read")
 # Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
 # puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
+# "verdict" is a ruling on one finding of a findings/ card (with an item); "read" marks a report read.
 SIGNAL = CLICKS + ("asked", "reopened")
 # Sessions blocked in /api/wait; a click wakes them at once instead of waiting for a poll.
 CLICK = threading.Condition()
@@ -90,7 +91,11 @@ PLATFORM_DEFS = {
 }
 FALLBACK_PLATFORM = "others"  # where a draft with no platform lands, so it can't be removed
 # Folders that aren't platforms: the inbox's own queues.
-SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37")}
+SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", "#1a7f37"),
+                  "findings": ("Findings", "#cf222e"), "reports": ("Reports", "#0969da")}
+# System folders added after platforms could already be named the same: a user platform keyed so keeps
+# its label and color (and is logged once); a new one is refused.
+LATE_FOLDERS = ("findings", "reports")
 FORMATS = ("slack", "markdown", "whatsapp", "text")
 # A folder nobody configured still gets a stable color of its own, picked from its name.
 AUTO_COLORS = ("#0e7490", "#7c3aed", "#b45309", "#be185d", "#15803d", "#1d4ed8", "#a16207", "#9333ea")

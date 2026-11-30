@@ -10,7 +10,7 @@ import re
 
 import ids
 from hub.config import (AUTO_COLORS, COLOR, FALLBACK_PLATFORM, FORMATS, PLATFORM_DEFS, PLATFORM_KEY, REVIEW, ROOT,
-                        SYSTEM_FOLDERS)
+                        LATE_FOLDERS, SYSTEM_FOLDERS)
 from hub.store import visible
 
 
@@ -90,8 +90,10 @@ def load_settings() -> dict:
     if out["voice"]["tone"] not in TONES:
         out["voice"]["tone"] = "persona"
     for k, got in (saved.get("platforms") or {}).items():
-        if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+        if not isinstance(got, dict) or not PLATFORM_KEY.match(k) or (k in SYSTEM_FOLDERS and k not in LATE_FOLDERS):
             continue
+        if k in LATE_FOLDERS:
+            _note_late(k)
         if got.get("removed") is True:  # a built-in the reviewer removed; the defaults would bring it back
             if k != FALLBACK_PLATFORM:
                 out["platforms"].pop(k, None)
@@ -101,6 +103,16 @@ def load_settings() -> dict:
                                    "connection": "", "notes": "", "custom": True}
         _apply_platform(out["platforms"][k], got, strict=False)
     return out
+
+
+_LATE_LOGGED: set = set()
+
+
+def _note_late(key: str) -> None:
+    """A user platform keyed like a system folder added later keeps its label and color; say so once."""
+    if key not in _LATE_LOGGED:
+        _LATE_LOGGED.add(key)
+        print(f"settings: platform '{key}' is now also a system folder; keeping its label and color", flush=True)
 
 
 def auto_color(key: str) -> str:
@@ -130,6 +142,9 @@ def platform_table(st: dict | None = None) -> dict:
     out = {k: {"label": v["label"], "color": v["color"], "format": v["format"], "enabled": v["enabled"], "system": False}
            for k, v in st["platforms"].items()}
     for k, (lbl, color) in SYSTEM_FOLDERS.items():
+        mine = st["platforms"].get(k) if k in LATE_FOLDERS else None
+        if mine:
+            lbl, color = mine["label"], mine["color"]
         out[k] = {"label": lbl, "color": color, "format": "markdown", "enabled": True, "system": True}
     try:
         on_disk = [p.name for p in ROOT.iterdir() if p.is_dir() and visible(p)]
@@ -172,7 +187,7 @@ def clean_settings(body) -> dict:
     if cur["voice"]["tone"] not in TONES:
         raise ValueError("unknown tone")
     for k, v in (body.get("platforms") or {}).items():
-        if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or k in SYSTEM_FOLDERS:
+        if not isinstance(v, dict) or not PLATFORM_KEY.match(k) or (k in SYSTEM_FOLDERS and not (k in LATE_FOLDERS and k in cur["platforms"])):
             raise ValueError(f"bad platform {k}")
         if v.get("remove") is True:
             if k == FALLBACK_PLATFORM:

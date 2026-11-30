@@ -734,7 +734,7 @@ def cmd_inbox(a, root: Path) -> None:
 
 
 # Actions that wake a waiting agent; the same tuple as serve.py's SIGNAL (a test compares them).
-SIGNAL = ("accepted", "rejected", "refresh", "chose", "dismissed", "asked", "reopened")
+SIGNAL = ("accepted", "rejected", "refresh", "chose", "dismissed", "verdict", "read", "asked", "reopened")
 
 
 def _norm(name: str) -> str:

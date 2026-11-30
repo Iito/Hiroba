@@ -33,7 +33,8 @@ from hub.reviewer import (REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_
 from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
-from hub.drafts import (drafts, fmt_choice, mention_map, parse, parse_decision, rebuild, resolved_line)
+from hub.drafts import (ITEM_ID, STATUS_ORDER, VERDICT_WORDS, drafts, find_finding, fmt_choice, mention_map, parse,
+                        parse_decision, parse_report, rebuild, resolved_line, unanswered)
 from hub.settings import (clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
@@ -468,6 +469,8 @@ class Handler(BaseHTTPRequestHandler):
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
         data = target.read_bytes()
+        if path == "/api/decision" and body.get("item") is not None:
+            return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
@@ -477,6 +480,9 @@ class Handler(BaseHTTPRequestHandler):
             if (rel.name.lower().startswith("[go]") and body["action"] in ("accepted", "chose")
                     and body.get("confirmed") is not True):
                 return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
+            bad = self.report_click(rel, data, body["action"], str(body.get("note", ""))[:2000])
+            if bad:
+                return self.send(400, bad.encode(), "text/plain")
             record(rel.as_posix(), body["action"], str(body.get("note", ""))[:2000], data)
         elif path == "/api/save":
             if isinstance(body.get("content"), str):
@@ -493,6 +499,43 @@ class Handler(BaseHTTPRequestHandler):
             record(rel.as_posix(), "edited", "", new_b)
         else:
             return self.send(400, b"bad request", "text/plain")
+        self.send(200, b"ok", "text/plain")
+
+    def report_click(self, rel: Path, data: bytes, action: str, note: str) -> str:
+        """Why a card-wide click isn't valid for its folder, or "". A verdict belongs to a finding, so
+        it needs an item; a report is "read" only when it asks nothing, and a report with questions is
+        answered (chose) only when every question has a pick."""
+        folder = rel.parts[0] if len(rel.parts) > 1 else ""
+        if action == "verdict":
+            return "bad request: a verdict needs an item"
+        if action == "read" and folder != "reports":
+            return "bad request: only a report can be marked read"
+        if folder == "reports" and action in ("read", "chose"):
+            qs = parse_report(data.decode("utf-8", errors="replace"))["questions"]
+            if action == "read" and qs["groups"]:
+                return "bad request: this report has questions: answer them instead"
+            if action == "chose" and qs["groups"]:
+                left = unanswered(qs, note)
+                if left:
+                    return "bad request: no pick for question " + ", ".join(left)
+        return ""
+
+    def decision_item(self, rel: Path, data: bytes, body: dict) -> None:
+        """A click on one finding of a findings/ card: verdict (Fix, Later, Won't fix), asked or reopened.
+        It is valid for that finding's sha alone, so editing another finding doesn't make it stale."""
+        item, action = body.get("item"), body.get("action")
+        note = str(body.get("note", ""))[:2000]
+        if (not isinstance(item, str) or not ITEM_ID.match(item) or rel.parts[0] != "findings" or len(rel.parts) < 2
+                or action not in ("verdict", "asked", "reopened")):
+            return self.send(400, b"bad request", "text/plain")
+        fin = find_finding(data.decode("utf-8", errors="replace"), item)
+        if fin is None:
+            return self.send(400, b"bad request: no such finding", "text/plain")
+        if action == "verdict" and note.split("|", 1)[0].strip().lower() not in VERDICT_WORDS:
+            return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
+        if body.get("sha") != fin["sha"]:
+            return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
+        record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"])
         self.send(200, b"ok", "text/plain")
 
     def has_key(self) -> bool:
@@ -1090,14 +1133,14 @@ class Handler(BaseHTTPRequestHandler):
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)
-        acted = [h for h in hist if h.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed")]
+        acted = [h for h in hist if h.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed", "read") and not h.get("item")]
         last_act = acted[-1] if acted else None
         vnum = {v["sha"]: n for n, v in enumerate(vers, 1)}
         revised_banner = diff_html = hist_html = ""
         base_sha = None
         if last_act and last_act.get("sha") != cur_sha and version_text(last_act.get("sha", "")):
             base_sha = last_act["sha"]
-            label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now"}[last_act["action"]]
+            label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now", "read": "Done"}[last_act["action"]]
             revised_banner = (f"<div class='upd'>Revised after your {label}"
                               + (f" (\u201c{esc(last_act['note'])}\u201d)" if last_act.get("note") else "")
                               + " · <a href='#changes'>see what changed</a></div>")
@@ -1224,7 +1267,7 @@ class Handler(BaseHTTPRequestHandler):
         items = drafts()
         plat = rel.parts[0] if rel.parts else ""
         mine = [d for d in items if not plat or d["platform"] == plat]
-        order = ("pending", "updating", "decided", "accepted", "dismissed", "rejected")
+        order = STATUS_ORDER
         counts = {s: sum(1 for d in mine if d["status"] == s) for s in order}
         shown = mine if show == "all" else [d for d in mine if d["status"] == show]
         base = href(plat) if plat else "/"

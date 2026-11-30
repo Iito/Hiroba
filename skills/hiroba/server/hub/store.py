@@ -15,7 +15,7 @@ from pathlib import Path
 
 import ids
 from hub import config
-from hub.config import CLICK, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
+from hub.config import CLICK, CLICKS, DECISIONS, LISTENERS, LOCK, REVIEW, ROOT, SIGNAL, STATE, STOPPING, WAKE
 
 
 def sha(data: bytes) -> str:
@@ -194,7 +194,10 @@ def history(rel: str) -> list:
     return out
 
 
-def record(rel: str, action: str, note: str, data: bytes) -> None:
+def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "") -> None:
+    """Log a click and update the card's state. With `item` (a finding id such as "F3") the click is for
+    that one finding: its state key is "<rel>#F3", and `item_sha` (the finding's sha) is what it is
+    valid for, where a card-wide click is valid for the sha of `data`."""
     snapshot(rel, data)
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
@@ -202,18 +205,25 @@ def record(rel: str, action: str, note: str, data: bytes) -> None:
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
-        entry = {"ts": datetime.now().isoformat(timespec="seconds"), "path": rel, "action": action, "note": note, "sha": sha(data)}
+        ts = datetime.now().isoformat(timespec="seconds")
+        if item:  # "item" sits after "path" so a line reads as card, finding, action
+            entry = {"ts": ts, "path": rel, "item": item, "action": action, "note": note, "sha": item_sha or sha(data)}
+        else:
+            entry = {"ts": ts, "path": rel, "action": action, "note": note, "sha": sha(data)}
+        key = f"{rel}#{item}" if item else rel
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
             entry["owner"], entry["owner_id"] = owner_rec.get("name") or owner_rec["id"], owner_rec["id"]
         elif oid and label:  # its owner is gone: the click goes to every listener instead of to nobody
             entry["owner_was"] = label
         elif label:  # an owner that never resolved to a session (written before ids): by name, as before
             entry["owner"] = label
-        if action in ("accepted", "rejected", "refresh", "chose", "dismissed"):
+        if action in CLICKS:
             status = {"refresh": "updating", "chose": "decided"}.get(action, action)
-            state[rel] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+            if action == "verdict":  # the state is the verdict word itself: the note starts with it
+                status = note.split("|", 1)[0].strip().lower()
+            state[key] = {"status": status, "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         elif action == "reopened":
-            state.pop(rel, None)
+            state.pop(key, None)
         tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(state, indent=1, ensure_ascii=False))
         os.replace(tmp, STATE)
