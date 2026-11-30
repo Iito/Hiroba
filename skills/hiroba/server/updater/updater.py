@@ -11,6 +11,11 @@ The hub's Settings page writes <drafts>/.review/update/request.json; a systemd p
             switch, wait for the hub to answer, and put the copy back if it doesn't
   rollback  swap the running server folder with the kept copy
 
+With HIROBA_TRACK=branch (a dev hub, tried beside the real one) the requests are different: `branches`
+lists the repo's branches, `apply` with a branch and its sha deploys that branch's tip after the tests,
+and `copy` refreshes the cards from the real hub's folder (HIROBA_COPY_FROM, read only). A branch name
+comes from a file the dev hub can write, so it is validated here and never trusted (see valid_branch).
+
 After a switch or a rollback it runs the NEWLY deployed copy of this script once with --refresh, so
 status.json carries whatever fields that version's check adds, without waiting for another click on
 "Check for updates". The refresh is a plain check: it doesn't read requests and never starts another
@@ -22,10 +27,15 @@ It writes <drafts>/.review/update/status.json for the page. Stdlib only, like th
 Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
 needs no key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
 folder the container mounts), HIROBA_TRACK ("releases", the default: the newest vX.Y.Z tag on
-main; "main": the tip of main, every push).
+main; "main": the tip of main, every push; "branch": a dev hub, any branch of the repo chosen on the page, see
+above). Branch channel only: HIROBA_MIN_BASE (a tag the branch must contain), HIROBA_COPY_FROM (the real
+hub's drafts folder, copied into HIROBA_DATA on every deploy), HIROBA_TEST_IMAGE (the test image's name).
+HIROBA_BUILD_LOCK (default ~/.cache/hiroba-build.lock) is shared by every updater on the machine: tests
+and builds never run at once.
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import json
 import re
@@ -49,13 +59,18 @@ SUB = os.environ.get("HIROBA_SUB", "skills/hiroba/server")  # the server folder 
 TESTS = ["tests/test_hiroba.py", "tests/test_hiroba_ids.py", "tests/test_reference_store.py", "tests/test_webpush.py"]
 BRANCH = os.environ.get("HIROBA_BRANCH", "main")
 # Releases by default: main takes several pushes a day, and a tag is a version someone meant to ship.
-TRACK = "main" if os.environ.get("HIROBA_TRACK", "releases") == "main" else "releases"
+TRACK = {"main": "main", "branch": "branch"}.get(os.environ.get("HIROBA_TRACK", "releases"), "releases")
+MIN_BASE = os.environ.get("HIROBA_MIN_BASE", "")
+COPY_FROM = os.environ.get("HIROBA_COPY_FROM", "")
+TEST_IMAGE = os.environ.get("HIROBA_TEST_IMAGE", "hiroba-test")
+BUILD_LOCK = Path(os.environ.get("HIROBA_BUILD_LOCK", HOME / ".cache" / "hiroba-build.lock"))
 HEALTH = os.environ.get("HIROBA_HEALTH", "http://127.0.0.1:8790/login")
 HEALTH_WAIT = int(os.environ.get("HIROBA_HEALTH_WAIT", "90"))
 KEEP = ["container/.env"]  # host-only files that stay put across versions
 MARK = ".deployed"  # the commit a server folder holds, written by this script
 
 LOCK = Path(os.environ.get("HIROBA_UPDATER_STATE", HOME / ".cache" / "hiroba-updater")) / "lock"
+BRANCH_FILE = LOCK.parent / "branch.json"  # host-only: the branch and commit the dev hub runs
 
 status: dict = {}
 _dir_fd = -1
@@ -193,6 +208,8 @@ def ancestor(a: str, b: str) -> bool:
 
 
 def check() -> str:
+    if TRACK == "branch":
+        return check_branches()
     step("checking", f"fetching {BRANCH}" + (" and its releases" if TRACK == "releases" else ""))
     git("fetch", "--quiet", "--tags", "--force", "origin", BRANCH, timeout=120)
     run_sha = deployed(DEPLOY)
@@ -225,6 +242,153 @@ def check() -> str:
     return tip
 
 
+# ---------- the branch channel (a dev hub) ----------
+
+BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
+SHA_RE = re.compile(r"[0-9a-f]{40}")
+MAX_BRANCHES = 100
+
+
+def valid_branch(name) -> bool:
+    """Whether a branch name is safe to hand to git. It comes from request.json, a file the dev hub's
+    container writes, so nothing about it is trusted: a strict pattern (fullmatch, so a trailing newline
+    fails), none of git's special sequences, then git's own check-ref-format."""
+    if not isinstance(name, str) or not BRANCH_RE.fullmatch(name):
+        return False
+    if ".." in name or "//" in name or "@{" in name or name.endswith("/") or name.endswith(".lock"):
+        return False
+    if any(part.startswith(".") or part.endswith(".lock") for part in name.split("/")):
+        return False
+    return subprocess.run(["git", "check-ref-format", "--branch", name], capture_output=True).returncode == 0
+
+
+def remote_heads() -> dict:
+    """{name: sha} of the branches the remote has right now: refs/heads/* only, never refs/pull/*."""
+    heads = {}
+    for line in git("ls-remote", "--heads", "origin", timeout=120).splitlines():
+        sha, _, ref = line.partition("\t")
+        if SHA_RE.fullmatch(sha) and ref.startswith("refs/heads/") and valid_branch(ref[len("refs/heads/"):]):
+            heads[ref[len("refs/heads/"):]] = sha
+    return heads
+
+
+def check_branches() -> str:
+    step("checking", "listing the repo's branches")
+    heads = remote_heads()
+    run_sha = deployed(DEPLOY)
+    status["track"] = TRACK
+    status["repo"] = repo_url()
+    status["running"] = commit(run_sha)
+    status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
+    status["branches"] = [{"name": n, "sha": heads[n]} for n in sorted(heads)[:MAX_BRANCHES]]
+    status["branch"] = running_branch(run_sha)
+    step("idle", f"{len(status['branches'])} branch(es)" + (f", {len(heads)} in all" if len(heads) > MAX_BRANCHES else ""))
+    return run_sha
+
+
+def running_branch(run_sha: str) -> str:
+    """The branch the running commit was deployed from, from the host-only state file ("" if it isn't known)."""
+    try:
+        d = json.loads(BRANCH_FILE.read_text())
+    except (OSError, ValueError):
+        return ""
+    ok = isinstance(d, dict) and d.get("sha") == run_sha and run_sha and isinstance(d.get("branch"), str)
+    return d["branch"] if ok and valid_branch(d["branch"]) else ""
+
+
+def record_branch(branch: str, sha: str) -> None:
+    status["branch"] = branch
+    BRANCH_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = BRANCH_FILE.with_name(BRANCH_FILE.name + ".tmp")
+    tmp.write_text(json.dumps({"branch": branch, "sha": sha}))
+    os.replace(tmp, BRANCH_FILE)
+
+
+def apply_branch(branch, want) -> None:
+    if not valid_branch(branch):
+        raise RuntimeError("that isn't a branch name this updater will deploy")
+    want = want if isinstance(want, str) else ""
+    heads = remote_heads()  # fresh: the page's list may be old
+    if branch not in heads:
+        raise RuntimeError(f"{branch} isn't a branch of the repo (any more): list the branches again")
+    git("fetch", "--quiet", "--no-tags", "--force", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=300)
+    tip = git("rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")
+    if not SHA_RE.fullmatch(want) or want != tip:
+        raise RuntimeError(f"{branch} is at {tip[:7]}, not {want[:7]}: list the branches again and pick it again")
+    check_min_base(tip)
+    status["track"] = TRACK
+    if tip == deployed(DEPLOY):
+        record_branch(branch, tip)
+        step("idle", "already running that version")
+        return
+    deploy(tip)
+    if status.get("state") == "done":
+        record_branch(branch, tip)
+        status["running"] = commit(tip)
+        step("done", f"running {branch} at {tip[:7]}")
+
+
+def check_min_base(tip: str) -> None:
+    """The tip must contain HIROBA_MIN_BASE, so a stale branch (with an older compose file that would
+    collide with the real hub's container) is refused."""
+    if not MIN_BASE:
+        return
+    if not re.fullmatch(r"v[0-9][0-9A-Za-z.-]{0,30}", MIN_BASE):
+        raise RuntimeError("HIROBA_MIN_BASE isn't a version tag")
+    ref = f"refs/tags/{MIN_BASE}^{{commit}}"
+    if subprocess.run(["git", "-C", str(SRC), "rev-parse", "--verify", "-q", ref], capture_output=True).returncode:
+        git("fetch", "--quiet", "origin", f"+refs/tags/{MIN_BASE}:refs/tags/{MIN_BASE}", timeout=120)
+    if not ancestor(git("rev-parse", "--verify", ref), tip):
+        raise RuntimeError(f"that branch doesn't contain {MIN_BASE}: merge main into it first")
+
+
+# What the copy leaves out, and leaves alone on the dev side (rsync protects excluded paths from --delete):
+# the dev hub's own passcode and sessions, its device bindings, push subscriptions and keys, the updater's
+# request and status (a copied request.json would start the dev updater), the polls file, a local reference
+# database, the push watcher's cursor, and half-written temp files.
+COPY_EXCLUDES = ["/.review/reviewer.json", "/.review/devices.json", "/.review/push.json", "/.review/vapid.json",
+                 "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp"]
+
+
+def sync_cards() -> None:
+    """Refresh the dev hub's drafts folder from the real hub's. The real folder is only ever rsync's
+    source: no --remove-source-files, no hard links (an append on the copy must not reach the original)."""
+    src = Path(COPY_FROM).expanduser().resolve()
+    dst = DATA.resolve()
+    if not src.is_dir():
+        raise RuntimeError(f"{COPY_FROM} isn't a folder")
+    if src == dst or src in dst.parents or dst in src.parents:
+        raise RuntimeError("the folder to copy from and the dev folder are the same or inside each other: refusing")
+    step("copying", f"copying the cards from {src}")
+    run(["docker", "compose", "-f", "container/compose.yml", "stop"], cwd=DEPLOY, timeout=300)
+    excl = [a for e in COPY_EXCLUDES for a in ("--exclude", e)]
+    run(["rsync", "-a", "--delete", "--safe-links", *excl, f"{src}/", f"{dst}/"], timeout=1800)
+
+
+def copy_cards() -> None:
+    if not COPY_FROM:
+        raise RuntimeError("HIROBA_COPY_FROM isn't set: there is nothing to copy from")
+    if not (DEPLOY / "container" / "compose.yml").is_file():
+        raise RuntimeError("no dev hub deployed yet")
+    sync_cards()
+    compose_up(DEPLOY, build=False)
+    step("health", "waiting for the hub to answer")
+    if not healthy():
+        raise RuntimeError(f"the hub didn't answer within {HEALTH_WAIT} s after the copy")
+    step("done", "copied the cards again")
+
+
+def prune_images() -> None:
+    """Drop the dangling images this project's builds leave behind (never anything the real hub owns)."""
+    try:
+        env = (DEPLOY / "container" / ".env").read_text()
+    except OSError:
+        return
+    m = re.search(r"^COMPOSE_PROJECT_NAME=([A-Za-z0-9_-]+)\s*$", env, re.M)
+    if m:
+        run(["docker", "image", "prune", "-f", "--filter", f"label=com.docker.compose.project={m.group(1)}"], check=False)
+
+
 def healthy() -> bool:
     end = time.time() + HEALTH_WAIT
     while time.time() < end:
@@ -238,8 +402,19 @@ def healthy() -> bool:
     return False
 
 
-def compose_up(folder: Path) -> None:
-    run(["docker", "compose", "-f", "container/compose.yml", "up", "-d", "--build"], cwd=folder, timeout=1200)
+@contextlib.contextmanager
+def build_lock():
+    """One test or build at a time on the machine: prod's and dev's updaters share this blocking lock."""
+    BUILD_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(BUILD_LOCK, "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def compose_up(folder: Path, build: bool = True) -> None:
+    with build_lock() if build else contextlib.nullcontext():
+        run(["docker", "compose", "-f", "container/compose.yml", "up", "-d", *(["--build"] if build else [])],
+            cwd=folder, timeout=1200)
 
 
 def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
@@ -262,15 +437,15 @@ def tests_for(tree: Path) -> list:
 
 def test(tip: str) -> None:
     step("testing", f"running the tests for {tip[:7]} in a throwaway container")
-    with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
+    with build_lock(), tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
         tree = Path(tmp) / "src"
         tree.mkdir()
         arch = subprocess.run(["git", "-C", str(SRC), "archive", tip], capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
-        run(["docker", "build", "-q", "-t", "hiroba-test", "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
+        run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
             timeout=1200)
         cmd = ["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
-               "-w", "/src", "hiroba-test", "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in tests_for(tree)]]
+               "-w", "/src", TEST_IMAGE, "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in tests_for(tree)]]
         try:
             run(cmd, timeout=1800)
         except RuntimeError:
@@ -289,6 +464,11 @@ def apply(want: str) -> None:
     if tip == deployed(DEPLOY):
         step("idle", "already running that version")
         return
+    deploy(tip)
+
+
+def deploy(tip: str) -> None:
+    """Tests, a kept copy of what runs, the switch, the health check and the rollback. Shared by both channels."""
     test(tip)
     step("switching", f"switching the hub to {tip[:7]}")
     # Only snapshot a deploy that actually answers as the rollback target: a broken running version
@@ -305,6 +485,8 @@ def apply(want: str) -> None:
         # leaving a half-old/half-new deploy.
         copy_tree(SRC / SUB, DEPLOY, keep_host_files=True)
         (DEPLOY / MARK).write_text(tip + "\n")
+        if TRACK == "branch" and COPY_FROM:
+            sync_cards()  # after the tests, before the new hub starts
         compose_up(DEPLOY)
         step("health", "waiting for the hub to answer")
         if not healthy():
@@ -316,7 +498,10 @@ def apply(want: str) -> None:
         step("rolled-back", f"{tip[:7]} didn't come up ({e}); back on {deployed(DEPLOY)[:7] or 'the previous version'}")
         return
     status["running"], status["previous"] = commit(tip), commit(deployed(PREV))
-    status["latest"]["commits"] = []
+    if isinstance(status.get("latest"), dict):
+        status["latest"]["commits"] = []
+    if TRACK == "branch":
+        prune_images()
     step("done", f"running {tip[:7]}")
 
 
@@ -345,6 +530,8 @@ def rollback() -> None:
     finally:
         copy_tree(swap, PREV, keep_host_files=False)
         shutil.rmtree(swap, ignore_errors=True)
+    if TRACK == "branch":
+        status["branch"] = running_branch(deployed(DEPLOY))
     status["running"], status["previous"] = commit(deployed(DEPLOY)), commit(deployed(PREV))
     step("done", f"rolled back; running {deployed(DEPLOY)[:7] or 'the previous version'}")
 
@@ -420,14 +607,22 @@ def main() -> None:
             req = {}
         req = req if isinstance(req, dict) else {}
         status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
+        if TRACK == "branch":
+            status["request"]["branch"] = str(req.get("branch") or "")[:100]
         status["log"] = []
         try:
-            {"check": lambda: check(), "apply": lambda: apply(str(req.get("sha") or "")),
-             "rollback": rollback}.get(req.get("action"), lambda: step("failed", "unknown request"))()
+            actions = {"check": lambda: check(), "rollback": rollback,
+                       "apply": lambda: apply_branch(req.get("branch"), req.get("sha")) if TRACK == "branch"
+                       else apply(str(req.get("sha") or ""))}
+            if TRACK == "branch":
+                actions.update(branches=lambda: check_branches(), copy=copy_cards)
+            actions.get(req.get("action"), lambda: step("failed", "unknown request"))()
         except Exception as e:
             step("failed", str(e))
         # A switch or rollback that ended: the page should show the new version's own status fields.
-        if req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back"):
+        # Not on the branch channel: the deployed copy of this script is the branch's own code, and the
+        # dev updater runs only released code on the host.
+        if TRACK != "branch" and req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back"):
             refresh_with_deployed()
 
 
