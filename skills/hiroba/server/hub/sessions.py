@@ -132,6 +132,8 @@ def sync_sessions() -> dict:
             fields = sessionlog.clean_fields(d)  # a local heartbeat carries the same optional details as /api/beat
             if rec is not None and fields:
                 sessionlog.update_meta(ROOT, rec["id"], fields)
+            if rec is not None:   # a heartbeat file written locally: the same start/end/resume as /api/beat
+                sessionlog.life(ROOT, rec["id"], d.get("state") != "ended")
             if rec is not None and (not name or name == rec.get("name")):
                 continue
             try:
@@ -141,8 +143,12 @@ def sync_sessions() -> dict:
                 if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
                     raise
                 continue
-            if rec is None and fields:
-                sessionlog.update_meta(ROOT, ids.by_sid(ROOT, sid)["id"], fields)
+            if rec is None:
+                new_rec = ids.by_sid(ROOT, sid)
+                if new_rec is not None:
+                    if fields:
+                        sessionlog.update_meta(ROOT, new_rec["id"], fields)
+                    sessionlog.life(ROOT, new_rec["id"], d.get("state") != "ended")
             out["sessions"] += rec is None
         for f in sorted((SESSIONS / "by-name").glob("*.json")):
             d = _read_json(f)

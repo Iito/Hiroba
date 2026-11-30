@@ -32,6 +32,7 @@ import threading
 import time
 from pathlib import Path
 
+import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
 
 
@@ -87,6 +88,15 @@ def write(p: Path, d: dict) -> None:
     tmp.replace(p)
 
 
+def _survivor(root: Path, who: str) -> str:
+    """The id whose log gets the event: `who`, or the session it was folded into."""
+    try:
+        rec = ids.get(root, who)
+    except ids.IdError:
+        rec = None
+    return rec["id"] if rec else who
+
+
 def set_status(root: Path, who: str, task: str | None = None, card: str | None = None, points=(),
                blocker: str | None = None, clear_blocker: bool = False, from_cwd: bool = True,
                sid: str | None = None, label: str | None = None) -> dict:
@@ -96,25 +106,35 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
     f = d_ / (re.sub(r"[^\w.-]", "_", who) + ".json")
     d = read(f)
     now = int(time.time())
+    evs = []   # history events, written once the status file is
     if task and task != d.get("task"):
         d["task"], d["task_since"], d["points"] = task, now, []
+        evs.append(("task", task))
     if card is not None:
         d["card"] = card_id(root, card, from_cwd) if card else ""
     pts = d.setdefault("points", [])
     for p in points or []:
         pts.append({"ts": now, "text": p[:300]})
+        evs.append(("point", p))
     d["points"] = pts[-5:]
     if blocker:
         if blocker[:300] != d.get("blocker"):
             d["blocker_since"] = now  # when this blocker was first reported, not the last status call
+            evs.append(("blocker", blocker))
         d["blocker"] = blocker[:300]
     if clear_blocker:
+        if d.get("blocker"):
+            evs.append(("unblock", ""))
         d.pop("blocker", None)
         d.pop("blocker_since", None)
     if sid:  # ties the status to the session's heartbeat
         d["sid"] = sid
     d.update(id=who, name=label or who, ts=now)
     write(f, d)
+    if evs:
+        sid_ = _survivor(root, who)
+        for t, text in evs:
+            sessionlog.append(root, sid_, t, now=now, **({"text": text} if text else {}))
     return d
 
 
@@ -140,7 +160,9 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if mine:
             new["since"] = cur.get("since", now)
         write(f, new)
-        return True, new
+    if not mine:   # a renewal of my own claim is not news
+        sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
+    return True, new
 
 
 def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> tuple:
@@ -154,7 +176,8 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> t
         if not (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka):
             return "held", cur
         f.unlink()
-        return "released", cur
+    sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
+    return "released", cur
 
 
 def snapshot(root: Path) -> dict:
