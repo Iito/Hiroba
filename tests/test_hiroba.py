@@ -880,6 +880,35 @@ class HirobaTest(unittest.TestCase):
             code, _ = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
             self.assertEqual(code, 400, title)
 
+    def test_a_card_title_may_use_the_reply_prefixes_commas_and_apostrophes(self):
+        self.s.config.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        titles = ("[reply] Fix the thread", "[comment] PR 12", "[approval] Ship it", "[requests] More, please",
+                  "Dana's note, v2", "[Reply] it's fine")
+        for title in titles:
+            code, _ = self.call("POST", "/api/draft", {"platform": "slack", "title": title, "content": "x"}, headers=auth)
+            self.assertEqual(code, 201, title)
+        page = self.call("GET", "/")[1]
+        # The title is escaped in the attribute and quoted in the link, never raw.
+        self.assertIn("data-path='slack/Dana&#x27;s note, v2.md'", page)
+        self.assertIn("href='/slack/Dana%27s%20note%2C%20v2.md'", page)
+        self.assertNotIn("Dana's note", page)
+        code, body = self.call("GET", "/slack/Dana%27s%20note%2C%20v2.md")
+        self.assertEqual(code, 200)
+
+    def test_a_refused_title_names_the_characters_and_the_allowed_set(self):
+        self.s.config.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "Hi <b>\"x\"; rm", "content": "x"}, headers=auth)
+        self.assertEqual(code, 400)
+        msg = out.split("\r\n\r\n", 1)[1]
+        for needle in ("'<'", "'>'", "'\"'", "';'", "Allowed:", "[reply]", "[requests]"):
+            self.assertIn(needle, msg)
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "[evil] x", "content": "x"}, headers=auth)
+        self.assertEqual(code, 400)
+        self.assertIn("'['", out)
+        self.assertFalse((self.tmp / "slack" / "[evil] x.md").exists())
+
     def test_go_line_ignores_kubectl_type_flags(self):
         rel = "decisions/[go] mesh mode.md"
         (self.tmp / rel).write_text("Destination: prd\n\n## Commands\n\n```\nkubectl patch cm config-network --type merge -p '{\"mesh-compatibility-mode\":\"disabled\"}'\n```\n")

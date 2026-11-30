@@ -20,7 +20,7 @@ A folder of Markdown files, `<root>/<platform>/<title>.md`, served on the LAN as
 
 ## Writing a draft
 
-One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`.
+One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`. Commas and apostrophes are fine; any other punctuation is refused with a 400 that names it.
 
 ~~~markdown
 Destination: #channel (C0123), thread ts 1795000000.000000 https://example.slack.com/archives/C0123/p1795000000000000
