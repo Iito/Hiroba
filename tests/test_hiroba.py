@@ -2145,6 +2145,16 @@ class HirobaTest(unittest.TestCase):
 
     @needs_crypto
     @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
+    def test_pages_keep_clear_of_the_iphone_home_bar(self):
+        # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
+        # insets read 0 and the fixed bottom bar's buttons sit under it.
+        for page in ("/", "/settings", "/board"):
+            self.assertIn("viewport-fit=cover", self.call("GET", page)[1], page)
+        css = (SERVER / "static" / "app.css").read_text()
+        self.assertRegex(css, r"\.bar\{[^}]*padding-bottom:env\(safe-area-inset-bottom")
+        self.assertIn("calc(140px + env(safe-area-inset-bottom", css)
+        self.assertIn("bottom:calc(18px + env(safe-area-inset-bottom", (SERVER / "static" / "today.css").read_text())
+
     def test_every_inline_script_parses_on_the_signed_in_https_pages(self):
         # The passkey block on /settings shipped with a stray "}" that only the signed-in HTTPS page
         # renders: no Python test saw it, the browser threw a SyntaxError. With self-update set up the

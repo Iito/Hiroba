@@ -40,7 +40,7 @@
 .box{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:6px 14px;box-shadow:var(--shadow)}
 .feed{font-size:12px}.feed div{display:flex;gap:6px;padding:5px 0;border-bottom:1px solid var(--line)}.feed div:last-child{border:0}
 .feed .ok{color:var(--ok)}.feed .q{color:var(--warn)}.feed .w{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#toast2{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast2{position:fixed;bottom:calc(18px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);background:var(--fg);color:var(--bg);padding:8px 16px;border-radius:999px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast2.show{opacity:1}
 .hint{font-size:12px;color:var(--muted);margin-top:16px}
 .c.findings{border-left-color:var(--no)}.c.report{border-left-color:var(--acc)}
