@@ -2043,7 +2043,8 @@ class HirobaTest(unittest.TestCase):
         self.s.set_passcode("correct horse")
         out = self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[1]
         cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
-        for page in ("/", "/settings", "/board", "/login"):
+        cards = [self.put("findings/Review.md", self.FINDINGS), self.put("reports/Why not teams.md", self.REPORT)]
+        for page in ("/", "/settings", "/board", "/login", "/findings", *("/" + urllib.parse.quote(r) for r in cards)):
             html = self.via_proxy("GET", page, **cookie)[1]
             scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
             self.assertTrue(scripts, page)
@@ -4639,6 +4640,125 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("if(!card.querySelector('[data-act=rejected]'))return;", js)  # r on a findings card does nothing
         self.assertIn("'.opt.sel,.fr.sent'", js)  # the refresh doesn't wipe an Undo
         self.assertIn("action: 'verdict'", self.read_static("finding.js"))
+
+    # ---------- findings and report cards: the card pages and the tabs ----------
+
+    def page_of(self, rel):
+        code, html = self.call("GET", "/" + urllib.parse.quote(rel))
+        self.assertEqual(code, 200)
+        return html
+
+    def test_a_findings_card_page_has_per_finding_buttons_and_no_accept_or_reject(self):
+        rel = self.put("findings/Review.md", self.FINDINGS + "")
+        page = self.page_of(rel)
+        self.assertNotIn("decide('accepted')", page)
+        self.assertNotIn("decide('rejected')", page)
+        self.assertNotIn("Reject", page)
+        self.assertNotIn(">Accept<", page)
+        self.assertNotIn("decide('refresh')", page)
+        self.assertIn("decide('asked')", page)  # Ask may stay
+        for fid in ("F1", "F2", "F3"):
+            self.assertIn(f"id='{fid}' data-item='{fid}' data-fsha='{next(f['sha'] for f in self.s.parse_findings(self.FINDINGS) if f['id'] == fid)}'", page)
+        self.assertEqual(page.count("data-fact='fix'"), 2)  # F1 is Fixed: only Ask
+        self.assertIn("<span class='sevtag'>high</span>", page)
+        self.assertIn("<span class='fst fixed'>fixed</span>", page)
+        self.assertIn("Fixed per the agent: commit 3f2a9c1", page)
+        self.assertIn("<span class='fst open'>open</span>", page)
+        self.assertIn("<span class='status pending'>pending</span>", page)
+        self.assertIn("/_static/finding.js", page)
+        self.assertIn("id='fnote'", page)
+        # a verdict shows on the page, with Undo; once every finding has one the card is "tracking"
+        self.verdict(rel, "F2", "fix | only the message")
+        self.verdict(rel, "F3", "wontfix")
+        page = self.page_of(rel)
+        self.assertIn("You chose <b>fix</b>", page)
+        self.assertIn("only the message", page)
+        self.assertIn("data-fact='undo'", page)
+        self.assertIn("<span class='fst wontfix'>won&#x27;t fix</span>", page)
+        self.assertIn("<span class='status tracking'>tracking</span>", page)
+        self.verdict(rel, "F2", "", action="reopened")
+        self.assertIn("<span class='status pending'>pending</span>", self.page_of(rel))
+        # and the history names the finding
+        self.assertIn("you: <b>F2 · verdict</b>", self.page_of(rel))
+
+    def test_a_findings_card_names_the_owner_and_links_the_backlog(self):
+        a, = self.named("alpha")
+        text = "### F1. Slow\n**Tracked:** backlog/slow query.md\n\n### F2. Odd\n**Fixed:** PR 12\n"
+        rel = self.put("findings/Perf.md", text)
+        self.s.set_owner(rel, "alpha", owner_id=a)
+        page = self.page_of(rel)
+        self.assertIn("Fixed per alpha: PR 12", page)  # what the agent wrote, never shown as your click
+        self.assertIn("Tracked: <a href='/backlog/slow%20query.md'>backlog/slow query.md</a>", page)
+
+    def test_a_findings_file_without_finding_sections_stays_a_plain_card(self):
+        rel = self.put("findings/Notes.md", "Destination: x\n\nJust prose, no sections.\n")
+        page = self.page_of(rel)
+        self.assertIn("decide('accepted')", page)
+        self.assertNotIn("data-fact=", page)
+
+    def test_a_report_page_shows_tldr_and_buttons_only_for_its_questions(self):
+        asks = self.put("reports/Why not teams.md", self.REPORT)
+        plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\n- **(a) Prose.** not a choice\n")
+        page = self.page_of(asks)
+        self.assertIn("<h3>TL;DR · about 1 min</h3><p>Teams doubles the auth surface.</p>", page)
+        self.assertEqual(sorted(re.findall(r"<button class='opt[^']*' data-l='(\w+)'", page)), ["1a", "1b", "2a", "2b"])
+        self.assertIn("data-multi='1'", page)
+        self.assertNotIn("decide('accepted')", page)
+        self.assertNotIn("decide('refresh')", page)
+        self.assertIn("id='gosel'", page)
+        self.assertIn("<h3>Your decision</h3>", page)
+        page = self.page_of(plain)
+        self.assertNotIn("<button class='opt", page)  # the prose bullet is not a choice
+        self.assertIn("markRead()", page)
+        self.assertNotIn("decide('accepted')", page)
+        self.assertNotIn("Reject", page)
+        self.assertIn("Not now", page)
+        # Done on a plain report logs read, and the page then says so
+        self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
+        self.assertIn("<span class='status read'>read</span>", self.page_of(plain))
+        self.assertIn("Marked read", self.page_of(plain))
+        self.assertIn("function markRead()", self.read_static("app.js"))
+        self.assertIn("action:'read'", self.read_static("app.js"))
+
+    def test_the_card_page_keys_leave_findings_and_reports_without_accept_or_reject(self):
+        js = self.read_static("app.js")
+        self.assertIn("const CARDWIDE=B.kind==='decisions'||B.kind==='findings'||B.kind==='reports'", js)
+        self.assertIn("e.key==='a' && !CARDWIDE", js)
+        self.assertIn("e.key==='r' && !CARDWIDE", js)
+        self.assertIn("B.kind==='reports'&&B.hasopts==='1'", js)  # 1-9 and g only where there are options
+
+    def test_findings_and_reports_have_tabs_with_their_own_statuses(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.put("findings/Finished.md", self.CLOSED)
+        self.put("reports/Why not teams.md", self.REPORT)
+        plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
+        tab = self.call("GET", "/findings")[1]
+        self.assertIn("Pending 1", tab)
+        self.assertIn("Closed 1", tab)
+        self.assertIn("2 of 3 open · 1 high · 2 to decide", tab)
+        self.assertNotIn("Finished", tab.split("class='inbox'")[1])  # the closed one is under Closed
+        self.assertIn("Finished", self.call("GET", "/findings?show=closed")[1].split("class='inbox'")[1])
+        self.verdict(rel, "F2")
+        self.verdict(rel, "F3", "later")
+        tab = self.call("GET", "/findings")[1]
+        self.assertIn("Tracking 1", tab)
+        self.assertIn("Review", self.call("GET", "/findings?show=tracking")[1])
+        self.assertIn("about 1 min · 2 questions · Teams doubles the auth surface.", self.call("GET", "/reports")[1])
+        self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
+        self.assertIn("Read 1", self.call("GET", "/reports")[1])
+        side = self.call("GET", "/findings")[1]
+        self.assertIn("<span class='dot tracking'>", side)  # the sidebar lists the cards with their status
+        self.assertIn("<span class='dot closed'>", side)
+
+    def test_every_static_file_the_card_pages_link_is_served(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        rep = self.put("reports/Why not teams.md", self.REPORT)
+        for path in ("/", "/" + urllib.parse.quote(rel), "/" + urllib.parse.quote(rep), "/findings", "/reports"):
+            html = self.call("GET", path)[1]
+            urls = set(re.findall(r"(?:src|href)='(/_static/[^']+)'", html))
+            self.assertTrue(urls, path)
+            for u in urls:
+                self.assertEqual(self.call("GET", u)[0], 200, f"{path}: {u}")
 
 
 NODE = shutil.which("node")
