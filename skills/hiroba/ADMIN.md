@@ -102,6 +102,47 @@ Environment=HIROBA_SRC=%h/my-hiroba
 Environment="GIT_SSH_COMMAND=ssh -i %h/.ssh/hiroba_deploy -o IdentitiesOnly=yes -o BatchMode=yes"
 ```
 
+### Dev channel
+
+A second hub, on the same machine, for trying a branch of the repo on a copy of the real hub's cards. Settings → **Hub version** on the dev hub lists the repo's branches, **Deploy** puts the chosen one on dev after its tests pass, and **Copy prod's cards again** refreshes the copy. Only a click deploys: dev never follows a branch by itself. The real hub is never written to.
+
+What dev is: `"dev": true` in its config. It answers no agent (no token, no paired keys, no same-machine rule: agent calls get 403), pairs nothing, sends no push, and every page carries an orange DEV strip with the branch and commit. It has its own port, container, image, compose project, server folder, drafts folder, config folder, clone, updater units and passcode. Nothing of the real hub's is shared except the build lock.
+
+What the copy takes from the real hub's drafts folder, with `rsync --delete --safe-links`, after the tests pass and before the new hub starts, and again on **Copy prod's cards again**: the cards, `state.json`, `decisions.jsonl`, `findings.jsonl`, owners, settings, versions. What it never takes (and never deletes on the dev side): `reviewer.json` (passcode and sessions), `devices.json`, `push.json` and `vapid.json`, `polls.json`, `update/` (a copied `request.json` would start the dev updater), a local `reference.sqlite3`, `.watch_cursor` and `*.tmp`. The real folder is only the source: no hard links, nothing removed from it, and the updater refuses folders that contain each other.
+
+Read-only reference: give dev a Postgres role that can only `SELECT` and set `"database_url"` to it. A dev hub opens the reference without creating tables or seeding rules, browses and searches it, and answers every save with 403 "The reference is read-only on this hub." The grants are the barrier, not the hub. With the default SQLite store the copy leaves `reference.sqlite3` out, so dev starts with an empty reference.
+
+Setup, next to a working hub (every name below is a placeholder; none is shared with the real hub):
+
+1. A read-only database role, if the real hub uses Postgres: `CREATE ROLE hiroba_ro LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 5; GRANT CONNECT ON DATABASE hiroba TO hiroba_ro;`, then in that database `GRANT USAGE ON SCHEMA public TO hiroba_ro; REVOKE CREATE ON SCHEMA public FROM hiroba_ro; GRANT SELECT ON ALL TABLES IN SCHEMA public TO hiroba_ro; ALTER DEFAULT PRIVILEGES FOR ROLE hiroba IN SCHEMA public GRANT SELECT ON TABLES TO hiroba_ro;`. Check `pg_hba.conf` lets the role in.
+2. Its own clone and server folder: `git clone <repo> ~/hiroba-dev-src`, then copy `skills/hiroba/server` of a release that has the dev channel to `~/hiroba-dev-server` and deploy it by hand once. Its `container/.env` must keep it off the real hub:
+   ```
+   COMPOSE_PROJECT_NAME=hiroba-dev
+   HIROBA_NAME=hiroba-dev
+   HIROBA_IMAGE=hiroba-dev:latest
+   HIROBA_DATA=/home/<you>/drafts-dev
+   HIROBA_CONFIG_DIR=/home/<you>/.config/hiroba-dev
+   HIROBA_UID=...   HIROBA_GID=...
+   ```
+   Without the project name a dev `up` would replace the real container.
+3. Its config, `~/.config/hiroba-dev/config.json` (mode 600), with its own port and no `token`: `{"port": 8791, "host": "0.0.0.0", "dev": true, "hostnames": ["dev.inbox.example.com"], "trusted_proxies": [...same as the real hub], "allowed_ips": [...same], "database_url": "postgresql://hiroba_ro:...@127.0.0.1:5432/hiroba"}`. Make the first copy by hand with the rsync line above (the excludes matter), then start it.
+4. Its updater, as user units (copy the real ones and rename them `hiroba-dev-updater.{path,service}`; the path unit watches `%h/drafts-dev/.review/update/request.json`). The service copies the updater from the real hub's deploy, so the only code that runs on the host outside a container is released code (the cost: an updater change can't be tried on dev):
+   ```ini
+   ExecStartPre=/bin/cp %h/hiroba-server/updater/updater.py %h/.cache/hiroba-dev-updater.py
+   ExecStart=/usr/bin/python3 %h/.cache/hiroba-dev-updater.py
+   Environment=HIROBA_SRC=%h/hiroba-dev-src HIROBA_DEPLOY=%h/hiroba-dev-server HIROBA_DATA=%h/drafts-dev
+   Environment=HIROBA_TRACK=branch HIROBA_HEALTH=http://127.0.0.1:8791/login HIROBA_COPY_FROM=%h/drafts
+   Environment=HIROBA_MIN_BASE=v0.19.0 HIROBA_UPDATER_STATE=%h/.cache/hiroba-dev-updater HIROBA_TEST_IMAGE=hiroba-dev-test
+   ```
+   `HIROBA_MIN_BASE` is the first release that has the dev channel (v0.19.0 here): a branch that doesn't contain it (so has the old fixed container name) is refused. Enable the path unit and run the updater once with `--init`.
+5. A name, a proxy host and a certificate for the dev hub, the way the real hub's were made; a firewall rule only for the proxy. Then set its own passcode: `docker exec -it hiroba-dev python3 /app/serve.py set-passcode`. `reviewer.json` is never copied, because dev runs code you haven't released yet.
+
+Passkeys are per hostname (the passkey's relying party is the name in the address bar), so on the dev name you sign in with the dev passcode once and add a dev passkey in Settings → Passkeys; the phone then holds one per name. Cookies are per host as well, so the real hub's sign-in is never sent to dev.
+
+Every deploy and copy takes the build lock (`HIROBA_BUILD_LOCK`, default `~/.cache/hiroba-build.lock`) that the real updater takes around its tests and builds too, so the two never build at once on a small machine. The updater lists only `refs/heads/*` of the repo (never pull-request refs), checks every branch name again, and fetches only the chosen branch by an explicit refspec. Branch code runs in a host-networked container as the dev user: it can read the dev folder and the read-only database password. Deploy only branches of a repo you trust.
+
+Removal: `systemctl --user disable --now hiroba-dev-updater.path`; `docker compose -f container/compose.yml down` in `~/hiroba-dev-server`; `docker rmi hiroba-dev:latest hiroba-dev-test`; delete `~/hiroba-dev-server{,.prev}`, `~/hiroba-dev-src`, `~/drafts-dev`, `~/.config/hiroba-dev`, `~/.cache/hiroba-dev-updater`, the two unit files, the proxy host, DNS record and firewall rule; `DROP OWNED BY hiroba_ro; DROP ROLE hiroba_ro;`. The real hub is untouched.
+
 ### Reference store setup
 
 On by default: the hub keeps the reference in one SQLite file, `<root>/.review/reference.sqlite3` (mode 600), stdlib only, with nothing to set up. Search ranks words in Python, which is plenty for one person's reference (hundreds or a few thousand entries).
