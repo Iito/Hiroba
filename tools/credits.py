@@ -3,7 +3,8 @@
 "Attribution") and draws them as the "Built with" table the README shows.
 
     python3 tools/credits.py                          # print the counts
-    python3 tools/credits.py --svg out/credits.svg    # the table as an image
+    python3 tools/credits.py --svg out/credits.svg    # the table as an image (light theme)
+    python3 tools/credits.py --svg-dark out/credits-dark.svg  # the same for a dark page
     python3 tools/credits.py --json out/credits.json  # the same counts as data
 
 CI (.github/workflows/credits.yml) runs it on every push to main and publishes both files on
@@ -81,9 +82,17 @@ def text(d):
     return "\n".join(lines)
 
 
-def svg(d):
-    """The table as an SVG that follows the reader's light or dark theme. Everything from a
-    trailer is escaped: the image is plain text and shapes, with no script or link."""
+THEMES = {
+    # GitHub's own text colours. An image can't see GitHub's theme (prefers-color-scheme inside
+    # the SVG follows the operating system), so the README picks one of two images with <picture>.
+    "light": {"fg": "#1f2328", "mute": "#59636e", "rule": "#d1d9e0"},
+    "dark": {"fg": "#f0f6fc", "mute": "#9198a1", "rule": "#3d444d"},
+}
+
+
+def svg(d, theme="light"):
+    """The table as an SVG in one theme's colours. Everything from a trailer is escaped: the
+    image is plain text and shapes, with no script or link."""
     w, row, pad = 520, 26, 16
     c1, c2, c3 = pad, 380, 500  # name, then right-aligned numbers
     out, y = [], pad + 14
@@ -116,11 +125,10 @@ def svg(d):
         y += 8
     line((f"{d['tracked']} of {d['commits']} commits say who built them.", "", ""), "f")
     h = y - row + pad
-    style = (":root{--fg:#1f2328;--mute:#59636e;--rule:#d1d9e0}"
-             "@media (prefers-color-scheme:dark){:root{--fg:#f0f6fc;--mute:#9198a1;--rule:#3d444d}}"
-             "text{font:14px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:var(--fg)}"
-             ".n{text-anchor:end;font-variant-numeric:tabular-nums}.h{font-weight:600}.f{fill:var(--mute);font-size:12px}"
-             "line{stroke:var(--rule)}")
+    c = THEMES[theme]
+    style = (f"text{{font:14px -apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;fill:{c['fg']}}}"
+             f".n{{text-anchor:end;font-variant-numeric:tabular-nums}}.h{{font-weight:600}}.f{{fill:{c['mute']};font-size:12px}}"
+             f"line{{stroke:{c['rule']}}}")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
             f'role="img" aria-label="Models and agents that built Hiroba"><style>{style}</style>'
             + "".join(out) + "</svg>\n")
@@ -129,7 +137,8 @@ def svg(d):
 def main(argv):
     d = data()
     wrote = False
-    for flag, render in (("--svg", svg), ("--json", lambda x: json.dumps(x, indent=1) + "\n")):
+    for flag, render in (("--svg", svg), ("--svg-dark", lambda x: svg(x, "dark")),
+                         ("--json", lambda x: json.dumps(x, indent=1) + "\n")):
         if flag in argv:
             i = argv.index(flag)
             if i + 1 >= len(argv):

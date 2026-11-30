@@ -4,6 +4,12 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- The README's "Built with" table is readable in GitHub's dark theme: CI draws a light and a
+  dark image, and the README picks one by GitHub's theme. The image used to follow the computer's
+  theme instead, so dark text sat on GitHub's dark page.
+
 ## 0.18.2
 
 - Settings → Hub version names a release by its tag. v0.18.0 was tagged on a commit whose
