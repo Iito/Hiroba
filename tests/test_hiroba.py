@@ -4499,6 +4499,147 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Read 1", self.call("GET", "/reports?show=read")[1])
         self.assertEqual(self.call("GET", "/" + urllib.parse.quote(asks))[0], 200)
 
+    # ---------- findings and report cards: Today ----------
+
+    CLOSED = "Destination: hiroba hub\n\n### F1. Done thing\n**Fixed:** commit 1\n\n### F2. Not real\n**Withdrawn:** it was a typo\n"
+
+    def old(self, rel, days):
+        t = time.time() - days * 86400
+        os.utime(self.tmp / rel, (t, t))
+
+    def lane(self, html=None):
+        html = html or self.call("GET", "/")[1]
+        return html[html.index("<div id='lane'"):html.index("<div id='rail'")]
+
+    def test_today_shows_open_findings_and_hides_closed_ones(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        gone = self.put("findings/Finished.md", self.CLOSED)
+        self.old(rel, 5)  # a review waits for you however old it is: no "Older" fold for it
+        page = self.call("GET", "/")[1]
+        lane = self.lane(page)
+        self.assertIn("Findings (2 open · 1 high · oldest 5d)", lane)
+        self.assertNotIn("Older, still pending", lane)
+        self.assertIn(f"data-path='{rel}'", lane)
+        self.assertNotIn(gone, lane)
+        self.assertNotIn("Finished", lane)
+        ids = re.findall(r"class='fr' data-item='(F\d)'", lane)
+        self.assertEqual(ids, ["F2", "F3"])  # F1 is Fixed; high first
+        self.assertIn("<span class='sev high'", lane)
+        self.assertEqual(lane.count("data-fact='fix'"), 2)
+        for act in ("later", "wontfix", "ask"):
+            self.assertEqual(lane.count(f"data-fact='{act}'"), 2)
+        card = lane[lane.index("<article class='c findings'"):]
+        card = card[:card.index("</article>")]
+        self.assertNotIn("data-act=", card)  # no whole-card Accept / Reject / Not now
+        self.assertIn("2 of 3 open", card)
+        self.assertIn("href='/findings'><b>2</b> <span>findings open</span>", page)
+        self.assertIn("<title>Today (4) · Hiroba</title>", page)  # the three cards from setUp, and one findings card: "need you" counts cards, not findings
+        # a verdict takes F2 off the rows and into the one-line summary
+        self.assertEqual(self.verdict(rel, "F2")[0], 200)
+        lane = self.lane()
+        self.assertEqual(re.findall(r"class='fr' data-item='(F\d)'", lane), ["F3"])
+        self.assertIn("1 being fixed", lane)
+        self.verdict(rel, "F3", "later")
+        self.assertNotIn("Findings (", self.lane())  # nothing undecided: the card leaves Today
+        self.assertIn("<title>Today (3) · Hiroba</title>", self.call("GET", "/")[1])  # only setUp's cards still need you
+        self.assertIn("<b>2</b> <span>findings open</span>", self.call("GET", "/")[1])  # decided but not closed: still open
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run finding.js")
+    def test_today_finding_buttons_carry_what_the_click_posts(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        lane = self.lane()
+        row = re.search(r"<div class='fr' data-item='F2' data-fsha='([0-9a-f]{64})'>", lane)
+        fin = next(f for f in self.s.parse_findings(self.FINDINGS) if f["id"] == "F2")
+        self.assertEqual(row.group(1), fin["sha"])  # the finding's sha, not the card's
+        self.assertNotEqual(row.group(1), self.sha(rel))
+        self.assertIn(f"data-path='{rel}' data-sha='{self.sha(rel)}'", lane)
+        # today.js asks finding.js for the body; those bodies are what /api/decision takes
+        self.assertIn("findingBody(card.dataset.path,row.dataset.item,row.dataset.fsha,act,", self.read_static("today.js"))
+        self.assertIn("/_static/finding.js", self.call("GET", "/")[1])
+        for act, note, want in (("fix", "", ("verdict", "fix")), ("later", "after 18:00", ("verdict", "later | after 18:00")),
+                                ("wontfix", "", ("verdict", "wontfix")), ("ask", "why?", ("asked", "why?")), ("undo", "", ("reopened", ""))):
+            body = self.finding_body(rel, "F2", row.group(1), act, note)
+            self.assertEqual((body["action"], body["note"]), want, act)
+            self.assertEqual((body["path"], body["item"], body["sha"]), (rel, "F2", row.group(1)))
+            if act != "ask":
+                self.assertEqual(self.call("POST", "/api/decision", body)[0], 200, act)
+        self.assertIsNone(self.finding_body(rel, "F2", row.group(1), "ask", "  "))  # an Ask needs its question
+        self.assertEqual([(e["item"], e["action"]) for e in self.log()], [("F2", "verdict"), ("F2", "verdict"), ("F2", "verdict"), ("F2", "reopened")])
+
+    def read_static(self, name):
+        return (SERVER / "static" / name).read_text()
+
+    def finding_body(self, rel, item, sha, act, note):
+        js = self.read_static("finding.js") + f"\nconsole.log(JSON.stringify(findingBody({json.dumps(rel)},{json.dumps(item)},{json.dumps(sha)},{json.dumps(act)},{json.dumps(note)})))"
+        r = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_today_does_not_flood_with_findings_or_reports(self):
+        for n in range(7):
+            self.put(f"findings/Card {n}.md", "### F1. one\n" + "".join(f"### F{i}. more {i}\n" for i in range(2, 10 if n == 3 else 3)))
+        for n in range(7):
+            self.put(f"reports/Report {n}.md", f"**TL;DR:** tl {n}\n\nbody\n")
+        lane = self.lane()
+        self.assertIn("Findings (", lane)
+        self.assertIn("<summary>2 more findings cards</summary>", lane)
+        self.assertEqual(lane.count("<article class='c findings'"), 7)  # five shown, two folded in the same group
+        self.assertEqual(lane[:lane.index("2 more findings cards")].count("<article class='c findings'"), 5)
+        self.assertIn("<summary>3 more to decide</summary>", lane)  # one card has 9 undecided: six rows, three folded
+        self.assertIn("To read (7)", lane)
+        self.assertIn("<summary>2 more reports</summary>", lane)
+        self.assertIn("<title>Today (10) · Hiroba</title>", self.call("GET", "/")[1])  # three cards from setUp, seven findings cards; no report asks anything
+
+    def test_today_orders_findings_cards_high_first_then_oldest(self):
+        a = self.put("findings/A normal old.md", "### F1. a\n")
+        b = self.put("findings/B high new.md", "### F1. b\nSeverity: high\n")
+        c = self.put("findings/C normal older.md", "### F1. c\n")
+        self.old(a, 3), self.old(c, 9)
+        lane = self.lane()
+        self.assertEqual([lane.index(x) for x in ("B high new", "C normal older", "A normal old")], sorted(lane.index(x) for x in ("B high new", "C normal older", "A normal old")))
+
+    def test_today_to_read_shows_reports_with_their_questions_inline(self):
+        plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\nbody\n")
+        asks = self.put("reports/Why not teams.md", self.REPORT)
+        self.old(plain, 4)
+        page = self.call("GET", "/")[1]
+        lane = self.lane(page)
+        self.assertIn("To read (2)", lane)
+        self.assertIn("about 1 min · 2 questions", lane)
+        self.assertIn("<div class='tldr'>Teams doubles the auth surface.</div>", lane)
+        card = lambda rel: (lambda t: t[:t.index("</article>")])(lane[lane.index(f"<article class='c report' tabindex='0' data-path='{rel}'"):])
+        self.assertIn("data-act='read'", card(plain))  # no questions: Done is "read"
+        self.assertNotIn("<button class='opt", card(plain))
+        self.assertIn("data-act='sendsel'", card(asks))  # questions: Done sends the picks
+        self.assertNotIn("data-act='read'", card(asks))
+        self.assertEqual(re.findall(r"data-q='(\d)' data-combine='\d' data-l='(\w+)'", card(asks)), [("1", "a"), ("1", "b"), ("2", "a"), ("2", "b")])
+        self.assertEqual(len(re.findall(r"<button class='opt", card(asks))), 4)  # the Analysis bullet got no button
+        self.assertNotIn("Looks like an option", lane)
+        for label in ("Open</a>", "data-act='asked'", "data-act='dismissed'"):
+            self.assertIn(label, card(asks))
+        self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", card(asks))
+        self.assertIn("<title>Today (4) · Hiroba</title>", page)  # setUp's three, and only the report with questions needs you
+        self.assertNotIn("Older, still pending", lane)
+        self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
+        self.assertIn("To read (1)", self.lane())
+
+    def test_today_recent_clicks_name_the_finding_with_its_verdict(self):
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        self.verdict(rel, "F2", "fix | now")
+        self.verdict(rel, "F3", "x", action="asked")
+        self.verdict(rel, "F3", "", action="reopened")
+        feed = self.call("GET", "/")[1]
+        feed = feed[feed.index("class='box feed'"):]
+        self.assertIn("<b>F2: fix</b>", feed)
+        self.assertIn("<b>F3: asked</b>", feed)
+        self.assertIn("<b>F3: reopened</b>", feed)
+
+    def test_today_js_keys_leave_findings_cards_alone(self):
+        js = self.read_static("today.js")
+        self.assertIn("if(!card.querySelector('[data-act=rejected]'))return;", js)  # r on a findings card does nothing
+        self.assertIn("'.opt.sel,.fr.sent'", js)  # the refresh doesn't wipe an Undo
+        self.assertIn("action: 'verdict'", self.read_static("finding.js"))
+
 
 NODE = shutil.which("node")
 
