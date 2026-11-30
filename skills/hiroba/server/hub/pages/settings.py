@@ -215,6 +215,9 @@ def notify_html() -> str:
     head = ("<h2 id='sec-notify'>Notifications</h2><p class='meta'>A notification on your phone or computer when an agent "
             "puts a new card in the inbox. The message is encrypted for your device: the push service (Apple, Google, "
             "Mozilla) only carries it.</p>")
+    if config.DEV:
+        return head + ("<div class='card'><div class='row2 none'><div class='t'><span>This is a dev hub: it sends no "
+                       "notifications. The real inbox does.</span></div></div></div>")
     if not webpush.available():
         return head + ("<div class='card'><div class='row2 none'><div class='t'><span>Notifications need the "
                        "<code>cryptography</code> package on the server (the container has it).</span></div></div></div>")
@@ -256,6 +259,9 @@ def notify_html() -> str:
 
 def machines_html() -> str:
     """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
+    if config.DEV:
+        return ("<div id='machines'><h2>Machines</h2><div class='card'><div class='row2 none'><div class='t'><span>This is a dev hub: "
+                "agents talk to the real inbox, so nothing pairs here and no agent key works.</span></div></div></div></div>")
     reqs = "".join(
         f"<div class='row2'><div class='t'><b>{esc(p['name'])}</b><span>wants to pair · {esc(p['ip'])} · {esc(ago(p['ts']))}</span></div>"
         f"<button class='sm' onclick=\"pairAct('deny','{esc(p['id'])}','')\">Deny</button></div>"
@@ -399,7 +405,7 @@ def settings_page() -> bytes:
         "async function pairAct(a,id,name){if(a==='revoke'&&!confirm('Revoke '+name+'? Its key stops working right away.'))return;"
         "const r=await fetch('/api/pair/'+a,{...J,body:JSON.stringify({id})});if(r.ok)location.reload()}"
         # New requests show up without a reload, so unsaved settings edits survive: swap only the Machines block.
-        "setInterval(async()=>{const p=document.getElementById('pair-pin');if(document.activeElement===p||p.value)return;"
+        "setInterval(async()=>{const p=document.getElementById('pair-pin');if(!p||document.activeElement===p||p.value)return;"
         "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
         "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
         "</script>"

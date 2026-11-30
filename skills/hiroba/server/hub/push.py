@@ -11,6 +11,7 @@ import urllib.parse
 from pathlib import Path
 
 import webpush  # webpush.py next to serve.py: the same module object serve.py and the tests see
+from hub import config
 from hub.config import REVIEW, ROOT, STOPPING, _set, _setting
 from hub.store import visible
 
@@ -50,6 +51,8 @@ def _json_save_private(path: Path, d) -> None:
 
 
 def push_keys() -> dict:
+    if config.DEV:  # never make vapid.json on a dev hub
+        raise RuntimeError("dev hub: notifications are off")
     with _push_lock:
         k = _json_load(VAPID, {})
         if not (k.get("private") and k.get("public")):
@@ -89,6 +92,8 @@ def push_remove(sub_id: str) -> bool:
 def push_send(message: dict, only: str = "") -> dict:
     """Send to every subscribed device (or one): {"sent": n, "gone": n, "failed": n}. A device the push
     service says is gone (404/410) is dropped; one that fails 10 times in a row too."""
+    if config.DEV:
+        return {"sent": 0, "gone": 0, "failed": 0}
     keys, out = push_keys(), {"sent": 0, "gone": 0, "failed": 0}
     results = {}
     for sub in push_subs():
@@ -157,7 +162,7 @@ def card_notice(new: list) -> dict:
 
 def push_watch_once() -> list:
     """One pass of the watcher: the new cards it announced (and now counts as seen)."""
-    if not push_subs():
+    if config.DEV or not push_subs():
         return []
     now = _card_paths()
     with _push_lock:
@@ -172,6 +177,8 @@ def push_watch_once() -> list:
 
 
 def push_watcher() -> None:
+    if config.DEV:
+        return
     while not STOPPING.is_set():
         try:
             push_watch_once()

@@ -28,6 +28,11 @@ def _setting(name: str, default):
     return os.environ.get("HIROBA_" + name.upper()) or _cfg.get(name, default)
 
 
+def _flag(value) -> bool:
+    """A setting that is on: true, 1, yes or on, as a JSON value or an environment string."""
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
 def _set(value) -> set:
     items = value.split(",") if isinstance(value, str) else (value or [])
     return {i.strip().lower() for i in items if i.strip()}
@@ -46,6 +51,12 @@ TOKEN = _setting("token", "")
 # Set "host": "0.0.0.0" to pair a first device.
 HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _setting("trusted_proxies", [])
                                       or (ROOT / ".review" / "devices.json").exists()) else "127.0.0.1")
+
+# A dev hub (a branch under test, beside the real one). Read as config.DEV. It is quiet by construction:
+# no agent API (no token, paired key or same-machine rule opens it), no pairing, no push, and its pages
+# say DEV everywhere. A hub with its copy of someone's cards must never answer for the real one.
+DEV = _flag(_setting("dev", False))
+DEV_AGENT_MSG = "dev hub: agents talk to prod"
 
 BOARD_LOCK = threading.Lock()
 # Shutdown: set on SIGTERM so long-polls answer at once and their clients reconnect to the next process.
