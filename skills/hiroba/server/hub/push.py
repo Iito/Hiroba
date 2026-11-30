@@ -1,5 +1,5 @@
 """Web Push: VAPID keys, subscriptions, sending, and the watcher that announces new cards.
-Layer: config -> store -> push. card_notice reads load_settings from hub.settings (bottom import)."""
+Layer: config -> store -> push. card_notice reads load_settings from hub.settings and the card parsers from hub.drafts (bottom imports)."""
 from __future__ import annotations  # "dict | None" hints on Python 3.9
 
 import json
@@ -129,12 +129,27 @@ def _card_paths() -> set:
             if visible(f) and not f.relative_to(ROOT).as_posix().startswith(PUSH_SKIP)}
 
 
+def _card_label(plat: str, rel: str) -> str:
+    """"Findings · 2 high" or "Report · 1 question": what a findings card or report is, and what in it needs a look."""
+    try:
+        text = (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if plat == "findings":
+        high = sum(1 for f in parse_findings(text) if f["severity"] == "high")
+        return "Findings" + (f" · {high} high" if high else "")
+    n = len(parse_report(text)["questions"]["groups"])
+    return "Report" + (f" · {n} question{'s' if n != 1 else ''}" if n else "")
+
+
 def card_notice(new: list) -> dict:
     """What the notification says: the card's title for one, a count and the first few for several."""
     names = [Path(r).stem for r in sorted(new)]
     if len(new) == 1:
         plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
         label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
+        if plat in ("findings", "reports"):
+            label = _card_label(plat, new[0])
         return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
     return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
             "url": "/", "tag": "hiroba-card"}
@@ -166,4 +181,5 @@ def push_watcher() -> None:
 
 
 # Upward name (push is below settings): bound at the end so the import cycle resolves, only called at run time.
+from hub.drafts import parse_findings, parse_report  # noqa: E402
 from hub.settings import load_settings  # noqa: E402

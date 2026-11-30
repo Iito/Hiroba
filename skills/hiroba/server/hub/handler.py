@@ -6,8 +6,10 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -18,7 +20,7 @@ import webpush  # webpush.py next to serve.py: notifications to the reviewer's d
 import board  # board.py next to serve.py: the session-board core, shared with the CLI
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
-from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS,
+from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, mac_of, own_addresses)
 from hub.store import (SAFE_SEG, TITLE_SEG, card_owners, history, jsonl_lines, load_state, record, sanitize_seg,
@@ -33,8 +35,8 @@ from hub.reviewer import (REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_
 from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
-from hub.drafts import (ITEM_ID, STATUS_ORDER, TLDR, VERDICT_WORDS, drafts, find_finding, fmt_choice, mention_map, parse,
-                        parse_decision, parse_report, rebuild, resolved_line, unanswered)
+from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse,
+                        parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
 from hub.settings import (clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
@@ -453,6 +455,8 @@ class Handler(BaseHTTPRequestHandler):
                                                            urgent=body.get("urgent") is True)})
         if path == "/api/draft":
             return self.create_draft(body)
+        if path == "/api/finding":
+            return self.finding_resolution(body)
         if path.startswith("/api/ref/"):
             return self.ref_post(path, body)
         if path.startswith("/api/refui/"):
@@ -509,6 +513,8 @@ class Handler(BaseHTTPRequestHandler):
         folder = rel.parts[0] if len(rel.parts) > 1 else ""
         if action == "verdict":
             return "bad request: a verdict needs an item"
+        if folder == "findings" and action in ("accepted", "rejected") and parse_findings(data.decode("utf-8", errors="replace")):
+            return "bad request: a findings card has no whole-card Accept or Reject: send a verdict on each finding (item F1, F2, ...)"
         if action == "read" and folder != "reports":
             return "bad request: only a report can be marked read"
         if folder == "reports" and action in ("read", "chose"):
@@ -538,6 +544,33 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
         record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"])
         self.send(200, b"ok", "text/plain")
+
+    def finding_resolution(self, body: dict) -> None:
+        """An agent's Fixed / Withdrawn / Tracked line under one finding of a findings/ card, written under the
+        hub's lock so a remote session doesn't overwrite the file. The agent key opens it, not a reviewer
+        cookie: it is the agent's word, and the page shows it as "per <owner>". The finding's sha doesn't change."""
+        if not self.token_ok():
+            return
+        kind, item, ref = body.get("kind"), body.get("item"), check_ref(body.get("ref"))
+        if (not isinstance(body.get("path"), str) or kind not in RESOLUTION_KINDS
+                or not isinstance(item, str) or not ITEM_ID.match(item)):
+            return self.send(400, b"bad request: needs path, item (F1, F2, ...) and kind (fixed, withdrawn or tracked)", "text/plain")
+        if not ref:
+            return self.send(400, b"bad request: ref is one line of 1 to 300 characters", "text/plain")
+        rel, target = self.resolve(body["path"])
+        if (target is None or target.is_dir() or target.suffix.lower() != ".md" or len(rel.parts) < 2
+                or rel.parts[0] != "findings"):
+            return self.send(404, b"not found: path must be an existing card in findings/", "text/plain")
+        with LOCK:
+            text = target.read_bytes().decode("utf-8", errors="replace")
+            new = set_resolution(text, item, kind, ref)
+            if new is None:
+                return self.send(400, b"bad request: no such finding", "text/plain")
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(new.encode())
+            os.replace(tmp, target)
+        fin = find_finding(new, item)
+        self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"]})
 
     def has_key(self) -> bool:
         """Whether the request carries a valid agent key: the shared TOKEN from the config file, or

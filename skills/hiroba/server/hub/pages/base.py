@@ -81,6 +81,23 @@ def href(rel: str) -> str:
     return "/" + urllib.parse.quote(rel)
 
 
+def keys_hint(active: str, items: list) -> str:
+    """The keyboard hint under the menu, with only the keys the card on this page answers to: a findings card has
+    no whole-card accept, reject or update, a report only the picks of its questions (see the keydown handler in app.js)."""
+    folder = active.split("/")[0] if "/" in active else ""
+    nav = "<kbd>j</kbd>/<kbd>k</kbd> next/prev"
+    if folder == "findings":
+        return f"<div class='keys'><kbd>e</kbd> edit<br>{nav}<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
+    if folder == "reports":
+        me = next((d for d in items if d["rel"] == active), {})
+        pick = "<kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>" if (me.get("report") or {}).get("questions") else ""
+        return f"<div class='keys'><kbd>e</kbd> edit<br>{pick}{nav}<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
+    return (
+        "<div class='keys'><kbd>a</kbd> accept <kbd>r</kbd> reject <kbd>e</kbd> edit<br><kbd>u</kbd> ask for an update<br>decisions: <kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>"
+        "<kbd>j</kbd>/<kbd>k</kbd> next/prev <kbd>c</kbd> copy<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
+    )
+
+
 def sidebar(active: str, items: list) -> str:
     cur = active.split("/")[0] if active else ""
     pend = sum(1 for d in items if d["status"] == "pending")
@@ -126,10 +143,7 @@ def sidebar(active: str, items: list) -> str:
     if active == "today":
         out.append("</aside>")
         return "".join(out)
-    out.append(
-        "<div class='keys'><kbd>a</kbd> accept <kbd>r</kbd> reject <kbd>e</kbd> edit<br><kbd>u</kbd> ask for an update<br>decisions: <kbd>1</kbd>-<kbd>9</kbd> pick <kbd>g</kbd> recommended <kbd>n</kbd> not now<br>"
-        "<kbd>j</kbd>/<kbd>k</kbd> next/prev <kbd>c</kbd> copy<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div></aside>"
-    )
+    out.append(keys_hint(active, items) + "</aside>")
     return "".join(out)
 
 

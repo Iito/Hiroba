@@ -582,6 +582,14 @@ def cmd_claim(a, root: Path) -> None:
     sys.exit(1)
 
 
+def cmd_finding(a, root: Path) -> None:
+    """Mark a finding of a findings/ card fixed, withdrawn or tracked: the hub writes the line under it."""
+    code, d = http("POST", "/api/finding", {"path": a.card, "item": a.item, "kind": a.kind, "ref": a.ref})
+    if code != 200:
+        sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
+    print(f"{d['item']} {d['resolution']} in {d['path']}")
+
+
 def cmd_release(a, root: Path) -> None:
     who = me(a, root, files=not remote()[0])
     if remote()[0]:
@@ -1009,6 +1017,11 @@ def main() -> None:
     r = sub.add_parser("release")
     r.add_argument("card")
     r.add_argument("--as", dest="name")
+    fz = sub.add_parser("finding", help="write Fixed / Withdrawn / Tracked under a finding of a findings/ card, through the hub")
+    fz.add_argument("kind", choices=("fixed", "withdrawn", "tracked"))
+    fz.add_argument("card", help="the card, e.g. findings/Review.md")
+    fz.add_argument("item", help="the finding, e.g. F3")
+    fz.add_argument("--ref", required=True, help="a commit, PR or card link (fixed), why it isn't real (withdrawn), backlog/<title>.md (tracked); one line, up to 300 characters")
     sub.add_parser("list")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
@@ -1078,7 +1091,7 @@ def main() -> None:
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
-     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave,
+     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding,
      "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 
