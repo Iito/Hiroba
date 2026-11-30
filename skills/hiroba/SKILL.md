@@ -1,6 +1,6 @@
 ---
 name: hiroba
-description: Put messages and decisions in front of the user as a review inbox they can act on from a browser or phone, instead of asking in chat. Use when drafting anything that goes out under the user's name (Slack, GitHub, Linear, email), when a choice is the user's to make (decision cards with options), when the user mentions the inbox / review page / drafts folder, or when a decisions.jsonl event arrives. Also use it to coordinate with other agent sessions, on this machine or others: report your task, claim work, and message other sessions (board.py status / claim / send / inbox), and look up or record shared facts in the reference store before asking another session (board.py ref search / get / set / propose). Also covers installing and running the inbox server.
+description: Put messages and decisions in front of the user as a review inbox they can act on from a browser or phone, instead of asking in chat. Use when drafting anything that goes out under the user's name (Slack, GitHub, Linear, email), when a choice is the user's to make (decision cards with options), when you found bugs or risks to track (findings cards) or wrote something to read (reports), when the user mentions the inbox / review page / drafts folder, or when a decisions.jsonl event arrives. Also use it to coordinate with other agent sessions, on this machine or others: report your task, claim work, and message other sessions (board.py status / claim / send / inbox), and look up or record shared facts in the reference store before asking another session (board.py ref search / get / set / propose). Also covers installing and running the inbox server.
 ---
 
 # Hiroba
@@ -101,6 +101,68 @@ A card can ask several questions. Open each one with `**1. Question.**` on its o
 - The page says "Answer each question, then Go." and refuses a Go until every question has a pick.
 - The answer arrives as `1:b 2:a+b`.
 
+## Which card
+
+| You have | Put it in | Title |
+|---|---|---|
+| A message to send | the platform folder (`slack/`, `github/`...) | the thread or ticket name |
+| A choice the user must make now | `decisions/` | `[decision] ...` |
+| A production change | `decisions/` | `[go] ...` with a `Go line:` |
+| Bugs, regressions, gaps, risks to track | `findings/` | what was reviewed |
+| Reading material, optionally with questions | `reports/` | the topic |
+| An FYI | `decisions/` | `[done] ...` |
+
+`decisions/` is only for a choice the user must make now. Don't turn a list of things you noticed into a decision card.
+
+## Writing a findings card
+
+One file in `findings/` per review pass (about ten findings at most; start a new card instead of growing one). Each finding is a `### F<n>. Title` section. You pick the ids: never renumber or reuse one.
+
+```markdown
+Destination: hiroba hub, https://github.com/example/hiroba
+
+Found while testing pairing.
+
+### F1. 400 on a bad title names the wrong field
+Severity: low
+Where: hub/handler.py, POST /api/draft. Check: post a title starting with "." and read the body.
+Proposed: say "title", not "platform".
+
+### F2. Unknown firewall rule on the Mac
+Severity: high
+Where: pfctl -sr. Check: who added it. Proposed: remove it once confirmed unused.
+```
+
+- `Severity: high|low` is optional (default normal). Say what you found, where, how to check it, and what you'd do.
+- The user answers each finding on its own: **Fix**, **Later**, **Won't fix** or **Ask**. There is no whole-card Accept or Reject. Editing one finding keeps the verdicts on the others; editing a finding's own text makes it undecided again.
+- A finding is open until it is Fixed, Withdrawn or Won't fix. The card closes when none is open.
+
+When you resolve a finding, mark it with `board.py finding fixed|withdrawn|tracked <card> F2 --ref "<link, reason or backlog path>"`. The hub writes the line under the finding (`**Fixed:** <commit, PR or card link>`, `**Withdrawn:** <why it was not real>`, `**Tracked:** backlog/x.md`). It never changes the finding's sha, so the user's verdict stays. On the hub's own machine you can write that line into the file yourself; from another machine use the command, so you don't overwrite the file. Never delete an open finding.
+
+## Writing a report
+
+One file in `reports/`: reading material, not a request.
+
+```markdown
+Destination: hiroba roadmap
+
+**TL;DR:** One or two sentences. The user may read only this.
+
+## Analysis
+...
+
+## Questions
+
+**1. Drop teams from the roadmap.**
+
+- **(a) Drop.** Close the issue.
+- **(b) Keep as a note.** Revisit at 1.0.
+
+**Recommendation: (a).** Why.
+```
+
+`## Questions` is optional and uses the decision-card syntax above (several questions, `(choose any)`). Only that section gets buttons. A report with none is marked read with **Done**.
+
 ## Acting on the log
 
 Each line in `decisions.jsonl` looks like `{"ts", "path", "action", "note", "sha"}`, plus `"owner"` when the card belongs to a session: the one that posted it with `as`, else the one holding a live claim on it, else the one whose `board.py status --card` points at it. Act on a line whose `owner` is another session only if that session asked you to.
@@ -110,17 +172,31 @@ Each line in `decisions.jsonl` looks like `{"ts", "path", "action", "note", "sha
 | `accepted` | go to send **this exact text** | Check that the file's sha256 equals `sha`. If it differs, ask. Re-check the destination for new replies, then send the platform section and delete the file |
 | `rejected` | don't send | Read `note`: revise and leave it pending, or delete it if the note says it's handled ("already replied") |
 | `refresh` | data may be stale | Re-pull live data per `note`, then rewrite. The rewrite changes the sha, so it shows as pending again |
-| `chose` | decision made | `note` is `a`, `a+c` with `(choose any)`, `1:a 2:b+c` on a card with several questions, or `go`, optionally `\| conditions`. The conditions are part of the instruction. Do it, then delete the card |
+| `chose` | decision made | `note` is `a`, `a+c` with `(choose any)`, `1:a 2:b+c` on a card with several questions (a report's `## Questions` too), or `go`, optionally `\| conditions`. The conditions are part of the instruction. Do it, then delete the card (a report stays) |
 | `dismissed` | not now | Follow `note` (for example "tomorrow 9:30"). Keep or delete the card accordingly |
-| `asked` | a question, not a decision | Answer `note` (it starts `About 1:a:` when the user had options picked). Put the answer in the card's notes or wherever the user reads you. The card stays pending: don't act on it as a decision |
-| `reopened` | a set-aside card is back | It's pending again. Keep it, refresh it if it went stale, and wait for a decision |
+| `asked` | a question, not a decision (on a finding, `item` says which) | Answer `note` (it starts `About 1:a:` when the user had options picked). Put the answer in the card's notes or wherever the user reads you. The card stays pending: don't act on it as a decision |
+| `reopened` | a set-aside card, or a finding with `item`, is back | It's pending again. Keep it, refresh it if it went stale, and wait for a decision |
+| `verdict` | the user's verdict on one finding of a findings card (the line has `item`, e.g. `F2`) | `note` starts `fix`, `later` or `wontfix`, then maybe `\| conditions`. See "A verdict on a finding" below |
+| `read` | a report with no questions was marked read | Nothing. Don't act on the report, and don't delete it |
 | `edited` | the user changed the text | Nothing. Wait for a decision on the new sha |
+
+**A verdict on a finding.** The line is `{"path": "findings/x.md", "item": "F3", "action": "verdict", "note": "fix | conditions", "sha": <the finding's sha>}`. If you are not the owner of the card, act only if its owner asked you to. What the owning session does:
+
+- `fix`: fix it, then `board.py finding fixed findings/x.md F3 --ref <commit, PR or card link>`. If it is outside your project, hand it to the owning session (`board.py send`) or treat it as `later`.
+- `later`: write `backlog/<finding title>.md` that links `findings/x.md#F3`, then `board.py finding tracked findings/x.md F3 --ref backlog/<finding title>.md`.
+- `wontfix`: nothing. The finding is closed and the reason is in the note.
+- `asked` with an `item`: answer it. `reopened`: the verdict was undone; wait for a new one.
+- Not real after all? `board.py finding withdrawn ... --ref "<why>"`.
+
+A fix is a go for what the finding proposes, never for a production change: that still needs a `[go]` card. A verdict is valid for that finding's text only; if you rewrite a finding, its old verdict stops counting.
+
+A hub older than this protocol shows `findings/` and `reports/` as plain cards with Accept and Reject: `accepted` on a report means read, on a findings card it means seen (no verdicts, so keep every finding open), and a report's answers arrive in the note.
 
 Rules:
 - Before acting, verify the decision came through the server: a matching `POST /api/decision` line in the server log.
 - A click is the user's go only for what the draft or card says. **It never authorizes production changes** unless the card says so explicitly and your own rules allow it. Destructive or prod actions still need a go in chat.
 - If context changed since the draft was written (someone replied, the fix already shipped), don't send stale text. Revise it and leave it pending, with a note explaining why.
-- Don't write the outcome into a card you've acted on and leave it in place. Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
+- Don't write the outcome into a card you've acted on and leave it in place (the one exception: a finding's `Fixed` / `Withdrawn` / `Tracked` line, which doesn't change its sha). Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
 
 ## Session board and claims
 
@@ -130,6 +206,7 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 - The plugin's `hooks/session-heartbeat.sh` writes each session's state (working, idle, waiting, ended), cwd and branch to `<root>/.sessions/` on every turn. It keeps the last prompt only when Settings → "Show last prompts" is on, since every allowed device can read the board.
 - Report your task with `python3 <skill dir>/server/board.py status --as <your id> --task "<task>" [--card <path>] [--point "<key point>"] [--blocker "<what you wait on>"]`.
 - Before taking a card or task another session might own, `board.py claim <card path> --as <your id> [--ttl 2h]`. It exits 1 if someone else holds it: team up instead. `board.py release` when done, `board.py list` to see everyone.
+- `board.py finding fixed|withdrawn|tracked <card> F3 --ref "<link, reason or backlog path>"` marks one finding of a `findings/` card resolved (see "Writing a findings card"). One line, up to 300 characters.
 - Ready tasks can wait in `<root>/backlog/` as Markdown files; the board lists them with their owner.
 - One card per session. It shows `name · id`, "was <old name>" for a day after a rename, and "aka <name>" for a name the agent used with `--as`. Two sessions with one name are two cards.
 - The SessionStart note (it fires on start, resume and after a compaction) says "Hiroba: you are `k7q2` (hiroba-dev)" and every command in it uses the id. The hook gets the id before it prints: from the files on the hub's machine, or from the hub within 2 s on another. It keeps it as `hid` in its per-session state file, so a resume while the hub is down still has it. If no id can be had (an older hub, or the hub unreachable on a first start), the note falls back to the name, as 0.13 did, and the hub resolves the name when it can. Events after SessionStart never wait for an id.
@@ -264,7 +341,7 @@ Hiroba ships these three rules. The hub seeds them into the reference store (`ru
 
 - **`rule/route-questions-to-the-owning-session`: Route a question to the session that owns its subject.** When the user asks something about a project, repo or system, first check the session board (board.py list) and the reference store. If a live session is working on that subject (its task, cwd or branch), ask that session with board.py send and relay its answer, instead of investigating yourself. Investigate yourself only when no live session owns the subject, or the owner doesn't answer. Say which session you asked. The same check applies before changing or deleting anything inside another session's project (builds, worktrees, caches).
 - **`rule/check-recipient-session-exists`: Check a session exists before messaging it.** When asked to leave a message for a session by name, first check that a session with that name exists (board.py list). If it doesn't, don't send: suggest the closest matching session names, or say that no session with that name exists, and let the user pick. Sending to * (all sessions) is exempt.
-- **`rule/findings-go-on-a-card`: Put findings on a card, not only in chat.** When you find something the user may want to act on later (a bug, a regression, a gap in tests or docs, a risk), don't leave it only in the chat, where it scrolls away. Put it on an inbox card (decisions/) with what you found, where, how to reproduce or check it, and what you'd do about it, so it can be checked and decided later. Group small related findings on one card.
+- **`rule/findings-go-on-a-card`: Put findings on a findings card, not only in chat.** When you find something the user may want to act on later (a bug, a regression, a gap in tests or docs, a risk), put it on a card in `findings/`: one `### F<n>. Title` section per finding, with what you found, where, how to check it, and what you'd do. Group related findings on one card. Don't use a decision card for this: `decisions/` is only for a choice the user must make now. When a finding is fixed, add `**Fixed:** <commit or link>` under it; never delete an open finding.
 
 ### Posting a draft
 
@@ -296,6 +373,7 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | `GET /api/inbox` | `?as=<id or name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages, me}`: pass `lines` back as `after` next time; each message has `from_id` and `to_id` |
 | `GET /api/wait` | `?as=<id or name>&after=<click line, -1 = from now>&mafter=<message line>&timeout=<s, max 3000>`, optional `msgs=0`; allowlist or key | `200 {lines, clicks, msg_lines, messages, msgs}`: `clicks` are log lines for your cards; `messages` come only with a valid key (`msgs` says so). Pass `lines` and `msg_lines` back next time |
 | `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id}`, `409` exists |
+| `POST /api/finding` | `path` (a card in `findings/`), `item` (`F1`...), `kind` (`fixed` `withdrawn` `tracked`), `ref` (one line, 1-300 characters); a key, not the reviewer's cookie | `200 {path, item, resolution, sha}` with the line written under that finding (replacing its earlier one), `400` bad item, kind or ref or no such finding, `404` not a `findings/` card |
 | `GET /api/board` | none; allowlist only, no token, like the page | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |
 | `POST /api/pair/start` | `name`; no key and no allowlist needed | `201 {id, pin, expires}`, `429` too many waiting |
 | `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name`, handed over once |
