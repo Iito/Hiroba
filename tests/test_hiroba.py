@@ -2245,6 +2245,19 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s._ver_of(""), "")
         self.assertEqual(self.s._ver_of(None), "")
 
+    def test_a_release_is_named_by_its_tag_when_its_subject_has_no_version(self):
+        # v0.18.0 was tagged on "README: count the commit that added the table": the panel showed
+        # a bare sha, and the release looked like an untagged commit.
+        self.assertEqual(self.s._ver_of("README: x", "v0.18.0"), "0.18.0")
+        self.assertEqual(self.s._ver_of("hiroba 0.17.2: x", "v0.18.0"), "0.18.0")
+        self.assertEqual(self.s._ver_of("hiroba 0.17.2: x", "nightly"), "0.17.2")
+        self.updater_ready(track="releases", latest={"sha": "b" * 40, "subject": "README: count the commit", "tag": "v0.18.0",
+                                   "checked": time.time(), "fast_forward": True,
+                                   "commits": [{"sha": "b" * 40, "subject": "README: count the commit"}]})
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("Newer release: <b class='uv'>v0.18.0</b>", page)
+        self.assertIn("Update to v0.18.0", page)
+
     def test_hub_version_leads_with_the_version_and_keeps_the_short_sha(self):
         self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
         page = self.call("GET", "/settings")[1]

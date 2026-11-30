@@ -4,6 +4,13 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.18.2
+
+- Settings → Hub version names a release by its tag. v0.18.0 was tagged on a commit whose
+  subject has no version, so the page showed a bare sha and the release looked like an untagged
+  commit. The updater now records the tag of what's running and of the previous version too.
+- AGENTS.md: tag the release commit itself.
+
 ## 0.18.1
 
 - The README's "Built with" table is an image that CI redraws on every push to `main` and

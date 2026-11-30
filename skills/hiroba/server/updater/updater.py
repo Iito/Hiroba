@@ -138,7 +138,21 @@ def commit(sha: str) -> dict:
         subject = git("log", "-1", "--format=%s", sha, check=False)
     except Exception:
         subject = ""
-    return {"sha": sha, "subject": subject}
+    return {"sha": sha, "subject": subject, "tag": release_tag(sha)}
+
+
+def release_tag(sha: str) -> str:
+    """The highest vX.Y.Z tag on this exact commit, or "". The Settings page names a version by it:
+    a release tagged on a commit whose subject carries no version would otherwise show as a bare sha."""
+    try:
+        tags = git("tag", "-l", "v[0-9]*", "--sort=-v:refname", "--points-at", sha, check=False).splitlines()
+    except Exception:
+        return ""
+    for tag in tags:
+        parts = tag[1:].split(".")
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            return tag
+    return ""
 
 
 def newest_release() -> tuple:

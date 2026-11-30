@@ -257,6 +257,14 @@ class ReleaseTrackTest(UpdaterTest):
         self.assertEqual(st["state"], "done", st.get("log"))
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
 
+    def test_the_running_release_is_named_by_its_tag(self):
+        two = self.push("v2")  # its subject names no version: the tag does
+        self.tag("v0.10.0", two)
+        st = self.ask("apply", two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((st["running"]["tag"], st["latest"]["tag"]), ("v0.10.0", "v0.10.0"))
+        self.assertEqual(self.ask("check")["running"]["tag"], "v0.10.0")
+
     def test_a_tag_off_main_is_ignored(self):
         self.g("checkout", "-q", "-b", "side")
         side = self.commit("side")

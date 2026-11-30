@@ -20,8 +20,13 @@ from hub.pages.base import _asset, _css, _js, ago, esc, page, tabs_js
 _UPDATE_VER_RE = re.compile(r"hiroba\s+(\d+\.\d+\.\d+)\b")
 
 
-def _ver_of(subject: str) -> str:
-    """The plugin version in a commit subject like "hiroba 0.11.1: ...", or "" when none parses."""
+def _ver_of(subject: str, tag: str = "") -> str:
+    """The version: from the release tag when the updater knows it ("v0.18.0"), else from a commit
+    subject like "hiroba 0.11.1: ...", else "". The tag comes first: a release can be tagged on a
+    commit whose subject names no version."""
+    t = str(tag or "")
+    if t[:1] == "v" and all(p.isdigit() for p in t[1:].split(".")) and t.count(".") == 2:
+        return t[1:]
     m = _UPDATE_VER_RE.search(str(subject or ""))
     return m.group(1) if m else ""
 
@@ -30,13 +35,13 @@ def _ver_badge(obj: dict) -> str:
     """vX.Y.Z big and bold with the short sha muted beside it, or the short sha alone when no version
     parses from the subject. obj is a status.json running/latest/previous dict."""
     sha7 = esc((obj.get("sha") or "")[:7])
-    ver = _ver_of(obj.get("subject") or "")
+    ver = _ver_of(obj.get("subject") or "", obj.get("tag") or "")
     return f"<b class='uv'>v{esc(ver)}</b> <span class='us'>({sha7})</span>" if ver else f"<span class='us'>{sha7}</span>"
 
 
 def _ver_label(obj: dict) -> str:
     """Plain (no-markup) "vX.Y.Z" or short sha, for button text and overlay titles."""
-    ver = _ver_of(obj.get("subject") or "")
+    ver = _ver_of(obj.get("subject") or "", obj.get("tag") or "")
     return f"v{ver}" if ver else (obj.get("sha") or "")[:7]
 
 
