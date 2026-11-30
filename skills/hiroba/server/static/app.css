@@ -198,3 +198,9 @@ main,.tw{margin-left:0!important}
 .uprog-bar.bad{background:var(--no)}
 .ulog{font:12px/1.5 ui-monospace,Menlo,monospace;background:var(--code);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-word;margin:8px 0 0}
 .ulog:empty{display:none}
+.fnd h3{text-transform:none;letter-spacing:0;font-size:15px;color:var(--fg)}.fnd h3 .fid{font:600 12px ui-monospace,Menlo,monospace;color:var(--muted)}
+.fnd .fst{font-size:12px;font-weight:700;border-radius:999px;padding:1px 10px;background:var(--warnbg);color:var(--warn)}
+.fnd .fst.fix,.fnd .fst.later{background:rgba(9,105,218,.12);color:var(--acc)}.fnd .fst.wontfix,.fnd .fst.withdrawn{background:var(--code);color:var(--muted)}.fnd .fst.fixed{background:var(--okbg);color:var(--ok)}
+.fnd .sevtag{font-size:12px;font-weight:700;color:var(--no)}.fnd.closed{opacity:.7}
+.fnd .fres{font-size:13px;color:var(--muted);margin:6px 0}.fnd .fbtn{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+#fnote{width:100%;box-sizing:border-box}
