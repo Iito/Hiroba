@@ -23,8 +23,8 @@ from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read
 from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, mac_of, own_addresses)
-from hub.store import (SAFE_SEG, TITLE_SEG, card_owners, history, jsonl_lines, load_state, record, sanitize_seg,
-                       set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
+from hub.store import (SAFE_SEG, TITLE_SEG, card_owners, finding_writers, history, jsonl_lines, load_state, record, sanitize_seg,
+                       note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
@@ -37,7 +37,7 @@ from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse,
                         parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
-from hub.settings import (clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
+from hub.settings import (card_type, clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
@@ -48,6 +48,12 @@ from hub.pages.settings import (settings_page)
 from hub.pages.login import (login_page)
 from hub.pages.base import (HERE, MANIFEST, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
                             row, short_url)
+
+
+def _has_link(rel: Path) -> bool:
+    """Whether the card or any folder above it, under the root, is a symbolic link: a link could point a write at
+    a file outside the card's folder."""
+    return any((ROOT.joinpath(*rel.parts[:i])).is_symlink() for i in range(1, len(rel.parts) + 1))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -500,7 +506,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self.send(400, b"bad request", "text/plain")
             new_b = new.replace("\r\n", "\n").encode()
-            target.write_bytes(new_b)
+            with LOCK:  # the same lock /api/finding takes: a save must not overwrite its line, nor the reverse
+                if target.read_bytes() != data:  # the card changed between the sha check and now
+                    return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
+                target.write_bytes(new_b)
             record(rel.as_posix(), "edited", "", new_b)
         else:
             return self.send(400, b"bad request", "text/plain")
@@ -509,30 +518,37 @@ class Handler(BaseHTTPRequestHandler):
     def report_click(self, rel: Path, data: bytes, action: str, note: str) -> str:
         """Why a card-wide click isn't valid for its folder, or "". A verdict belongs to a finding, so
         it needs an item; a report is "read" only when it asks nothing, and a report with questions is
-        answered (chose) only when every question has a pick."""
-        folder = rel.parts[0] if len(rel.parts) > 1 else ""
+        answered (chose) only when every question has a valid pick. A findings card with findings takes only
+        Not now and Ask card-wide: the rest is per finding."""
+        ctype = card_type(rel.parts[0]) if len(rel.parts) > 1 else ""
         if action == "verdict":
             return "bad request: a verdict needs an item"
-        if folder == "findings" and action in ("accepted", "rejected") and parse_findings(data.decode("utf-8", errors="replace")):
-            return "bad request: a findings card has no whole-card Accept or Reject: send a verdict on each finding (item F1, F2, ...)"
-        if action == "read" and folder != "reports":
+        if ctype == "findings" and action in ("accepted", "rejected", "chose", "refresh") and parse_findings(data.decode("utf-8", errors="replace")):
+            if action in ("accepted", "rejected"):
+                return "bad request: a findings card has no whole-card Accept or Reject: send a verdict on each finding (item F1, F2, ...)"
+            return f"bad request: a findings card has no whole-card {'choice' if action == 'chose' else 'update request'}: send a verdict or a question on a finding (item F1, F2, ...)"
+        if action == "read" and ctype != "reports":
             return "bad request: only a report can be marked read"
-        if folder == "reports" and action in ("read", "chose"):
+        if ctype == "reports" and action in ("read", "chose"):
             qs = parse_report(data.decode("utf-8", errors="replace"))["questions"]
             if action == "read" and qs["groups"]:
                 return "bad request: this report has questions: answer them instead"
-            if action == "chose" and qs["groups"]:
+            if action == "chose" and not qs["groups"]:
+                return "bad request: this report has no questions to answer: mark it read"
+            if action == "chose":
                 left = unanswered(qs, note)
                 if left:
-                    return "bad request: no pick for question " + ", ".join(left)
+                    return "bad request: no valid pick for question " + ", ".join(left)
         return ""
 
     def decision_item(self, rel: Path, data: bytes, body: dict) -> None:
         """A click on one finding of a findings/ card: verdict (Fix, Later, Won't fix), asked or reopened.
-        It is valid for that finding's sha alone, so editing another finding doesn't make it stale."""
+        It is valid for that finding's sha alone, so editing another finding doesn't make it stale. A second
+        verdict for a sha that already has one is refused (409): undo it first, so a double click or a second
+        device doesn't wake the agent twice."""
         item, action = body.get("item"), body.get("action")
         note = str(body.get("note", ""))[:2000]
-        if (not isinstance(item, str) or not ITEM_ID.match(item) or rel.parts[0] != "findings" or len(rel.parts) < 2
+        if (not isinstance(item, str) or not ITEM_ID.match(item) or len(rel.parts) < 2 or card_type(rel.parts[0]) != "findings"
                 or action not in ("verdict", "asked", "reopened")):
             return self.send(400, b"bad request", "text/plain")
         fin = find_finding(data.decode("utf-8", errors="replace"), item)
@@ -542,13 +558,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
         if body.get("sha") != fin["sha"]:
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
-        record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"])
+        if not record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"], once=action == "verdict"):
+            return self.send(409, b"already decided: undo first", "text/plain")
         self.send(200, b"ok", "text/plain")
 
     def finding_resolution(self, body: dict) -> None:
         """An agent's Fixed / Withdrawn / Tracked line under one finding of a findings/ card, written under the
         hub's lock so a remote session doesn't overwrite the file. The agent key opens it, not a reviewer
-        cookie: it is the agent's word, and the page shows it as "per <owner>". The finding's sha doesn't change."""
+        cookie: it is the agent's word. `as` (a session id or name) says who wrote it: only the card's owner
+        session may (any session, when the card has no owner), and the writer is recorded in
+        .review/findings.jsonl for the page's "Fixed per <writer>". The finding's sha doesn't change."""
         if not self.token_ok():
             return
         kind, item, ref = body.get("kind"), body.get("item"), check_ref(body.get("ref"))
@@ -557,10 +576,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request: needs path, item (F1, F2, ...) and kind (fixed, withdrawn or tracked)", "text/plain")
         if not ref:
             return self.send(400, b"bad request: ref is one line of 1 to 300 characters", "text/plain")
+        if not isinstance(body.get("as"), str) or not body["as"].strip():
+            return self.send(400, b"bad request: needs as (your session id or name)", "text/plain")
         rel, target = self.resolve(body["path"])
         if (target is None or target.is_dir() or target.suffix.lower() != ".md" or len(rel.parts) < 2
-                or rel.parts[0] != "findings"):
+                or card_type(rel.parts[0]) != "findings" or _has_link(rel)):
             return self.send(404, b"not found: path must be an existing card in findings/", "text/plain")
+        rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False)
+        if rec is None:
+            return
+        held = card_owners().get(rel.as_posix())
+        if held and not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
+            return self.send(403, f"forbidden: {held[0]} owns this card; only its session marks its findings".encode(), "text/plain")
         with LOCK:
             text = target.read_bytes().decode("utf-8", errors="replace")
             new = set_resolution(text, item, kind, ref)
@@ -569,8 +596,10 @@ class Handler(BaseHTTPRequestHandler):
             tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_bytes(new.encode())
             os.replace(tmp, target)
+            note_resolution(rel.as_posix(), item, kind, ref, rec["id"], rec.get("name") or rec["id"])
         fin = find_finding(new, item)
-        self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"]})
+        self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"],
+                             "by": rec.get("name") or rec["id"]})
 
     def has_key(self) -> bool:
         """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
@@ -1071,10 +1100,11 @@ class Handler(BaseHTTPRequestHandler):
         # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
         if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
             return self.send(400, b"bad request", "text/plain")
-        if target.exists() and not body.get("overwrite"):
-            return self.send(409, b"a draft with that title already exists", "text/plain")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content.replace("\r\n", "\n").encode())
+        with LOCK:  # an overwrite is a read-modify-write of a card /api/finding may be writing to
+            if target.exists() and not body.get("overwrite"):
+                return self.send(409, b"a draft with that title already exists", "text/plain")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content.replace("\r\n", "\n").encode())
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
@@ -1103,8 +1133,9 @@ class Handler(BaseHTTPRequestHandler):
         st = load_state().get(relp, {})
         status = status_of(load_state(), relp, data)
         me = next((d for d in items if d["rel"] == relp), {})
-        fs = me.get("findings") if platform == "findings" else None  # a findings card's status is derived from its findings
-        is_rep = platform == "reports"
+        ctype = card_type(platform) if len(rel.parts) > 1 else ""  # "findings" / "reports", unless a platform of that name is configured
+        fs = me.get("findings") if ctype == "findings" else None  # a findings card's status is derived from its findings
+        is_rep = ctype == "reports"
         if fs:
             status = me["status"]
         mentions = mention_map(info["draft"], info["platform"]) if platform == "slack" else {}
@@ -1162,8 +1193,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
         elif fs:
-            owner = (card_owners().get(relp) or ("",))[0]
-            view = findings_view(relp, text, fs, load_state(), owner, md)
+            view = findings_view(relp, text, fs, load_state(), finding_writers(relp), md)
             editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
         elif is_rep:  # TL;DR first, then the report; its questions get the decision buttons below
             rep = parse_report(text)
@@ -1315,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         attrs = (
             f"data-path='{esc(relp)}' data-sha='{sha(data)}' data-kind='{esc(platform)}' "
-            f"data-isgo='{'1' if rel.name.lower().startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
+            f"data-ctype='{esc(ctype)}' data-isgo='{'1' if rel.name.lower().startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
             f"data-mentions='{esc(json.dumps(mentions))}' data-fmt='{esc(platform_table().get(platform, {}).get('format', 'text'))}' "
             f"data-sender='{esc(load_settings()['voice']['sender'] or 'You')}' "

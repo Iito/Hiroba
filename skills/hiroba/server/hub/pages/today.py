@@ -51,9 +51,9 @@ def _kind(d: dict) -> str:
         return "rec"
     if d["platform"] == "decisions":
         return "decision"
-    if d["platform"] == "reports":
+    if d.get("ctype") == "reports":
         return "report"
-    if d["platform"] == "findings" and d.get("findings"):  # a findings file with no "### F<n>." section is a plain card
+    if d.get("ctype") == "findings" and d.get("findings"):  # a findings file with no "### F<n>." section is a plain card
         return "findings"
     return "draft"
 

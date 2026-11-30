@@ -155,6 +155,12 @@ def platform_table(st: dict | None = None) -> dict:
     return out
 
 
+def card_type(folder: str) -> str:
+    """"findings" or "reports" when a card's folder is that type, else "". A user platform configured under that
+    key keeps its cards as plain drafts (Accept, Reject), exactly as before the type existed."""
+    return folder if folder in LATE_FOLDERS and folder not in load_settings()["platforms"] else ""
+
+
 def pinfo(key: str) -> tuple:
     """(label, color) for a platform folder, for chips and tabs."""
     t = platform_table().get(key)
