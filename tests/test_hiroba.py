@@ -3154,6 +3154,19 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([n for n in names if n.endswith(".py") and n != "*.py"], [])
         self.assertTrue((SERVER / "hub" / "__init__.py").is_file())
 
+    def test_compose_defaults_are_prod_and_every_per_hub_name_is_a_parameter(self):
+        text = (SERVER / "container" / "compose.yml").read_text()
+        lines = [l.strip() for l in text.splitlines() if not l.strip().startswith("#")]
+        # Prod's project has always been "container" (the folder name); keep it so its container isn't recreated.
+        self.assertIn("name: ${COMPOSE_PROJECT_NAME:-container}", lines)
+        self.assertIn("image: ${HIROBA_IMAGE:-hiroba:latest}", lines)
+        self.assertIn("container_name: ${HIROBA_NAME:-hiroba}", lines)
+        self.assertIn("- ${HIROBA_CONFIG_DIR:-${HOME}/.config/hiroba}:/config:ro", lines)
+        self.assertIn("- ${HIROBA_DATA:-${HOME}/drafts}:/data", lines)
+        # Nothing per-hub stays hard-coded.
+        for fixed in ("container_name: hiroba", "image: hiroba:latest", "- ${HOME}/.config/hiroba:/config:ro"):
+            self.assertNotIn(fixed, lines)
+
     def test_agent_messages_panel_follows_its_setting(self):
         self.assertIn("Agent messages", self.call("GET", "/settings")[1])
         self.named("beta")

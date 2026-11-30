@@ -1,13 +1,17 @@
 # The inbox hub in a container, for machines where nothing may be installed on the host.
 #   cd <server folder> && docker compose -f container/compose.yml up -d --build
 # Replaces the systemd/launchd service: stop and disable that one first, or the port is taken.
+# The compose project name is "container" (the folder of this file) unless COMPOSE_PROJECT_NAME is set in
+# container/.env. A second hub on the same machine must set it, or its `up` replaces the first one's container.
+# Other per-hub settings, all optional in container/.env: HIROBA_NAME, HIROBA_IMAGE, HIROBA_CONFIG_DIR.
+name: ${COMPOSE_PROJECT_NAME:-container}
 services:
   hiroba:
     build:
       context: ..
       dockerfile: container/Dockerfile
-    image: hiroba:latest
-    container_name: hiroba
+    image: ${HIROBA_IMAGE:-hiroba:latest}
+    container_name: ${HIROBA_NAME:-hiroba}
     # Host networking, on purpose: the IP/MAC allowlist and pairing must see real client addresses
     # (a bridge network would show Docker's gateway instead), and a Postgres published on
     # 127.0.0.1 is reachable as 127.0.0.1.
@@ -24,7 +28,7 @@ services:
     volumes:
       - ${HIROBA_DATA:-${HOME}/drafts}:/data
       # Read-only: token, allowlist, host/port and database_url. Pairing keeps its state in /data/.review.
-      - ${HOME}/.config/hiroba:/config:ro
+      - ${HIROBA_CONFIG_DIR:-${HOME}/.config/hiroba}:/config:ro
       # The host's time zone, so "today" and timestamps are local time, not UTC.
       - /etc/localtime:/etc/localtime:ro
     stop_grace_period: 10s
