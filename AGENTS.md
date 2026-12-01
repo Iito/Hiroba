@@ -62,7 +62,8 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - One topic per pull request. Don't change CI workflows, the updater or vendored files in a
   feature or fix PR.
 - A commit's subject says what changes for someone using Hiroba, and its body says why.
-- The version lives in `.claude-plugin/plugin.json` and `hosts/pi/package.json`. Add a line to
+- The version lives in `.claude-plugin/plugin.json`, `hosts/pi/package.json` and
+  `skills/hiroba/server/version.json` (what the hub shows in its menu; a test keeps it equal). Add a line to
   `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
   maintainer. A hub's self-updater installs tags only.
 - Tag the release commit itself, the one whose subject is `hiroba X.Y.Z: ...` and that sets the

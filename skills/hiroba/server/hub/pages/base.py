@@ -6,6 +6,7 @@ import html
 import re
 import time
 import urllib.parse
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -80,6 +81,33 @@ def icon_links() -> str:
 def site_title(title: str) -> str:
     return f"{title} · Hiroba DEV" if config.DEV else f"{title} · Hiroba"
 
+
+
+def _hub_version() -> str:
+    """The hub's own version, from version.json beside serve.py (the plugin's manifest isn't in a
+    container). A test keeps it equal to .claude-plugin/plugin.json."""
+    try:
+        v = str(json.loads((Path(__file__).resolve().parent.parent.parent / "version.json").read_text()).get("version", ""))
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return v if re.fullmatch(r"\d+\.\d+\.\d+", v) else ""
+
+
+HUB_VERSION = _hub_version()
+
+
+def version_footer() -> str:
+    """The menu's last line: "Hiroba vX.Y.Z", linked to its release notes when the updater has said
+    where the repo is; "· DEV" on a dev hub."""
+    if not HUB_VERSION:
+        return ""
+    label = f"Hiroba v{HUB_VERSION}" + (" · DEV" if config.DEV else "")
+    repo = str(update_status().get("repo") or "")
+    if re.fullmatch(r"https://[\w.-]+/[\w.-]+/[\w.-]+", repo):
+        label = f"<a href='{esc(repo)}/releases/tag/v{HUB_VERSION}' target='_blank' rel='noopener'>{esc(label)}</a>"
+    else:
+        label = esc(label)
+    return f"<div class='sfoot'>{label}</div>"
 
 def dev_label() -> str:
     """"DEV · <branch> @ <sha>" from the updater's status when it knows them, else "DEV"."""
@@ -189,9 +217,9 @@ def sidebar(active: str, items: list) -> str:
                 out.append(f"<a class='it{on}' href='{href(x['rel'])}' title='{esc(x['name'])}'><span class='dot {x['status']}'></span><span class='lbl'>{esc(x['name'])}</span></a>")
             out.append("</div>")
     if active == "today":
-        out.append("</aside>")
+        out.append(version_footer() + "</aside>")
         return "".join(out)
-    out.append(keys_hint(active, items) + "</aside>")
+    out.append(keys_hint(active, items) + version_footer() + "</aside>")
     return "".join(out)
 
 
