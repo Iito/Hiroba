@@ -43,7 +43,8 @@ from hub.settings import (logo_colour, card_type, clean_settings, feature, forge
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
-from hub.pages.today import (go_line, today_page)
+from hub.pages.today import (go_line, today_page, urgency_context, _kind as card_kind)
+from hub.pages import search as card_search
 from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
 from hub.pages.session import route as session_route
@@ -292,7 +293,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
             return self.send(200, logo.asset("favicon.svg", logo_colour()), "image/svg+xml")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
-            return self.send(200, today_page())
+            return self.send(200, today_page(urllib.parse.parse_qs(url.query)))
         if url.path in ("/settings", "/settings/"):
             return self.send(200, settings_page())
         if url.path == "/api/settings":
@@ -358,11 +359,11 @@ class Handler(BaseHTTPRequestHandler):
         key = urllib.parse.unquote(url.path).strip("/")
         if target is None and key in platform_table():
             # a platform set up in Settings whose folder doesn't exist yet: an empty tab, ready for drafts
-            self.send(200, self.listing(Path(key), urllib.parse.parse_qs(url.query).get("show", ["pending"])[0]))
+            self.send(200, self.listing(Path(key), urllib.parse.parse_qs(url.query).get("show", ["pending"])[0], urllib.parse.parse_qs(url.query)))
         elif target is None:
             self.send(404, page("Not found", "<div class='empty'>Not found. It may have been sent and removed.</div>"))
         elif target.is_dir():
-            self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query).get("show", ["pending"])[0]))
+            self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query).get("show", ["pending"])[0], urllib.parse.parse_qs(url.query)))
         elif target.suffix.lower() == ".md":
             self.send(200, self.draft(target, rel))
         else:
@@ -1417,7 +1418,10 @@ class Handler(BaseHTTPRequestHandler):
         )
         return page(target.stem, body + edit_bar, relp, attrs, items)
 
-    def listing(self, rel: Path, show: str) -> bytes:
+    def listing(self, rel: Path, show: str, qs: dict | None = None) -> bytes:
+        sp = card_search.params(qs or {})
+        if sp["on"]:
+            show = sp["show"]
         items = drafts()
         plat = rel.parts[0] if rel.parts else ""
         mine = [d for d in items if not plat or d["platform"] == plat]
@@ -1431,7 +1435,14 @@ class Handler(BaseHTTPRequestHandler):
         )
         title = pinfo(plat)[0] if plat else "Inbox"
         rows = "".join(row(d) for d in shown) or "<div class='empty'>Nothing here. All caught up.</div>"
-        body = f"<h1>{esc(title)}</h1><div class='tabs'>{tabs}</div><div class='inbox'>{rows}</div>"
+        if sp["on"]:  # a search: the same status tabs, but they keep the query and filters
+            who, blocked = urgency_context() if sp["sort"] == "urgency" else ({}, set())
+            found, total, terms = card_search.find(mine, sp, card_kind, who, blocked)
+            tabs = "".join(
+                f"<a class='{'on' if sp['show'] == s else ''}' href='{esc(card_search.url(base, sp, show=s))}'>{s.title()} {counts.get(s, len(mine))}</a>"
+                for s in [x for x in order if x == "pending" or counts[x] or sp["show"] == x] + ["all"])
+            rows = card_search.results(found, total, terms, sp, base)
+        body = f"<h1>{esc(title)}</h1>{card_search.box(base, sp)}<div class='tabs'>{tabs}</div><div class='inbox'>{rows}</div>"
         return page(title, body, plat, "", items)
 
     def send(self, code: int, data: bytes, ctype: str = "text/html; charset=utf-8", headers: dict | None = None):

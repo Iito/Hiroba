@@ -5312,6 +5312,213 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / rel).write_text(text)
         return rel
 
+    # ---------- card search ----------
+
+    def srch(self):
+        return importlib.import_module("hub.pages.search")
+
+    def sfind(self, q="", who=None, blocked=None, **flt):
+        sp = self.srch()
+        today = importlib.import_module("hub.pages.today")
+        p = sp.params({"q": [q], **{k: [v] for k, v in flt.items()}})
+        shown, total, terms = sp.find(self.s.drafts(), p, today._kind, who, blocked)
+        return [d["rel"] for d, _ in shown], total, terms
+
+    def age(self, rel, seconds):
+        t = time.time() - seconds
+        os.utime(self.tmp / rel, (t, t))
+
+    def test_search_finds_every_card_type_in_titles_and_text_and_needs_all_words(self):
+        self.put("slack/[reply] budget.md", "Destination: x\n\n## Draft (markdown)\n\nThe quarterly forecast slipped.\n")
+        self.put("decisions/[decision] db.md", CARD.replace("Fix it.", "Migrate the postgres tables."))
+        self.put("findings/audit.md", self.FINDINGS)
+        self.put("reports/roadmap.md", self.REPORT)
+        self.assertEqual(self.sfind("FORECAST")[0], ["slack/[reply] budget.md"])  # body, case-insensitive
+        self.assertEqual(self.sfind("budget")[0], ["slack/[reply] budget.md"])  # title
+        self.assertEqual(self.sfind("postgres")[0], ["decisions/[decision] db.md"])
+        self.assertEqual(self.sfind("firewall")[0], ["findings/audit.md"])
+        self.assertEqual(self.sfind("auth surface")[0], ["reports/roadmap.md"])
+        self.assertEqual(self.sfind("quarterly budget")[0], ["slack/[reply] budget.md"])
+        self.assertEqual(self.sfind("quarterly firewall")[0], [])  # all words, on one card
+        self.assertEqual(self.sfind("nothingmatchesthis")[0], [])
+        self.assertEqual(self.sfind("a")[0], [])  # a one-letter word is not indexed: no match, not "everything"
+
+    def test_search_escapes_and_highlights_the_matched_words(self):
+        evil = "<img src=x onerror=1>"
+        self.put("slack/boom img.md", f"Destination: x\n\n## Draft\n\nbefore {evil} after the boom word\n")
+        sp = self.srch()
+        self.assertEqual(sp.mark(evil, ["img"]), "&lt;<mark>img</mark> src=x onerror=1&gt;")
+        self.assertEqual(sp.mark("Boom, boom", ["boom"]), "<mark>Boom</mark>, <mark>boom</mark>")
+        for url in ("/today?q=img+boom", "/?q=img+boom", "/slack?q=img+boom"):
+            code, html = self.call("GET", url)
+            self.assertEqual(code, 200, url)
+            self.assertNotIn("<img src=x", html, url)
+            self.assertIn("&lt;<mark>img</mark> src=x onerror=1&gt;", html, url)
+        html = self.call("GET", "/today?q=%3Cimg+src%3Dx+onerror%3D1%3E")[1]
+        self.assertNotIn("<img src=x", html)  # the query comes back escaped, in the box and the heading
+        self.assertIn("value='&lt;img src=x onerror=1&gt;'", html)
+
+    def test_search_recent_ranges_and_order(self):
+        for n, secs in (("old", 20 * 86400), ("week", 3 * 86400), ("day", 3600), ("hour", 60)):
+            self.put(f"slack/{n} note.md", "Destination: x\n\n## Draft\n\nshared word\n")
+            self.age(f"slack/{n} note.md", secs)
+        names = lambda **k: [Path(r).stem for r in self.sfind("shared", **k)[0]]
+        self.assertEqual(names(), ["hour note", "day note", "week note", "old note"])  # newest first by default
+        self.assertEqual(names(range="24h"), ["hour note", "day note"])
+        self.assertEqual(names(range="7d"), ["hour note", "day note", "week note"])
+        self.assertEqual(names(range="all"), ["hour note", "day note", "week note", "old note"])
+        self.assertEqual(self.sfind("shared", range="bogus")[0], self.sfind("shared")[0])  # unknown value: the default
+        html = self.call("GET", "/today?range=24h")[1]  # a filter without a query lists the cards
+        self.assertIn("newest first", html)
+        self.assertIn("hour note", html)
+        self.assertNotIn("old note", html)
+
+    def test_search_urgency_order_has_one_definition(self):
+        sp, today = self.srch(), importlib.import_module("hub.pages.today")
+        self.put("decisions/[go] prod flip.md", CARD)
+        self.put("findings/audit.md", self.FINDINGS)  # F2 is high and open
+        self.put("slack/owned.md", "Destination: x\n\n## Draft\n\nstuck word\n")
+        self.put("decisions/choose.md", CARD)
+        self.put("slack/plain.md", "Destination: x\n\n## Draft\n\nplain\n")
+        secs = {"decisions/[go] prod flip.md": 500, "findings/audit.md": 400, "slack/owned.md": 300,
+                "decisions/choose.md": 200, "slack/plain.md": 100}
+        for r, n in secs.items():
+            self.age(r, n)
+        for r in ("slack/[reply] fix.md", "decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md"):
+            self.age(r, 900000)  # the fixtures setUp made are the oldest
+        # the newest is the plain card, so any order that is not urgency shows it first
+        who = {"slack/owned.md": ("worker", "posted", "")}
+        got, _, _ = self.sfind("", who=who, blocked={"worker"}, sort="urgency")
+        want = ["decisions/[go] prod flip.md", "findings/audit.md", "slack/owned.md", "decisions/choose.md", "slack/plain.md"]
+        self.assertEqual([r for r in got if r in want], want)
+        self.assertEqual(self.sfind("", sort="recent")[0][0], "slack/plain.md")
+        tiers = {d["rel"]: sp.urgency(d, today._kind(d), d["rel"] in who) for d in self.s.drafts()}
+        self.assertEqual([tiers[r] for r in want], [0, 1, 2, 3, 4])
+        go = next(d for d in self.s.drafts() if d["rel"] == "decisions/[go] prod flip.md")
+        self.assertEqual(sp.urgency({**go, "status": "decided"}, "go"), 4)  # only a pending card is urgent
+        self.assertEqual(sp.urgency(go, "go", True), 0)  # a prod go outranks a blocked owner
+        fd = next(d for d in self.s.drafts() if d["rel"] == "findings/audit.md")
+        closed = {**fd, "findings": [{**f, "closed": True} for f in fd["findings"]]}
+        self.assertEqual(sp.urgency(closed, "findings"), 4)  # no open high finding
+        self.assertIn("Prod go", self.call("GET", "/today?sort=urgency")[1])
+
+    def test_search_caps_results_and_query_length(self):
+        sp = self.srch()
+        for n in range(sp.RESULT_MAX + 7):
+            self.put(f"slack/n{n:03}.md", "Destination: x\n\n## Draft\n\nneedle\n")
+        got, total, _ = self.sfind("needle")
+        self.assertEqual((len(got), total), (sp.RESULT_MAX, sp.RESULT_MAX + 7))
+        self.assertIn(f"first {sp.RESULT_MAX}", self.call("GET", "/today?q=needle")[1])
+        p = sp.params({"q": ["needle " + "x" * 5000]})
+        self.assertEqual(len(p["q"]), sp.QUERY_MAX)
+        self.assertEqual(self.call("GET", "/today?q=" + "y" * 100000)[0], 200)
+        self.assertIn(f"maxlength='{sp.QUERY_MAX}'", self.call("GET", "/today")[1])
+        self.assertEqual(self.sfind("needle " + "z" * 5000)[0], [])  # the cut word does not match
+
+    def test_search_never_reads_outside_the_drafts_folder(self):
+        self.put(".review/secret.md", "Destination: x\n\nhiddenword")
+        self.put(".hidden/secret.md", "Destination: x\n\nhiddenword")
+        outside = self.tmp.parent / (self.tmp.name + "-outside.txt")
+        outside.write_text("outsideword")
+        self.addCleanup(outside.unlink)
+        (self.tmp / "slack" / "link.md").symlink_to(outside)
+        self.put("slack/ok.md", "Destination: x\n\nvisibleword")
+        for w in ("hiddenword", "outsideword"):
+            self.assertEqual(self.sfind(w)[0], [], w)
+            self.assertNotIn("secret", self.call("GET", f"/today?q={w}")[1])
+        self.assertEqual(self.sfind("visibleword")[0], ["slack/ok.md"])
+        idx = importlib.import_module("hub.search").INDEX
+        self.assertTrue(all("secret" not in r for r in idx.docs))
+        self.assertNotIn("outsideword", idx.post)
+
+    def test_search_page_works_without_js_as_a_plain_get_form(self):
+        self.put("slack/[reply] budget.md", "Destination: x\n\n## Draft\n\nforecast slipped\n")
+        for url, action in (("/today", "/today"), ("/", "/"), ("/slack", "/slack")):
+            html = self.call("GET", url + "?q=forecast")[1]
+            self.assertRegex(html, rf"<form class='sf' method='get' action='{action}' role='search'>", url)
+            self.assertIn("name='q' value='forecast'", html, url)
+            self.assertIn("<mark>forecast</mark>", html, url)
+            self.assertRegex(html, r"<script src='/_static/search\.js\?v=[0-9a-f]{10}'></script>", url)
+            self.assertNotRegex(html, r"\son(click|submit|input|change|keydown)=", url)
+            self.assertIn(f"href='{action}?q=forecast&amp;sort=urgency'", html, url)  # chips are links
+        self.assertIn("href='/today?q=forecast&amp;type=drafts'", self.call("GET", "/today?q=forecast")[1])
+        self.assertIn("href='/today?sort=urgency'", self.call("GET", "/today")[1])
+        self.assertNotIn("<mark>", self.call("GET", "/today")[1])  # Today and the listing are unchanged without a query
+        self.assertIn("class='tabs'", self.call("GET", "/slack?show=all")[1])
+        self.assertIn("data-act='accepted'", self.call("GET", "/today?q=forecast")[1])  # a pending result keeps its buttons
+
+    def test_search_status_and_type_filters(self):
+        self.put("slack/a.md", "Destination: x\n\n## Draft\n\nsame\n")
+        self.put("decisions/b.md", CARD.replace("Fix it.", "same"))
+        self.put("findings/c.md", self.FINDINGS.replace("Typo", "same"))
+        self.assertEqual(self.sfind("same", type="drafts")[0], ["slack/a.md"])
+        self.assertEqual(self.sfind("same", type="decisions")[0], ["decisions/b.md"])
+        self.assertEqual(self.sfind("same", type="findings")[0], ["findings/c.md"])
+        rel = "slack/a.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        self.assertEqual(self.sfind("same", show="accepted")[0], ["slack/a.md"])
+        self.assertNotIn("slack/a.md", self.sfind("same", show="pending")[0])
+        self.assertEqual(len(self.sfind("same")[0]), 3)
+
+    def test_the_index_follows_the_files_and_opens_only_what_changed(self):
+        idx = importlib.import_module("hub.search").INDEX
+        self.put("slack/one.md", "Destination: x\n\nalpha")
+        self.put("slack/two.md", "Destination: x\n\nbravo")
+        self.assertEqual(self.sfind("alpha")[0], ["slack/one.md"])
+        with mock.patch.object(idx, "read", wraps=idx.read) as rd:  # unchanged files are not opened again
+            self.assertEqual(self.sfind("alpha")[0], ["slack/one.md"])
+            self.assertEqual(self.sfind("bravo")[0], ["slack/two.md"])
+            self.assertEqual(self.sfind("nomatchatall")[0], [])
+        self.assertEqual(rd.call_count, 0)
+        with mock.patch.object(idx, "read", wraps=idx.read) as rd:  # the page reads the one match, for its snippet
+            self.call("GET", "/today?q=alpha")
+        self.assertEqual([c.args[0].name for c in rd.call_args_list], ["one.md"])
+        self.put("slack/one.md", "Destination: x\n\ncharlie plus more")  # a different size
+        with mock.patch.object(idx, "read", wraps=idx.read) as rd:
+            self.assertEqual(self.sfind("charlie")[0], ["slack/one.md"])
+        self.assertEqual([c.args[0].name for c in rd.call_args_list], ["one.md"])
+        self.assertEqual(self.sfind("alpha")[0], [])
+        (self.tmp / "slack" / "two.md").write_text("Destination: x\n\ndelta!!")  # the same size, a new mtime
+        os.utime(self.tmp / "slack" / "two.md", (time.time() + 5, time.time() + 5))
+        self.assertEqual(self.sfind("delta")[0], ["slack/two.md"])
+        self.assertEqual(self.sfind("bravo")[0], [])
+        self.put("slack/three.md", "Destination: x\n\necho")  # new
+        self.assertEqual(self.sfind("echo")[0], ["slack/three.md"])
+        (self.tmp / "slack" / "three.md").unlink()  # deleted
+        self.assertEqual(self.sfind("echo")[0], [])
+        self.assertNotIn("slack/three.md", idx.docs)
+        self.assertNotIn("echo", idx.post)
+
+    def test_the_index_matches_cjk_accents_and_the_start_of_the_last_word(self):
+        self.put("slack/jp.md", "Destination: x\n\n来週の予算会議で承認をお願いします\n")
+        self.put("slack/fr.md", "Destination: x\n\nLe café de Zoë est prêt\n")
+        self.put("slack/en.md", "Destination: x\n\nA deployment of the pipeline\n")
+        self.assertEqual(self.sfind("予算")[0], ["slack/jp.md"])
+        self.assertEqual(self.sfind("会議で承認")[0], ["slack/jp.md"])
+        self.assertEqual(self.sfind("承認 予算")[0], ["slack/jp.md"])  # all words
+        self.assertEqual(self.sfind("猫")[0], [])
+        self.assertEqual(self.sfind("週")[0], ["slack/jp.md"])  # one CJK character
+        self.assertEqual(self.sfind("café")[0], ["slack/fr.md"])
+        self.assertEqual(self.sfind("CAFE")[0], ["slack/fr.md"])
+        self.assertEqual(self.sfind("zoe pret")[0], ["slack/fr.md"])
+        self.assertEqual(self.sfind("the deploy")[0], ["slack/en.md"])  # the last word is a prefix
+        self.assertEqual(self.sfind("deploy the")[0], ["slack/en.md"] if False else [])  # an earlier word is whole
+        self.assertEqual(self.sfind("pipel")[0], ["slack/en.md"])
+        sp = self.srch()
+        self.assertEqual(sp.mark("Le café", ["cafe"]), "Le <mark>café</mark>")  # shown with its own spelling
+        self.assertEqual(sp.snippet("来週の予算会議", ["予算"]), "来週の<mark>予算</mark>会議")
+        self.assertEqual(importlib.import_module("hub.search").fold("ＡＢＣ Éé ß"), "abc ee ß")
+        self.assertIn("<mark>予算</mark>", self.call("GET", "/today?q=" + urllib.parse.quote("予算"))[1])
+
+    def test_the_search_script_is_served_parses_and_has_no_inline_handlers(self):
+        code, js = self.call("GET", "/_static/search.js")
+        self.assertEqual(code, 200)
+        self.assertIn("e.key !== '/'", js)
+        self.assertIn("isContentEditable", js)
+        if shutil.which("node"):
+            subprocess.run([shutil.which("node"), "--check", str(SERVER / "static" / "search.js")], check=True)
+        self.assertNotRegex(js, r"(?m)^\s*(async\s+)?function\s")  # nothing global
+
     def verdict(self, rel, item, word="fix", action="verdict", sha=None, **kw):
         fin = next(f for f in self.s.parse_findings((self.tmp / rel).read_text()) if f["id"] == item)
         return self.call("POST", "/api/decision", {"path": rel, "item": item, "action": action, "note": word,
@@ -6863,7 +7070,7 @@ vm.createContext(ctx);vm.runInContext(fs.readFileSync(process.argv[1],'utf8'),ct
 const tp=(x,y)=>({clientX:x,clientY:y});
 for(const [ev,x,y,n] of cfg.steps){const f=H[ev];if(!f)continue;
   const t=ev==='touchend'?[]:Array.from({length:n||1},()=>tp(x,y));
-  f({touches:t,target:{parentElement:null}})}
+  f({touches:t,target:{parentElement:null,tagName:cfg.ui.targetTag||'DIV'}})}
 process.stdout.write(JSON.stringify(log.filter(l=>!l.startsWith('listen:')||cfg.listen)));
 """
         cfg = {"steps": steps, "standalone": standalone, "touch": touch, "ui": ui or {}, "listen": not steps}
@@ -6899,6 +7106,7 @@ process.stdout.write(JSON.stringify(log.filter(l=>!l.startsWith('listen:')||cfg.
         down = self.swipe(200, 100, 200, 260)
         self.assertEqual(self.run_js(down, ui={"scrollTop": 40}), [])  # not at the top
         self.assertEqual(self.run_js(down, ui={"typing": True}), [])  # a text field has focus
+        self.assertEqual(self.run_js(down, ui={"targetTag": "INPUT"}), [])  # the touch is on the search box
         self.assertEqual(self.run_js(down, ui={"classes": ["nav-open"]}), [])  # the menu is open
         self.assertEqual(self.run_js(down, ui={"classes": ["editing"]}), [])
         self.assertEqual(self.run_js(down, ui={"selectors": {".mz": 1}}), [])  # the diagram viewer

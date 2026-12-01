@@ -207,3 +207,17 @@ main,.tw{margin-left:0!important}
 #fnote{width:100%;box-sizing:border-box}
 /* Pull to refresh in the Home Screen app (static/standalone.js) */
 #ptr{position:fixed;top:env(safe-area-inset-top,0px);left:50%;transform:translate(-50%,-40px);opacity:0;z-index:40;pointer-events:none;background:var(--card);color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:4px 14px;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.15);transition:opacity .15s}
+.sf{display:flex;gap:8px;margin:0 0 8px;grid-column:1/-1}
+.sf input[type=search]{flex:1;min-width:0;font:inherit;font-size:16px;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:10px;padding:8px 12px;-webkit-appearance:none;appearance:none}
+.sf input[type=search]:focus{outline:2px solid var(--acc);outline-offset:-1px}
+.sf button{flex:none;padding:8px 14px}
+.fchips{display:flex;gap:6px;align-items:center;margin:0 0 14px;overflow-x:auto;white-space:nowrap;scrollbar-width:none;grid-column:1/-1;-webkit-overflow-scrolling:touch}
+.fchips::-webkit-scrollbar{display:none}
+.fc{flex:none;border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:13px;color:var(--fg);background:var(--card)}
+.fc.on{background:var(--fg);color:var(--bg);border-color:var(--fg);text-decoration:none}
+.fchips i{flex:none;width:1px;height:18px;background:var(--line)}
+mark{background:var(--warnbg);color:inherit;border-radius:3px;padding:0 1px}
+.sr .snip{font-size:13px;color:var(--muted);margin:0 0 6px;overflow-wrap:anywhere}
+.tier{border-radius:999px;padding:1px 8px;font-size:11px;font-weight:700;background:var(--code);color:var(--muted)}
+.tier.t0{background:var(--nobg);color:var(--no)}.tier.t1{background:var(--nobg);color:var(--no)}.tier.t2,.tier.t3{background:var(--warnbg);color:var(--warn)}
+.clr{font-size:12px;text-transform:none;letter-spacing:0;margin-left:8px}
