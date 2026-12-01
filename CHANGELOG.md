@@ -4,77 +4,38 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## Unreleased
+## 0.20.0
 
-- An answer part without a question number (a plain `a` on a one-question card) no longer crashes
-  the page that shows it; it counts as question 1.
-- One card that fails to render no longer takes the Today page down: it shows "This card couldn't
-  be shown" with a link to it, the others load, and `card render failed: <path>` goes to the log.
-- In the iPhone Home Screen app, the bottom bar (Done, Next, Edit) and the page's last lines no
-  longer sit under the home indicator: pages ask for the full screen (`viewport-fit=cover`) and
-  keep the bottom safe area clear.
-- **Compose parameters:** `container/compose.yml` takes `HIROBA_NAME`, `HIROBA_IMAGE`, `HIROBA_CONFIG_DIR` and `COMPOSE_PROJECT_NAME` from `container/.env`, so a second hub can run beside the first. The defaults are unchanged, and the project name stays `container`.
-- **Dev mode (`"dev": true` or `HIROBA_DEV=1`):** a hub for trying a branch beside the real one. It answers no agent: the token, paired keys and the one-machine rule all stop working, and agent calls get 403 "dev hub: agents talk to prod". Pairing and push are off (the Machines and Notifications sections say so, and no `vapid.json` is made). Every page carries a fixed orange "DEV · branch @ sha" strip and a "Hiroba DEV" title, and the Home Screen app is named "Hiroba DEV" with an orange icon.
-- **Read-only reference (`"database_read_only": true`, implied by dev):** the reference store opens under a SELECT-only database role. It skips schema setup and seeding the default rules, reads whether `pg_trgm` is installed from the catalog, and refuses every write with 403 "The reference is read-only on this hub." before it reaches the database. If the database itself answers a write with SQLSTATE 42501 or 25006, the hub gives the same 403 instead of reconnecting. The Reference page hides its save, restore and remove buttons and says why. Accepting a card still records your click, and the log notes that the decision was not written to the reference.
-- **Updater branch channel (`HIROBA_TRACK=branch`):** for a dev hub. `branches` lists the repo's `refs/heads/*` (at most 100, never pull-request refs), `apply` deploys a chosen branch after the tests, and `copy` refreshes the cards from the real hub's folder (`HIROBA_COPY_FROM`; passcode, sessions, devices, push keys and subscriptions, polls, the updater's own request and a local reference database stay out, and the real folder is only ever read). A branch name is treated as hostile: strict pattern, no `..`, `//`, `@{`, trailing `/` or `.lock`, `git check-ref-format`, an exact match in a fresh `ls-remote`, an explicit refspec fetch with `--no-tags`, and the request's sha must equal the fetched tip. There is no fast-forward rule; `HIROBA_MIN_BASE` requires the tip to contain a release. The branch's own updater is never run on the host. Tests and builds of every updater now take one shared lock (`HIROBA_BUILD_LOCK`), and `HIROBA_TEST_IMAGE` names the test image. The default releases channel is unchanged.
-- **Dev hub isolation is checked, not assumed:** before any compose call in branch mode the updater reads the dev `container/.env` and refuses the request, touching nothing, unless the project, container and image names differ from the real hub's, `HIROBA_DEV=1` is set, the config folder is not `~/.config/hiroba` and the drafts folder is the dev one. It also refuses the real hub's server folder, and passes `-p <project>` on every compose call; the real hub's calls name their project too (`container`, or what its `.env` sets). `compose.yml` passes `HIROBA_DEV` through. **Check `docker compose version` is 2.3.3 or later before updating the real hub** (the file's top-level `name:`).
-- **Build lock only around image builds:** the test runs no longer hold it, a rollback waits at most 120 s (`HIROBA_ROLLBACK_LOCK_WAIT`) and then goes on, branch deploys are limited to one per 60 s, and the copy's restart never builds (`--no-build`).
-- **Dev hub:** the hub refuses branch names ending in `.` or named `HEAD`, as the updater does; a rollback still names the branch (the last two deploys are kept); an odd branch name in `status.json` no longer breaks Settings.
-- **Settings branch picker (dev hub):** Hub version shows the running branch and commit, **List branches** (session only, like Check), a select, **Deploy <branch>** and **Copy prod's cards again** (both ask for the passcode or a passkey again). The hub checks the branch name before it writes the request, and the updater checks it again.
-- **ADMIN.md "Dev channel":** what a dev hub is, what the copy takes and leaves, the read-only database role, setup, passkeys per hostname and removal.
-- Session details now arrive from the hosts. Claude Code reports its model (at start and on every `/model`
-  switch, through a new `PostModelSwitch` hook entry), permission mode, effort and the Hiroba plugin version
-  from its hook input, and its own version from the wake module (`$.session.version()`). Codex reports its
-  version, model, effort and approval policy from the session's rollout file, re-read at each turn end so a
-  change shows. Codex, Gemini CLI and Mistral Vibe also send the plugin version and the OS. Gemini CLI,
-  Mistral Vibe and Pi report no model or version yet, since I could not check a source for them, and their
-  page rows read "not reported". Nothing a host sends includes a prompt, a path, an environment variable
-  or a token.
-- A detail an agent reports about itself is tagged "self-reported" field by field, so one filled in after a
-  hook's report still shows it. A report that names no `via` now counts as the agent's own and no longer
-  overwrites what a hook reported. A session page's "Older" link pages by time and reads back past the
-  newest 64 KB when the log holds more, and a session folded into another adds its counters to the
-  survivor's summary line.
-- `wake-hook.py` backs off for a minute after a failed report instead of retrying (and waiting up to two
-  seconds) at every prompt and turn end, and a rollout file it cannot read costs only the details.
-- `wake-hook.py watch` takes `--agent <name>` and `--model <id>` for a host the hub has no hook for, such as
-  OpenClaw. The page shows them as self-reported.
-- `board.py status --summary "<text>"` (600 characters) sets the one-line summary a session's page shows, with
-  "updated ... ago", and logs a `summary` event. With none, the page shows a line built from the session's
-  counters and status, marked "auto"; the hub calls no model. The Claude Code SessionStart note and SKILL.md
-  tell agents to keep it current.
-- A session page's timeline is always sorted by time, so events from a session and the ids folded into it
-  never come out of order. Its Agent row shows a name (Claude Code, Codex, Gemini CLI, ...) and the version,
-  and long unbroken text (a blocker, a card path, a model id) wraps instead of widening the page on a phone.
-- Each session has a page, `/board/<id>`: a summary when the agent wrote one, what it is doing now (task,
-  blocker, last points, card, claims, listening), a details table (agent and version, model, effort, mode,
-  machine, directory, start and last seen, Hiroba client), a box to message it, and its timeline, newest
-  first, 50 rows at a time with All, Cards, Messages and Status filters and an Older link. Every session
-  card on the board links to it, and so do ids in message heads and the owner of a card on Today, the
-  board's tables and the cards. A name or a folded id redirects to the session that holds it, an ended
-  session keeps its page greyed with no compose box, a forgotten id answers 410 and an unknown one 404.
-  The page reads only that session's own files and one seek per message row, never the shared logs. Message
-  text in the timeline shows only to the signed-in reviewer once a passcode is set; without one it is as open
-  as the board.
-- Session history now fills in. Each action writes one short line to the session's own log: a
-  `start`, `end` or `resume` (from a heartbeat, `/api/session`, `board.py join` and `leave`, or a heartbeat
-  file a hook wrote locally), a `rename`, `task`, `point`, `blocker` and `unblock` from `board.py status`,
-  `claim` and `release`, `post` when a card is posted, `click` when the reviewer acts on one of its cards,
-  and `msg_out` and `msg_in` for direct messages. Counters for cards posted, accepted and rejected,
-  messages in and out, and turns are kept beside them. A click records the card, the action and the
-  finding, never the reviewer's note; a message records its id and where it sits in the message log, never its
-  text. Events of a folded session go to the one it was folded into. Each is one append and
-  clicks and messages do no extra reads. Nothing shows them yet.
-- Session history, storage only. Each session gets an append-only event log
-  (`.sessions/log/<id>.jsonl`, at most 2,000 events or 256 KB, then the oldest half goes) and a
-  details file (`.sessions/meta/<id>.json`). Both are deleted with the session when it is
-  forgotten (`session_forget_days`). Nothing writes events yet and no page reads them.
-- `POST /api/beat` and `POST /api/session` accept optional details about the session: `agent`,
-  `agent_version`, `model`, `effort`, `mode`, `client`, `os` and `via` (`hook` or `self`). The hub cuts
-  each to 8 to 80 characters, keeps only letters, digits and ` ._:/@+()[]-`, stores them per session,
-  and `GET /api/session` and `/api/board` return all but `os` and `via`. Empty or missing means no
-  change. A self-reported value never replaces one a hook reported, and a changed model is logged
-  as an event. An older hub ignores the fields and an older client leaves them out.
+### Session pages
+
+- **Every session has a page,** at `/board/<id>`. Click a session card to open it. It shows:
+  - a summary, and what the session is doing now: task, points, blocker, card and claims;
+  - details: agent and version, model (and how often it changed), effort, mode, machine, folder and branch;
+  - a box to message it;
+  - a timeline of what it did: cards posted, your clicks, messages, status changes and claims.
+- **Where the details come from:** Claude Code reports model, effort, mode and its version, and a `/model` switch is recorded (`PostModelSwitch` needs Claude Code 2.1.328 or later). Codex reports version, model, effort and approval mode, from its own session file. OpenClaw can pass `--agent` and `--model`. Gemini CLI, Mistral Vibe and Pi show "not reported" for now.
+- **Summaries:** agents keep one with `board.py status --summary "…"`. Otherwise the hub writes a line from the counts. It calls no model.
+- **Privacy:** with a passcode set, message text on the page needs your sign-in. Like `/board`, the rest is readable by every allowed device. That now includes OS, model, mode and each session's history, with your accept and reject clicks. Your notes and prompts are never stored.
+
+### Dev channel
+
+- **A second, quiet hub can run beside the real one** and deploy any branch, so a PR can be tried before it's merged. ADMIN.md, "Dev channel", explains the setup.
+- **Dev mode** answers no agent, pairs nothing and sends no notifications. It shows an orange "DEV" strip, title and icon on every page.
+- **It works on a copy of the real hub's cards,** taken without the passcode, devices, push keys or tokens. The real hub's folder is only ever read. The reference store opens read-only.
+- **The real hub is protected:** the updater refuses any dev deploy whose settings could reach the real hub's container, config or data. The two hubs never build at the same time, and a rollback never waits more than two minutes.
+
+### iPhone app
+
+- In the Home Screen app, the bottom bar (Done, Next, Edit) and the end of each page no longer sit under the iPhone's home indicator.
+
+### Fixes
+
+- An answer without a question number (a plain `a` on a one-question card) no longer crashes the page that shows it.
+- One card that fails to render no longer takes the Today page down: it shows "This card couldn't be shown" with a link, and every other card still loads.
+
+### For anyone running a hub
+
+- The real hub's compose calls now name their project (`-p container`), which is the same project as before, so updating doesn't recreate the container. It needs Docker Compose 2.3.3 or later.
 
 ## 0.19.0
 
