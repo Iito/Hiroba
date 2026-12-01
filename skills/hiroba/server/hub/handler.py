@@ -38,7 +38,8 @@ from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse,
                         parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
-from hub.settings import (card_type, clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
+from hub import logo
+from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
@@ -48,7 +49,7 @@ from hub.pages.board import (board_page)
 from hub.pages.session import route as session_route
 from hub.pages.settings import (settings_page)
 from hub.pages.login import (login_page)
-from hub.pages.base import (HERE, MANIFEST, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
+from hub.pages.base import (HERE, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
                             row, short_url)
 
 
@@ -262,6 +263,11 @@ class Handler(BaseHTTPRequestHandler):
         if url.path in ("/login", "/login/"):
             return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
                                              self.via_https()))
+        if url.path.startswith("/_static/") and logo.lookup(url.path[9:]):  # the logo in a palette colour, made on request
+            data, ctype = logo.lookup(url.path[9:])
+            ver = urllib.parse.parse_qs(url.query).get("v", [""])[0]
+            keep = {"Cache-Control": "private, max-age=31536000, immutable"} if ver == hashlib.sha256(data).hexdigest()[:10] else None
+            return self.send(200, data, ctype, keep)
         if url.path.startswith("/_static/") and url.path[9:] in STATIC:
             try:
                 name = url.path[9:]
@@ -284,7 +290,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(503, b"notifications need the cryptography package on the server (the container has it)", "text/plain")
             return self.send_json(200, {"key": push_keys()["public"]})
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
-            return self.send(200, (HERE / STATIC["favicon-dev.svg" if config.DEV else "favicon.svg"]).read_bytes(), "image/svg+xml")
+            return self.send(200, logo.asset("favicon.svg", logo_colour()), "image/svg+xml")
         if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
             return self.send(200, today_page())
         if url.path in ("/settings", "/settings/"):

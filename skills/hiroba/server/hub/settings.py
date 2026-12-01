@@ -9,6 +9,7 @@ import os
 import re
 
 import ids
+from hub import config, logo
 from hub.config import (AUTO_COLORS, COLOR, FALLBACK_PLATFORM, FORMATS, PLATFORM_DEFS, PLATFORM_KEY, REVIEW, ROOT,
                         LATE_FOLDERS, SYSTEM_FOLDERS)
 from hub.store import visible
@@ -66,9 +67,21 @@ def forget_days() -> int:
     return _FORGET[1]
 
 
+def default_logo() -> str:
+    """The logo colour nobody chose: orange on a dev hub, cream on any other."""
+    return logo.DEV_DEFAULT if config.DEV else logo.DEFAULT
+
+
+def logo_colour() -> str:
+    """appearance.logo: the saved colour when it is in the palette, else the hub type's default."""
+    got = (_read_json(SETTINGS).get("appearance") or {}).get("logo")
+    return got if isinstance(got, str) and got in logo.PALETTE else default_logo()
+
+
 def default_settings() -> dict:
     return {
         "session_forget_days": ids.FORGET_DAYS,
+        "appearance": {"logo": default_logo()},
         "features": {k: v[2] for k, v in FEATURES.items()},
         "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
         "platforms": {k: {"label": v[0], "color": v[1], "format": v[2], "enabled": v[3], "connection": "", "notes": "", "custom": False}
@@ -80,6 +93,7 @@ def load_settings() -> dict:
     out = default_settings()
     saved = _read_json(SETTINGS)
     out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
+    out["appearance"]["logo"] = logo_colour()
     for k in out["features"]:
         if isinstance(saved.get("features", {}).get(k), bool):
             out["features"][k] = saved["features"][k]
@@ -177,6 +191,11 @@ def clean_settings(body) -> dict:
         raise ValueError("settings must be an object")
     cur = load_settings()
     removed = {k for k in PLATFORM_DEFS if k not in cur["platforms"]}
+    app = body.get("appearance", {})
+    if not isinstance(app, dict) or set(app) - {"logo"} or ("logo" in app and not (isinstance(app["logo"], str) and app["logo"] in logo.PALETTE)):
+        raise ValueError("appearance.logo must be one of: " + ", ".join(logo.PALETTE))
+    if "logo" in app:
+        cur["appearance"]["logo"] = app["logo"]
     if "session_forget_days" in body:
         days = _forget_days_of(body["session_forget_days"])
         if days is None:
@@ -214,6 +233,8 @@ def clean_settings(body) -> dict:
             raise ValueError(f"{k}: {e}") from None
     for k in removed:
         cur["platforms"][k] = {"removed": True}
+    if "logo" not in app and "logo" not in (_read_json(SETTINGS).get("appearance") or {}):
+        del cur["appearance"]  # never chosen: stays the hub type's default (a dev hub may run on a copy of prod's settings)
     return cur
 
 

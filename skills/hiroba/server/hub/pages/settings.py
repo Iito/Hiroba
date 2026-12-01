@@ -14,6 +14,7 @@ from hub.push import push_subs
 from hub.reviewer import _login_seen, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
 from hub.update import update_busy, update_status, valid_branch
+from hub import logo
 from hub.pages.base import _asset, _css, _js, ago, esc, page, tabs_js
 
 
@@ -324,7 +325,8 @@ def machines_html() -> str:
 
 
 SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-notify", "Notifications"),
-            ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"))
+            ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"),
+            ("sec-appearance", "Appearance"))
 
 
 def settings_page() -> bytes:
@@ -341,6 +343,20 @@ def settings_page() -> bytes:
         "machine binding are dropped; the id is never reissued. 1 to 365 days.</span></div>"
         f"<input type='number' min='{FORGET_RANGE[0]}' max='{FORGET_RANGE[1]}' step='1' style='width:90px' "
         f"data-k='session_forget_days' value='{st['session_forget_days']}' aria-label='Days without activity'></div>"
+    )
+    cur_logo = st["appearance"]["logo"]
+    swatches = "".join(
+        f"<label class='sw2{' on' if c == cur_logo else ''}'><input type='radio' name='logo' value='{c}'{' checked' if c == cur_logo else ''}>"
+        f"<span class='tile' style='background:{p['paper']}'><img src='{logo.url('logo.svg', c)}' alt=''></span>"
+        f"<b>{esc(p['label'])}</b></label>"
+        for c, p in logo.PALETTE.items()
+    )
+    appearance = (
+        "<h2 id='sec-appearance'>Appearance</h2><p class='meta'>The logo's colour: the menu logo, the browser tab icon, the "
+        "Home Screen icon and the app's theme colour. A hub on the dev channel starts orange, any other cream.</p>"
+        f"<div class='card'><div class='swatches' role='radiogroup' aria-label='Logo colour'>{swatches}</div></div>"
+        "<p class='meta'>The menu logo and the tab icon change as soon as you save. iOS keeps a Home Screen app's icon "
+        "until the app is removed: to see the new colour there, remove Hiroba from the Home Screen and add it again.</p>"
     )
     v = st["voice"]
     tones = "".join(f"<option value='{k}'{' selected' if v['tone'] == k else ''}>{esc(t)}</option>" for k, t in TONES.items())
@@ -402,7 +418,8 @@ def settings_page() -> bytes:
         f"<div class='card'>{plats}</div>"
         "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
         "Access rules (allowed devices, port) stay in the config file on this machine.</p></div>"
-        "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice and Platforms save together.</span></div></div>"
+        f"<div class='tp' data-t='sec-appearance' hidden>{appearance}</div>"
+        "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice, Platforms and Appearance save together.</span></div></div>"
         "<script>"
         # Tabs: the hash picks the panel, so a reload (after Save) and old #sec-… links land on the same tab.
         "function markTabs(){document.querySelectorAll('.stab a').forEach(a=>{const p=document.querySelector('.tp[data-t=\"'+a.getAttribute('href').slice(1)+'\"]');"
@@ -410,12 +427,16 @@ def settings_page() -> bytes:
         "function collect(){const out={features:{},voice:{},platforms:{}};"
         "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
         "const v=e.type==='checkbox'?e.checked:e.type==='number'?parseInt(e.value,10):e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
-        "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});return out}"
+        "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});"
+        "const lg=document.querySelector('input[name=logo]:checked');if(lg&&lg.dataset.changed)out.appearance={logo:lg.value};return out}"
         "async function saveOut(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
         "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
         "function saveSettings(){saveOut(collect())}"
         "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)"
         "document.getElementById('saved').textContent='Unsaved changes'});"
+        "document.querySelectorAll('input[name=logo]').forEach(r=>r.addEventListener('change',()=>{r.dataset.changed='1';"
+        "document.querySelectorAll('.sw2').forEach(l=>l.classList.toggle('on',l.contains(r)&&r.checked));"
+        "document.getElementById('saved').textContent='Unsaved changes'}));"
         "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
         "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
         "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};saveOut(out)}"
@@ -435,6 +456,6 @@ def settings_page() -> bytes:
         "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
         "</script>"
         + tabs_js("machines", "{'sec-passkeys':'sec-reviewer'}",
-                  "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms'].includes(t);")
+                  "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms','sec-appearance'].includes(t);")
     )
     return page("Settings", body, "settings", "", drafts())
