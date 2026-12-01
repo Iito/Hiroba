@@ -421,11 +421,23 @@
     return `<pre class="txt">${esc(text)}</pre>`;
   }
 
+  // Which option each bullet of a rendered card is. items: the bullets found in the text, in order, as
+  // {l: "a", code: false}; map: the server's parsed options, [[id, letter, question, combinable], ...] in the
+  // same order. Bullets inside code, or ahead of a report's Questions heading (before: true), are ignored. Returns the option ids, or null unless the bullets match the
+  // server's list exactly (same count, same letters): then the text is left untouched.
+  function pairOptionBullets(items, map) {
+    const live = (items || []).filter((x) => x && !x.code && !x.before);
+    if (!Array.isArray(map) || !map.length || live.length !== map.length) return null;
+    for (let i = 0; i < live.length; i++) if (live[i].l !== map[i][1]) return null;
+    return map.map((m) => m[0]);
+  }
+
+  root.pairOptionBullets = pairOptionBullets;
   root.slackRender = slackRender;
   root.whatsappRender = whatsappRender;
   root.platformRender = platformRender;
   root.cleanMd = cleanMd;
   root.renderGfm = renderGfm;
   root.splitMessages = splitMessages;
-  if (typeof module !== "undefined") module.exports = { slackRender, whatsappRender, platformRender, splitMessages };
+  if (typeof module !== "undefined") module.exports = { pairOptionBullets, slackRender, whatsappRender, platformRender, splitMessages };
 })(typeof window !== "undefined" ? window : globalThis);

@@ -1,4 +1,5 @@
 import hashlib
+import html
 import importlib
 import io
 import json
@@ -788,6 +789,246 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-multi='1'", page)
         self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", page)
         self.assertIn("1:b 2:a+b", page)
+
+    LONG_OPT = "Keep the old cache layer for one more release and migrate the readers behind a flag first, then drop it once the dashboards stay green for a week without any manual restarts or hotfixes"
+
+    def put_long_card(self):
+        body = ("Destination: https://github.com/o/r/pull/9\n\n## Decision\n\n**1. Which path.**\n\n"
+                f"- **(a) {self.LONG_OPT}.** Why a.\n- **(b) Short.** Why b.\n\n**Recommendation: (b).** Fine.\n\n"
+                "**2. Extras (choose any).**\n\n- **(a) Docs.** Write them.\n- **(b) Tests.** Add them.\n")
+        (self.tmp / "decisions" / "[decision] long.md").write_text(body)
+        return "/" + urllib.parse.quote("decisions/[decision] long.md")
+
+    def test_a_long_option_title_is_shown_whole_on_the_card_and_on_today(self):
+        self.assertGreater(len(self.LONG_OPT), 150)
+        url = self.put_long_card()
+        page = self.call("GET", url)[1]
+        self.assertIn(html.escape(self.LONG_OPT, quote=True), page.split("<button class='opt", 1)[1])
+        btn = re.search(r"<button class='opt[^>]*data-l='1a'.*?</button>", page, re.S).group(0)
+        self.assertIn(">" + html.escape(self.LONG_OPT, quote=True) + "<", btn)  # the visible text, not only the tooltip
+        self.assertIn(html.escape(self.LONG_OPT, quote=True), self.call("GET", "/")[1])
+        css = (SERVER / "static" / "app.css").read_text()
+        self.assertRegex(css, r"button\.opt\{[^}]*white-space:normal")
+
+    def test_the_card_page_exposes_the_option_map_in_document_order(self):
+        page = self.call("GET", self.put_long_card())[1]
+        m = re.search(r"data-optmap='([^']*)'", page)
+        self.assertEqual(json.loads(html.unescape(m.group(1))),
+                         [["1a", "a", "1", 0], ["1b", "b", "1", 0], ["2a", "a", "2", 1], ["2b", "b", "2", 1]])
+        one = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
+        ids = json.loads(html.unescape(re.search(r"data-optmap='([^']*)'", one).group(1)))
+        self.assertEqual([i[0] for i in ids], [o[0] for o in self.s.parse_decision(CARD)["options"]])
+        self.assertTrue(all(i[2] == "" for i in ids))  # a one-question card has no question numbers
+        self.assertIn("data-optmap='[]'", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.assertIn("class='qgrp' data-q='1'", page)  # the bottom block's questions can be scrolled to
+
+    def test_the_card_script_wires_inline_picks_and_the_scroll_to_choices(self):
+        js = (SERVER / "static" / "app.js").read_text()
+        for needle in ("function enhanceOptions", "function showChoices", "pairOptionBullets", "li.optli", "'#view .md li'",
+                       "closest('a,button,input,textarea')", "Pick an option first", "Answer question"):
+            self.assertIn(needle, js)
+        self.assertIn("showChoices(miss)", js)
+        self.assertNotIn("onclick=", js.split("function enhanceOptions", 1)[1].split("function ", 1)[0])  # no inline handlers
+        self.assertLess(js.index("renderMd();\n  enhanceOptions();"), js.index("paint(); padBars();"))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to parse and run the page scripts")
+    def test_the_card_scripts_parse_and_pair_option_bullets_exactly(self):
+        for f in ("app.js", "preview.js"):
+            r = subprocess.run(["node", "--check", str(SERVER / "static" / f)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-400:])
+        pair = lambda items, m: json.loads(subprocess.run(
+            ["node", "-e", f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
+                           f"process.stdout.write(JSON.stringify(m.pairOptionBullets({json.dumps(items)},{json.dumps(m)})))"],
+            capture_output=True, text=True, check=True).stdout)
+        one = [["a", "a", "", 0], ["b", "b", "", 0]]
+        b = lambda l, code=False: {"l": l, "code": code}
+        self.assertEqual(pair([b("a"), b("b")], one), ["a", "b"])
+        self.assertIsNone(pair([b("a")], one))                      # fewer bullets than options
+        self.assertIsNone(pair([b("a"), b("b"), b("c")], one))      # more
+        self.assertIsNone(pair([b("b"), b("a")], one))              # same count, other letters or order
+        self.assertEqual(pair([b("a"), b("x", True), b("b")], one), ["a", "b"])  # bullets in a code block are ignored
+        self.assertIsNone(pair([b("a"), b("b", True)], one))        # ...and don't count towards the match
+        self.assertIsNone(pair([b("a"), b("b")], []))               # a card with no options
+        multi = [["1a", "a", "1", 0], ["1b", "b", "1", 0], ["2a", "a", "2", 1], ["2b", "b", "2", 1]]
+        self.assertEqual(pair([b("a"), b("b"), b("a"), b("b")], multi), ["1a", "1b", "2a", "2b"])
+        self.assertIsNone(pair([b("a"), b("b"), b("b"), b("a")], multi))
+
+    def test_a_decision_note_gives_back_the_chosen_ids(self):
+        d = self.s.parse_decision(MULTI)
+        ids = [i for i, _ in d["options"]]
+        pc = lambda note, multi=True, known=ids: self.s.parse_choice(note, multi, known)
+        self.assertEqual(pc("1:b 2:a+c"), ["1b", "2a", "2c"])
+        self.assertEqual(pc("1:b 2:a+c | but skip the docs"), ["1b", "2a", "2c"])
+        self.assertEqual(pc("2:b"), ["2b"])
+        self.assertEqual(pc("1:z 3:a"), [])                          # ids the card doesn't have
+        self.assertEqual(pc("free text, no choice"), [])
+        self.assertEqual(pc("", True), [])
+        one = ["a", "b", "c"]
+        self.assertEqual(pc("a", False, one), ["a"])
+        self.assertEqual(pc("a+c", False, one), ["a", "c"])
+        self.assertEqual(pc("c+a | after 18:00", False, one), ["a", "c"])
+        self.assertEqual(pc("go | only the parts", False, one), [])  # "go" is not an option letter here
+        self.assertEqual(pc("a+x", False, one), ["a"])               # an unknown letter is left out
+
+    def decide_on(self, name, note):
+        rel = f"decisions/{name}"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)})[0], 200)
+        return "/" + urllib.parse.quote(rel)
+
+    def test_a_decided_card_shows_what_was_chosen_and_is_read_only(self):
+        pending = self.put_long_card()
+        pg = self.call("GET", pending)[1]
+        self.assertIn("data-locked='0'", pg)
+        self.assertIn("data-chosen='[]'", pg)
+        self.assertIn("id='gosel'", pg)
+        url = self.decide_on("[decision] long.md", "1:a 2:b | skip the docs")
+        pg = self.call("GET", url)[1]
+        self.assertIn("data-locked='1'", pg)
+        self.assertEqual(json.loads(html.unescape(re.search(r"data-chosen='([^']*)'", pg).group(1))), ["1a", "2b"])
+        self.assertIn("data-optmap='[[", pg)  # the bullets are still marked up, read-only
+        for l in ("1a", "2b"):
+            self.assertRegex(pg, rf"<button class='opt[^']* sel' data-l='{l}' disabled")
+        for l in ("1b", "2a"):
+            m = re.search(rf"<button class='opt[^']*' data-l='{l}'([^>]*)>", pg)
+            self.assertIn(" disabled", m.group(0))
+            self.assertNotIn(" sel'", m.group(0))
+        self.assertNotIn("id='gosel'", pg)
+        self.assertNotIn("id='gorec'", pg)
+        self.assertIn("onclick='reopen()'", pg)
+        self.assertIn("Decided: 1:a 2:b", pg)
+        js = (SERVER / "static" / "app.js").read_text()
+        self.assertIn("if(B.locked==='1')return;", js.split("function toggleOpt", 1)[1][:80])  # taps and 1-9 do nothing
+        self.assertIn("if(B.locked==='1')return;", js.split("async function choose", 1)[1][:80])  # Enter, g and the buttons too
+        # Reopen: the card is pending and interactive again.
+        rel = "decisions/[decision] long.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})[0], 200)
+        pg = self.call("GET", url)[1]
+        self.assertIn("data-locked='0'", pg)
+        self.assertIn("id='gosel'", pg)
+        self.assertNotRegex(pg, r"<button class='opt[^']*' data-l='1a'[^>]* disabled")
+
+    def test_a_set_aside_card_has_no_pickable_bullets(self):
+        url = self.put_long_card()
+        rel = "decisions/[decision] long.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "later", "sha": self.sha(rel)})[0], 200)
+        pg = self.call("GET", url)[1]
+        self.assertIn("data-optmap='[]'", pg)
+        self.assertIn("data-locked='0'", pg)
+
+    def test_the_mobile_bar_wraps_instead_of_scrolling_sideways(self):
+        css = (SERVER / "static" / "app.css").read_text()
+        mobile = css[css.index("@media (max-width:900px){"):]
+        mobile = mobile[:mobile.index("\n}")]
+        self.assertIn(".bar .in{flex-wrap:wrap", mobile)
+        self.assertNotIn("overflow-x:auto;gap:6px", mobile)
+        self.assertNotIn(".bar .in{flex-wrap:nowrap", mobile)
+
+    SAMPLES = SERVER / "dev_samples"
+
+    def seed(self):
+        return importlib.import_module("hub.samples").seed_dev_samples()
+
+    def test_dev_samples_are_seeded_only_on_a_dev_hub(self):
+        self.assertFalse(self.s.config.DEV)
+        self.assertEqual(self.seed(), 0)
+        self.assertEqual(list(self.tmp.glob("*/SAMPLE*")), [])  # a normal hub's root gets nothing
+        self.s.config.DEV = True
+        n = self.seed()
+        self.assertEqual(n, len(list(self.SAMPLES.glob("*/*.md"))))
+        for src in self.SAMPLES.glob("*/*.md"):
+            self.assertEqual((self.tmp / src.parent.name / src.name).read_bytes(), src.read_bytes())
+            self.assertTrue(src.name.startswith("SAMPLE - ") or src.name.split("] ", 1)[-1].startswith("SAMPLE - "), src.name)
+            self.assertIn("Nothing happens on any click", src.read_text())
+
+    def test_dev_samples_come_back_to_their_shipped_text_and_pending(self):
+        self.s.config.DEV = True
+        self.seed()
+        rel = "findings/SAMPLE - Findings review.md"
+        pick = "decisions/SAMPLE - Decision pick one.md"
+        (self.tmp / pick).write_text("edited")
+        (self.tmp / rel).write_text("edited too")
+        state = {rel: {"status": "fix", "sha": "x"}, f"{rel}#F1": {"status": "fix", "sha": "x"}, f"{rel}#F2": {"status": "later", "sha": "x"},
+                 pick: {"status": "decided", "note": "a", "sha": "x"},
+                 "slack/[reply] fix.md": {"status": "accepted", "sha": "keep"}, "slack/[reply] fix.md#F1": {"status": "fix", "sha": "keep"}}
+        (self.tmp / ".review" / "state.json").write_text(json.dumps(state))
+        other = (self.tmp / "slack" / "[reply] fix.md").read_bytes()
+        (self.tmp / "slack" / "Mine.md").write_text("mine")
+        self.seed()
+        self.assertEqual((self.tmp / pick).read_bytes(), (self.SAMPLES / "decisions" / "SAMPLE - Decision pick one.md").read_bytes())
+        self.assertEqual((self.tmp / rel).read_bytes(), (self.SAMPLES / rel).read_bytes())
+        left = json.loads((self.tmp / ".review" / "state.json").read_text())
+        self.assertEqual(sorted(left), ["slack/[reply] fix.md", "slack/[reply] fix.md#F1"])  # only the samples' keys, finding keys too
+        self.assertEqual((self.tmp / "slack" / "[reply] fix.md").read_bytes(), other)
+        self.assertEqual((self.tmp / "slack" / "Mine.md").read_text(), "mine")
+        self.assertEqual(self.api("/api/sha?path=" + urllib.parse.quote(pick))["sha"], self.sha(pick))
+
+    def test_dev_samples_never_write_through_a_symlink_and_a_read_only_root_only_logs(self):
+        self.s.config.DEV = True
+        victim = self.tmp / "elsewhere"
+        victim.mkdir()
+        link = self.tmp / "github"
+        link.symlink_to(victim)
+        (self.tmp / "email").mkdir()
+        (self.tmp / "email" / "SAMPLE - Plain text email.md").symlink_to(victim / "target.md")
+        self.seed()
+        self.assertEqual(list(victim.iterdir()), [])  # nothing went through either link
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((self.tmp / "email" / "SAMPLE - Plain text email.md").is_symlink())
+        self.assertTrue((self.tmp / "decisions" / "SAMPLE - Decision pick one.md").is_file())  # the rest was seeded
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("hub.samples.os.replace", side_effect=PermissionError("read-only")):
+            self.assertEqual(self.seed(), 0)  # a folder that can't be written: one line, carry on
+        self.assertEqual(out.getvalue().count("dev samples: not seeded"), 1)
+
+    def test_the_dev_samples_parse_as_intended(self):
+        d = self.SAMPLES
+        read = lambda rel: (d / rel).read_text()
+        fs = self.s.parse_findings(read("findings/SAMPLE - Findings review.md"))
+        self.assertEqual([f["id"] for f in fs], ["F1", "F2", "F3", "F4"])  # the fenced "### F9." is not a finding
+        self.assertEqual([f.get("severity") for f in fs][:2], ["high", "low"])
+        self.assertEqual([f.get("resolution") for f in fs][2:], ["fixed", "tracked"])
+        rep = self.s.parse_report(read("reports/SAMPLE - Report with a question.md"))
+        self.assertEqual([i for i, _ in rep["questions"]["options"]], ["a", "b"])  # the example bullet in the analysis is no option
+        self.assertIn("```mermaid", read("reports/SAMPLE - Report with a question.md"))
+        self.assertEqual(self.s.parse_report(read("reports/SAMPLE - Report no questions.md"))["questions"]["groups"], [])
+        one = self.s.parse_decision(read("decisions/SAMPLE - Decision pick one.md"))
+        self.assertEqual((one["multi"], len(one["options"]), one["recommended"]), (False, 3, ["a"]))
+        self.assertGreater(max(len(t) for _, t in one["options"]), 150)
+        three = self.s.parse_decision(read("decisions/SAMPLE - Decision three questions.md"))
+        self.assertEqual([(g["combinable"], bool(g["recommended"])) for g in three["groups"]], [(False, True), (True, True), (False, False)])
+        self.assertRegex(read("decisions/[go] SAMPLE - Prod change.md"), r'Go line: "[^"]{6,}"')
+        self.assertIn("--- thread reply ---", read("slack/SAMPLE - Slack thread reply.md"))
+        self.assertIn("[!WARNING]", read("github/SAMPLE - GitHub PR comment.md"))
+        self.assertIn("```suggestion", read("github/SAMPLE - GitHub PR comment.md"))
+        self.assertTrue((d / "backlog" / "SAMPLE - Cache parsed cards.md").is_file())
+        self.assertTrue((d / "decisions" / "[done] SAMPLE - Finished record.md").is_file())
+
+    def test_every_dev_sample_card_page_answers_200_on_a_dev_hub(self):
+        self.s.config.DEV = True
+        self.seed()
+        for src in self.SAMPLES.glob("*/*.md"):
+            code, out = self.call("GET", "/" + urllib.parse.quote(f"{src.parent.name}/{src.name}"))
+            self.assertEqual(code, 200, src.name)
+        today = self.call("GET", "/")[1]
+        self.assertEqual(self.call("GET", "/")[0], 200)
+        self.assertIn("SAMPLE - Decision pick one", today)
+        self.assertIn("SAMPLE - Findings review", today)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page script's helper")
+    def test_a_report_pairs_only_the_bullets_after_its_questions_heading(self):
+        pair = lambda items, m: json.loads(subprocess.run(
+            ["node", "-e", f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
+                           f"process.stdout.write(JSON.stringify(m.pairOptionBullets({json.dumps(items)},{json.dumps(m)})))"],
+            capture_output=True, text=True, check=True).stdout)
+        qs = [["a", "a", "", 0], ["b", "b", "", 0]]
+        items = [{"l": "a", "before": True}, {"l": "a"}, {"l": "b"}]  # an example bullet ahead of "## Questions", then the two options
+        self.assertEqual(pair(items, qs), ["a", "b"])
+        self.assertIsNone(pair([{"l": "a"}, {"l": "a"}, {"l": "b"}], qs))  # without the scoping the counts differ: no picks at all
+        self.assertEqual(pair([{"l": "a", "before": True}, {"l": "x", "before": True}, {"l": "a"}, {"l": "b", "code": True}, {"l": "b"}], qs), ["a", "b"])
+        js = (SERVER / "static" / "app.js").read_text()
+        self.assertIn("B.ctype==='reports'", js.split("function enhanceOptions", 1)[1].split("function ", 1)[0])
+        self.assertIn("/^questions$/i", js)
+        self.assertIn("before:", js)
 
     def test_choose_any_makes_options_combinable(self):
         d = self.s.parse_decision(MULTI)
@@ -1795,6 +2036,41 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(f"href='#{anchor}'", page)  # every jump link has its target
             self.assertEqual(page.count(f"id='{anchor}'"), 1)
 
+    def test_settings_passkeys_have_their_own_tab_next_to_reviewer(self):
+        cookie = self.signed_in()
+        page = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertLess(page.index("href='#sec-reviewer'"), page.index("href='#sec-passkeys'"))
+        self.assertLess(page.index("href='#sec-passkeys'"), page.index("href='#sec-notify'"))
+        reviewer = page[page.index("<div class='tp' data-t='sec-reviewer' hidden>"):page.index("<div class='tp' data-t='sec-passkeys' hidden>")]
+        panel = page[page.index("<div class='tp' data-t='sec-passkeys' hidden>"):page.index("<div class='tp' data-t='sec-notify' hidden>")]
+        self.assertIn("id='sec-reviewer'", reviewer)
+        self.assertNotIn("id='sec-passkeys'", reviewer)  # no longer buried under Sign out here
+        self.assertEqual(page.count("id='sec-passkeys'"), 1)
+        self.assertIn("id='sec-passkeys'", panel)
+        self.assertIn("Passkeys", panel)
+        self.assertIn("function revAct", page)  # Remove on a passkey still has its handler
+        self.assertNotIn("'sec-passkeys':'sec-reviewer'", page)  # the old alias would hide the tab
+
+    def test_settings_passkeys_tab_says_why_when_they_cannot_be_added(self):
+        page = self.call("GET", "/settings", headers=self.signed_in())[1]  # plain http, no hostnames
+        panel = page[page.index("<div class='tp' data-t='sec-passkeys' hidden>"):page.index("<div class='tp' data-t='sec-notify' hidden>")]
+        self.assertTrue("HTTPS name" in panel or "cryptography" in panel, panel)
+
+    def test_settings_logo_swatches_are_labelled_radios_that_stay_keyboard_reachable(self):
+        css = (SERVER / "static" / "settings.css").read_text()
+        page = self.call("GET", "/settings")[1]
+        radios = re.findall(r"<label class='swatch[^']*'><input type='radio' class='vh' name='logo' value='([a-z]+)'[^>]*>.*?<b>([^<]+)</b></label>", page)
+        self.assertEqual(len(radios), 8)
+        self.assertTrue(all(name for _, name in radios))  # each radio sits inside a label with the colour's name
+        self.assertEqual(page.count("name='logo'"), 8)
+        self.assertEqual(len(re.findall(r"<input type='radio' class='vh' name='logo' value='[a-z]+' checked>", page)), 1)
+        vh = re.search(r"\.set \.vh\{([^}]*)\}", css).group(1)
+        self.assertIn("clip", vh)
+        self.assertNotIn("display:none", vh)
+        self.assertNotIn("visibility:hidden", vh)
+        self.assertNotIn("display:none", re.search(r"\.set \.swatch[^{]*\{[^}]*\}", css).group(0))
+        self.assertNotIn("class='sw2 on'", page)  # the swatch no longer shares the toggle switch's class
+
     def test_settings_sections_are_tabs_with_machines_shown_first(self):
         page = self.call("GET", "/settings")[1]
         self.assertIn("<nav class='stab' role='tablist'>", page)
@@ -2206,6 +2482,14 @@ class HirobaTest(unittest.TestCase):
                             skip = class_skip or any("node" in ast.unparse(d).lower() for d in fn.decorator_list)
                             self.assertTrue(skip, f"{f.name}: {node.name}.{fn.name} runs node without a skip")
 
+    def test_the_pick_button_is_never_disabled_so_a_tap_can_jump_to_the_choices(self):
+        # With nothing picked the bar's blue button was disabled, so tapping it did nothing: choose(),
+        # which scrolls to the choices, never ran.
+        js = (SERVER / "static" / "app.js").read_text()
+        self.assertNotIn("g.disabled=!l.length", js)
+        self.assertIn("g.disabled=false", js)
+        self.assertIn("showChoices(", js)
+
     def test_pages_keep_clear_of_the_iphone_home_bar(self):
         # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
         # insets read 0 and the fixed bottom bar's buttons sit under it.
@@ -2422,6 +2706,152 @@ class HirobaTest(unittest.TestCase):
         self.updater_ready()  # apply flipped status to "queued"; reset so the tamper check isn't busy-blocked first
         opts = json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1])
         self.assertEqual(self.via_proxy("POST", "/api/update/rollback", {"assertion": dev.get(opts, tamper=True)}, **cookie)[0], 401)
+
+    def plant_passkey(self, n=1):
+        """Passkey records without a device (enough for the mode switch and the guards; no crypto needed)."""
+        rv = self.tmp / ".review" / "reviewer.json"
+        d = json.loads(rv.read_text())
+        d["passkeys"] = [{"id": f"k{i}", "rp": "inbox.example.jp", "label": f"key {i}", "ts": 1, "used": 0} for i in range(n)]
+        rv.write_text(json.dumps(d))
+
+    def passkey_only(self, n=1):
+        self.s.set_passcode("correct horse")
+        self.plant_passkey(n)
+        self.s.set_passcode_login(False)
+
+    def test_passkey_only_refuses_the_passcode_but_keeps_the_gate_closed(self):
+        self.passkey_only()
+        self.assertTrue(self.s.reviewer_required())  # the hash stays: no passcode would mean an open hub
+        self.assertIn("scrypt$" if hasattr(hashlib, "scrypt") else "pbkdf2$", (self.tmp / ".review" / "reviewer.json").read_text())
+        self.assertFalse(self.s.passcode_login_allowed())
+        code, out = self.call("POST", "/api/login", {"passcode": "correct horse"})
+        self.assertEqual(code, 403)
+        self.assertIn("passkey", out)
+        self.assertIn("set-passcode", out)  # and how to get back in
+        self.assertNotIn("Set-Cookie", out)
+        self.assertEqual(self.s.reviewer_sessions(), [])
+        self.assertEqual(self.call("POST", "/api/decision", {})[0], 401)  # still gated
+        self.assertEqual(self.s.reauth({"passcode": "correct horse"}, "inbox.example.jp", "10.0.0.5")[0], "disabled")
+
+    def test_passkey_only_refuses_the_passcode_for_an_update(self):
+        d = self.updater_ready()
+        self.s.set_passcode("correct horse")
+        cookie = self.signed_in()
+        self.plant_passkey()
+        self.s.set_passcode_login(False)
+        code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)
+        self.assertEqual(code, 401, out)
+        self.assertIn("passkey", out)
+        self.assertFalse((d / "request.json").exists())
+
+    def test_passkey_only_cannot_be_turned_on_without_a_passkey(self):
+        self.s.set_passcode("correct horse")
+        with self.assertRaises(Exception):
+            self.s.set_passcode_login(False)
+        self.assertTrue(self.s.passcode_login_allowed())
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"})[0], 200)
+
+    def test_passkey_only_cannot_be_turned_on_by_the_passcode_or_a_session_alone(self):
+        self.s.set_passcode("correct horse")
+        cookie = self.signed_in()
+        self.plant_passkey()
+        for body in ({"allow": False}, {"allow": False, "passcode": "correct horse"}):
+            self.assertEqual(self.call("POST", "/api/reviewer/passcode-login", body, ip="10.0.0.5", headers=cookie)[0], 401)
+        self.assertTrue(self.s.passcode_login_allowed())
+        self.assertEqual(self.call("POST", "/api/reviewer/passcode-login", {"allow": False}, ip="10.0.0.5")[0], 401)  # no session
+
+    def test_the_last_passkey_cannot_be_removed_while_the_passcode_is_off(self):
+        self.passkey_only(2)
+        self.assertTrue(self.s.passkey_remove("k0"))
+        with self.assertRaises(Exception):
+            self.s.passkey_remove("k1")
+        self.assertEqual([k["id"] for k in self.s.passkeys()], ["k1"])
+        # Allowing the passcode again lifts the guard.
+        self.s.set_passcode_login(True)
+        self.assertTrue(self.s.passkey_remove("k1"))
+
+    @needs_crypto
+    def test_removing_the_last_passkey_over_http_says_why_while_the_passcode_is_off(self):
+        dev, cookie = self.add_passkey()
+        self.s.set_passcode_login(False)
+        code, out = self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)
+        self.assertEqual(code, 409)
+        self.assertIn("last passkey", out)
+        self.assertEqual(len(self.s.passkeys()), 1)
+
+    def test_set_passcode_turns_passcode_sign_in_back_on_and_keeps_passkeys(self):
+        self.passkey_only()
+        self.s.set_passcode("battery staple")
+        self.assertTrue(self.s.passcode_login_allowed())
+        self.assertEqual(len(self.s.passkeys()), 1)
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "battery staple"})[0], 200)
+
+    def test_a_hub_with_no_passcode_is_unaffected_by_the_mode(self):
+        self.assertFalse(self.s.reviewer_required())
+        self.assertTrue(self.s.passcode_login_allowed())
+        with self.assertRaises(Exception):
+            self.s.set_passcode_login(False)
+        self.assertFalse(self.s.reviewer_required())  # the failed switch didn't create or change a file
+        self.assertFalse((self.tmp / ".review" / "reviewer.json").exists())
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
+
+    def test_a_damaged_reviewer_file_still_fails_closed_in_the_mode_code(self):
+        (self.tmp / ".review" / "reviewer.json").write_text("{not json")
+        self.assertTrue(self.s.reviewer_required())
+        self.assertNotEqual(self.s.reviewer_login("anything", "10.0.0.5", "x")[0], "ok")
+        self.assertEqual(self.call("POST", "/api/decision", {})[0], 401)
+        with self.assertRaises(Exception):
+            self.s.set_passcode_login(False)
+
+    def test_settings_lists_other_browsers_and_this_one_only_once(self):
+        cookie = self.signed_in()
+        page = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertIn("No other browser is signed in.", page)
+        self.assertEqual(page.count("revAct('revoke'"), 0)
+        self.assertEqual(page.count("revAct('logout'"), 1)  # "This browser" stays its own row
+        other = self.call("POST", "/api/login", {"passcode": "correct horse"}, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10) Firefox/120"})[1]
+        other_ck = {"Cookie": next(l for l in other.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        page = self.call("GET", "/settings", headers=cookie)[1].split("\r\n\r\n", 1)[1]  # the body: headers re-issue the cookie
+        self.assertEqual(page.count("revAct('revoke'"), 1)
+        self.assertIn("Firefox on Windows", page)
+        mine = next(x["id"] for x in self.s.reviewer_sessions() if "Firefox" not in x["label"])
+        self.assertNotIn(f"revAct('revoke','{mine}')", page)
+        self.assertNotIn(cookie["Cookie"].split("=", 1)[1], page)  # no cookie value on the page
+        self.assertNotIn(other_ck["Cookie"].split("=", 1)[1], page)
+
+    def test_settings_passkeys_tab_offers_the_mode_switch_only_with_a_passkey(self):
+        cookie = self.signed_in()
+        self.assertNotIn("passkeys only", self.call("GET", "/settings", headers=cookie)[1])
+        self.plant_passkey()
+        self.assertIn("Switch to passkeys only", self.call("GET", "/settings", headers=cookie)[1])
+        self.s.set_passcode_login(False)
+        page = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertNotIn("Switch to passkeys only", page)
+        self.assertIn("Passcode sign-in is off", page)
+        self.assertIn("serve.py", page)
+        self.assertIn("passcode sign-in", self.call("GET", "/login")[1].lower())
+
+    @needs_crypto
+    def test_passkey_only_mode_end_to_end_with_a_device(self):
+        dev, cookie = self.add_passkey()
+        assertion = lambda: dev.get(json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1]))
+        sw = lambda allow, **b: self.via_proxy("POST", "/api/reviewer/passcode-login", {"allow": allow, **b}, **cookie)
+        self.assertEqual(sw(False, passcode="correct horse")[0], 401)  # the passcode can't switch itself off
+        self.assertEqual(sw(False, assertion=dev.get(json.loads(self.via_proxy("POST", "/api/passkey/login/options", {})[1].split("\r\n\r\n", 1)[1]), tamper=True))[0], 401)
+        self.assertTrue(self.s.passcode_login_allowed())
+        self.assertEqual(sw(False, assertion=assertion())[0], 200)
+        self.assertFalse(self.s.passcode_login_allowed())
+        self.assertEqual(self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[0], 403)
+        self.assertEqual(self.login_with(dev)[0][0], 200)  # a passkey still signs in
+        # Adding another passkey now needs an existing one, not the passcode.
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"}, **cookie)[0], 403)
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"assertion": assertion()}, **cookie)[0], 200)
+        # The last passkey can't be removed, and the passcode comes back by a passkey's say-so.
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)[0], 409)
+        self.assertEqual(sw(True, passcode="correct horse")[0], 401)
+        self.assertEqual(sw(True, assertion=assertion())[0], 200)
+        self.assertTrue(self.s.passcode_login_allowed())
+        self.assertEqual(self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[0], 200)
 
     def test_ver_of_parses_the_plugin_version_from_a_commit_subject(self):
         self.assertEqual(self.s._ver_of("hiroba 0.11.1: x"), "0.11.1")
@@ -2837,7 +3267,8 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("id='signin'", self.call("GET", "/")[1])
         self.assertNotIn("id='signin'", self.call("GET", "/", headers=cookie)[1])
         settings = self.call("GET", "/settings", headers=cookie)[1]
-        self.assertIn("Safari on iPhone", settings)
+        self.assertNotIn("Safari on iPhone", settings)  # this browser has its own "This browser" row, not a list entry
+        self.assertIn("revAct('logout'", settings)
         self.assertNotIn("correct horse", (self.tmp / ".review" / "reviewer.json").read_text())
         self.assertEqual((self.tmp / ".review" / "reviewer.json").stat().st_mode & 0o777, 0o600)
 
@@ -3397,7 +3828,7 @@ class HirobaTest(unittest.TestCase):
         for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
             self.assertTrue((app / f).exists(), f)
         # Whole folders: whatever the source holds (a new module, a new asset) arrives with no edit to install.sh.
-        want = {p.relative_to(SERVER).as_posix() for pat in ("*.py", "*.json", "hub/**/*", "static/**/*", "vendor/**/*")
+        want = {p.relative_to(SERVER).as_posix() for pat in ("*.py", "*.json", "hub/**/*", "static/**/*", "vendor/**/*", "dev_samples/**/*")
                 for p in SERVER.glob(pat) if p.is_file() and "__pycache__" not in p.parts}
         have = {p.relative_to(app).as_posix() for p in app.rglob("*") if p.is_file() and "__pycache__" not in p.parts}
         self.assertEqual(sorted(want - have), [])
@@ -3435,6 +3866,7 @@ class HirobaTest(unittest.TestCase):
         names = [n for l in lines for n in l[1:-1]]
         self.assertIn("*.py", names)
         self.assertIn("hub", names)
+        self.assertIn("dev_samples", names)  # the sample cards a dev hub seeds
         self.assertEqual([n for n in names if n.endswith(".py") and n != "*.py"], [])
         self.assertTrue((SERVER / "hub" / "__init__.py").is_file())
 

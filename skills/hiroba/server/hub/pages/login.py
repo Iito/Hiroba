@@ -2,7 +2,7 @@
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
 from hub import config
-from hub.reviewer import passkeys
+from hub.reviewer import PASSCODE_BACK, passcode_login_allowed, passkeys
 from hub.pages.base import _js, esc, page
 
 
@@ -16,6 +16,16 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
         body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to Today</a></div>"
     else:
         pk = ""
+        if not passcode_login_allowed():  # passkey-only: no passcode box, and the way back in said plainly
+            if pk_host and https and passkeys(pk_host):
+                pk = "<button id='pkb' style='margin:14px 0 4px'>Sign in with a passkey</button><div id='lm' class='meta'></div>"
+            else:
+                names = ", ".join(f"<a href='https://{esc(h)}/login'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
+                where = names or "the inbox's HTTPS name"
+                pk = f"<div class='meta'>Open the sign-in page on {where} to use a passkey.</div>"
+            return page("Sign in", "<h1>Sign in</h1><div class='meta'>Passcode sign-in is off: this inbox takes a passkey only. "
+                        f"{esc(PASSCODE_BACK)}</div>{pk}{_js('passkey.js')}<script>const pkb=document.getElementById('pkb');"
+                        "if(pkb)pkb.onclick=()=>pkLogin(document.getElementById('lm'))</script>", active="", banner=False)
         if pk_host and https and passkeys(pk_host):
             pk = ("<button id='pkb' style='margin:14px 0 4px'>Sign in with a passkey</button>"
                   "<div class='meta'>Or use the passcode:</div>")
