@@ -6528,9 +6528,12 @@ class HirobaTest(unittest.TestCase):
                 self.assertEqual(ET.fromstring(data).tag, "{http://www.w3.org/2000/svg}svg", (base, colour))
                 self.assertIn(p["paper"], data.decode())
                 self.assertIn(p["tie"], data.decode())
-                if colour != "cream":
-                    self.assertNotIn(self.lg.BASE["paper"], data.decode())
-                    self.assertNotIn(self.lg.BASE["tie"], data.decode())
+                self.assertIn(p["ink"], data.decode())
+                for k in ("paper", "tie", "ink"):
+                    if p[k] != self.lg.BASE[k] and colour not in ("black", "white"):
+                        self.assertNotIn(self.lg.BASE[k], data.decode(), (colour, k))
+                if colour == "black":  # the ink turned light: no dark outline is left
+                    self.assertNotIn("#1f1d1a", data.decode())
             png = self.lg.asset("apple-touch-icon.png", colour)
             self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n", colour)
             self.assertEqual(png[8:16], b"\x00\x00\x00\rIHDR")
@@ -6539,11 +6542,20 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual((w, h, len(rows[0])), (180, 180, 540))
             self.assertEqual(tuple(rows[0][:3]), self.lg._hex(p["paper"]), colour)  # the corner is the colour's paper
             self.assertTrue(png.endswith(b"IEND\xaeB`\x82"))
+            if p["ink"] != "#1f1d1a":  # light ink: the dark outline pixels are gone from the icon
+                self.assertNotIn((31, 29, 26), [tuple(r[i:i + 3]) for r in rows for i in range(0, 540, 3)], colour)
             pngs.add(png)
         self.assertEqual(len(pngs), len(self.lg.PALETTE))
         self.assertEqual(self.lg.asset("apple-touch-icon.png", "cream"), base_png)
         self.assertIsNone(self.lg.asset("favicon.svg", "nope"))
         self.assertIsNone(self.lg.asset("../app.css", "blue"))
+
+    def test_the_palette_has_white_and_black_and_cream_first(self):
+        self.assertEqual(list(self.lg.PALETTE), ["cream", "white", "black", "orange", "blue", "green", "purple", "pink"])
+        self.assertEqual(self.lg.PALETTE["white"]["paper"], "#ffffff")
+        self.assertEqual(self.lg.PALETTE["black"]["ink"], "#f4efe6")
+        self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "black"}})[0], 200)
+        self.assertEqual(self.manifest_of()["theme_color"], "#18181b")
 
     def test_logo_colours_keep_the_mark_legible(self):
         def lum(c):
@@ -6556,7 +6568,7 @@ class HirobaTest(unittest.TestCase):
             return (hi + .05) / (lo + .05)
         for colour, p in self.lg.PALETTE.items():
             self.assertGreaterEqual(ratio(p["paper"], p["tie"]), 3, colour)
-            self.assertGreaterEqual(ratio(p["paper"], "#1f1d1a"), 3, colour)  # the outline
+            self.assertGreaterEqual(ratio(p["paper"], p["ink"]), 3, colour)  # the outline
 
     def test_the_logo_colour_round_trips_through_settings_and_its_page(self):
         page = self.call("GET", "/settings")[1]

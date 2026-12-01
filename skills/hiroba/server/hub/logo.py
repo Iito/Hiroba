@@ -6,6 +6,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import functools
 import hashlib
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -13,16 +14,19 @@ from pathlib import Path
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 # The base art is cream with a red tie. A colour is: label, paper (the mark and the Home Screen background),
-# tie (the knot, darker so it reads on the paper), shade (the paper's folded side, only in the menu logo).
-# Paper and tie keep 3:1 or better against each other, and the mark's ink outline against the paper (a test checks).
-BASE = {"paper": "#f4efe6", "tie": "#c8402a", "shade": "#ddd3be"}
+# tie (the knot, darker so it reads on the paper), shade (the paper's folded side, only in the menu logo),
+# ink (the outline and fold lines: dark, except light on black). Tie and ink keep 3:1 or better against the
+# paper (a test checks).
+BASE = {"paper": "#f4efe6", "tie": "#c8402a", "shade": "#ddd3be", "ink": "#1f1d1a"}
 PALETTE = {
-    "cream": {"label": "Cream", "paper": "#f4efe6", "tie": "#c8402a", "shade": "#ddd3be"},
-    "orange": {"label": "Orange", "paper": "#f97316", "tie": "#7c2d12", "shade": "#df6410"},
-    "blue": {"label": "Blue", "paper": "#60a5fa", "tie": "#1e3a8a", "shade": "#4f8fe0"},
-    "green": {"label": "Green", "paper": "#34d399", "tie": "#064e3b", "shade": "#2bb582"},
-    "purple": {"label": "Purple", "paper": "#a78bfa", "tie": "#4c1d95", "shade": "#8f74dc"},
-    "pink": {"label": "Pink", "paper": "#f472b6", "tie": "#831843", "shade": "#d9629e"},
+    "cream": {"label": "Cream", "paper": "#f4efe6", "tie": "#c8402a", "shade": "#ddd3be", "ink": "#1f1d1a"},
+    "white": {"label": "White", "paper": "#ffffff", "tie": "#c8402a", "shade": "#e5e7eb", "ink": "#1f1d1a"},
+    "black": {"label": "Black", "paper": "#18181b", "tie": "#ef4444", "shade": "#2e2e34", "ink": "#f4efe6"},
+    "orange": {"label": "Orange", "paper": "#f97316", "tie": "#7c2d12", "shade": "#df6410", "ink": "#1f1d1a"},
+    "blue": {"label": "Blue", "paper": "#60a5fa", "tie": "#1e3a8a", "shade": "#4f8fe0", "ink": "#1f1d1a"},
+    "green": {"label": "Green", "paper": "#34d399", "tie": "#064e3b", "shade": "#2bb582", "ink": "#1f1d1a"},
+    "purple": {"label": "Purple", "paper": "#a78bfa", "tie": "#4c1d95", "shade": "#8f74dc", "ink": "#1f1d1a"},
+    "pink": {"label": "Pink", "paper": "#f472b6", "tie": "#831843", "shade": "#d9629e", "ink": "#1f1d1a"},
 }
 DEFAULT = "cream"
 DEV_DEFAULT = "orange"
@@ -35,9 +39,8 @@ def _hex(c: str) -> tuple:
 
 def _svg(base: str, colour: str) -> bytes:
     text = (STATIC_DIR / base).read_text(encoding="utf-8")
-    for k, was in BASE.items():
-        text = text.replace(was, PALETTE[colour][k])
-    return text.encode("utf-8")
+    now = {was: PALETTE[colour][k] for k, was in BASE.items()}  # one pass, so a new value is never replaced again
+    return re.sub("|".join(now), lambda m: now[m.group(0)], text).encode("utf-8")
 
 
 # ---- PNG: 8-bit RGB, the one shape apple-touch-icon.png has ----
@@ -99,8 +102,9 @@ def _png(colour: str) -> bytes:
         return base
     w, h, rows = _decode(base)
     px = [[tuple(r[x * 3:x * 3 + 3]) for x in range(w)] for r in rows]
-    paper, tie, ink = _hex(BASE["paper"]), _hex(BASE["tie"]), (31, 29, 26)
-    new_paper, new_tie = _hex(PALETTE[colour]["paper"]), _hex(PALETTE[colour]["tie"])
+    paper, tie, ink = _hex(BASE["paper"]), _hex(BASE["tie"]), _hex(BASE["ink"])
+    new_paper, new_tie, new_ink = (_hex(PALETTE[colour][k]) for k in ("paper", "tie", "ink"))
+    flip = new_ink != ink  # light ink on a dark colour: the mark's own paper goes dark too, or the lines would vanish
     bg, todo = set(), [(x, y) for x, y in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1))]
     while todo:
         x, y = todo.pop()
@@ -116,13 +120,13 @@ def _png(colour: str) -> bytes:
                 out[y][x] = new_paper
             elif _near(p, tie, 60):
                 out[y][x] = new_tie
-            elif any((x + dx, y + dy) in bg for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+            elif flip or any((x + dx, y + dy) in bg for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
                 # An edge pixel: ink mixed with paper. Find the mix, then mix the ink with the new paper.
                 span = sum((a - b) ** 2 for a, b in zip(paper, ink))
                 t = sum((a - b) * (c - b) for a, b, c in zip(paper, ink, p)) / span
                 mix = tuple(round(b + t * (a - b)) for a, b in zip(paper, ink))
-                if 0 <= t <= 1 and _near(p, mix, 24):
-                    out[y][x] = tuple(round(b + t * (n - b)) for n, b in zip(new_paper, ink))
+                if 0 <= t <= 1 and _near(p, mix, 40 if flip else 24):
+                    out[y][x] = tuple(round(b + t * (n - b)) for n, b in zip(new_paper, new_ink))
     return _encode(w, h, [bytearray(c for p in r for c in p) for r in out])
 
 
