@@ -56,13 +56,14 @@ from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, 
         device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
         pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
+from hub.samples import seed_dev_samples
 from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WAIT, PASSCODE_MIN, REVIEWER,
         REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _challenges, _check_pass, _check_passcode, _cookie_token,
         _hash_pass, _login_fails, _login_key, _login_seen, _new_challenge, _new_session, _rev_load, _rev_lock,
         _rev_save, _take_challenge, _wrong_try, device_label, is_reviewer_path, login_wait, passkey_add,
         passkey_assert, passkey_host, passkey_login, passkey_login_options, passkey_register_options, passkey_remove,
-        passkeys, reauth, reviewer_drop, reviewer_login, reviewer_required, reviewer_session, reviewer_sessions,
-        set_passcode)  # noqa: F401
+        passcode_login_allowed, passkeys, reauth, reviewer_drop, reviewer_login, reviewer_required, reviewer_session, reviewer_sessions,
+        set_passcode, set_passcode_login)  # noqa: F401
 from hub.update import (UPDATE_ACTIONS, UPDATE_BUSY_STATES, UPDATE_BUSY_TTL, UPDATE_DIR, update_busy, update_request,
         update_status, update_write_queued)  # noqa: F401
 from hub.push import (PUSH, PUSH_EVERY, PUSH_HOSTS, PUSH_SKIP, PUSH_SUBJECT, VAPID, _card_paths, _json_load,
@@ -72,7 +73,7 @@ from hub.refs import (RECORD_CARD, REF_PROPOSALS, REL_RE, _load_props, _ref, _re
         ref_index_text, ref_on, ref_on_click, ref_parse, ref_propose, ref_store)  # noqa: F401
 from hub import sessions  # BORN is rebound by hub.sessions.migrate_ids: read it as sessions.BORN, one shared binding.
 from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, RESOLVED, SECTION, drafts,  # noqa: F401
-        finding_states, fmt_choice, mention_map, parse, parse_decision, parse_findings, parse_report, rebuild,
+        finding_states, fmt_choice, mention_map, parse, parse_choice, parse_decision, parse_findings, parse_report, rebuild,
         resolved_line, unanswered)
 from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platform, _forget_days_of,  # noqa: F401
         auto_color, clean_settings, default_settings, feature, forget_days, load_settings, pinfo, platform_table,
@@ -103,7 +104,7 @@ def cli_set_passcode() -> None:
     if len(a) < PASSCODE_MIN:
         sys.exit(f"Use at least {PASSCODE_MIN} characters (a few words works well); nothing changed.")
     set_passcode(a)
-    print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login.")
+    print(f"Reviewer passcode set in {REVIEWER}. Every browser must sign in again at /login. Passcode sign-in is on.")
 
 
 def wider_than_host(addr: str, host: str) -> bool:
@@ -138,6 +139,7 @@ def handed_socket():
 def main() -> None:
     _load_versions()
     start_migration()
+    seed_dev_samples()  # a dev hub only: its sample cards are back to their shipped text
     sock = handed_socket()
     if sock and wider_than_host(sock.getsockname()[0], HOST):
         # Never serve on a wider address than configured: a host of 127.0.0.1 behind a socket unit

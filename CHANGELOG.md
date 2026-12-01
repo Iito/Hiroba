@@ -7,6 +7,11 @@ and `hosts/pi/package.json`.
 ## Unreleased
 
 - **Search your cards,** on Today and in the Inbox: a box at the top finds words in card titles and text (drafts, decisions, findings and reports), with a snippet around the match, and chips sort by recent or urgency, limit to 24 h or 7 days, and filter by status and type. It uses a small in-memory index, so it stays quick on a Raspberry Pi; press `/` to jump to the box.
+- **Settings layout.** Passkeys have their own tab next to Reviewer (`#sec-passkeys`; `#sec-reviewer` still works), and it says why when a hub can't add one. The toggle switches in Features and Platforms line up in one column on the right of each row. The Appearance swatches were drawn on top of each other (they shared a class with the toggle switch); each is now a logo tile with its colour name under it, a ring and a check on the chosen one, and a visually hidden radio you can still reach with the keyboard.
+- **Settings → Reviewer no longer lists this browser twice.** The signed-in list shows the other browsers; this one keeps its own "This browser" row.
+- **Passkey-only sign-in.** Once a passkey exists, Settings → Passkeys can stop the passcode from signing in, adding a passkey or confirming an update, or turn it back on. A passkey confirms the switch. The passcode is kept (a hub with none is open), the last passkey can't be removed while the mode is on, and `serve.py set-passcode` on the server turns passcode sign-in back on if every passkey is lost.
+- **A dev hub always has one sample card of each kind.** `dev_samples/` ships `SAMPLE - ...` cards (Slack, GitHub and email drafts, two decisions, a `[go]`, a `[done]`, a findings card, two reports, a backlog item), put back to their shipped text and pending at every start of a hub with `"dev": true`, so a UI change can be checked on each kind. A normal hub never gets them.
+- **A report's example bullet is no longer a pick.** On a report only the list items after the `## Questions` heading are paired with the options, so an option-looking bullet in the analysis stays plain text and the real questions get inline picks.
 
 ## 0.20.1
 

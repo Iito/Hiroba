@@ -3,6 +3,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import json
 import re
+import passkey
 import webpush
 from datetime import datetime
 
@@ -11,7 +12,7 @@ from hub.config import FALLBACK_PLATFORM, FORMATS, PORT, _req
 from hub.drafts import drafts
 from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
-from hub.reviewer import _login_seen, passkeys, reviewer_required, reviewer_sessions
+from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
 from hub.update import update_busy, update_status, valid_branch
 from hub import logo
@@ -185,19 +186,22 @@ def reviewer_html() -> str:
         f"<div class='row2'><div class='t'><b>{esc(x.get('label') or 'a browser')}</b><span>{esc(x.get('ip') or '')} · "
         f"signed in {esc(ago(x.get('ts') or 0))} · seen {esc(ago(x.get('seen') or 0))}</span></div>"
         f"<button class='sm danger' onclick=\"revAct('revoke','{esc(x.get('id') or '')}')\">Sign out</button></div>"
-        for x in reviewer_sessions()
-    ) or "<div class='row2 none'><div class='t'><span>No browser is signed in.</span></div></div>"
+        for x in reviewer_sessions(getattr(_req, "sess_id", ""))
+    ) or "<div class='row2 none'><div class='t'><span>No other browser is signed in.</span></div></div>"
     return (
         "<h2 id='sec-reviewer'>Reviewer</h2><p class='meta'>Approvals need the passcode once per browser. Agents can read the pages but can't act.</p>"
-        f"<div class='card'><div class='sub'>Signed-in browsers</div>{rows}"
+        f"<div class='card'><div class='sub'>Other signed-in browsers</div>{rows}"
         "<div class='row2'><div class='t'><b>This browser</b><span>Signing out here sends you to the sign-in page.</span></div>"
         "<button class='sm' onclick=\"revAct('logout','')\">Sign out here</button></div></div>"
-        + passkeys_html() +
-        "<script>async function revAct(a,id){if(a==='pkdel'&&!confirm('Remove this passkey? It can no longer sign in or confirm an update.'))return;"
-        "const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
-        "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
-        "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
     )
+
+
+REV_JS = (
+    "<script>async function revAct(a,id){if(a==='pkdel'&&!confirm('Remove this passkey? It can no longer sign in or confirm an update.'))return;"
+    "const r=await fetch(a==='pkdel'?'/api/passkey/remove':'/api/reviewer/'+a,{method:'POST',"
+    "headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});"
+    "if(a==='logout')location.href='/login';else if(r.ok)location.reload()}</script>"
+)
 
 
 def login_tries_html() -> str:
@@ -219,21 +223,49 @@ def passkeys_html() -> str:
         for k in passkeys()
     ) or "<div class='row2 none'><div class='t'><span>No passkeys yet.</span></div></div>"
     host = getattr(_req, "pk_host", "")
-    if host:
-        add = ("<div class='row2'><div class='t'><b>Add a passkey from this device</b><span>Enter the passcode, then confirm with "
-               "Face ID, a fingerprint or the device PIN.</span><form id='pkf' class='inl'>"
-               "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
-               "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
-               "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
-               "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
+    only = not passcode_login_allowed()
+    if not passkey.available():
+        add = ("<div class='row2 none'><div class='t'><span>Passkeys need the cryptography package on the server "
+               "(the container has it). Until then the passcode is the only way in.</span></div></div>")
+    elif host:
+        if only:  # the passcode signs nothing in: an existing passkey confirms the new one
+            add = ("<div class='row2'><div class='t'><b>Add a passkey from this device</b><span>Confirm with a passkey you already "
+                   "have, then with this device's Face ID, fingerprint or PIN.</span><form id='pkf' class='inl'>"
+                   "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
+                   "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
+                   "pkAdd(null,document.getElementById('pkm'))}</script>")
+        else:
+            add = ("<div class='row2'><div class='t'><b>Add a passkey from this device</b><span>Enter the passcode, then confirm with "
+                   "Face ID, a fingerprint or the device PIN.</span><form id='pkf' class='inl'>"
+                   "<input id='pkp' type='password' autocomplete='current-password' placeholder='Passcode'>"
+                   "<button class='sm pri'>Add passkey</button></form><div id='pkm' class='meta'></div></div></div>"
+                   "<script>document.getElementById('pkf').onsubmit=e=>{e.preventDefault();"
+                   "pkAdd(document.getElementById('pkp').value,document.getElementById('pkm'))}</script>")
     elif config.HOST_NAMES:
         links = ", ".join(f"<a href='https://{esc(h)}/settings'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
         add = f"<div class='row2 none'><div class='t'><span>To add a passkey, open Settings at {links}.</span></div></div>"
     else:
         add = ("<div class='row2 none'><div class='t'><span>Passkeys need this inbox on an HTTPS name: put it behind a proxy, "
                "then list the name in <code>hostnames</code> and the proxy in <code>trusted_proxies</code>.</span></div></div>")
+    mode = ""
+    if reviewer_required() and passkeys():
+        if only:
+            mode = ("<div class='row2'><div class='t'><b>Sign in with passkeys only</b><span>Passcode sign-in is off: signing in, "
+                    f"updating and rolling back need a passkey. The passcode is kept, so the hub stays protected. {esc(PASSCODE_BACK)}</span>"
+                    "<div id='pkmm' class='meta'></div></div>"
+                    + ("<button class='sm' onclick=\"pkMode(true,document.getElementById('pkmm'))\">Allow the passcode too</button>"
+                       if host else "") + "</div>")
+        else:
+            mode = ("<div class='row2'><div class='t'><b>Sign in with the passcode or a passkey</b><span>Switch to passkeys only and "
+                    "the passcode stops signing in or confirming updates (it stays set, so the hub stays protected). A passkey "
+                    f"confirms the switch. {esc(PASSCODE_BACK)}</span><div id='pkmm' class='meta'></div></div>"
+                    + ("<button class='sm' onclick=\"pkMode(false,document.getElementById('pkmm'))\">Sign in with passkeys only</button>"
+                       if host else "") + "</div>")
+        if not host:
+            mode = mode.replace("<div id='pkmm'", "<span class='hint'>Open Settings on the HTTPS name to change this.</span><div id='pkmm'")
     return ("<h2 id='sec-passkeys'>Passkeys</h2><p class='meta'>Sign in, or confirm an update, with Face ID or a fingerprint "
-            f"instead of typing the passcode.</p><div class='card'>{rows}{add}</div>")
+            f"instead of typing the passcode.</p><div class='card'>{rows}{add}</div>"
+            + (f"<h2>Sign-in mode</h2><div class='card'>{mode}</div>" if mode else ""))
 
 
 def notify_html() -> str:
@@ -324,7 +356,7 @@ def machines_html() -> str:
     )
 
 
-SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-notify", "Notifications"),
+SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-passkeys", "Passkeys"), ("sec-notify", "Notifications"),
             ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"),
             ("sec-appearance", "Appearance"))
 
@@ -346,7 +378,7 @@ def settings_page() -> bytes:
     )
     cur_logo = st["appearance"]["logo"]
     swatches = "".join(
-        f"<label class='sw2{' on' if c == cur_logo else ''}'><input type='radio' name='logo' value='{c}'{' checked' if c == cur_logo else ''}>"
+        f"<label class='swatch{' on' if c == cur_logo else ''}'><input type='radio' class='vh' name='logo' value='{c}'{' checked' if c == cur_logo else ''}>"
         f"<span class='tile' style='background:{p['paper']}'><img src='{logo.url('logo.svg', c)}' alt=''></span>"
         f"<b>{esc(p['label'])}</b></label>"
         for c, p in logo.PALETTE.items()
@@ -409,6 +441,7 @@ def settings_page() -> bytes:
         + "<div class='tp' data-t='machines'>" + machines_html() + "</div>"
         + "<div class='tp' data-t='sec-update' hidden>" + update_html() + "</div>"
         + "<div class='tp' data-t='sec-reviewer' hidden>" + reviewer_html() + "</div>"
+        + "<div class='tp' data-t='sec-passkeys' hidden>" + passkeys_html() + "</div>" + REV_JS
         + "<div class='tp' data-t='sec-notify' hidden>" + notify_html() + "</div>"
         + f"<div class='tp' data-t='sec-features' hidden><h2 id='sec-features'>Features</h2><div class='card'>{feats}</div></div>"
         + f"<div class='tp' data-t='sec-voice' hidden><h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div></div>"
@@ -435,7 +468,7 @@ def settings_page() -> bytes:
         "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)"
         "document.getElementById('saved').textContent='Unsaved changes'});"
         "document.querySelectorAll('input[name=logo]').forEach(r=>r.addEventListener('change',()=>{r.dataset.changed='1';"
-        "document.querySelectorAll('.sw2').forEach(l=>l.classList.toggle('on',l.contains(r)&&r.checked));"
+        "document.querySelectorAll('.swatch').forEach(l=>l.classList.toggle('on',l.contains(r)&&r.checked));"
         "document.getElementById('saved').textContent='Unsaved changes'}));"
         "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
         "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
@@ -455,7 +488,7 @@ def settings_page() -> bytes:
         "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
         "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
         "</script>"
-        + tabs_js("machines", "{'sec-passkeys':'sec-reviewer'}",
+        + tabs_js("machines", "{}",
                   "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms','sec-appearance'].includes(t);")
     )
     return page("Settings", body, "settings", "", drafts())

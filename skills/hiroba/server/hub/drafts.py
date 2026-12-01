@@ -172,6 +172,18 @@ def fmt_choice(ids: list, multi: bool) -> str:
     return " ".join(f"{q}:{'+'.join(sorted(v))}" for q, v in sorted(per.items(), key=lambda kv: int(kv[0])))
 
 
+def parse_choice(note: str, multi: bool, known) -> list:
+    """The option ids a decision note names ("a+c", "1:a 2:b+c", either with " | conditions" after),
+    in the card's own order, leaving out any id the card doesn't have (an edited card, a free-text note)."""
+    head = (note or "").split("|", 1)[0].strip()
+    known = list(known)
+    if multi:
+        got = {pre + l for pre, ls in re.findall(r"(\d+):([a-z](?:\+[a-z])*)", head) for l in ls.split("+")}
+    else:
+        got = set(head.split("+")) if re.fullmatch(r"[a-z](?:\+[a-z])*", head) else set()
+    return [i for i in known if i in got]
+
+
 # ---------- findings cards (findings/) ----------
 
 FINDING_HEAD = re.compile(r"^### F(\d{1,4})\.[^\S\n]*(.*?)[^\S\n]*$", re.M)  # [^\S\n]: any blank but a newline, U+3000 included

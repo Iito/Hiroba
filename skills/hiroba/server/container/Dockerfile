@@ -8,6 +8,7 @@ COPY *.py *.json watch.sh ./
 COPY hub ./hub
 COPY static ./static
 COPY vendor ./vendor
+COPY dev_samples ./dev_samples
 ENV PYTHONUNBUFFERED=1
 # serve.py handles SIGTERM: it wakes long-polls so clients reconnect, then drains for up to 3 s.
 STOPSIGNAL SIGTERM

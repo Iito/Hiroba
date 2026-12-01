@@ -29,14 +29,15 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
-from hub.reviewer import (REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
+from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
-                          passkey_login_options, passkey_register_options, passkey_remove, reauth, reviewer_drop,
+                          passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
+                          set_passcode_login,
                           reviewer_login, reviewer_required, reviewer_session)
 from hub.update import (UPDATE_ACTIONS, update_busy, update_request, update_status, update_write_queued, valid_branch)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
-from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse,
+from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
 from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
@@ -257,7 +258,9 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return
         _req.required = reviewer_required()
-        _req.signed_in = not _req.required or reviewer_session(self.headers.get("Cookie", "")) is not None
+        _sess = reviewer_session(self.headers.get("Cookie", "")) if _req.required else None
+        _req.signed_in = not _req.required or _sess is not None
+        _req.sess_id = (_sess or {}).get("id", "")  # this browser's own session, left out of Settings' list
         # Re-issue a valid cookie on pages, so ones set before 0.14.5 (SameSite=Strict) turn Lax.
         _req.refresh = _cookie_token(self.headers.get("Cookie", "")) if _req.required and _req.signed_in else ""
         _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
@@ -418,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
                                  headers={"Retry-After": str(tok)})
             if st == "unset":
                 return self.send(409, b"No reviewer passcode is set on the server.", "text/plain")
+            if st == "disabled":
+                return self.send(403, b"Passcode sign-in is off: sign in with a passkey. " + PASSCODE_BACK.encode(), "text/plain")
             return self.send(401, b"Wrong passcode.", "text/plain")
         if path.startswith("/api/passkey/"):
             why = self.passkey_unusable()
@@ -447,14 +452,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/reviewer/revoke":
                 return self.send_json(200 if reviewer_drop(str(body.get("id") or "")) else 404, {})
             if path == "/api/passkey/register/options":
-                # The passcode again, so a browser session alone (left open, or its cookie copied) can't add a key.
-                with _rev_lock:
-                    st, wait = _check_passcode(_rev_load(), str(body.get("passcode") or ""), ip)
+                # The passcode (or, in passkey-only mode, an existing passkey) again, so a browser session alone
+                # (left open, or its cookie copied) can't add a key.
+                st, wait = reauth(body, self.headers.get("Host", ""), ip)
                 if st == "wait":
                     return self.send(429, f"Too many wrong passcodes. Try again in {wait} s.".encode(), "text/plain",
                                      headers={"Retry-After": str(wait)})
                 if st != "ok":
-                    return self.send(401, b"Wrong passcode.", "text/plain")
+                    return self.send(403 if st == "disabled" else 401, str(wait or "Wrong passcode.").encode(), "text/plain")
                 return self.send_json(200, passkey_register_options(self.headers.get("Host", "")))
             if path == "/api/passkey/register":
                 try:
@@ -463,7 +468,25 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, f"Passkey not added: {e}.".encode(), "text/plain")
                 return self.send_json(200, {"id": k["id"], "label": k["label"]})
             if path == "/api/passkey/remove":
-                return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
+                try:
+                    return self.send_json(200 if passkey_remove(str(body.get("id") or "")) else 404, {})
+                except passkey.PasskeyError as e:
+                    return self.send(409, f"Not removed: {e}.".encode(), "text/plain")
+            if path == "/api/reviewer/passcode-login":
+                # Passkey-only mode on or off. A passkey confirms it, never the passcode, so a typed (or guessed)
+                # passcode can't switch itself off. The passcode's hash is kept either way.
+                allow = body.get("allow") is True
+                st, why = passkey_required(body, self.headers.get("Host", ""), ip)
+                if st == "wait":
+                    return self.send(429, f"Too many failed tries. Try again in {why} s.".encode(), "text/plain",
+                                     headers={"Retry-After": str(why)})
+                if st != "ok":
+                    return self.send(401, str(why or "Confirm with a passkey.").encode(), "text/plain")
+                try:
+                    set_passcode_login(allow)
+                except passkey.PasskeyError as e:
+                    return self.send(409, f"Not changed: {e}.".encode(), "text/plain")
+                return self.send_json(200, {"passcode_login": allow})
         if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy"):
             return self.update_post(path, body, ip)
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
@@ -1337,19 +1360,35 @@ class Handler(BaseHTTPRequestHandler):
             if st_note:
                 reason = f"<div class='upd'>{'Decided' if status == 'decided' else 'Set aside'}: {esc(st_note)}</div>" + reason
             rec = dec["recommended"]
+            # A decided card is read-only: the options show what was chosen, and Reopen makes it pending again.
+            locked = status == "decided" and bool(dec["options"])
+            chosen = parse_choice(st_note, dec["multi"], [i for i, _ in dec["options"]]) if locked else []
             def _btn(i, l, title, q, comb):
-                return (f"<button class='opt{' rec' if i in rec else ''}' data-l='{i}' data-q='{esc(q)}' data-combine='{'1' if comb else '0'}' onclick=\"toggleOpt('{i}')\" title='{esc(title)}'>"
-                        f"<b>({l})</b>{esc(title[:60])}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
+                return (f"<button class='opt{' rec' if i in rec else ''}{' sel' if i in chosen else ''}' data-l='{i}'{' disabled' if locked else ''} data-q='{esc(q)}' data-combine='{'1' if comb else '0'}' onclick=\"toggleOpt('{i}')\" title='{esc(title)}'>"
+                        f"<b>({l})</b>{esc(title)}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
             if dec["multi"]:
                 optbtns = "".join(
-                    f"<div class='qgrp'><div class='qt'>{esc(g['q'])}. {esc(g['title'])}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
+                    f"<div class='qgrp' data-q='{esc(g['q'])}'><div class='qt'>{esc(g['q'])}. {esc(g['title'])}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
                     + "".join(_btn(i, l, tt, g['q'], g['combinable']) for i, l, tt in g["ids"]) + "</div></div>"
                     for g in dec["groups"]
                 )
             else:
                 optbtns = "<div class='opts'>" + "".join(_btn(i, l, tt, (g['q'] or '1'), g['combinable']) for g in dec["groups"] for i, l, tt in g["ids"]) + "</div>"
-            if dec["options"]:
-                main = (f"<button class='ok' onclick=\"choose({esc(json.dumps(rec))})\">✓<span class='lbl'> Recommended</span> {esc(fmt_choice(rec, dec['multi']))}</button>" if rec else "")
+            if locked:
+                decide_card = (f"<div class='card' id='decide'><h3>Your decision</h3>{optbtns}"
+                               f"<p class='meta' style='margin:8px 0'>{'Your pick is marked. ' if chosen else ''}Reopen to change it.</p></div>")
+                decision_bar = (
+                    "<div class='bar' id='vbar'><div class='in'>"
+                    f"<span class='resolved-tag'>\u2713 Decided{esc(': ' + fmt_choice(chosen, dec['multi'])) if chosen else ''}</span><span class='sp'></span>"
+                    "<button class='ok' onclick='reopen()'>Reopen</button>"
+                    + "<button onclick='edit(true)'>Edit</button>"
+                    + ("" if is_rep else "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button>")
+                    + "<button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button>"
+                    + (f"<button onclick=\"go('{href(nxt)}')\">Next →</button>" if nxt else "")
+                    + "<div id='reasonbox'><textarea id='note' rows='2'></textarea></div></div></div>"
+                )
+            elif dec["options"]:
+                main = (f"<button class='ok' id='gorec' data-rec='{esc(fmt_choice(rec, dec['multi']))}' onclick=\"choose({esc(json.dumps(rec))})\" title='Go with the recommendation'>★<span class='lbl'> Recommended</span> {esc(fmt_choice(rec, dec['multi']))}</button>" if rec else "")
                 main += "<button class='pri' id='gosel' onclick='choose()'>Pick an option</button>"
                 decide_card = f"<div class='card' id='decide'><h3>Your decision</h3>{optbtns}<p class='meta' style='margin:8px 0'>{'Answer each question, then Go.' if dec['multi'] else ('Combine any that apply, then Go.' if dec['groups'][0]['combinable'] else 'Pick one, then Go.')}</p><textarea id='dnote' rows='2' placeholder='Changes or conditions (optional). Sent with your choice, e.g. \"but skip X\" or \"after 18:00\"'></textarea></div>"
                 decision_bar = (
@@ -1409,7 +1448,10 @@ class Handler(BaseHTTPRequestHandler):
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
             f"data-mentions='{esc(json.dumps(mentions))}' data-fmt='{esc(platform_table().get(platform, {}).get('format', 'text'))}' "
             f"data-sender='{esc(load_settings()['voice']['sender'] or 'You')}' "
-            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}' data-multi='{'1' if dec and dec['multi'] else '0'}' data-qs='{esc(json.dumps([g['q'] for g in dec['groups']] if dec and dec['multi'] else []))}'"
+            f"data-rec='{esc(json.dumps(dec['recommended'] if dec else []))}' data-hasopts='{'1' if dec and dec['options'] else '0'}' data-multi='{'1' if dec and dec['multi'] else '0'}' data-qs='{esc(json.dumps([g['q'] for g in dec['groups']] if dec and dec['multi'] else []))}' "
+            f"data-optmap='{esc(json.dumps([[i, l, g['q'] or '', 1 if g['combinable'] else 0] for g in dec['groups'] for i, l, _ in g['ids']] if dec and not resolved else []))}' "
+            f"data-locked='{'1' if dec and not resolved and status == 'decided' else '0'}' "
+            f"data-chosen='{esc(json.dumps(parse_choice(st.get('note', ''), dec['multi'], [i for i, _ in dec['options']]) if dec and not resolved and status == 'decided' else []))}'"
         )
         edit_bar = (
             "<style>body.editing #vbar{display:none}body:not(.editing) .eb{display:none}</style>"

@@ -27,11 +27,13 @@ from hub.store import sha
 # keeps it off cross-site POSTs, and same_site() refuses those anyway; no GET changes anything.
 # Reading stays open to allowed devices. With no passcode, nothing changes.
 
+# "passcode_login": false is passkey-only mode: the passcode's hash stays (so reviewer_required() stays
+# true and the gate stays closed) but it no longer signs in or confirms anything. set_passcode() clears it.
 REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{id, sha, label, ip, ts, seen}]}
 REVIEWER_COOKIE = "di_review"
 REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/pair/deny",
-                  "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke",
+                  "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke", "/api/reviewer/passcode-login",
                   "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
                   "/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy",
                   "/api/push/subscribe", "/api/push/remove", "/api/push/test"}
@@ -101,7 +103,8 @@ def reviewer_required() -> bool:
 
 
 def set_passcode(pw: str) -> None:
-    """New passcode; every signed-in browser has to sign in again. Passkeys stay."""
+    """New passcode; every signed-in browser has to sign in again. Passkeys stay. Passcode sign-in turns
+    back on if passkey-only mode had switched it off: the way back in when every passkey is lost."""
     with _rev_lock:
         d = _rev_load()
         _rev_save({"passcode": _hash_pass(pw), "sessions": [], "passkeys": d.get("passkeys", []),
@@ -156,7 +159,9 @@ def _wrong_try(ip: str, what: str = "passcode") -> None:
 
 
 def _check_passcode(d: dict, pw: str, ip: str) -> tuple:
-    """Under _rev_lock: ("ok", ""), ("wrong", ""), ("wait", seconds) or ("unset", "")."""
+    """Under _rev_lock: ("ok", ""), ("wrong", ""), ("wait", seconds), ("unset", "") or ("disabled", "")."""
+    if d.get("passcode") and d.get("passcode_login") is False:
+        return "disabled", ""  # passkey-only: the passcode is kept as the gate but signs nothing in
     wait = login_wait(ip)
     if wait:
         return "wait", wait
@@ -179,7 +184,7 @@ def _new_session(d: dict, ip: str, label: str, how: str) -> str:
 
 
 def reviewer_login(pw: str, ip: str, label: str) -> tuple:
-    """(status, token or seconds to wait): "ok", "wrong", "wait" or "unset"."""
+    """(status, token or seconds to wait): "ok", "wrong", "wait", "unset" or "disabled" (passkey-only)."""
     with _rev_lock:
         d = _rev_load()
         st, extra = _check_passcode(d, pw, ip)
@@ -314,12 +319,40 @@ def passkey_assert(host: str, body: dict, ip: str) -> tuple:
     return "ok", stored["id"]
 
 
+def passcode_login_allowed() -> bool:
+    """False only in passkey-only mode (a passcode is set and "passcode_login" is false)."""
+    d = _rev_load()
+    return not (d.get("passcode") and d.get("passcode_login") is False)
+
+
+PASSCODE_BACK = "On the server, serve.py set-passcode turns passcode sign-in back on."
+
+
+def set_passcode_login(allowed: bool) -> None:
+    """Passkey-only mode on or off. Never deletes the passcode: no passcode would mean an open hub.
+    Turning passcode sign-in off needs a passkey to exist, or nothing could sign in."""
+    with _rev_lock:
+        d = _rev_load()
+        if not d.get("passcode"):
+            raise passkey.PasskeyError("no passcode is set")
+        if not allowed and not d.get("passkeys"):
+            raise passkey.PasskeyError("add a passkey first: without one nothing could sign in")
+        if allowed:
+            d.pop("passcode_login", None)
+        else:
+            d["passcode_login"] = False
+        _rev_save(d)
+
+
 def passkey_remove(key_id: str) -> bool:
     with _rev_lock:
         d = _rev_load()
         keep = [k for k in d.get("passkeys", []) if k.get("id") != key_id]
         if len(keep) == len(d.get("passkeys", [])):
             return False
+        if not keep and d.get("passcode") and d.get("passcode_login") is False:
+            raise passkey.PasskeyError("this is the last passkey and passcode sign-in is off, so removing it would lock you out. "
+                                       "Allow the passcode again first")
         d["passkeys"] = keep
         _rev_save(d)
         return True
@@ -336,8 +369,10 @@ def reviewer_drop(session_id: str) -> bool:
         return True
 
 
-def reviewer_sessions() -> list:
-    return [{k: s.get(k) for k in ("id", "label", "ip", "ts", "seen")} for s in _rev_load().get("sessions", [])]
+def reviewer_sessions(skip_id: str = "") -> list:
+    """The signed-in browsers; skip_id leaves out one (the caller's own, shown on its own row)."""
+    return [{k: s.get(k) for k in ("id", "label", "ip", "ts", "seen")} for s in _rev_load().get("sessions", [])
+            if not skip_id or s.get("id") != skip_id]
 
 
 def device_label(ua: str) -> str:
@@ -353,6 +388,8 @@ def reauth(body: dict, host: str, ip: str) -> tuple:
     """The passcode again, or a fresh passkey assertion, for actions that run new code."""
     if not reviewer_required():
         return "unset", "Set a reviewer passcode first: updates need it."
+    if not isinstance(body.get("assertion"), dict) and not passcode_login_allowed():
+        return "disabled", "Passcode sign-in is off: confirm with a passkey. " + PASSCODE_BACK
     if isinstance(body.get("assertion"), dict):
         if not passkey_host(host):
             return "wrong", "Passkeys work only on the inbox's HTTPS name."
@@ -361,3 +398,10 @@ def reauth(body: dict, host: str, ip: str) -> tuple:
     with _rev_lock:
         st, wait = _check_passcode(_rev_load(), str(body.get("passcode") or ""), ip)
     return ("wait", wait) if st == "wait" else (st, "Wrong passcode." if st == "wrong" else "")
+
+
+def passkey_required(body: dict, host: str, ip: str) -> tuple:
+    """Like reauth, but only a passkey assertion counts, even when the passcode would be accepted."""
+    if not isinstance(body.get("assertion"), dict):
+        return "wrong", "Confirm with a passkey."
+    return reauth(body, host, ip)

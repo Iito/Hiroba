@@ -11,28 +11,77 @@ async function reopen(){if(await post('/api/decision',{path:B.path,action:'reope
 async function ack(){if(await post('/api/decision',{path:B.path,action:'dismissed',note:'',sha:B.sha})){toast('Done');setTimeout(()=>go(B.next||'/'),400)}}
 let asked = '';
 const HINT = {rejected:'Why? (optional) Then press it again', refresh:'What should be re-checked? (optional) Then press Update again', dismissed:'Why not now? (optional) Then press Not now again', asked:'Your question or instruction, then press Ask again'};
-const picked = new Set(JSON.parse(B.rec||'[]'));
+// A decided card is read-only (B.locked) and shows what was chosen, not the recommendation.
+const picked = new Set(JSON.parse((B.locked==='1'?B.chosen:B.rec)||'[]'));
 function fmtChoice(ids){if(B.multi!=='1')return ids.slice().sort().join('+');const per={};
   ids.forEach(i=>{const q=i.match(/^\d+/)[0];(per[q]=per[q]||[]).push(i.slice(q.length))});
   return Object.keys(per).sort((a,b)=>a-b).map(q=>q+':'+per[q].sort().join('+')).join(' ')}
 function missingQ(ids){if(B.multi!=='1')return null;const qs=JSON.parse(B.qs||'[]');return qs.find(q=>!ids.some(i=>i.match(/^\d+/)[0]===q))||null}
 function paint(){document.querySelectorAll('button.opt').forEach(b=>b.classList.toggle('sel',picked.has(b.dataset.l)));
-  const g=$('gosel'); if(g){const l=[...picked]; g.textContent=l.length?(B.isgo==='1'?'✓ Authorize ':'✓ Go ')+fmtChoice(l):'Pick options ↓'; g.disabled=!l.length}}
+  document.querySelectorAll('li.optli').forEach(li=>{const on=picked.has(li.dataset.optid);li.classList.toggle('sel',on);if(li.getAttribute('role'))li.setAttribute('aria-checked',on?'true':'false')});
+  const g=$('gosel'); if(g){const l=[...picked]; g.textContent=l.length?(B.isgo==='1'?'✓ Authorize ':'✓ Go ')+fmtChoice(l):'Pick options ↓'; g.disabled=false; g.classList.toggle('need',!l.length);const r=$('gorec'); if(r)r.hidden=l.length>0&&fmtChoice(l)===r.dataset.rec}}
 function padBars(){const bars=[...document.querySelectorAll('.bar')].filter(b=>getComputedStyle(b).display!=='none');
   const h=Math.max(0,...bars.map(b=>b.offsetHeight)); const m=document.querySelector('main'); if(m) m.style.paddingBottom=(h+24)+'px'}
 function toggleOpt(l){
+  if(B.locked==='1')return;
   if(picked.has(l)){picked.delete(l);paint();return}
   const btn=[...document.querySelectorAll('button.opt')].find(b=>b.dataset.l===l);
   if(btn&&btn.dataset.combine!=='1'&&btn.dataset.q){document.querySelectorAll('button.opt[data-q="'+btn.dataset.q+'"]').forEach(b=>picked.delete(b.dataset.l))}
   picked.add(l);paint();}
+// The options of question q (a number, or '' on a one-question card), where the reviewer should look: the
+// bullets in the text when they are pickable there, else the block at the bottom.
+function optTarget(q){
+  const lis=[...document.querySelectorAll('li.optli')].filter(li=>!q||li.dataset.q===q);
+  if(lis.length){const set=new Set(lis);const lst=lis[0].closest('ul,ol');return lst&&[...lst.children].filter(c=>c.classList.contains('optli')).every(c=>set.has(c))?lst:lis[0]}
+  return document.querySelector('#decide .qgrp[data-q="'+q+'"]')||document.querySelector('#decide .opts')||$('decide')}
+function flash(el){el.classList.remove('flash');void el.offsetWidth;el.classList.add('flash');setTimeout(()=>el.classList.remove('flash'),1600)}
+// Scroll the options of question q to the middle of what the fixed top and bottom bars leave visible, and flash them.
+function showChoices(q){
+  const el=optTarget(q||''); if(!el)return;
+  const tb=$('topbar'),top=tb&&getComputedStyle(tb).position==='fixed'?tb.offsetHeight:0;
+  const bot=Math.max(0,...[...document.querySelectorAll('.bar')].filter(b=>getComputedStyle(b).display!=='none').map(b=>b.offsetHeight));
+  const r=el.getBoundingClientRect(),room=innerHeight-top-bot;
+  const want=r.height>room-16?top+8:top+(room-r.height)/2;
+  scrollBy({top:r.top-want,behavior:'smooth'});flash(el)}
+// Option bullets in the rendered text (`- **(a) Title.** why`) become pick targets, in step with the buttons.
+// Only when they match the server's own list exactly (data-optmap): else the text stays as written.
+function enhanceOptions(){
+  let map;try{map=JSON.parse(B.optmap||'[]')}catch(e){return}
+  if(!map.length||!window.pairOptionBullets)return;
+  const found=[];
+  // A report has buttons only for its ## Questions section: an example bullet in the analysis stays plain text.
+  const qh=B.ctype==='reports'?[...document.querySelectorAll('#view .md h1,#view .md h2,#view .md h3,#view .md h4')].find(h=>/^questions$/i.test(h.textContent.trim())):null;
+  document.querySelectorAll('#view .md li').forEach(li=>{
+    if(li.closest('#decide'))return;
+    const f=li.firstElementChild;const lead=[...li.childNodes].find(n=>n.nodeType!==3||n.textContent.trim());
+    const m=f&&f.tagName==='STRONG'&&lead===f&&f.textContent.match(/^\(([a-z])\)/);
+    if(m)found.push({li,l:m[1],code:!!li.closest('pre,code'),before:!!(qh&&!(qh.compareDocumentPosition(li)&Node.DOCUMENT_POSITION_FOLLOWING))})});
+  const ids=pairOptionBullets(found,map);if(!ids)return;
+  const rec=new Set(JSON.parse(B.rec||'[]')),lock=B.locked==='1',chosen=new Set(JSON.parse(B.chosen||'[]'));
+  found.filter(x=>!x.code&&!x.before).forEach((x,k)=>{
+    const li=x.li,m=map[k],id=ids[k];
+    li.classList.add('optli');li.dataset.optid=id;li.dataset.q=m[2];li.dataset.combine=m[3]?'1':'0';
+    if(!lock){li.tabIndex=0;li.setAttribute('role',m[3]?'checkbox':'radio');li.setAttribute('aria-checked','false')}
+    else li.classList.add('locked');
+    if(li.parentElement)li.parentElement.classList.add('optlist');
+    const box=document.createElement('span');box.className='optbox';box.setAttribute('aria-hidden','true');li.prepend(box);
+    // tags sit on their own line above the title, so they never squeeze it
+    const tags=[];if(rec.has(id)){li.classList.add('rec');tags.push(['rectag','recommended'])}
+    if(lock&&chosen.has(id))tags.push(['mine','your pick']);
+    if(tags.length){const t=document.createElement('span');t.className='opttags';tags.forEach(([c,x])=>{const e=document.createElement('span');e.className=c;e.textContent=x;t.append(e)});box.after(t)}
+    if(lock)return;
+    li.addEventListener('click',e=>{if(e.target.closest('a,button,input,textarea'))return;if(String(getSelection()).trim())return;toggleOpt(id)});
+    li.addEventListener('keydown',e=>{if(e.target!==li||(e.key!==' '&&e.key!=='Enter'))return;e.preventDefault();e.stopPropagation();toggleOpt(id)})});
+  paint()}
 let pendingGo=null;
 function armGo(action,note){pendingGo={action,note};const p=$('goconfirm');p.querySelector('.gl').textContent=B.goline||'the change on this card';p.style.display='flex';setTimeout(padBars,0);p.scrollIntoView({block:'center'})}
 function cancelGo(){pendingGo=null;$('goconfirm').style.display='none'}
 async function confirmGo(){if(!pendingGo)return;const g=pendingGo;pendingGo=null;$('goconfirm').style.display='none';
   if(await post('/api/decision',{path:B.path,action:g.action,note:g.note,sha:B.sha,confirmed:true})){toast('Prod go confirmed');setTimeout(()=>go(B.next||'/'),500)}}
 async function choose(letters){
-  const l=(letters||[...picked]).slice().sort(); if(!l.length && B.hasopts==='1'){toast('Pick an option first');return}
-  const miss=missingQ(l); if(miss){toast('Answer question '+miss+' too');return}
+  if(B.locked==='1')return;
+  const l=(letters||[...picked]).slice().sort(); if(!l.length && B.hasopts==='1'){toast('Pick an option first');showChoices(B.multi==='1'?JSON.parse(B.qs||'[]')[0]:'');return}
+  const miss=missingQ(l); if(miss){toast('Answer question '+miss+' too');showChoices(miss);return}
   const extra=[($('dnote')&&$('dnote').value.trim())||'', $('note').value.trim()].filter(Boolean).join(' / ');
   const note=(l.length?fmtChoice(l):'go')+(extra?' | '+extra:'');
   if(B.isgo==='1'){armGo('chose',note);return}
@@ -176,6 +225,7 @@ function renderMermaid(){
 }
 document.addEventListener('DOMContentLoaded',()=>{
   renderMd();
+  enhanceOptions();
   paint(); padBars(); window.addEventListener('resize',padBars);
   if(window.ResizeObserver) document.querySelectorAll('.bar').forEach(b=>new ResizeObserver(padBars).observe(b));
   document.querySelectorAll('.platprev[data-src]').forEach(e=>e.innerHTML=platHtml(e.dataset.src));
