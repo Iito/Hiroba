@@ -25,9 +25,14 @@
   }
   // Something a reload would throw away: a typed note, a picked option, a finding's Undo.
   function unsaved() {
-    var f = document.querySelectorAll('input[type=text],input:not([type]),textarea');
+    var f = document.querySelectorAll('input[type=text],input[type=search],input:not([type]),textarea');
     for (var i = 0; i < f.length; i++) if (f[i].value && f[i].value !== f[i].defaultValue) return true;
     return !!document.querySelector('.opt.sel,.fr.sent');
+  }
+  // The touch landed on a text box (the search box, a note): placing the cursor or selecting text is not a gesture.
+  function onField(el) {
+    for (; el; el = el.parentElement) if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
+    return false;
   }
   // The touch started inside something that scrolls on its own and is not at its start.
   function inner(el, prop) {
@@ -57,7 +62,7 @@
 
   document.addEventListener('touchstart', function (e) {
     g = null;
-    if (e.touches.length !== 1 || overlay() || ind && ind.dataset.busy) return;
+    if (e.touches.length !== 1 || overlay() || onField(e.target) || ind && ind.dataset.busy) return;
     var t = e.touches[0];
     g = { x: t.clientX, y: t.clientY, dx: 0, dy: 0, mode: '', edge: t.clientX <= EDGE, el: e.target,
           atTop: top() <= 0 && !inner(e.target, 'scrollTop') };

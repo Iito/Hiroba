@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
-from hub.drafts import drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
+from hub.drafts import STATUS_ORDER, drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
@@ -19,6 +19,7 @@ from hub.store import card_owners, jsonl_lines, sha, stats_of
 from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sess_href, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state
+from hub.pages import search
 
 
 T_CSS = _asset("today.css")
@@ -324,8 +325,22 @@ def stuck(sessions: list, now: float) -> list:
     return out
 
 
-def today_page() -> bytes:
+def urgency_context() -> tuple:
+    """(owners, blocked) for search's urgency order outside Today: card_owners() and the names of the
+    sessions in "Blocked or unanswered over 15 min"."""
+    bd = board_data()
+    who = card_owners(bd["claims"], stats_of(bd)) if feature("claims") else {}
+    live = []
+    for id_, sx in bd["sessions"].items():
+        st = session_state(sx["beat"], sx["stat"], bd["now"])
+        if st != "ended" and not is_quiet(st, sx["beat"], sx["stat"], bd["now"]):
+            live.append((id_, sx["name"], sx["stat"]))
+    return who, {n for n, *_ in stuck(live, bd["now"])}
+
+
+def today_page(qs: dict | None = None) -> bytes:
     items = drafts()
+    sp = search.params(qs or {})
     pending = [d for d in items if d["status"] in ("pending",)]
     # Findings and reports have their own groups: they skip the "Older, still pending" fold, because a review
     # waits for you however old it is. A findings card counts once in "need you" (not once per finding), and
@@ -372,7 +387,7 @@ def today_page() -> bytes:
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     older = [d for d in pend if d["mtime"] < midnight and _kind(d) != "resolved"]
     groups = [("go", "Prod gos"), ("decision", "Decisions"), ("draft", "Messages to send"), ("rec", "Records to acknowledge")]
-    for k, label in groups:
+    for k, label in ([] if sp["on"] else groups):  # a search shows its results instead
         if k == "rec":
             lane += _read_group(reps, who)
         mine = [d for d in pend if _kind(d) == k and d["mtime"] >= midnight]
@@ -380,12 +395,12 @@ def today_page() -> bytes:
             lane += f"<h2>{label} ({len(mine)})</h2>" + "".join(_card(d, who.get(d["rel"])) for d in mine)
         if k == "draft":
             lane += _findings_group(fcards, who, open_n, open_high, min((d["mtime"] for d in open_cards), default=time.time()))
-    if older:
+    if older and not sp["on"]:
         lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
                  "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
                  + "".join(_card(d, who.get(d["rel"])) for d in older) + "</details>")
     done = [d for d in pend if _kind(d) == "resolved"]
-    if done:
+    if done and not sp["on"]:
         lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
     pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
     need = len(pend) + len(fcards) + sum(1 for d in reps if d["report"]["questions"])
@@ -393,6 +408,9 @@ def today_page() -> bytes:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
+    if sp["on"]:
+        shown, total, terms = search.find(items, sp, _kind, who, {n for n, *_ in stk}, now)
+        lane = search.results(shown, total, terms, sp, "/today", _card, who)
     rail = "".join(
         f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm' title='{esc(id_)}'>{esc(n)}</div>"
         f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
@@ -417,12 +435,12 @@ def today_page() -> bytes:
         side += f"<h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div><div class='hint'>✓ picked up by the agent · … not yet</div>"
     side = f"<div id='rail' class='lane rail'>{side}"
     body = (
-        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>"
+        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>{search.box('/today', sp, {s_: sum(1 for d in items if d['status'] == s_) for s_ in STATUS_ORDER})}"
         f"<div id='lane' class='lane'>{lane}</div>"
         + side + "</div></div>"
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>" + icon_links() +
         f"<title>{esc(site_title(f'Today ({need})'))}</title>{_css('app.css', 'today.css')}</head>"
-        f"<body>{dev_strip()}{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('standalone.js')}</body></html>"
+        f"<body>{dev_strip()}{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
     ).encode()
