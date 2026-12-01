@@ -4,16 +4,6 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## Unreleased
-
-- Settings → Appearance picks the logo's colour: cream, white, black, orange, blue, green, purple or pink. It recolours the menu logo, the tab icon, the Home Screen icon and the app's theme colour (made on request from the one set of art, nothing stored per colour); a dev hub starts orange, any other cream. iOS keeps a Home Screen icon until the app is removed and added again.
-- Settings saves again, and removing a platform works: since 0.18.0, the page's own save function
-  was replaced by a shared one with the same name, so Save and Remove posted to `/[object Object]`.
-  A test now checks that no page script redeclares a function of `app.js`.
-- The menu ends with the hub's version (`Hiroba v0.20.0`), linked to its release notes once the
-  updater has reported the repo; a dev hub adds "· DEV". The version also lives in
-  `server/version.json`, kept equal to the plugin's by a test.
-
 ## 0.20.0
 
 ### Session pages
@@ -37,6 +27,12 @@ and `hosts/pi/package.json`.
 ### iPhone app
 
 - In the Home Screen app, the bottom bar (Done, Next, Edit) and the end of each page no longer sit under the iPhone's home indicator.
+
+### Settings and the menu
+
+- **Settings saves again, and removing a platform works.** Since 0.18.0 the page's own save function was replaced by a shared one with the same name, so Save and Remove answered "bad request". A test now checks no page reuses a name from the shared script.
+- **Logo colours:** Settings → Appearance picks the logo's colour: cream (as today), white, black, orange, blue, green, purple or pink. It recolours the menu logo, the browser icon, the Home Screen icon and the browser bar. A dev hub defaults to orange. The Home Screen icon changes only after you remove the app and add it again (iOS keeps the old one).
+- **The menu ends with the hub's version** ("Hiroba v0.20.0"), linked to its release notes once the updater knows the repo.
 
 ### Fixes
 
