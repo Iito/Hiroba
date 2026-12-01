@@ -166,7 +166,9 @@ def fmt_choice(ids: list, multi: bool) -> str:
         return "+".join(sorted(ids))
     per = {}
     for i in ids:
-        per.setdefault(re.match(r"\d+", i).group(0), []).append(i.lstrip("0123456789"))
+        m = re.match(r"\d+", i)
+        # A part without a question number (a plain "a" on a one-question card) is question 1.
+        per.setdefault(m.group(0) if m else "1", []).append(i.lstrip("0123456789"))
     return " ".join(f"{q}:{'+'.join(sorted(v))}" for q, v in sorted(per.items(), key=lambda kv: int(kv[0])))
 
 

@@ -6,6 +6,10 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- An answer part without a question number (a plain `a` on a one-question card) no longer crashes
+  the page that shows it; it counts as question 1.
+- One card that fails to render no longer takes the Today page down: it shows "This card couldn't
+  be shown" with a link to it, the others load, and `card render failed: <path>` goes to the log.
 - In the iPhone Home Screen app, the bottom bar (Done, Next, Edit) and the page's last lines no
   longer sit under the home indicator: pages ask for the full screen (`viewport-fit=cover`) and
   keep the bottom safe area clear.

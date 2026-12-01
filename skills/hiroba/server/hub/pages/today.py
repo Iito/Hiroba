@@ -4,6 +4,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 import ids
 import json
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -74,6 +75,22 @@ def _questions(dec: dict) -> tuple:
     return html, qs
 
 
+
+def _safe(render):
+    """One card that fails to render must not take the whole Today page down: show a stub in its
+    place, log the card's path to serve.log, and carry on with the others."""
+    def wrapped(d: dict, *a, **kw) -> str:
+        try:
+            return render(d, *a, **kw)
+        except Exception as e:  # noqa: BLE001 - any bug in one card's markup
+            rel = str(d.get("rel", "?")) if isinstance(d, dict) else "?"
+            print(f"card render failed: {rel}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            return (f"<div class='card' data-path='{esc(rel)}'><div class='meta'>This card couldn't be shown: "
+                    f"<a href='{esc(href(rel))}'>{esc(rel)}</a></div></div>")
+    return wrapped
+
+
+@_safe
 def _card(d: dict, owner: tuple | None = None) -> str:
     if _kind(d) == "findings":
         return _findings_card(d, owner)
@@ -180,6 +197,7 @@ def _finding_row(d: dict, f: dict) -> str:
     )
 
 
+@_safe
 def _findings_card(d: dict, owner: tuple | None) -> str:
     fs = d["findings"]
     raw = (ROOT / d["rel"]).read_bytes()
@@ -205,6 +223,7 @@ def _findings_card(d: dict, owner: tuple | None) -> str:
             f"<div class='acts'>{nt}</div></article>")
 
 
+@_safe
 def _report_card(d: dict, owner: tuple | None) -> str:
     raw = (ROOT / d["rel"]).read_bytes()
     rep = parse_report(raw.decode("utf-8", errors="replace"))
