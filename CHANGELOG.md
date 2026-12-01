@@ -6,7 +6,7 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
-- Settings → Appearance picks the logo's colour: cream, orange, blue, green, purple or pink. It recolours the menu logo, the tab icon, the Home Screen icon and the app's theme colour (made on request from the one set of art, nothing stored per colour); a dev hub starts orange, any other cream. iOS keeps a Home Screen icon until the app is removed and added again.
+- Settings → Appearance picks the logo's colour: cream, white, black, orange, blue, green, purple or pink. It recolours the menu logo, the tab icon, the Home Screen icon and the app's theme colour (made on request from the one set of art, nothing stored per colour); a dev hub starts orange, any other cream. iOS keeps a Home Screen icon until the app is removed and added again.
 - Settings saves again, and removing a platform works: since 0.18.0, the page's own save function
   was replaced by a shared one with the same name, so Save and Remove posted to `/[object Object]`.
   A test now checks that no page script redeclares a function of `app.js`.
