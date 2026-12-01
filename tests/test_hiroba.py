@@ -780,6 +780,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.fmt_choice(d["recommended"], True), "1:b 2:a+b")
         self.assertEqual(self.s.fmt_choice(["10a", "2c", "2a"], True), "2:a+c 10:a")
         self.assertEqual(self.s.fmt_choice(["c", "a"], False), "a+c")
+        # A part without a question number is question 1, not a crash.
+        self.assertEqual(self.s.fmt_choice(["a"], True), "1:a")
+        self.assertEqual(self.s.fmt_choice(["b", "2a"], True), "1:b 2:a")
         page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 8.md"))[1]
         self.assertIn("Answer each question, then Go.", page)
         self.assertIn("data-multi='1'", page)
@@ -2145,6 +2148,24 @@ class HirobaTest(unittest.TestCase):
 
     @needs_crypto
     @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
+    def test_one_card_that_fails_to_render_does_not_take_today_down(self):
+        (self.tmp / "decisions").mkdir(exist_ok=True)
+        (self.tmp / "decisions" / "Good card.md").write_text("Destination: fine\n\n**Go = fine.**\n")
+        (self.tmp / "decisions" / "Bad card.md").write_text("Destination: BOOM\n\n**Go = boom.**\n")
+        today = importlib.import_module("hub.pages.today")
+        real = today.dest_html
+        def dest(x, *a, **kw):
+            if "BOOM" in str(x):
+                raise ValueError("bad destination")
+            return real(x, *a, **kw)
+        err = io.StringIO()
+        with mock.patch.object(today, "dest_html", dest), mock.patch("sys.stderr", err):
+            code, out = self.call("GET", "/")
+        self.assertEqual(code, 200)
+        self.assertIn("Good card", out)
+        self.assertIn("This card couldn", out)
+        self.assertIn("card render failed: decisions/Bad card.md", err.getvalue())
+
     def test_pages_keep_clear_of_the_iphone_home_bar(self):
         # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
         # insets read 0 and the fixed bottom bar's buttons sit under it.
