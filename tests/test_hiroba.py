@@ -2146,8 +2146,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {}, **{"X-Forwarded-Proto": "http"})[0], 400)
         self.assertEqual(self.via_proxy("POST", "/api/passkey/login/options", {})[0], 200)
 
-    @needs_crypto
-    @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
     def test_one_card_that_fails_to_render_does_not_take_today_down(self):
         (self.tmp / "decisions").mkdir(exist_ok=True)
         (self.tmp / "decisions" / "Good card.md").write_text("Destination: fine\n\n**Go = fine.**\n")
@@ -2189,6 +2187,25 @@ class HirobaTest(unittest.TestCase):
         self.updater_ready(repo="https://github.com/Iito/Hiroba")
         self.assertIn(f"href='https://github.com/Iito/Hiroba/releases/tag/v{version}'", self.call("GET", "/settings")[1])
 
+    def test_every_test_that_runs_node_skips_without_it(self):
+        # A hub's self-update runs these tests in a container with no node. A node test that lost its
+        # skip (an insertion between a test's decorators and its def did that once) fails the update,
+        # while CI and a developer's machine, which have node, stay green.
+        import ast
+        for f in sorted((ROOT / "tests").glob("test_*.py")):
+            src = f.read_text()
+            for node in ast.walk(ast.parse(src)):
+                if isinstance(node, ast.ClassDef):
+                    class_skip = any("node" in ast.unparse(d).lower() for d in node.decorator_list)
+                    for fn in node.body:
+                        if not isinstance(fn, ast.FunctionDef) or not fn.name.startswith("test") \
+                                or fn.name == "test_every_test_that_runs_node_skips_without_it":
+                            continue
+                        body = ast.get_source_segment(src, fn) or ""
+                        if re.search(r"""\[\s*["']node["']|\bNODE\b|run_node|node_run""", body):
+                            skip = class_skip or any("node" in ast.unparse(d).lower() for d in fn.decorator_list)
+                            self.assertTrue(skip, f"{f.name}: {node.name}.{fn.name} runs node without a skip")
+
     def test_pages_keep_clear_of_the_iphone_home_bar(self):
         # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
         # insets read 0 and the fixed bottom bar's buttons sit under it.
@@ -2199,6 +2216,8 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("calc(140px + env(safe-area-inset-bottom", css)
         self.assertIn("bottom:calc(18px + env(safe-area-inset-bottom", (SERVER / "static" / "today.css").read_text())
 
+    @needs_crypto
+    @unittest.skipUnless(shutil.which("node"), "needs node to parse the page scripts")
     def test_every_inline_script_parses_on_the_signed_in_https_pages(self):
         # The passkey block on /settings shipped with a stray "}" that only the signed-in HTTPS page
         # renders: no Python test saw it, the browser threw a SyntaxError. With self-update set up the
