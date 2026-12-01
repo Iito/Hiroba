@@ -11,12 +11,12 @@ from datetime import datetime
 from pathlib import Path
 
 import ids
-from hub import config
+from hub import config, logo
 from hub.config import ROOT, SYSTEM_FOLDERS, _req
 from hub.drafts import drafts
 from hub.pairing import listening
 from hub.refs import ref_on
-from hub.settings import feature, pinfo, platform_table
+from hub.settings import feature, logo_colour, pinfo, platform_table
 from hub.update import update_status
 
 HERE = Path(__file__).resolve().parent.parent.parent  # the server folder
@@ -51,31 +51,31 @@ def _js(name: str) -> str:
     return f"<script src='{_asset_url(name)}'></script>"
 
 
-# The mark: a musubi-bumi (結び文), a letter folded into a strip and tied. Every page links the icons.
-ICON_LINKS = ("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>"
-              "<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'><link rel='manifest' href='/manifest.webmanifest'>")
+# The mark: a musubi-bumi (結び文), a letter folded into a strip and tied, in the colour chosen under Settings,
+# Appearance (hub/logo.py). Every page links the icons; each URL carries the colour and a hash of its bytes.
+DEV_ORANGE = "#f97316"  # the dev strip, whatever the logo colour
 
 
-MANIFEST = {"name": "Hiroba", "short_name": "Hiroba", "start_url": "/", "scope": "/", "display": "standalone",
-            "background_color": "#f6f7f9", "theme_color": "#f6f7f9",
-            "icons": [{"src": "/_static/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
-                      {"src": "/_static/favicon.svg", "sizes": "any", "type": "image/svg+xml"}]}
-
-# A dev hub looks different everywhere: orange strip, "Hiroba DEV" in titles and on the Home Screen, orange icons.
-DEV_ORANGE = "#f97316"
-DEV_ICON_LINKS = ICON_LINKS.replace("favicon.svg", "favicon-dev.svg").replace("apple-touch-icon.png", "apple-touch-icon-dev.png") \
-    + f"<meta name='theme-color' content='{DEV_ORANGE}'>"
-DEV_MANIFEST = {**MANIFEST, "name": "Hiroba DEV", "short_name": "Hiroba DEV", "theme_color": DEV_ORANGE,
-                "icons": [{"src": "/_static/apple-touch-icon-dev.png", "sizes": "180x180", "type": "image/png"},
-                          {"src": "/_static/favicon-dev.svg", "sizes": "any", "type": "image/svg+xml"}]}
+def logo_url(base: str = "logo.svg") -> str:
+    return logo.url(base, logo_colour())
 
 
 def manifest() -> dict:
-    return DEV_MANIFEST if config.DEV else MANIFEST
+    c = logo_colour()
+    # theme_color tints the address bar and splash; cream keeps the page's own grey.
+    theme = "#f6f7f9" if c == "cream" else logo.PALETTE[c]["paper"]
+    name = "Hiroba DEV" if config.DEV else "Hiroba"
+    return {"name": name, "short_name": name, "start_url": "/", "scope": "/", "display": "standalone",
+            "background_color": "#f6f7f9", "theme_color": theme,
+            "icons": [{"src": logo.url("apple-touch-icon.png", c), "sizes": "180x180", "type": "image/png"},
+                      {"src": logo.url("favicon.svg", c), "sizes": "any", "type": "image/svg+xml"}]}
 
 
 def icon_links() -> str:
-    return DEV_ICON_LINKS if config.DEV else ICON_LINKS
+    c = logo_colour()
+    return (f"<link rel='icon' type='image/svg+xml' href='{logo.url('favicon.svg', c)}'>"
+            f"<link rel='apple-touch-icon' href='{logo.url('apple-touch-icon.png', c)}'><link rel='manifest' href='/manifest.webmanifest'>"
+            + ("" if c == "cream" else f"<meta name='theme-color' content='{logo.PALETTE[c]['paper']}'>"))
 
 
 def site_title(title: str) -> str:
@@ -177,16 +177,17 @@ def keys_hint(active: str, items: list) -> str:
 def sidebar(active: str, items: list) -> str:
     cur = active.split("/")[0] if active else ""
     pend = sum(1 for d in items if d["status"] == "pending")
+    lg = f"<img class='logo' src='{logo_url()}' alt=''>"
     out = [
         "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
-        "<a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
+        "<a class='brand' href='/'>" + lg + "<span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
         "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
         "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
         "function t(){if(wide()){b.classList.toggle('nav-closed');try{localStorage.setItem(k,b.classList.contains('nav-closed')?'1':'0')}catch(e){}}else b.classList.toggle('nav-open')}"
         "document.addEventListener('click',e=>{if(e.target.closest('#hb,#ho'))t();else if(e.target.id==='scrim')b.classList.remove('nav-open')});"
         "document.addEventListener('keydown',e=>{if(e.target.matches&&e.target.matches('input,textarea,[contenteditable]'))return;"
         "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
-        + "<aside class='side'><div class='shead'><a class='brand' href='/'><img class='logo' src='/_static/logo.svg' alt=''><span class='txt'>Hiroba</span></a>"
+        + "<aside class='side'><div class='shead'><a class='brand' href='/'>" + lg + "<span class='txt'>Hiroba</span></a>"
         "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
         f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
         f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"

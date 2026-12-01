@@ -3860,11 +3860,12 @@ class HirobaTest(unittest.TestCase):
     def test_every_page_links_the_icons_and_they_are_served_with_their_types(self):
         for path in ("/", "/settings", "/board", "/login"):
             page = self.call("GET", path)[1]
-            self.assertIn("<link rel='icon' type='image/svg+xml' href='/_static/favicon.svg'>", page, path)
-            self.assertIn("<link rel='apple-touch-icon' href='/_static/apple-touch-icon.png'>", page, path)
-        self.assertIn("<img class='logo' src='/_static/logo.svg' alt=''>", self.call("GET", "/")[1])
-        for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"),
-                            ("apple-touch-icon.png", "image/png"), ("preview.js", "text/javascript")):
+            self.assertRegex(page, r"<link rel='icon' type='image/svg\+xml' href='/_static/favicon-cream\.svg\?v=\w+'>", path)
+            self.assertRegex(page, r"<link rel='apple-touch-icon' href='/_static/apple-touch-icon-cream\.png\?v=\w+'>", path)
+        self.assertRegex(self.call("GET", "/")[1], r"<img class='logo' src='/_static/logo-cream\.svg\?v=\w+' alt=''>")
+        for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"), ("logo-blue.svg", "image/svg+xml"),
+                            ("apple-touch-icon.png", "image/png"), ("apple-touch-icon-pink.png", "image/png"),
+                            ("preview.js", "text/javascript")):
             raw = self.call("GET", "/_static/" + name)[1]
             self.assertIn("200", raw.split("\r\n", 1)[0], name)
             self.assertIn("Content-Type: " + ctype, raw, name)
@@ -6420,8 +6421,8 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("<div id='devstrip' role='note'>DEV</div>", out, path)
             self.assertRegex(out, r"<title>[^<]*· Hiroba DEV</title>", path)
             self.assertNotRegex(out, r"· Hiroba</title>", path)
-            self.assertIn("/_static/favicon-dev.svg", out, path)
-            self.assertIn("/_static/apple-touch-icon-dev.png", out, path)
+            self.assertIn("/_static/favicon-orange.svg", out, path)
+            self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
             self.assertIn("name='theme-color' content='#f97316'", out, path)
         self.assertIn("Today (", self.call("GET", "/")[1])
 
@@ -6442,21 +6443,150 @@ class HirobaTest(unittest.TestCase):
         self.s.config.DEV = True
         m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
         self.assertEqual((m["name"], m["short_name"], m["theme_color"]), ("Hiroba DEV", "Hiroba DEV", "#f97316"))
-        self.assertEqual([i["src"] for i in m["icons"]], ["/_static/apple-touch-icon-dev.png", "/_static/favicon-dev.svg"])
+        self.assertEqual([i["src"].split("?")[0] for i in m["icons"]], ["/_static/apple-touch-icon-orange.png", "/_static/favicon-orange.svg"])
         for src in [i["src"] for i in m["icons"]]:
             self.assertEqual(self.call("GET", src)[0], 200, src)
-        png = (SERVER / "static" / "apple-touch-icon-dev.png").read_bytes()
-        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
-        self.assertEqual(png[16:24], (180).to_bytes(4, "big") * 1 + (180).to_bytes(4, "big"))
-        self.assertNotEqual(png, (SERVER / "static" / "apple-touch-icon.png").read_bytes())
-        svg = (SERVER / "static" / "favicon-dev.svg").read_text()
-        self.assertIn("#f97316", svg)
-        self.assertNotIn("#f4efe6", svg)
         self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
         self.s.config.DEV = False
         m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
         self.assertEqual((m["name"], m["theme_color"]), ("Hiroba", "#f6f7f9"))
         self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
+
+    # ----- logo colour (appearance.logo) -----
+
+    @property
+    def lg(self):
+        return sys.modules["hub.logo"]
+
+    def manifest_of(self):
+        return json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
+
+    def served(self, src):
+        """(status, body bytes) of a served URL, through the handler."""
+        raw = self.call("GET", src)[1]
+        return int(raw.split(" ", 2)[1]), raw.split("\r\n\r\n", 1)[1]
+
+    def test_the_logo_colour_defaults_to_cream_and_to_orange_on_a_dev_hub(self):
+        self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "cream"})
+        self.assertEqual(self.manifest_of()["theme_color"], "#f6f7f9")
+        self.s.config.DEV = True
+        self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "orange"})
+        self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
+        self.assertIn("favicon-orange.svg", self.call("GET", "/")[1])
+        self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
+        self.assertIn("DEV", self.call("GET", "/")[1])  # the strip stays
+        # The user can change either: cream on a dev hub, orange on a normal one.
+        self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "cream"}})[0], 200)
+        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "cream")
+        self.assertIn("favicon-cream.svg", self.call("GET", "/")[1])
+        self.assertIn("<div id='devstrip'", self.call("GET", "/")[1])
+        self.s.config.DEV = False
+        self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "orange"}})[0], 200)
+        self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
+
+    def test_every_colour_changes_the_icons_the_manifest_and_the_menu_logo(self):
+        seen = {"icon": set(), "touch": set(), "theme": set(), "logo": set()}
+        for colour in self.lg.PALETTE:
+            self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": colour}})[0], 200, colour)
+            page = self.call("GET", "/settings")[1]
+            icon = re.search(r"rel='icon' type='image/svg\+xml' href='([^']+)'", page).group(1)
+            touch = re.search(r"rel='apple-touch-icon' href='([^']+)'", page).group(1)
+            logo = re.search(r"<img class='logo' src='([^']+)'", page).group(1)
+            for src, name in ((icon, f"favicon-{colour}.svg"), (touch, f"apple-touch-icon-{colour}.png"), (logo, f"logo-{colour}.svg")):
+                self.assertTrue(src.startswith("/_static/" + name + "?v="), src)
+                self.assertEqual(self.served(src)[0], 200, src)
+            m = self.manifest_of()
+            self.assertEqual([i["src"] for i in m["icons"]], [touch, icon])
+            self.assertEqual(self.served("/favicon.ico")[1], self.served(icon)[1])
+            seen["icon"].add(icon), seen["touch"].add(touch), seen["theme"].add(m["theme_color"]), seen["logo"].add(logo)
+            if colour != "cream":
+                self.assertIn(f"name='theme-color' content='{self.lg.PALETTE[colour]['paper']}'", page)
+            self.assertIn(f"value='{colour}' checked", page)
+        for k, v in seen.items():
+            self.assertEqual(len(v), len(self.lg.PALETTE), k)  # a new URL for each colour (iOS caches icons hard)
+
+    def test_an_unknown_logo_colour_is_refused_and_nothing_changes(self):
+        for bad in ({"logo": "magenta"}, {"logo": ""}, {"logo": None}, {"logo": 3}, {"logo": ["blue"]}, {"size": "big"}, "blue"):
+            self.assertEqual(self.call("POST", "/api/settings", {"appearance": bad})[0], 400, bad)
+        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "cream")
+        for name in ("favicon-magenta.svg", "logo-.svg", "apple-touch-icon-dev.png", "favicon-blue.png"):
+            self.assertEqual(self.served("/_static/" + name)[0], 404, name)
+        # A bad saved value is ignored, not trusted.
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"appearance": {"logo": "<script>"}}))
+        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "cream")
+        self.assertNotIn("<script>", self.call("GET", "/")[1].split("<body")[0])
+        self.assertIn("favicon-cream.svg", self.call("GET", "/")[1])
+
+    def test_every_colour_makes_a_valid_svg_and_png(self):
+        import xml.etree.ElementTree as ET
+        import zlib
+        base_png = (SERVER / "static" / "apple-touch-icon.png").read_bytes()
+        pngs = set()
+        for colour, p in self.lg.PALETTE.items():
+            for base in ("logo.svg", "favicon.svg"):
+                data = self.lg.asset(base, colour)
+                self.assertEqual(ET.fromstring(data).tag, "{http://www.w3.org/2000/svg}svg", (base, colour))
+                self.assertIn(p["paper"], data.decode())
+                self.assertIn(p["tie"], data.decode())
+                if colour != "cream":
+                    self.assertNotIn(self.lg.BASE["paper"], data.decode())
+                    self.assertNotIn(self.lg.BASE["tie"], data.decode())
+            png = self.lg.asset("apple-touch-icon.png", colour)
+            self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n", colour)
+            self.assertEqual(png[8:16], b"\x00\x00\x00\rIHDR")
+            self.assertEqual(png[16:29], (180).to_bytes(4, "big") * 2 + bytes([8, 2, 0, 0, 0]), colour)
+            w, h, rows = self.lg._decode(png)  # decodes, so the IDAT stream and filters are sound
+            self.assertEqual((w, h, len(rows[0])), (180, 180, 540))
+            self.assertEqual(tuple(rows[0][:3]), self.lg._hex(p["paper"]), colour)  # the corner is the colour's paper
+            self.assertTrue(png.endswith(b"IEND\xaeB`\x82"))
+            pngs.add(png)
+        self.assertEqual(len(pngs), len(self.lg.PALETTE))
+        self.assertEqual(self.lg.asset("apple-touch-icon.png", "cream"), base_png)
+        self.assertIsNone(self.lg.asset("favicon.svg", "nope"))
+        self.assertIsNone(self.lg.asset("../app.css", "blue"))
+
+    def test_logo_colours_keep_the_mark_legible(self):
+        def lum(c):
+            v = [x / 255 for x in self.lg._hex(c)]
+            v = [x / 12.92 if x <= .03928 else ((x + .055) / 1.055) ** 2.4 for x in v]
+            return .2126 * v[0] + .7152 * v[1] + .0722 * v[2]
+
+        def ratio(a, b):
+            hi, lo = sorted((lum(a), lum(b)), reverse=True)
+            return (hi + .05) / (lo + .05)
+        for colour, p in self.lg.PALETTE.items():
+            self.assertGreaterEqual(ratio(p["paper"], p["tie"]), 3, colour)
+            self.assertGreaterEqual(ratio(p["paper"], "#1f1d1a"), 3, colour)  # the outline
+
+    def test_the_logo_colour_round_trips_through_settings_and_its_page(self):
+        page = self.call("GET", "/settings")[1]
+        self.assertIn("data-t='sec-appearance'", page)
+        self.assertIn(">Appearance</a>", page)
+        for colour in self.lg.PALETTE:
+            self.assertIn(f"name='logo' value='{colour}'", page)
+            self.assertIn(f"/_static/logo-{colour}.svg?v=", page)  # each swatch shows the logo in that colour
+        self.assertIn("remove Hiroba from the Home Screen and add it again", page)
+        self.assertIn("saveOut(", page)
+        self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "purple"}})[0], 200)
+        self.assertEqual(json.loads((self.tmp / ".review" / "settings.json").read_text())["appearance"], {"logo": "purple"})
+        self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "purple"})
+        # Saving something else keeps it; the whole object a page posts back is accepted.
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"claims": False}})[0], 200)
+        self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "purple"})
+        full = self.api("/api/settings")
+        self.assertEqual(self.call("POST", "/api/settings", {"appearance": full["appearance"], "features": full["features"]})[0], 200)
+
+    def test_a_save_that_never_chose_a_logo_colour_leaves_the_hub_default_alone(self):
+        # A dev hub runs on a copy of prod's cards; a save there must not pin "cream" into its settings.
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"claims": False}})[0], 200)
+        self.assertNotIn("appearance", json.loads((self.tmp / ".review" / "settings.json").read_text()))
+        self.s.config.DEV = True
+        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "orange")
+
+    def test_generated_logo_urls_are_kept_for_good_only_under_their_own_hash(self):
+        src = self.manifest_of()["icons"][1]["src"]
+        self.assertIn("immutable", self.call("GET", src)[1])
+        self.assertNotIn("immutable", self.call("GET", src.split("?")[0] + "?v=0000000000")[1])
 
     # ----- read-only reference ("database_read_only": true, implied by dev) -----
 
