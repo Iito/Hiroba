@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.20.1
+
+- **Updating to 0.20.0 failed on a hub's own updater.** One test lost its "skip without node" mark, and a hub's self-update runs the tests in a container that has no node, so the update stopped before switching (the running hub was untouched). The mark is back, and a new test checks every test that runs node skips without it. Nothing else changes from 0.20.0.
+
 ## 0.20.0
 
 ### Session pages
