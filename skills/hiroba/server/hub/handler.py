@@ -483,7 +483,7 @@ class Handler(BaseHTTPRequestHandler):
                 if st != "ok":
                     return self.send(401, str(why or "Confirm with a passkey.").encode(), "text/plain")
                 try:
-                    set_passcode_login(allow)
+                    set_passcode_login(allow, (reviewer_session(self.headers.get("Cookie", "")) or {}).get("id", ""))
                 except passkey.PasskeyError as e:
                     return self.send(409, f"Not changed: {e}.".encode(), "text/plain")
                 return self.send_json(200, {"passcode_login": allow})

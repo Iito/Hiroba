@@ -435,7 +435,7 @@ def today_page(qs: dict | None = None) -> bytes:
         side += f"<h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div><div class='hint'>✓ picked up by the agent · … not yet</div>"
     side = f"<div id='rail' class='lane rail'>{side}"
     body = (
-        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>{search.box('/today', sp, {s_: sum(1 for d in items if d['status'] == s_) for s_ in STATUS_ORDER})}"
+        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>{search.box('/today', sp, {s_: sum(1 for d in items if d['status'] == s_) for s_ in STATUS_ORDER}, ranges=False)}"
         f"<div id='lane' class='lane'>{lane}</div>"
         + side + "</div></div>"
     )
