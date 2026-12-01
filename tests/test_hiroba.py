@@ -2490,6 +2490,32 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("g.disabled=false", js)
         self.assertIn("showChoices(", js)
 
+    def test_today_has_no_time_chips_and_the_chip_row_wraps(self):
+        today, inbox = self.call("GET", "/today")[1], self.call("GET", "/?q=x")[1]
+        for label in ("24 h", "7 days", "Any time"):
+            self.assertNotIn(f">{label}</a>", today)
+            self.assertIn(f">{label}</a>", inbox)
+        self.assertIn(">Urgent</a>", today)
+        rule = re.search(r"\.fchips\{[^}]*\}", (SERVER / "static" / "app.css").read_text()).group(0)
+        self.assertIn("flex-wrap:wrap", rule)
+        self.assertNotIn("overflow-x", rule)
+
+    def test_passkeys_only_signs_out_the_browsers_that_used_the_passcode(self):
+        rv = importlib.import_module("hub.reviewer")
+        self.s.set_passcode("correct horse")
+        for _ in range(2):
+            self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"})[0], 200)
+        with rv._rev_lock:
+            d = rv._rev_load()
+            d["passkeys"] = [{"id": "k1", "public_key": "x", "label": "test"}]
+            d["sessions"][1]["how"] = "passkey"
+            keep, gone, pk = d["sessions"][0]["id"], None, d["sessions"][1]["id"]
+            d["sessions"].append({**d["sessions"][0], "id": "zzzz", "token": "t" * 64})
+            rv._rev_save(d)
+        rv.set_passcode_login(False, keep)
+        ids_ = [x["id"] for x in rv._rev_load()["sessions"]]
+        self.assertEqual(sorted(ids_), sorted([keep, pk]))  # the other passcode session is signed out
+
     def test_pages_keep_clear_of_the_iphone_home_bar(self):
         # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
         # insets read 0 and the fixed bottom bar's buttons sit under it.
@@ -2738,7 +2764,7 @@ class HirobaTest(unittest.TestCase):
         self.s.set_passcode("correct horse")
         cookie = self.signed_in()
         self.plant_passkey()
-        self.s.set_passcode_login(False)
+        self.s.set_passcode_login(False, importlib.import_module("hub.reviewer")._rev_load()["sessions"][-1]["id"])  # this browser confirmed the switch: it stays signed in
         code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)
         self.assertEqual(code, 401, out)
         self.assertIn("passkey", out)
@@ -2773,7 +2799,7 @@ class HirobaTest(unittest.TestCase):
     @needs_crypto
     def test_removing_the_last_passkey_over_http_says_why_while_the_passcode_is_off(self):
         dev, cookie = self.add_passkey()
-        self.s.set_passcode_login(False)
+        self.s.set_passcode_login(False, importlib.import_module("hub.reviewer")._rev_load()["sessions"][-1]["id"])
         code, out = self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)
         self.assertEqual(code, 409)
         self.assertIn("last passkey", out)

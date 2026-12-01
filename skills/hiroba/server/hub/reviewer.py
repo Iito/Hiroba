@@ -328,7 +328,7 @@ def passcode_login_allowed() -> bool:
 PASSCODE_BACK = "On the server, serve.py set-passcode turns passcode sign-in back on."
 
 
-def set_passcode_login(allowed: bool) -> None:
+def set_passcode_login(allowed: bool, keep_id: str = "") -> None:
     """Passkey-only mode on or off. Never deletes the passcode: no passcode would mean an open hub.
     Turning passcode sign-in off needs a passkey to exist, or nothing could sign in."""
     with _rev_lock:
@@ -341,6 +341,9 @@ def set_passcode_login(allowed: bool) -> None:
             d.pop("passcode_login", None)
         else:
             d["passcode_login"] = False
+            # A browser that got in with the passcode must not stay in once the passcode stops signing
+            # in: keep passkey sign-ins, and the browser that just confirmed this switch with a passkey.
+            d["sessions"] = [s for s in d.get("sessions", []) if s.get("how") == "passkey" or (keep_id and s.get("id") == keep_id)]
         _rev_save(d)
 
 

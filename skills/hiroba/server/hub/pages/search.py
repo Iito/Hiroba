@@ -157,14 +157,16 @@ def url(base: str, p: dict, **over) -> str:
     return base + ("?" + urllib.parse.urlencode(pairs) if pairs else "")
 
 
-def box(base: str, p: dict, counts: dict | None = None) -> str:
+def box(base: str, p: dict, counts: dict | None = None, ranges: bool = True) -> str:
     """The search box and the chip row. A plain GET form, so it works without JS. `counts` ({status: n}) adds
     status chips (Today); the listings have their own status tabs."""
     hidden = "".join(f"<input type='hidden' name='{k}' value='{esc(p[k])}'>" for k, d in
                      (("sort", "recent"), ("range", "all"), ("type", "all"), ("show", "all")) if p[k] != d)
     def group(key, opts):
         return "".join(f"<a class='fc{' on' if p[key] == v else ''}' href='{esc(url(base, p, **{key: v}))}'>{esc(t)}</a>" for v, t in opts)
-    chips = group("sort", (("recent", "Recent"), ("urgency", "Urgent"))) + "<i></i>" + group("range", (("24h", "24 h"), ("7d", "7 days"), ("all", "Any time")))
+    chips = group("sort", (("recent", "Recent"), ("urgency", "Urgent")))
+    if ranges:  # Today leaves the time ranges out: it is about what waits now
+        chips += "<i></i>" + group("range", (("24h", "24 h"), ("7d", "7 days"), ("all", "Any time")))
     if counts is not None:
         chips += "<i></i>" + group("show", [("all", "All")] + [(s, f"{s.title()} {n}") for s, n in counts.items() if n])
     chips += "<i></i>" + group("type", [("all", "All types")] + [(t, t.title()) for t in TYPES])
