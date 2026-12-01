@@ -2166,6 +2166,29 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("This card couldn", out)
         self.assertIn("card render failed: decisions/Bad card.md", err.getvalue())
 
+    def test_no_page_script_redeclares_a_function_of_app_js(self):
+        # app.js loads after a page's own scripts, so a page function with the same name is silently
+        # replaced: Settings' post(out) became app.js's post(url, body), and saving or removing a
+        # platform POSTed to "/[object Object]".
+        app = (SERVER / "static" / "app.js").read_text()
+        shared = set(re.findall(r"(?:^|[;}\s])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", app))
+        self.assertIn("post", shared)
+        for page in ("/settings", "/board", "/ref"):
+            html = self.call("GET", page)[1]
+            inline = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
+            mine = set(re.findall(r"(?:^|[;}\s])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", inline))
+            self.assertEqual(mine & shared, set(), page)
+        self.assertIn("saveOut(", self.call("GET", "/settings")[1])
+
+    def test_the_menu_ends_with_the_hub_version(self):
+        version = json.loads((SERVER / "version.json").read_text())["version"]
+        plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
+        self.assertEqual(version, plugin, "server/version.json must match .claude-plugin/plugin.json")
+        for page in ("/", "/settings"):
+            self.assertIn(f"<div class='sfoot'>Hiroba v{version}</div>", self.call("GET", page)[1], page)
+        self.updater_ready(repo="https://github.com/Iito/Hiroba")
+        self.assertIn(f"href='https://github.com/Iito/Hiroba/releases/tag/v{version}'", self.call("GET", "/settings")[1])
+
     def test_pages_keep_clear_of_the_iphone_home_bar(self):
         # A Home Screen app draws under the home indicator: without viewport-fit=cover the safe-area
         # insets read 0 and the fixed bottom bar's buttons sit under it.

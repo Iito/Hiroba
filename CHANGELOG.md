@@ -4,6 +4,15 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- Settings saves again, and removing a platform works: since 0.18.0, the page's own save function
+  was replaced by a shared one with the same name, so Save and Remove posted to `/[object Object]`.
+  A test now checks that no page script redeclares a function of `app.js`.
+- The menu ends with the hub's version (`Hiroba v0.20.0`), linked to its release notes once the
+  updater has reported the repo; a dev hub adds "· DEV". The version also lives in
+  `server/version.json`, kept equal to the plugin's by a test.
+
 ## 0.20.0
 
 ### Session pages
