@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.21.1
+
+- **A click or message now reaches a Claude Code session as one short line**, such as `hiroba · go on "<card>"` or `hiroba · 2 messages from beta · 1 click`. The phone app drew the whole notice, a paragraph of instructions and the raw click data, every time. The agent still reads all of it, in a row you don't see. Plugin only: the hub is unchanged.
+
 ## 0.21.0
 
 ### Search
