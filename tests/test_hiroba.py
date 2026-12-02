@@ -1341,8 +1341,8 @@ class HirobaTest(unittest.TestCase):
         code, page = self.call("GET", "/" + urllib.parse.quote(paths[0]))
         self.assertEqual(code, 200)
         self.assertIn("本番デプロイの確認", page)
-        self.assertIn(urllib.parse.quote(paths[0]), self.call("GET", "/today?q=" + urllib.parse.quote("デプロイ"))[1])
-        self.assertNotIn(urllib.parse.quote(paths[1]), self.call("GET", "/today?q=" + urllib.parse.quote("デプロイ"))[1])
+        self.assertIn(urllib.parse.quote(paths[0]), self.call("GET", "/?q=" + urllib.parse.quote("デプロイ"))[1])
+        self.assertNotIn(urllib.parse.quote(paths[1]), self.call("GET", "/?q=" + urllib.parse.quote("デプロイ"))[1])
         for rel in paths:  # a click records, and the two cards land as two reference entries
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)})[0], 200)
             self.assertEqual(self.log()[-1]["path"], rel)
@@ -1366,13 +1366,27 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["path"], "slack/" + nfc + ".md")
         self.assertEqual(self.call("POST", "/api/draft", {"platform": "slack", "title": nfc, "content": "y"}, headers=auth)[0], 409)
 
+    def test_japanese_punctuation_is_allowed_in_card_titles(self):
+        self.s.config.TOKEN = "secret-abc"
+        ok = ["「お知らせ」の件", "リリース前確認・本番デプロイ", "レビュー、修正、再確認。", "【重要】設定変更（本番）", "質問：これでよいか？",
+              "日本\u3000語", "A〜B の移行", "[decision] 『仕様』の確認！"]
+        for i, title in enumerate(ok):
+            code, out = self.agent("POST", "/api/draft", {"platform": "decisions", "title": title, "content": f"Destination: x{i}\n"})
+            self.assertEqual(code, 201, f"{title!r}: {str(out)[-200:]}")
+            self.assertTrue((self.tmp / "decisions" / f"{title}.md").exists(), title)
+        page = self.call("GET", "/?show=all")[1]
+        self.assertIn("「お知らせ」の件", page)
+        # Still refused: other symbols and punctuation, a title that opens with a closing bracket or a dot-like mark.
+        for title in ("日本★語", "日本\u201c語\u201d", "」先頭", "・先頭", "日本\uff0f語", "日本\uff1c語"):
+            self.assertEqual(self.agent("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x\n"})[0], 400, title)
+
     def test_unsafe_title_characters_are_refused_whatever_the_script(self):
         self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
         bad = {"control": "日本\x07語", "newline": "日本\n語", "leading dot": ".日本語",
                "dotdot": "日本..語", "bidi override": "日本\u202e語", "bidi isolate": "日本\u2068語",
                "zero width space": "日本\u200b語", "zero width joiner": "日本\u200d語", "bom": "\ufeff日本語",
-               "word joiner": "日本\u2060語", "ideographic space": "日本\u3000語", "emoji": "日本\U0001F600", "quote": "日本\"語",
+               "word joiner": "日本\u2060語", "emoji": "日本\U0001F600", "quote": "日本\"語",
                "leading mark": "\u3099日本", "lt": "<日本>"}
         for name, t in bad.items():
             code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": t, "content": "x"}, headers=auth)
@@ -2337,13 +2351,14 @@ class HirobaTest(unittest.TestCase):
             page = page or self.call("GET", "/settings")[1]
             m = re.search(rf"<a class='srow( attn)?' href='/settings/{slug}'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)</span></span>(<i class='sdot')?", page)
             return m.group(2).replace("&#x27;", "'"), bool(m.group(1))
-        self.assertEqual(row("features"), ("9 on", False))
+        self.assertEqual(row("features"), (f"{sum(1 for v in self.s.load_settings()['features'].values() if v)} on", False))
         self.assertEqual(row("machines"), ("0 machines", False))
         self.assertEqual(row("voice"), ("Persona", False))
         self.assertEqual(row("appearance")[0], "Cream")
         self.assertEqual(row("platforms")[0], "4 of 8 on")
         self.call("POST", "/api/settings", {"features": {"claims": False}, "voice": {"tone": "formal"}, "appearance": {"logo": "purple"}})
-        self.assertEqual(row("features")[0], "8 on")
+        self.assertEqual(row("features")[0], f"{sum(1 for v in self.s.load_settings()['features'].values() if v)} on")
+        self.assertFalse(self.s.load_settings()["features"]["claims"])
         self.assertEqual(row("voice")[0], "Formal")
         self.assertEqual(row("appearance")[0], "Purple")
         self.call("POST", "/api/settings", {"platforms": {"jira": {"enabled": True}}})

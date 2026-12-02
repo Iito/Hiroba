@@ -6,6 +6,10 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- A dev hub's branch picker no longer lists `credits` (it holds only the README's generated table),
+  and the updater refuses to deploy it. `HIROBA_SKIP_BRANCHES` names others.
+- Card titles accept Japanese punctuation: 「」『』【】（）［］〈〉《》・、。〜～！？：…‥ and the ideographic
+  space, and may open with a Japanese bracket (「お知らせ」の件). Other symbols stay refused.
 - **A card that quotes an example card** no longer grows that card's buttons. Options, question headings, `(choose any)`, a Recommendation line, an `**Outcome:**` line and a go line inside code (fenced, indented or an inline span) are ignored, so the page's inline picks stay on.
 - **Card titles can be Japanese** (any letters, digits and marks), normalised to NFC. Control, zero-width and bidi-override characters are still refused, and the 400 names them; a title is at most 200 bytes. Two cards with different titles but the same text now get separate reference-store entries.
 - `python3 -m unittest tests.test_hiroba` works without `PYTHONNOUSERSITE=1` where a stray `tests` package sits in site-packages.

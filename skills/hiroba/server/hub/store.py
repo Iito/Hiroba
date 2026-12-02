@@ -41,13 +41,19 @@ SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
 # characters are not.
 TITLE_TAGS = ("go", "done", "decision", "reply", "comment", "approval", "requests")
 TITLE_PUNCT = frozenset(" ._+#&(),'-")
-TITLE_ALLOWED = ("letters, digits and marks of any script, space and . _ + # & ( ) , ' -; an optional leading "
+# Punctuation Japanese titles are written with: brackets, the middle dot, comma and full stop, the
+# wave dash, fullwidth ! ? : and the ideographic space. A fixed list, not "any punctuation": the
+# rest of Unicode's punctuation and symbols stays refused.
+TITLE_PUNCT_JA = frozenset("「」『』【】（）［］〈〉《》・、。〜～！？：…‥\u3000")
+TITLE_OPENERS = frozenset("「『【（［〈《")  # a title may open with one of these: 「お知らせ」の件
+TITLE_ALLOWED = ("letters, digits and marks of any script, space and . _ + # & ( ) , ' -, Japanese punctuation "
+                 "(「」『』【】（）［］〈〉《》・、。〜～！？：…‥ and the ideographic space); an optional leading "
                  "[go], [done], [decision], [reply], [comment], [approval] or [requests]")
 _TAG_RE = re.compile(r"^\[(?:" + "|".join(TITLE_TAGS) + r")\] ?", re.I)
 
 
 def _title_char_ok(c: str) -> bool:
-    return c in TITLE_PUNCT or unicodedata.category(c)[0] in "LNM"
+    return c in TITLE_PUNCT or c in TITLE_PUNCT_JA or unicodedata.category(c)[0] in "LNM"
 
 
 def _char_name(c: str) -> str:
@@ -66,7 +72,7 @@ class _TitleSeg:
         rest = _TAG_RE.sub("", title, count=1)
         if not title or unicodedata.normalize("NFC", title) != title or not all(_title_char_ok(c) for c in rest):
             return None
-        return title if rest[:1] and unicodedata.category(rest[0])[0] in "LN" else None
+        return title if rest[:1] and (unicodedata.category(rest[0])[0] in "LN" or rest[0] in TITLE_OPENERS) else None
 
 
 TITLE_SEG = _TitleSeg()
@@ -85,7 +91,7 @@ def title_problem(title: str) -> str:
         return f"title has characters that are not allowed: {' '.join(_char_name(c) for c in bad)}. Allowed: {TITLE_ALLOWED}"
     if title.startswith(".") or ".." in title:
         return "title must not start with a dot or contain '..'"
-    return "title must start with a letter or digit (after an optional tag)"
+    return "title must start with a letter, a digit or an opening Japanese bracket (after an optional tag)"
 
 
 def visible(p: Path) -> bool:

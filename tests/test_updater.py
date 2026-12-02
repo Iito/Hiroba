@@ -561,6 +561,15 @@ class BranchTrackTest(UpdaterTest):
         self.assertTrue(any(l.endswith(" ls-remote --heads origin") for l in self.git_log()), self.git_log())
         self.assertEqual(st["branch"], "")  # nothing deployed from a branch yet
 
+    def test_the_credits_branch_is_not_listed_and_cannot_be_deployed(self):
+        # `credits` holds only the README's generated table: it is never a hub.
+        c = self.branch("credits")
+        st = self.ask_b("branches")
+        self.assertEqual([b["name"] for b in st["branches"]], ["main"])
+        st = self.ask_b("apply", "credits", c)
+        self.assertEqual(st["state"], "failed", st.get("log"))
+        self.assertEqual(self.docker_log(), "")
+
     def test_the_list_is_cut_at_100(self):
         for i in range(103):
             self.g("push", "-q", "origin", f"{self.first}:refs/heads/b{i:03d}")

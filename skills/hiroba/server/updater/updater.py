@@ -254,6 +254,9 @@ def check() -> str:
 BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 MAX_BRANCHES = 100
+# Branches that are never a hub: `credits` holds only the README's generated table. Not listed, and
+# refused if asked for by name (heads() is also what an apply checks the name against).
+SKIP_BRANCHES = frozenset(b for b in os.environ.get("HIROBA_SKIP_BRANCHES", "credits").split(",") if b)
 
 
 def valid_branch(name) -> bool:
@@ -274,7 +277,8 @@ def remote_heads() -> dict:
     heads = {}
     for line in git("ls-remote", "--heads", "origin", timeout=120).splitlines():
         sha, _, ref = line.partition("\t")
-        if SHA_RE.fullmatch(sha) and ref.startswith("refs/heads/") and valid_branch(ref[len("refs/heads/"):]):
+        if SHA_RE.fullmatch(sha) and ref.startswith("refs/heads/") and valid_branch(ref[len("refs/heads/"):]) \
+                and ref[len("refs/heads/"):] not in SKIP_BRANCHES:
             heads[ref[len("refs/heads/"):]] = sha
     return heads
 
