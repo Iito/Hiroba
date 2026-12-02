@@ -1587,6 +1587,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(st["platform_info"]["whatsapp"]["format"], "whatsapp")
         code, page = self.call("GET", "/settings")
         self.assertEqual(code, 200)
+        page = "".join(self.call("GET", f"/settings/{x}")[1] for x in ("features", "voice", "platforms"))
         for s_ in ("Sessions board", "Prod go confirmation", "Tone", "Microsoft Teams", "WhatsApp", "Jira", "Email"):
             self.assertIn(s_, page)
         self.assertIn("data-k='locked' checked disabled", page)  # the confirm step can't be switched off
@@ -1654,19 +1655,19 @@ class HirobaTest(unittest.TestCase):
         # a later save of something else doesn't bring it back
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}})[0], 200)
         self.assertNotIn("teams", self.api("/api/settings")["platforms"])
-        self.assertNotIn("data-p='teams'", self.call("GET", "/settings")[1])
+        self.assertNotIn("data-p='teams'", self.call("GET", "/settings/platforms")[1])
         # adding the folder back restores the built-in's defaults
         self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"teams": {"enabled": True}}})[0], 200)
         got = self.api("/api/settings")["platforms"]["teams"]
         self.assertEqual((got["label"], got["color"], got["notes"], got["enabled"]), ("Microsoft Teams", "#4b53bc", "", True))
         # the catch-all for drafts with no platform can't be removed, and has no Remove button
         self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"others": {"remove": True}}})[0], 400)
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/platforms")[1]
         self.assertIn("removePlat('slack')", page)
         self.assertNotIn("removePlat('others')", page)
 
     def test_settings_page_edits_platform_look(self):
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/platforms")[1]
         self.assertIn("data-k='platforms.slack.color' value='#611f69'", page)
         self.assertIn("data-k='platforms.slack.label' value='Slack'", page)
         self.assertIn("Add a platform", page)
@@ -2227,44 +2228,39 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 201, d)
         return d
 
-    def test_settings_puts_a_pending_pairing_request_above_everything_else(self):
+    def test_settings_puts_a_pending_pairing_request_first_in_machines_and_flags_its_row(self):
         self.pair(ip="10.0.0.9")
-        page = self.call("GET", "/settings")[1]
-        order = [page.index(m) for m in ("wants to pair", "id='pair-pin'", "id='sec-update'", "id='sec-reviewer'",
-                                         "id='sec-features'", "id='sec-voice'", "id='sec-platforms'", "class='savebar'")]
-        self.assertEqual(order, sorted(order))
+        page = self.call("GET", "/settings/machines")[1]
+        self.assertLess(page.index("wants to pair"), page.index("id='pair-pin'"))
         # The request and the PIN box sit in the block the page re-fetches, in a card flagged for attention.
-        machines = page[page.index("<div id='machines'>"):page.index("id='sec-update'")]
+        machines = page[page.index("<div id='machines'>"):]
         self.assertIn("class='card attn'", machines)
         self.assertIn("wants to pair", machines)
         self.assertIn("id='pair-msg'", machines)
-        for anchor in ("machines", "sec-update", "sec-reviewer", "sec-features", "sec-voice", "sec-platforms"):
-            self.assertIn(f"href='#{anchor}'", page)  # every jump link has its target
-            self.assertEqual(page.count(f"id='{anchor}'"), 1)
+        self.assertIn("1 waiting for a PIN", page)
+        self.assertRegex(page, r"<a class='srow attn' href='/settings/machines'")  # and the row says so
 
-    def test_settings_passkeys_have_their_own_tab_next_to_reviewer(self):
+    def test_settings_passkeys_have_their_own_section_next_to_reviewer(self):
         cookie = self.signed_in()
-        page = self.call("GET", "/settings", headers=cookie)[1]
-        self.assertLess(page.index("href='#sec-reviewer'"), page.index("href='#sec-passkeys'"))
-        self.assertLess(page.index("href='#sec-passkeys'"), page.index("href='#sec-notify'"))
-        reviewer = page[page.index("<div class='tp' data-t='sec-reviewer' hidden>"):page.index("<div class='tp' data-t='sec-passkeys' hidden>")]
-        panel = page[page.index("<div class='tp' data-t='sec-passkeys' hidden>"):page.index("<div class='tp' data-t='sec-notify' hidden>")]
+        home = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertLess(home.index("href='/settings/reviewer'"), home.index("href='/settings/passkeys'"))
+        self.assertLess(home.index("href='/settings/passkeys'"), home.index("href='/settings/notifications'"))
+        reviewer = self.call("GET", "/settings/reviewer", headers=cookie)[1]
+        panel = self.call("GET", "/settings/passkeys", headers=cookie)[1]
         self.assertIn("id='sec-reviewer'", reviewer)
-        self.assertNotIn("id='sec-passkeys'", reviewer)  # no longer buried under Sign out here
-        self.assertEqual(page.count("id='sec-passkeys'"), 1)
-        self.assertIn("id='sec-passkeys'", panel)
-        self.assertIn("Passkeys", panel)
-        self.assertIn("function revAct", page)  # Remove on a passkey still has its handler
-        self.assertNotIn("'sec-passkeys':'sec-reviewer'", page)  # the old alias would hide the tab
+        self.assertNotIn("id='sec-passkeys'", reviewer)  # not buried under Sign out here
+        self.assertEqual(panel.count("id='sec-passkeys'"), 1)
+        self.assertIn("function revAct", panel)  # Remove on a passkey still has its handler
+        self.assertIn("function revAct", reviewer)  # and so does Sign out
 
     def test_settings_passkeys_tab_says_why_when_they_cannot_be_added(self):
-        page = self.call("GET", "/settings", headers=self.signed_in())[1]  # plain http, no hostnames
-        panel = page[page.index("<div class='tp' data-t='sec-passkeys' hidden>"):page.index("<div class='tp' data-t='sec-notify' hidden>")]
+        page = self.call("GET", "/settings/passkeys", headers=self.signed_in())[1]  # plain http, no hostnames
+        panel = page
         self.assertTrue("HTTPS name" in panel or "cryptography" in panel, panel)
 
     def test_settings_logo_swatches_are_labelled_radios_that_stay_keyboard_reachable(self):
         css = (SERVER / "static" / "settings.css").read_text()
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/appearance")[1]
         radios = re.findall(r"<label class='swatch[^']*'><input type='radio' class='vh' name='logo' value='([a-z]+)'[^>]*>.*?<b>([^<]+)</b></label>", page)
         self.assertEqual(len(radios), 8)
         self.assertTrue(all(name for _, name in radios))  # each radio sits inside a label with the colour's name
@@ -2277,23 +2273,126 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("display:none", re.search(r"\.set \.swatch[^{]*\{[^}]*\}", css).group(0))
         self.assertNotIn("class='sw2 on'", page)  # the swatch no longer shares the toggle switch's class
 
-    def test_settings_sections_are_tabs_with_machines_shown_first(self):
+    def test_settings_page_is_a_grouped_list_of_nine_sections_with_machines_beside_it(self):
         page = self.call("GET", "/settings")[1]
-        self.assertIn("<nav class='stab' role='tablist'>", page)
-        self.assertIn("<div class='tp' data-t='machines'>", page)  # the only panel shown before the script runs
-        for t in ("sec-update", "sec-reviewer", "sec-features", "sec-voice", "sec-platforms"):
-            self.assertIn(f"<div class='tp' data-t='{t}' hidden>", page)
-        self.assertIn("<div class='savebar' hidden>", page)  # Save shows only on the preference tabs
-        self.assertIn("<div class='plat' data-p='slack'>", page)
+        self.assertNotIn("class='stab'", page)  # no sideways strip of tabs
+        self.assertIn("<nav class='slist' aria-label='Settings sections'>", page)
+        self.assertEqual(re.findall(r"<h2 class='sgh'>([^<]+)</h2>", page), ["You", "This hub", "Agents"])
+        rows = re.findall(r"<a class='srow[^']*' href='/settings/([a-z]+)'[^>]*><span class='sx'><b class='sn'>([^<]+)</b>", page)
+        self.assertEqual(rows, [("reviewer", "Reviewer"), ("passkeys", "Passkeys"), ("notifications", "Notifications"),
+                                ("appearance", "Appearance"), ("machines", "Machines"), ("version", "Hub version"),
+                                ("features", "Features"), ("voice", "Voice"), ("platforms", "Platforms")])
+        groups = [g for g in re.split(r"<h2 class='sgh'>", page)[1:]]
+        self.assertEqual([g.count("class='srow") for g in groups], [4, 3, 2])
+        self.assertEqual(page.count("aria-current="), 1)  # the open section, here the default one
+        self.assertIn("href='/settings/machines' aria-current='page'", page)
+        self.assertIn("<div class='tp' data-t='machines'>", page)
+        self.assertNotIn("<div class='savebar'>", page)
+        self.assertIn("<section class='spane' aria-labelledby='stitle'>", page)
+
+    def test_settings_every_old_anchor_lands_on_its_section_page(self):
+        # A #fragment never reaches the server: the page's script sends an old link to the section's page.
+        page = self.call("GET", "/settings")[1]
+        want = {"machines": "machines", "sec-update": "version", "sec-reviewer": "reviewer", "sec-passkeys": "passkeys",
+                "sec-notify": "notifications", "sec-features": "features", "sec-voice": "voice",
+                "sec-platforms": "platforms", "sec-appearance": "appearance"}
+        got = json.loads(re.search(r"const A=(\{[^}]*\})", page).group(1))
+        self.assertEqual(got, want)
+        self.assertIn("location.replace('/settings/'+s)", page)
+        for anchor, slug in want.items():
+            code, sec = self.call("GET", f"/settings/{slug}")
+            self.assertEqual(code, 200, slug)
+            self.assertIn(f"data-sec='{slug}'", sec)
+            self.assertIn(f"<h2 id='stitle' tabindex='-1'>", sec)
+            self.assertIn(f"id='{anchor}'", sec, anchor)  # the old anchor's element is in its page
+        self.assertEqual(self.call("GET", "/settings/nope")[0], 404)
+        self.assertEqual(self.call("GET", "/settings/features/")[0], 200)
+
+    def test_a_settings_section_has_a_back_link_a_focus_target_and_marks_itself_current(self):
+        page = self.call("GET", "/settings/voice")[1]
+        self.assertIn("<a class='back' href='/settings' aria-label='Back to Settings'>Settings</a>", page)
+        self.assertIn("<h2 id='stitle' tabindex='-1'>Voice</h2>", page)
+        self.assertIn("document.getElementById('stitle')", page)  # focus moves to the title
+        self.assertEqual(re.findall(r"<a class='srow[^']*' href='/settings/([a-z]+)' aria-current", page), ["voice"])
+        self.assertIn("<div class='set sec' data-sec='voice'>", page)
+        self.assertIn("<div class='set home' data-sec=''>", self.call("GET", "/settings")[1])
+        css = (SERVER / "static" / "settings.css").read_text()
+        self.assertRegex(css, r"\.set\.home \.spane,\.set\.sec \.slist[^{]*\{display:none\}")  # a phone shows one of the two
+
+    def test_the_save_bar_belongs_only_to_sections_with_something_to_save(self):
+        for slug in ("features", "voice", "platforms", "appearance"):
+            page = self.call("GET", f"/settings/{slug}")[1]
+            self.assertIn("<div class='savebar'>", page, slug)
+            self.assertIn("window.SDIRTY=false", page, slug)
+        for slug in ("machines", "version", "reviewer", "passkeys", "notifications"):
+            page = self.call("GET", f"/settings/{slug}")[1]
+            self.assertNotIn("savebar", page, slug)
+            self.assertNotIn("function saveOut", page, slug)
+        page = self.call("GET", "/settings/features")[1]
+        self.assertIn("You have unsaved changes. Leave without saving?", page)  # asked only when SDIRTY is set
+        self.assertIn("beforeunload", page)
+
+    def test_settings_rows_summarise_each_sections_state(self):
+        def row(slug, page=None):
+            page = page or self.call("GET", "/settings")[1]
+            m = re.search(rf"<a class='srow( attn)?' href='/settings/{slug}'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)</span></span>(<i class='sdot')?", page)
+            return m.group(2).replace("&#x27;", "'"), bool(m.group(1))
+        self.assertEqual(row("features"), ("9 on", False))
+        self.assertEqual(row("machines"), ("0 machines", False))
+        self.assertEqual(row("voice"), ("Persona", False))
+        self.assertEqual(row("appearance")[0], "Cream")
+        self.assertEqual(row("platforms")[0], "4 of 8 on")
+        self.call("POST", "/api/settings", {"features": {"claims": False}, "voice": {"tone": "formal"}, "appearance": {"logo": "purple"}})
+        self.assertEqual(row("features")[0], "8 on")
+        self.assertEqual(row("voice")[0], "Formal")
+        self.assertEqual(row("appearance")[0], "Purple")
+        self.call("POST", "/api/settings", {"platforms": {"jira": {"enabled": True}}})
+        self.assertEqual(row("platforms")[0], "5 of 8 on")
+        self.assertEqual(row("version"), ("Self-update isn't set up", False))
+        self.updater_ready(running={"sha": "a" * 40, "subject": "hiroba 0.21.0: x", "tag": "v0.21.0"},
+                           latest={"sha": "a" * 40, "subject": "hiroba 0.21.0: x", "tag": "v0.21.0", "checked": time.time(), "fast_forward": True, "commits": []})
+        self.assertEqual(row("version"), ("v0.21.0 · up to date", False))
+        self.updater_ready(track="releases", latest={"sha": "b" * 40, "subject": "hiroba 0.99.0: x", "tag": "v0.99.0", "checked": time.time(),
+                                                     "fast_forward": True, "commits": []})
+        self.assertRegex(row("version")[0], r" · newer release$")
+        self.assertTrue(row("version")[1])
+        # Machines: a count, and a waiting request that needs a PIN.
+        dev = self.pair(name="laptop", ip="10.0.0.9")
+        self.assertEqual(row("machines"), ("0 machines · 1 waiting for a PIN", True))
+        self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
+        self.pair(name="desk", ip="10.0.0.8")
+        self.assertEqual(row("machines"), ("1 machine · 1 waiting for a PIN", True))
+
+    def test_settings_rows_for_the_reviewer_passkeys_and_notifications(self):
+        def row(slug, **kw):
+            page = self.call("GET", "/settings", **kw)[1]
+            m = re.search(rf"<a class='srow( attn)?' href='/settings/{slug}'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)</span>", page)
+            return m.group(2).replace("&#x27;", "'"), bool(m.group(1))
+        # No passcode: approvals aren't protected, and the row flags it.
+        self.assertEqual(row("reviewer"), ("Approvals aren't protected", True))
+        self.assertEqual(row("passkeys"), ("No passkeys", False))
+        self.s.set_passcode("correct horse")
+        ck = self.cookie_for("correct horse")
+        self.assertEqual(row("reviewer", headers=ck), ("1 browser signed in", False))
+        self.cookie_for("correct horse")
+        self.assertEqual(row("reviewer", headers=ck), ("2 browsers signed in", False))
+        # Wrong tries flag it again, and the alert stays above the list.
+        self.s._login_seen.update({"n": 3, "ip": "10.0.0.7", "ts": time.time()})
+        text, attn = row("reviewer", headers=ck)
+        self.assertEqual((text, attn), ("2 browsers signed in · 3 wrong tries", True))
+        home = self.call("GET", "/settings", headers=ck)[1]
+        self.assertLess(home.index("3 wrong passcode tries"), home.index("<nav class='slist'"))
+        self.s._login_seen["n"] = 0
+        self.assertEqual(row("reviewer", headers=ck), ("2 browsers signed in", False))
 
     def test_settings_marks_revoking_a_machine_as_destructive_and_says_when_nothing_waits(self):
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/machines")[1]
         self.assertIn("No machine is asking to pair right now.", page)
         self.assertIn("No paired machines yet.", page)
-        self.assertNotIn("class='card attn'", page[page.index("<div id='machines'>"):page.index("id='sec-update'")])
+        self.assertNotIn("class='card attn'", page[page.index("<div id='machines'>"):])
         dev = self.pair(ip="10.0.0.9")
         self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/machines")[1]
         self.assertIn("<button class='sm danger' onclick=\"pairAct('revoke',", page)
         self.assertNotIn("No paired machines yet.", page)
 
@@ -2653,12 +2752,12 @@ class HirobaTest(unittest.TestCase):
         app = (SERVER / "static" / "app.js").read_text()
         shared = set(re.findall(r"(?:^|[;}\s])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", app))
         self.assertIn("post", shared)
-        for page in ("/settings", "/board", "/ref"):
+        for page in ("/settings", *("/settings/" + x for x in ("machines", "version", "reviewer", "passkeys", "notifications", "features", "voice", "platforms", "appearance")), "/board", "/ref"):
             html = self.call("GET", page)[1]
             inline = "\n".join(re.findall(r"<script>(.*?)</script>", html, re.S))
             mine = set(re.findall(r"(?:^|[;}\s])(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(", inline))
             self.assertEqual(mine & shared, set(), page)
-        self.assertIn("saveOut(", self.call("GET", "/settings")[1])
+        self.assertIn("saveOut(", self.call("GET", "/settings/features")[1])
 
     def test_the_menu_ends_with_the_hub_version(self):
         version = json.loads((SERVER / "version.json").read_text())["version"]
@@ -2885,7 +2984,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<b>1</b> <span>older</span>", page)
 
     def test_settings_explains_when_the_updater_isnt_installed(self):
-        self.assertIn("Self-update isn't set up here", self.call("GET", "/settings")[1])
+        self.assertIn("Self-update isn't set up here", self.call("GET", "/settings/version")[1])
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 409)
@@ -2898,7 +2997,7 @@ class HirobaTest(unittest.TestCase):
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5")[0], 401)  # not signed in
-        page = self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1]
+        page = self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1]
         self.assertIn("Newer on main", page)
         self.assertIn("bbbbbbb", page)  # no version in the subject, so the short sha stands in
         self.assertIn("Update to bbbbbbb", page)
@@ -2915,7 +3014,7 @@ class HirobaTest(unittest.TestCase):
         # While the updater works, nothing else is queued and the page shows progress.
         self.updater_ready(state="testing", message="running the tests")
         self.assertEqual(self.call("POST", "/api/update/rollback", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
-        self.assertIn("running the tests", self.call("GET", "/settings", ip="10.0.0.5", headers=cookie)[1])
+        self.assertIn("running the tests", self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1])
         self.assertEqual(self.api("/api/update")["state"], "testing")
 
     def test_update_routes_match_exactly(self):
@@ -3037,13 +3136,13 @@ class HirobaTest(unittest.TestCase):
 
     def test_settings_lists_other_browsers_and_this_one_only_once(self):
         cookie = self.signed_in()
-        page = self.call("GET", "/settings", headers=cookie)[1]
+        page = self.call("GET", "/settings/reviewer", headers=cookie)[1]
         self.assertIn("No other browser is signed in.", page)
         self.assertEqual(page.count("revAct('revoke'"), 0)
         self.assertEqual(page.count("revAct('logout'"), 1)  # "This browser" stays its own row
         other = self.call("POST", "/api/login", {"passcode": "correct horse"}, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10) Firefox/120"})[1]
         other_ck = {"Cookie": next(l for l in other.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
-        page = self.call("GET", "/settings", headers=cookie)[1].split("\r\n\r\n", 1)[1]  # the body: headers re-issue the cookie
+        page = self.call("GET", "/settings/reviewer", headers=cookie)[1].split("\r\n\r\n", 1)[1]  # the body: headers re-issue the cookie
         self.assertEqual(page.count("revAct('revoke'"), 1)
         self.assertIn("Firefox on Windows", page)
         mine = next(x["id"] for x in self.s.reviewer_sessions() if "Firefox" not in x["label"])
@@ -3053,11 +3152,11 @@ class HirobaTest(unittest.TestCase):
 
     def test_settings_passkeys_tab_offers_the_mode_switch_only_with_a_passkey(self):
         cookie = self.signed_in()
-        self.assertNotIn("passkeys only", self.call("GET", "/settings", headers=cookie)[1])
+        self.assertNotIn("passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
         self.plant_passkey()
-        self.assertIn("Switch to passkeys only", self.call("GET", "/settings", headers=cookie)[1])
+        self.assertIn("Switch to passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
         self.s.set_passcode_login(False)
-        page = self.call("GET", "/settings", headers=cookie)[1]
+        page = self.call("GET", "/settings/passkeys", headers=cookie)[1]
         self.assertNotIn("Switch to passkeys only", page)
         self.assertIn("Passcode sign-in is off", page)
         self.assertIn("serve.py", page)
@@ -3101,7 +3200,7 @@ class HirobaTest(unittest.TestCase):
         self.updater_ready(track="releases", latest={"sha": "b" * 40, "subject": "README: count the commit", "tag": "v0.18.0",
                                    "checked": time.time(), "fast_forward": True,
                                    "commits": [{"sha": "b" * 40, "subject": "README: count the commit"}]})
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertIn("Newer release: <b class='uv'>v0.18.0</b>", page)
         self.assertIn("Update to v0.18.0", page)
 
@@ -3111,7 +3210,7 @@ class HirobaTest(unittest.TestCase):
                            running={"sha": "a" * 40, "subject": "hiroba 0.18.1: x", "tag": "v0.18.1"},
                            latest={"sha": "b" * 40, "subject": "README: x", "tag": "v0.18.2", "checked": time.time(),
                                    "fast_forward": True, "commits": [{"sha": "b" * 40, "subject": "README: x"}]})
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertIn(f"href='{repo}/releases/tag/v0.18.1'", page)
         self.assertIn(f"href='{repo}/releases/tag/v0.18.2'", page)
         # No link without a release tag, or for a repo address that isn't a plain https page.
@@ -3121,7 +3220,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_hub_version_leads_with_the_version_and_keeps_the_short_sha(self):
         self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertIn("v0.11.1", page)  # version is the primary label
         self.assertIn("af129a2", page)  # short sha kept as the secondary
 
@@ -3129,12 +3228,12 @@ class HirobaTest(unittest.TestCase):
         commits = [{"sha": f"{i:07d}" + "0" * 33, "subject": f"hiroba 0.12.{i}: step {i}"} for i in range(4)]
         self.updater_ready(latest={"sha": "b" * 40, "subject": "new", "checked": time.time(),
                                    "fast_forward": True, "commits": commits})
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertEqual(page.count("class='uc'"), len(commits))  # one block line per commit
 
     def test_hub_version_hides_the_passcode_field_until_the_overlay_opens(self):
         self.updater_ready()
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         # The passcode input exists only inside the confirm overlay, not in the always-visible action row.
         self.assertIn("id='upp'", page)
         ov = page[page.index("id='upov'"):]
@@ -3173,7 +3272,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_settings_shows_the_running_branch_and_the_branch_picker(self):
         self.branch_ready()
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertIn("Running <b class='uv'>feature/x</b> <span class='us'>(ccccccc)</span>", page)
         self.assertIn("List branches", page)
         self.assertIn("<option value='feature/x' data-sha='" + "c" * 40 + "' selected>feature/x (ccccccc)</option>", page)
@@ -3191,7 +3290,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("updShow('apply',o.getAttribute('data-sha'),'Deploy '+o.value,o.value)", js)
         # The picker is for a dev hub only.
         self.updater_ready(track="releases")
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         for gone in ("List branches", "id='upbr'", "Copy prod's cards again"):
             self.assertNotIn(gone, page)
         self.assertIn("Check for updates", page)
@@ -3199,14 +3298,14 @@ class HirobaTest(unittest.TestCase):
     def test_a_branch_name_that_is_not_valid_is_not_shown_and_does_not_break_the_page(self):
         for bad in (5, ["x"], {"a": 1}, True, "a<b>", "x.lock", "a/b.", ""):
             self.branch_ready(branch=bad)
-            code, page = self.call("GET", "/settings")
+            code, page = self.call("GET", "/settings/version")
             self.assertEqual(code, 200, bad)
             self.assertIn("Running <b class='uv'>a branch</b>", page, bad)
             self.assertNotIn("a&lt;b&gt;", page)
 
     def test_a_branch_hub_with_no_list_yet_offers_to_list(self):
         self.branch_ready(branches=[])
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/version")[1]
         self.assertIn("List branches", page)
         self.assertNotIn("id='upbr'", page)
         self.assertNotIn("Deploy ", page)
@@ -3390,7 +3489,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((self.tmp / ".review" / "vapid.json").stat().st_mode & 0o777, 0o600)
         bad = {"subscription": {**self.PUSH_SUB, "endpoint": "https://192.168.11.33:8790/api/draft"}}
         self.assertEqual(self.call("POST", "/api/push/subscribe", bad, headers=ck)[0], 400)  # never an arbitrary URL
-        self.assertIn("id='sec-notify'", self.call("GET", "/settings", headers=ck)[1])
+        self.assertIn("id='sec-notify'", self.call("GET", "/settings/notifications", headers=ck)[1])
         sid = self.s.push_subs()[0]["id"]
         self.assertEqual(self.call("POST", "/api/push/remove", {"id": sid})[0], 401)
         self.assertEqual(self.call("POST", "/api/push/remove", {"id": sid}, headers=ck)[0], 200)
@@ -3435,7 +3534,7 @@ class HirobaTest(unittest.TestCase):
     def test_without_a_passcode_approvals_work_as_before(self):
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-        self.assertIn("Approvals aren't protected", self.call("GET", "/settings")[1])
+        self.assertIn("Approvals aren't protected", self.call("GET", "/settings/reviewer")[1])
         self.assertNotIn("id='signin'", self.call("GET", "/")[1])
         self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
 
@@ -3498,7 +3597,7 @@ class HirobaTest(unittest.TestCase):
         # Pages stay readable; signed out, they say how to sign in.
         self.assertIn("id='signin'", self.call("GET", "/")[1])
         self.assertNotIn("id='signin'", self.call("GET", "/", headers=cookie)[1])
-        settings = self.call("GET", "/settings", headers=cookie)[1]
+        settings = self.call("GET", "/settings/reviewer", headers=cookie)[1]
         self.assertNotIn("Safari on iPhone", settings)  # this browser has its own "This browser" row, not a list entry
         self.assertIn("revAct('logout'", settings)
         self.assertNotIn("correct horse", (self.tmp / ".review" / "reviewer.json").read_text())
@@ -4116,7 +4215,7 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(fixed, lines)
 
     def test_agent_messages_panel_follows_its_setting(self):
-        self.assertIn("Agent messages", self.call("GET", "/settings")[1])
+        self.assertIn("Agent messages", self.call("GET", "/settings/features")[1])
         self.named("beta")
         self.s.post_message("alpha", "beta", "hello")
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
@@ -5755,7 +5854,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(c, taken)
 
     def test_the_forget_setting_validates_its_range_and_shows_on_settings(self):
-        page = self.call("GET", "/settings")[1]
+        page = self.call("GET", "/settings/features")[1]
         self.assertIn("Forget a session after N days without activity", page)
         self.assertIn("data-k='session_forget_days' value='3'", page)
         self.assertEqual(self.api("/api/settings")["session_forget_days"], 3)
@@ -5764,7 +5863,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.forget_days(), 3)
         self.assertEqual(self.call("POST", "/api/settings", {"session_forget_days": 7})[0], 200)
         self.assertEqual(self.s.forget_days(), 7)
-        self.assertIn("data-k='session_forget_days' value='7'", self.call("GET", "/settings")[1])
+        self.assertIn("data-k='session_forget_days' value='7'", self.call("GET", "/settings/features")[1])
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"feed": False}})[0], 200)  # others keep it
         self.assertEqual(self.s.forget_days(), 7)
 
@@ -7270,7 +7369,7 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(vapid.exists())
         self.assertEqual(self.s.push_send({"title": "x"}), {"sent": 0, "gone": 0, "failed": 0})
         self.assertFalse(vapid.exists())
-        self.assertIn("This is a dev hub: it sends no notifications", self.call("GET", "/settings", headers=ck)[1])
+        self.assertIn("This is a dev hub: it sends no notifications", self.call("GET", "/settings/notifications", headers=ck)[1])
 
     def test_a_dev_hubs_push_watcher_does_nothing_and_never_starts(self):
         sent = self.fake_push()
@@ -7378,7 +7477,7 @@ class HirobaTest(unittest.TestCase):
         seen = {"icon": set(), "touch": set(), "theme": set(), "logo": set()}
         for colour in self.lg.PALETTE:
             self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": colour}})[0], 200, colour)
-            page = self.call("GET", "/settings")[1]
+            page = self.call("GET", "/settings/appearance")[1]
             icon = re.search(r"rel='icon' type='image/svg\+xml' href='([^']+)'", page).group(1)
             touch = re.search(r"rel='apple-touch-icon' href='([^']+)'", page).group(1)
             logo = re.search(r"<img class='logo' src='([^']+)'", page).group(1)
@@ -7461,9 +7560,9 @@ class HirobaTest(unittest.TestCase):
             self.assertGreaterEqual(ratio(p["paper"], p["ink"]), 3, colour)  # the outline
 
     def test_the_logo_colour_round_trips_through_settings_and_its_page(self):
-        page = self.call("GET", "/settings")[1]
-        self.assertIn("data-t='sec-appearance'", page)
-        self.assertIn(">Appearance</a>", page)
+        page = self.call("GET", "/settings/appearance")[1]
+        self.assertIn("data-t='appearance'", page)
+        self.assertIn("<b class='sn'>Appearance</b>", page)
         for colour in self.lg.PALETTE:
             self.assertIn(f"name='logo' value='{colour}'", page)
             self.assertIn(f"/_static/logo-{colour}.svg?v=", page)  # each swatch shows the logo in that colour

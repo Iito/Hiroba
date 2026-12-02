@@ -16,7 +16,7 @@ from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, pas
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
 from hub.update import update_busy, update_status, valid_branch
 from hub import logo
-from hub.pages.base import _asset, _css, _js, ago, esc, page, tabs_js
+from hub.pages.base import _asset, _css, _js, ago, esc, page
 
 
 _UPDATE_VER_RE = re.compile(r"hiroba\s+(\d+\.\d+\.\d+)\b")
@@ -356,13 +356,8 @@ def machines_html() -> str:
     )
 
 
-SET_TABS = (("machines", "Machines"), ("sec-update", "Hub version"), ("sec-reviewer", "Reviewer"), ("sec-passkeys", "Passkeys"), ("sec-notify", "Notifications"),
-            ("sec-features", "Features"), ("sec-voice", "Voice"), ("sec-platforms", "Platforms"),
-            ("sec-appearance", "Appearance"))
-
-
-def settings_page() -> bytes:
-    st = load_settings()
+def features_html(st: dict) -> str:
+    """Settings -> Features: the switches."""
     feats = "".join(
         f"<div class='row2'><div class='t'><b>{esc(lbl)}</b><span>{esc(help_)}</span></div>{_switch('features.' + k, st['features'][k])}</div>"
         for k, (lbl, help_, _) in FEATURES.items()
@@ -376,6 +371,11 @@ def settings_page() -> bytes:
         f"<input type='number' min='{FORGET_RANGE[0]}' max='{FORGET_RANGE[1]}' step='1' style='width:90px' "
         f"data-k='session_forget_days' value='{st['session_forget_days']}' aria-label='Days without activity'></div>"
     )
+    return f"<h2 id='sec-features'>Features</h2><div class='card'>{feats}</div>"
+
+
+def appearance_html(st: dict) -> str:
+    """Settings -> Appearance: the logo colour."""
     cur_logo = st["appearance"]["logo"]
     swatches = "".join(
         f"<label class='swatch{' on' if c == cur_logo else ''}'><input type='radio' class='vh' name='logo' value='{c}'{' checked' if c == cur_logo else ''}>"
@@ -390,6 +390,11 @@ def settings_page() -> bytes:
         "<p class='meta'>The menu logo and the tab icon change as soon as you save. iOS keeps a Home Screen app's icon "
         "until the app is removed: to see the new colour there, remove Hiroba from the Home Screen and add it again.</p>"
     )
+    return appearance
+
+
+def voice_html(st: dict) -> str:
+    """Settings -> Voice."""
     v = st["voice"]
     tones = "".join(f"<option value='{k}'{' selected' if v['tone'] == k else ''}>{esc(t)}</option>" for k, t in TONES.items())
     voice = (
@@ -401,6 +406,11 @@ def settings_page() -> bytes:
         "<label class='f'>Instructions for agents</label>"
         f"<textarea data-k='voice.instructions' rows='4' placeholder='e.g. no em dashes, no sign-off, link PRs, keep it under 3 lines'>{esc(v['instructions'])}</textarea>"
     )
+    return f"<h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div>"
+
+
+def platforms_html(st: dict) -> str:
+    """Settings -> Platforms."""
     fmt_opts = lambda cur: "".join(f"<option value='{f}'{' selected' if f == cur else ''}>{f}</option>" for f in FORMATS)
     plats = ""
     for k, p in st["platforms"].items():
@@ -431,64 +441,178 @@ def settings_page() -> bytes:
         f"<select id='np-format' aria-label='Preview'>{fmt_opts('markdown')}</select>"
         "<button class='sm pri' onclick='addPlat()'>Add</button></div></div>"
     )
+    return ("<h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
+            "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
+            "so a platform with no connection stays draft-only.</p>"
+            f"<div class='card'>{plats}</div>"
+            "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
+            "Access rules (allowed devices, port) stay in the config file on this machine.</p>")
+
+
+# The sections, grouped as the list shows them. Each is its own page, /settings/<slug>: a plain link, so the
+# list works without JavaScript, the back gesture returns to it, and a reload stays in the section.
+SET_GROUPS = (
+    ("You", (("reviewer", "Reviewer"), ("passkeys", "Passkeys"), ("notifications", "Notifications"), ("appearance", "Appearance"))),
+    ("This hub", (("machines", "Machines"), ("version", "Hub version"), ("features", "Features"))),
+    ("Agents", (("voice", "Voice"), ("platforms", "Platforms"))),
+)
+SET_NAMES = {slug: name for _, rows in SET_GROUPS for slug, name in rows}
+# The anchors of the old one-page tabs: /settings#sec-notify (the HTTPS-name hints, push taps, bookmarks) still lands there.
+SET_ANCHORS = {"machines": "machines", "sec-update": "version", "sec-reviewer": "reviewer", "sec-passkeys": "passkeys",
+               "sec-notify": "notifications", "sec-features": "features", "sec-voice": "voice",
+               "sec-platforms": "platforms", "sec-appearance": "appearance"}
+SET_SAVES = ("features", "voice", "platforms", "appearance")  # the sections the Save bar belongs to
+SET_DEFAULT = "machines"
+
+
+def _n(n: int, one: str, many: str = "") -> str:
+    return f"{n} {one if n == 1 else (many or one + 's')}"
+
+
+def section_summaries(st: dict) -> dict:
+    """slug -> (one line about the section's state, whether it needs the reviewer). Cheap reads only."""
+    out = {}
+    # Machines
+    if config.DEV:
+        out["machines"] = ("None pair on a dev hub", False)
+    else:
+        wait = len(pending_pairs())
+        out["machines"] = (_n(len(load_devices()), "machine") + (f" · {wait} waiting for a PIN" if wait else ""), bool(wait))
+    # Hub version
+    us = update_status()
+    if not us:
+        out["version"] = ("Self-update isn't set up", False)
+    else:
+        run, lat = us.get("running") or {}, us.get("latest") or {}
+        ver = (us.get("branch") if valid_branch(us.get("branch")) else "a branch") if us.get("track") == "branch" else _ver_label(run)
+        newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
+        tail = (" · updating…" if update_busy(us) else
+                (" · newer release" if us.get("track") == "releases" else " · newer on main") if newer else
+                " · up to date" if lat else "")
+        out["version"] = (ver + tail, newer)
+    # Reviewer
+    tries = _login_seen["n"] if reviewer_required() else 0
+    if not reviewer_required():
+        out["reviewer"] = ("Approvals aren't protected", True)
+    else:
+        out["reviewer"] = (_n(len(reviewer_sessions()), "browser") + " signed in" + (f" · {_n(tries, 'wrong try', 'wrong tries')}" if tries else ""), bool(tries))
+    # Passkeys
+    k = len(passkeys())
+    pk = _n(k, "passkey") if k else "No passkeys"
+    if reviewer_required() and k:
+        pk += " · passcode on" if passcode_login_allowed() else " · passkeys only"
+    out["passkeys"] = (pk, False)
+    # Notifications
+    if config.DEV:
+        out["notifications"] = ("Off on a dev hub", False)
+    elif not webpush.available():
+        out["notifications"] = ("Needs the cryptography package", False)
+    else:
+        n = len(push_subs())
+        out["notifications"] = ((f"On for {_n(n, 'device')}" if n else "Off"), False)
+    out["features"] = (f"{sum(1 for v in st['features'].values() if v)} on", False)
+    out["voice"] = (st["voice"]["tone"].title(), False)
+    on = sum(1 for p in st["platforms"].values() if p["enabled"])
+    total = len(st["platforms"])
+    out["platforms"] = (_n(total, "platform") if on == total else f"{on} of {total} on", False)
+    out["appearance"] = (logo.PALETTE.get(st["appearance"]["logo"], {}).get("label", ""), False)
+    return out
+
+
+def settings_list(current: str, sums: dict) -> str:
+    """The grouped list of sections: a nav of links, a dot on those that need the reviewer, a chevron."""
+    groups = ""
+    for title, rows in SET_GROUPS:
+        items = ""
+        for slug, name in rows:
+            text, attn = sums[slug]
+            cur = " aria-current='page'" if slug == current else ""
+            items += (f"<a class='srow{' attn' if attn else ''}' href='/settings/{slug}'{cur}>"
+                      f"<span class='sx'><b class='sn'>{esc(name)}</b><span class='ss'>{esc(text)}</span></span>"
+                      + ("<i class='sdot' aria-hidden='true'></i><span class='vh'>needs you</span>" if attn else "")
+                      + "<i class='chev' aria-hidden='true'></i></a>")
+        groups += f"<h2 class='sgh'>{esc(title)}</h2><div class='sgrp'>{items}</div>"
+    return f"<nav class='slist' aria-label='Settings sections'><h1>Settings</h1>{groups}</nav>"
+
+
+def _section_html(slug: str, st: dict) -> str:
+    return {
+        "machines": machines_html, "version": update_html, "reviewer": lambda: reviewer_html() + REV_JS,
+        "passkeys": lambda: passkeys_html() + REV_JS, "notifications": notify_html,
+        "features": lambda: features_html(st), "voice": lambda: voice_html(st),
+        "platforms": lambda: platforms_html(st), "appearance": lambda: appearance_html(st),
+    }[slug]()
+
+
+# The script every section carries (inside a function: nothing here may redeclare what app.js defines).
+# A link with the old #sec-… hash goes to its section's page; the section's title takes focus; a section with
+# unsaved edits asks before a link or the browser leaves it.
+SET_JS = (
+    "<script>(function(){const A=" + json.dumps(SET_ANCHORS) + ",CUR=document.querySelector('.set').dataset.sec||'';"
+    "function jump(){const s=A[location.hash.slice(1)];if(s&&s!==CUR)location.replace('/settings/'+s)}"
+    "jump();addEventListener('hashchange',jump);"
+    "const t=CUR&&document.getElementById('stitle');if(t)t.focus({preventScroll:true});"
+    "document.addEventListener('click',e=>{const a=e.target.closest&&e.target.closest('a[href]');"
+    "if(!a||!window.SDIRTY||a.target||a.getAttribute('href')[0]==='#'||e.defaultPrevented)return;"
+    "if(confirm('You have unsaved changes. Leave without saving?'))window.SDIRTY=false;else e.preventDefault()});"
+    "addEventListener('beforeunload',e=>{if(window.SDIRTY){e.preventDefault();e.returnValue=''}})})()</script>"
+)
+
+# Only the sections with something to save carry these (and the Save bar).
+SAVE_JS = (
+    "<script>"
+    "window.SDIRTY=false;function unsaved(){window.SDIRTY=true;document.getElementById('saved').textContent='Unsaved changes'}"
+    "function collect(){const out={features:{},voice:{},platforms:{}};"
+    "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
+    "const v=e.type==='checkbox'?e.checked:e.type==='number'?parseInt(e.value,10):e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
+    "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});"
+    "const lg=document.querySelector('input[name=logo]:checked');if(lg&&lg.dataset.changed)out.appearance={logo:lg.value};return out}"
+    "async function saveOut(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
+    "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok){window.SDIRTY=false;setTimeout(()=>location.reload(),500)}return r.ok}"
+    "document.getElementById('save').addEventListener('click',()=>saveOut(collect()));"
+    "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)unsaved()});"
+    "document.querySelectorAll('input[name=logo]').forEach(r=>r.addEventListener('change',()=>{r.dataset.changed='1';"
+    "document.querySelectorAll('.swatch').forEach(l=>l.classList.toggle('on',l.contains(r)&&r.checked));unsaved()}));"
+    "function addPlat(){const np=document.getElementById('np-label'),key=document.getElementById('np-key').value.trim().toLowerCase(),label=np.value.trim();"
+    "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
+    "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};saveOut(out)}"
+    "const np=document.getElementById('np-label');if(np){"
+    "np.addEventListener('input',e=>{const k=document.getElementById('np-key');"
+    "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
+    "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1')}"
+    "function removePlat(k){if(!confirm('Remove this platform? Drafts already in its folder stay there. Add it back with the same folder to restore it.'))return;const out=collect();out.platforms[k]={remove:true};saveOut(out)}"
+    "</script>"
+)
+
+MACHINES_JS = (
+    "<script>const J={method:'POST',headers:{'Content-Type':'application/json'}};"
+    "async function pairApprove(){const pin=document.getElementById('pair-pin').value.trim();if(!pin)return;"
+    "const r=await fetch('/api/pair/approve',{...J,body:JSON.stringify({pin})});const m=document.getElementById('pair-msg');"
+    "if(r.ok){m.textContent='Paired '+(await r.json()).name;setTimeout(()=>location.reload(),800)}else m.textContent=await r.text()}"
+    "async function pairAct(a,id,name){if(a==='revoke'&&!confirm('Revoke '+name+'? Its key stops working right away.'))return;"
+    "const r=await fetch('/api/pair/'+a,{...J,body:JSON.stringify({id})});if(r.ok)location.reload()}"
+    # New requests show up without a reload: swap only the Machines block and the list (its dot and count).
+    "setInterval(async()=>{const p=document.getElementById('pair-pin');if(!p||document.activeElement===p||p.value)return;"
+    "const d=new DOMParser().parseFromString(await (await fetch('/settings/machines')).text(),'text/html');"
+    "for(const q of ['#machines','.slist']){const n=d.querySelector(q),o=document.querySelector(q);if(n&&o&&n.innerHTML!==o.innerHTML)o.replaceWith(n)}},5000);"
+    "</script>"
+)
+
+
+def settings_page(slug: str = "") -> bytes:
+    """/settings: the list of sections (and, on a wide screen, the default one beside it). /settings/<slug>: that section."""
+    st = load_settings()
+    here = slug or SET_DEFAULT  # what the pane shows; on a phone the bare /settings shows the list alone
+    savebar = ("<div class='savebar'><button class='ok' id='save'>Save</button><span id='saved' class='meta'>"
+               "Changes in this section save together.</span></div>") if here in SET_SAVES else ""
     body = (
-        f"{_css('settings.css')}{_js('passkey.js')}<div class='set'><h1>Settings</h1>"
-        + "<nav class='stab' role='tablist'>"
-        + "".join(f"<a href='#{a}' role='tab'>{t}</a>" for a, t in SET_TABS)
-        + "</nav>"
-        # Alerts that need acting on stay above the tabs; each section is a tab panel.
-        + login_tries_html()
-        + "<div class='tp' data-t='machines'>" + machines_html() + "</div>"
-        + "<div class='tp' data-t='sec-update' hidden>" + update_html() + "</div>"
-        + "<div class='tp' data-t='sec-reviewer' hidden>" + reviewer_html() + "</div>"
-        + "<div class='tp' data-t='sec-passkeys' hidden>" + passkeys_html() + "</div>" + REV_JS
-        + "<div class='tp' data-t='sec-notify' hidden>" + notify_html() + "</div>"
-        + f"<div class='tp' data-t='sec-features' hidden><h2 id='sec-features'>Features</h2><div class='card'>{feats}</div></div>"
-        + f"<div class='tp' data-t='sec-voice' hidden><h2 id='sec-voice'>Voice</h2><div class='card' style='padding:6px 16px 14px'>{voice}</div></div>"
-        + "<div class='tp' data-t='sec-platforms' hidden><h2 id='sec-platforms'>Platforms</h2><p class='meta'>Every platform switched on gets its tab, name and color in the menu, ready before its first draft. "
-        "Agents write its drafts in its folder. The inbox only reviews: the agent sends through the connection you name here, "
-        "so a platform with no connection stays draft-only.</p>"
-        f"<div class='card'>{plats}</div>"
-        "<p class='meta'>Saved in <code>.review/settings.json</code>. Agents read it from <code>/api/settings</code> before writing a draft. "
-        "Access rules (allowed devices, port) stay in the config file on this machine.</p></div>"
-        f"<div class='tp' data-t='sec-appearance' hidden>{appearance}</div>"
-        "<div class='savebar' hidden><button class='ok' onclick='saveSettings()'>Save</button><span id='saved' class='meta'>Features, Voice, Platforms and Appearance save together.</span></div></div>"
-        "<script>"
-        # Tabs: the hash picks the panel, so a reload (after Save) and old #sec-… links land on the same tab.
-        "function markTabs(){document.querySelectorAll('.stab a').forEach(a=>{const p=document.querySelector('.tp[data-t=\"'+a.getAttribute('href').slice(1)+'\"]');"
-        "a.classList.toggle('flag',!!(p&&p.querySelector('.card.attn,.card.bad')))})}markTabs();"
-        "function collect(){const out={features:{},voice:{},platforms:{}};"
-        "document.querySelectorAll('.set [data-k]').forEach(e=>{if(e.disabled)return;const k=e.dataset.k.split('.');"
-        "const v=e.type==='checkbox'?e.checked:e.type==='number'?parseInt(e.value,10):e.value;if(k[0]==='platforms'){(out.platforms[k[1]]=out.platforms[k[1]]||{})[k[2]]=v}"
-        "else if(k.length===1)out[k[0]]=v;else if(out[k[0]])out[k[0]][k[1]]=v});"
-        "const lg=document.querySelector('input[name=logo]:checked');if(lg&&lg.dataset.changed)out.appearance={logo:lg.value};return out}"
-        "async function saveOut(out){const r=await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(out)});"
-        "document.getElementById('saved').textContent=r.ok?'Saved':'Error: '+await r.text();if(r.ok)setTimeout(()=>location.reload(),500);return r.ok}"
-        "function saveSettings(){saveOut(collect())}"
-        "document.querySelector('.set').addEventListener('input',e=>{if(e.target.dataset&&e.target.dataset.k)"
-        "document.getElementById('saved').textContent='Unsaved changes'});"
-        "document.querySelectorAll('input[name=logo]').forEach(r=>r.addEventListener('change',()=>{r.dataset.changed='1';"
-        "document.querySelectorAll('.swatch').forEach(l=>l.classList.toggle('on',l.contains(r)&&r.checked));"
-        "document.getElementById('saved').textContent='Unsaved changes'}));"
-        "function addPlat(){const key=document.getElementById('np-key').value.trim().toLowerCase(),label=document.getElementById('np-label').value.trim();"
-        "if(!key||!label){document.getElementById('saved').textContent='Give the new platform a name and a folder';return}"
-        "const out=collect();out.platforms[key]={label,color:document.getElementById('np-color').value,format:document.getElementById('np-format').value,enabled:true};saveOut(out)}"
-        "function removePlat(k){if(!confirm('Remove this platform? Drafts already in its folder stay there. Add it back with the same folder to restore it.'))return;const out=collect();out.platforms[k]={remove:true};saveOut(out)}"
-        "document.getElementById('np-label').addEventListener('input',e=>{const k=document.getElementById('np-key');"
-        "if(!k.dataset.touched)k.value=e.target.value.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'')});"
-        "document.getElementById('np-key').addEventListener('input',e=>e.target.dataset.touched='1');"
-        "const J={method:'POST',headers:{'Content-Type':'application/json'}};"
-        "async function pairApprove(){const pin=document.getElementById('pair-pin').value.trim();if(!pin)return;"
-        "const r=await fetch('/api/pair/approve',{...J,body:JSON.stringify({pin})});const m=document.getElementById('pair-msg');"
-        "if(r.ok){m.textContent='Paired '+(await r.json()).name;setTimeout(()=>location.reload(),800)}else m.textContent=await r.text()}"
-        "async function pairAct(a,id,name){if(a==='revoke'&&!confirm('Revoke '+name+'? Its key stops working right away.'))return;"
-        "const r=await fetch('/api/pair/'+a,{...J,body:JSON.stringify({id})});if(r.ok)location.reload()}"
-        # New requests show up without a reload, so unsaved settings edits survive: swap only the Machines block.
-        "setInterval(async()=>{const p=document.getElementById('pair-pin');if(!p||document.activeElement===p||p.value)return;"
-        "const n=new DOMParser().parseFromString(await (await fetch('/settings')).text(),'text/html').getElementById('machines');"
-        "const o=document.getElementById('machines');if(n&&o&&n.innerHTML!==o.innerHTML){o.replaceWith(n);markTabs()}},5000);"
-        "</script>"
-        + tabs_js("machines", "{}",
-                  "document.querySelector('.set .savebar').hidden=!['sec-features','sec-voice','sec-platforms','sec-appearance'].includes(t);")
+        f"{_css('settings.css')}{_js('passkey.js')}<div class='set {'sec' if slug else 'home'}' data-sec='{slug}'>"
+        # An alert that needs acting on stays above the list.
+        f"<div class='sattn'>{login_tries_html()}</div><div class='slay'>"
+        + settings_list(here, section_summaries(st))
+        + f"<section class='spane' aria-labelledby='stitle'><div class='spt'><a class='back' href='/settings' aria-label='Back to Settings'>Settings</a>"
+        f"<h2 id='stitle' tabindex='-1'>{esc(SET_NAMES[here])}</h2></div>"
+        f"<div class='tp' data-t='{here}'>{_section_html(here, st)}</div>{savebar}</section></div></div>"
+        + SET_JS + (SAVE_JS if savebar else "") + (MACHINES_JS if here == "machines" else "")
     )
     return page("Settings", body, "settings", "", drafts())
