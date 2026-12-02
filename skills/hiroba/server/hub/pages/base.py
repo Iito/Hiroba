@@ -98,10 +98,14 @@ HUB_VERSION = _hub_version()
 
 def version_footer() -> str:
     """The menu's last line: "Hiroba vX.Y.Z", linked to its release notes when the updater has said
-    where the repo is; "· DEV" on a dev hub."""
+    where the repo is. On a dev hub: the version, then "DEV · <branch> @ <sha>", unlinked."""
     if not HUB_VERSION:
         return ""
-    label = f"Hiroba v{HUB_VERSION}" + (" · DEV" if config.DEV else "")
+    if config.DEV:
+        # A dev hub runs a branch, often ahead of any release: name the branch and commit, and don't
+        # link to release notes that may not exist yet.
+        return f"<div class='sfoot'>{esc(f'Hiroba v{HUB_VERSION} · ' + dev_label())}</div>"
+    label = f"Hiroba v{HUB_VERSION}"
     repo = str(update_status().get("repo") or "")
     if re.fullmatch(r"https://[\w.-]+/[\w.-]+/[\w.-]+", repo):
         label = f"<a href='{esc(repo)}/releases/tag/v{HUB_VERSION}' target='_blank' rel='noopener'>{esc(label)}</a>"
