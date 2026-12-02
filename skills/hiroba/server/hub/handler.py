@@ -49,7 +49,7 @@ from hub.pages import search as card_search
 from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
 from hub.pages.session import route as session_route
-from hub.pages.settings import (settings_page)
+from hub.pages.settings import SET_NAMES, settings_page
 from hub.pages.login import (login_page)
 from hub.pages.base import (HERE, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
                             row, short_url)
@@ -303,6 +303,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, today_page(qs) if sp["show"] == "needs" or (sp["show"] == "all" and sp["on"]) else self.listing(Path(""), qs))
         if url.path in ("/settings", "/settings/"):
             return self.send(200, settings_page())
+        if url.path.startswith("/settings/"):
+            slug = url.path[len("/settings/"):].rstrip("/")
+            if slug not in SET_NAMES:
+                return self.send(404, page("Not found", "<div class='empty'>No such Settings section. <a href='/settings'>Back to Settings</a>.</div>"))
+            return self.send(200, settings_page(slug))
         if url.path == "/api/settings":
             return self.send(200, json.dumps(settings_api(), ensure_ascii=False).encode(), "application/json")
         if url.path == "/api/update":
