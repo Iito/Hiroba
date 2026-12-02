@@ -39,6 +39,25 @@ CHANNEL_NAMES = {"releases": "Releases", "main": "Main", "branch": "Branch"}
 HIDDEN_BRANCHES = frozenset({"credits"})  # never a hub: the README's generated table. The updater skips it too.
 
 
+# Only branches named <prefix>... are offered or requested. The host updater enforces it (status "branch_prefix");
+# the hub repeats it so an older host updater, which says nothing, still gets the default. A status that says ""
+# or something that isn't a prefix never widens it: the hub falls back to the default.
+DEFAULT_BRANCH_PREFIX = "dev/"
+BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,30}/")
+
+
+def branch_prefix(st: dict) -> str:
+    v = st.get("branch_prefix") if isinstance(st, dict) else None
+    return v if isinstance(v, str) and BRANCH_PREFIX_RE.fullmatch(v) else DEFAULT_BRANCH_PREFIX
+
+
+def branch_allowed(name, st: dict) -> bool:
+    """A branch the hub may list or ask for: a valid name under the prefix with a name after it, not hidden."""
+    pre = branch_prefix(st)
+    return (valid_branch(name) and name.startswith(pre) and len(name) > len(pre)
+            and name not in hidden_branches(st))
+
+
 def _dict(x) -> dict:
     return x if isinstance(x, dict) else {}
 
@@ -69,10 +88,9 @@ def hidden_branches(st: dict) -> set:
 
 def offered_branches(st: dict) -> list:
     """[{name, sha}] the branch picker may offer: a valid name, a full sha, not hidden (by us or by the status)."""
-    hid = hidden_branches(st)
     out = []
     for b in st.get("branches") if isinstance(st.get("branches"), list) else []:
-        if (isinstance(b, dict) and valid_branch(b.get("name")) and b["name"] not in hid and not b.get("hidden")
+        if (isinstance(b, dict) and branch_allowed(b.get("name"), st) and not b.get("hidden")
                 and isinstance(b.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", b["sha"])):
             out.append({"name": b["name"], "sha": b["sha"]})
     return out
@@ -136,6 +154,7 @@ def status_view(st: dict) -> dict:
     for k in ("allow_channels", "branches", "hidden_branches", "copy_available"):
         if k in st:
             out[k] = st[k]
+    out["branch_prefix"] = branch_prefix(st)
     return out
 
 

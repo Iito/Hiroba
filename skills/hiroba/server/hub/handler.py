@@ -34,8 +34,8 @@ from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEW
                           passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
                           set_passcode_login,
                           reviewer_login, reviewer_required, reviewer_session)
-from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, copy_allowed, hidden_branches, update_busy, update_channel,
-                        update_request, update_status, update_write_queued, valid_branch)
+from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allowed, copy_allowed, update_busy, update_channel,
+                        update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
         branch, channel, non_ff = "", "", False
         if action == "apply" and track == "branch":
             branch = body.get("branch")
-            if not valid_branch(branch) or branch in hidden_branches(ust) or not re.fullmatch(r"[0-9a-f]{40}", sha_):
+            if not branch_allowed(branch, ust) or not re.fullmatch(r"[0-9a-f]{40}", sha_):
                 return self.send(400, b"bad request: branch", "text/plain")
         elif action == "apply" and not re.fullmatch(r"[0-9a-f]{7,40}", sha_):
             return self.send(400, b"bad request: sha", "text/plain")
@@ -135,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
             channel = want
             if channel == "branch":
                 branch = body.get("branch") or ""
-                if branch and (not valid_branch(branch) or branch in hidden_branches(ust)):
+                if branch and not branch_allowed(branch, ust):
                     return self.send(400, b"bad request: branch", "text/plain")
         sess = reviewer_session(self.headers.get("Cookie", "")) or {}
         label = sess.get("label") or "the reviewer"

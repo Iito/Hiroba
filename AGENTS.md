@@ -61,6 +61,7 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 
 - One topic per pull request. Don't change CI workflows, the updater or vendored files in a
   feature or fix PR.
+- Branches meant to be tried on a dev hub are named `dev/<topic>`: the Branch channel offers and deploys nothing else.
 - A commit's subject says what changes for someone using Hiroba, and its body says why.
 - The version lives in `.claude-plugin/plugin.json`, `hosts/pi/package.json` and
   `skills/hiroba/server/version.json` (what the hub shows in its menu; a test keeps it equal). Add a line to

@@ -38,14 +38,15 @@ Without --hub it reads the environment as it always did (old units keep working)
 Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
 needs no key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
 folder the container mounts), HIROBA_TRACK ("releases", the default: the newest vX.Y.Z tag on
-main; "main": the tip of main, every push; "branch": a dev hub, any branch of the repo chosen on the page, see
+main; "main": the tip of main, every push; "branch": a branch named dev/... chosen on the page, see
 above). Branch channel only: HIROBA_MIN_BASE (a tag the branch must contain), HIROBA_COPY_FROM (the real
 hub's drafts folder, copied into HIROBA_DATA on every deploy), HIROBA_TEST_IMAGE (the test image's name).
 HIROBA_BUILD_LOCK (default ~/.cache/hiroba-build.lock) is shared by every updater on the machine: image
 builds (the test image, `compose up --build`) never run at once. The test runs themselves are outside it, and a
 rollback waits for it at most HIROBA_ROLLBACK_LOCK_WAIT seconds (default 120) before building anyway.
 Branch channel: HIROBA_PROD_DEPLOY (the real hub's server folder, default ~/hiroba-server) is never deployed to,
-HIROBA_APPLY_INTERVAL (default 60 s) is the least time between two branch deploys.
+HIROBA_APPLY_INTERVAL (default 60 s) is the least time between two branch deploys, and
+HIROBA_BRANCH_PREFIX (default "dev/"; "" = any branch) limits the branches offered and deployed.
 """
 from __future__ import annotations
 
@@ -139,7 +140,7 @@ def save() -> None:
     status["updated"] = int(time.time())
     status.update(channel=TRACK, allow_channels=list(ALLOWED),
                   copy_available=bool(COPY_FROM) and (HUB is not None or TRACK == "branch"),
-                  hidden_branches=sorted(SKIP_BRANCHES))
+                  hidden_branches=sorted(SKIP_BRANCHES), branch_prefix=BRANCH_PREFIX)
     if HUB is not None:
         status.update(hub=HUB_NAME, host_updater=HOST_VERSION)
     tmp = f".status.{os.getpid()}.tmp"
@@ -290,6 +291,32 @@ MAX_BRANCHES = 100
 # Branches that are never a hub: `credits` holds only the README's generated table. Not listed, and
 # refused if asked for by name (heads() is also what an apply checks the name against).
 SKIP_BRANCHES = frozenset(b for b in os.environ.get("HIROBA_SKIP_BRANCHES", "credits").split(",") if b)
+# Only branches named <prefix>... may be listed, picked or deployed: `dev/0.22`, `dev/inbox-merge`. The default
+# lives here (DEFAULT_BRANCH_PREFIX) and in hub/update.py (the hub side repeats it, so an older host updater that
+# says nothing still gets it). A hub's host config can't empty it; only the environment form can, by setting
+# HIROBA_BRANCH_PREFIX to the empty string on purpose (a hand-made install that deploys any branch).
+DEFAULT_BRANCH_PREFIX = "dev/"
+BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,30}/")
+
+
+def env_branch_prefix() -> str:
+    """HIROBA_BRANCH_PREFIX: unset is the default, "" means any branch, anything else must be a valid prefix
+    (a bad value falls back to the default, never to "any")."""
+    v = os.environ.get("HIROBA_BRANCH_PREFIX")
+    if v is None or (v != "" and not BRANCH_PREFIX_RE.fullmatch(v)):
+        return DEFAULT_BRANCH_PREFIX
+    return v
+
+
+BRANCH_PREFIX = env_branch_prefix()
+
+
+def branch_offered(name) -> bool:
+    """Whether a branch may be listed or deployed: a safe name that starts with the prefix (case-sensitive) and
+    has a name after it."""
+    if not valid_branch(name):
+        return False
+    return name.startswith(BRANCH_PREFIX) and len(name) > len(BRANCH_PREFIX) and name not in SKIP_BRANCHES
 
 
 def valid_branch(name) -> bool:
@@ -310,8 +337,7 @@ def remote_heads() -> dict:
     heads = {}
     for line in git("ls-remote", "--heads", "origin", timeout=120).splitlines():
         sha, _, ref = line.partition("\t")
-        if SHA_RE.fullmatch(sha) and ref.startswith("refs/heads/") and valid_branch(ref[len("refs/heads/"):]) \
-                and ref[len("refs/heads/"):] not in SKIP_BRANCHES:
+        if SHA_RE.fullmatch(sha) and ref.startswith("refs/heads/") and branch_offered(ref[len("refs/heads/"):]):
             heads[ref[len("refs/heads/"):]] = sha
     return heads
 
@@ -375,9 +401,11 @@ def rate_limit() -> None:
 
 
 def apply_branch(branch, want) -> None:
+    if not branch_offered(branch):  # before the guard, git or docker
+        shown = branch[:60] if isinstance(branch, str) else "that"
+        raise RuntimeError(f"{shown} isn't a branch this hub may deploy: only branches named {BRANCH_PREFIX}... are offered"
+                           if BRANCH_PREFIX else "that isn't a branch name this updater will deploy")
     guard()
-    if not valid_branch(branch):
-        raise RuntimeError("that isn't a branch name this updater will deploy")
     want = want if isinstance(want, str) else ""
     heads = remote_heads()  # fresh: the page's list may be old
     if branch not in heads:
@@ -420,7 +448,7 @@ IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9_./-]{0,60}(?::[A-Za-z0-9_.-]{1,40})?")
 MIN_BASE_RE = re.compile(r"v[0-9][0-9A-Za-z.-]{0,30}")
 CONFIG_KEYS = frozenset(("name", "dev", "port", "src", "deploy", "data", "config_dir", "project", "container", "image",
                          "test_image", "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command",
-                         "state", "allow_compose_changes"))
+                         "state", "allow_compose_changes", "branch_prefix"))
 
 
 def valid_hub_name(name, allow_default: bool = False) -> bool:
@@ -508,6 +536,8 @@ def validate_config(raw, name: str, home: Path = HOME) -> dict:
     if mb != "" and not (isinstance(mb, str) and MIN_BASE_RE.fullmatch(mb)):
         raise ConfigError("min_base isn't a version tag")
     out["min_base"] = mb
+    # Never empty here: "any branch" is reachable only through the environment form.
+    out["branch_prefix"] = _text_value(raw, "branch_prefix", BRANCH_PREFIX_RE, DEFAULT_BRANCH_PREFIX)
     out["copy_from"] = _path_value(raw, "copy_from", home_real, required=False)
     g = raw.get("git_ssh_command", "")
     if not isinstance(g, str) or len(g) > 300 or any(ord(c) < 32 or ord(c) == 127 for c in g):
@@ -688,8 +718,8 @@ def compose_env() -> dict:
 
 def read_channel() -> tuple:
     """(channel, switch_back) from the host-only <state>/channel.json. Missing, unreadable or no longer allowed:
-    the hub's default (Branch for a dev hub if allowed, else Releases)."""
-    default = "branch" if HUB["dev"] and "branch" in ALLOWED else "releases"
+    Releases."""
+    default = "releases"
     try:
         d = json.loads((LOCK.parent / "channel.json").read_text())
     except (OSError, ValueError):
@@ -726,13 +756,14 @@ def configure_hub(name: str) -> None:
     """Switch every module setting from the environment to the host config of hub `name`. The environment's
     HIROBA_SRC, _DEPLOY, _DATA, _TRACK and the rest are then ignored: only the config says."""
     global HUB, HUB_NAME, SRC, DEPLOY, PREV, DATA, DIR, TRACK, MIN_BASE, COPY_FROM, TEST_IMAGE, HEALTH, LOCK
-    global BRANCH_FILE, APPLY_FILE, ALLOWED, SWITCH_BACK, HOST_VERSION
+    global BRANCH_FILE, APPLY_FILE, ALLOWED, SWITCH_BACK, HOST_VERSION, BRANCH_PREFIX
     cfg = read_config(name, HOME)
     HUB, HUB_NAME = cfg, name
     SRC, DEPLOY, DATA = Path(cfg["src"]), Path(cfg["deploy"]), Path(cfg["data"])
     PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
     DIR = DATA / ".review" / "update"
     MIN_BASE, TEST_IMAGE = cfg["min_base"], cfg["test_image"]
+    BRANCH_PREFIX = cfg["branch_prefix"]
     COPY_FROM = cfg["copy_from"] if cfg["dev"] else ""
     HEALTH = f"http://127.0.0.1:{cfg['port']}/login"
     LOCK = Path(cfg["state"]) / "lock"

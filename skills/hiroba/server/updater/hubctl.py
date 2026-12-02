@@ -2,7 +2,7 @@
 """The container half of install.sh: create, remove, adopt and unadopt a hub, and put the host updater in place.
 
   install.sh --container [--name N] [--port P] [--dev] [--copy-from ROOT] [--src-url URL]
-                         [--allow-channels releases,main,branch] [--channel C]
+                         [--allow-channels releases,main,branch] [--channel C] [--branch-prefix dev/]
   install.sh --container [--name N] --remove [--yes] [--purge-data] | --adopt | --unadopt
   install.sh --container [--name N] --allow-channels LIST     (a hub that exists: rewrites that one key)
   install.sh --updater-rollback
@@ -194,7 +194,8 @@ def unit_texts(cfg: dict) -> dict:
 
 def config_text(cfg: dict) -> str:
     keys = ("name", "dev", "port", "src", "deploy", "data", "config_dir", "project", "container", "image", "test_image",
-            "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command", "state", "allow_compose_changes")
+            "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command", "state", "allow_compose_changes",
+            "branch_prefix")
     return json.dumps({k: cfg[k] for k in keys}, indent=2) + "\n"
 
 
@@ -278,7 +279,7 @@ def create(a, S: Steps) -> None:
     if not URL_RE.fullmatch(url) and not (url.startswith("/") and U.SAFE_PATH_RE.fullmatch(url)):
         die("--src-url must be an https:// or ssh git address, or an absolute path of plain characters")
     channels = parse_channels(a.allow_channels) if a.allow_channels else list(U.CHANNELS)
-    channel = a.channel or ("branch" if a.dev and "branch" in channels else "releases")
+    channel = a.channel or "releases"  # every new hub starts on Releases, dev or not
     if channel not in channels:
         die(f"--channel {channel} isn't in --allow-channels")
     d = U.derived_names(name, HOME_REAL)
@@ -288,6 +289,8 @@ def create(a, S: Steps) -> None:
            "copy_from": a.copy_from or "", "supplies_updater": not a.dev, "git_ssh_command": "",
            "state": str(HOME_REAL / ".local" / "state" / "hiroba-updater" / name),
            "allow_compose_changes": False}
+    if a.branch_prefix is not None:
+        raw["branch_prefix"] = a.branch_prefix  # validated below: never empty
     cfg = validate(raw, name)
     reg = registry()
     if name in reg or (CFGDIR / f"{name}.json").exists():
@@ -515,8 +518,6 @@ def adopt(a, S: Steps) -> None:
     track = env.get("HIROBA_TRACK", "releases")
     if track not in U.CHANNELS:
         die(f"HIROBA_TRACK={track!r} isn't a channel")
-    if track == "branch" and not dev:
-        die("the unit is on the branch channel but container/.env has no HIROBA_DEV=1: that isn't a dev hub")
     port = a.port
     m = HEALTH_RE.fullmatch(env.get("HIROBA_HEALTH", ""))
     if m:
@@ -532,7 +533,7 @@ def adopt(a, S: Steps) -> None:
     raw = {"name": name, "dev": dev, "port": port, "src": src, "deploy": deploy, "data": data, "config_dir": cfgd,
            "project": denv.get("COMPOSE_PROJECT_NAME") or base["project"], "container": denv.get("HIROBA_NAME") or base["container"],
            "image": denv.get("HIROBA_IMAGE") or base["image"], "test_image": env.get("HIROBA_TEST_IMAGE") or base["test_image"],
-           "allow_channels": [c for c in U.CHANNELS if c in ("releases", track)], "min_base": env.get("HIROBA_MIN_BASE", ""),
+           "allow_channels": list(U.CHANNELS), "min_base": env.get("HIROBA_MIN_BASE", ""),
            "copy_from": found_path(env["HIROBA_COPY_FROM"], "HIROBA_COPY_FROM") if dev and env.get("HIROBA_COPY_FROM") else "",
            "supplies_updater": not dev, "git_ssh_command": expand(env.get("GIT_SSH_COMMAND", ""), "GIT_SSH_COMMAND"), "state": state,
            "allow_compose_changes": False}
@@ -648,6 +649,7 @@ def main(argv: list) -> int:
     p.add_argument("--src-url")
     p.add_argument("--allow-channels")
     p.add_argument("--channel", choices=U.CHANNELS)
+    p.add_argument("--branch-prefix", help="the Branch channel offers only branches named PREFIX... (default dev/)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--remove", action="store_true")
     p.add_argument("--adopt", action="store_true")
@@ -671,7 +673,7 @@ def main(argv: list) -> int:
         elif a.unadopt:
             unadopt(a, S)
         elif a.allow_channels and (CFGDIR / f"{a.name or 'default'}.json").exists():
-            if a.port or a.dev or a.copy_from or a.src_url or a.channel:
+            if a.port or a.dev or a.copy_from or a.src_url or a.channel or a.branch_prefix is not None:
                 die("that hub exists: with --allow-channels give nothing else (it rewrites that one key)")
             set_allow_channels(a, S)
         else:
