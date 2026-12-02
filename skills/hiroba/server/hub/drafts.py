@@ -113,12 +113,48 @@ QUESTION = re.compile(r"^\s*(?:#{2,4}\s*|\*\*)(\d+)\.\s*([^*\n]+?)\.?(?:\*\*.*)?
 COMBINE = re.compile(r"\b(choose any|pick any|select any|any that apply|combinable)\b", re.I)
 
 
+_LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
+
+
+def mask_code(text: str) -> str:
+    """`text` with fenced code and indented code blocks turned into spaces (newlines and offsets kept), so a card
+    that quotes an example card doesn't grow that card's options. An indented block is 4+ spaces or a tab after a
+    blank line, outside a list (an option's own continuation lines are indented too and stay)."""
+    lines, out, prev_blank, in_list, in_code = mask_fences(text).split("\n"), [], True, False, False
+    for line in lines:
+        indented = line.startswith("\t") or line.startswith("    ")
+        if not line.strip():
+            out.append(line)
+            prev_blank = True
+            continue
+        if in_code and indented:
+            out.append(re.sub(r"[^\n]", " ", line))
+            continue
+        in_code = False
+        if indented and prev_blank and not in_list:
+            in_code = True
+            out.append(re.sub(r"[^\n]", " ", line))
+            prev_blank = False
+            continue
+        if not indented:
+            in_list = bool(_LIST_ITEM.match(line))
+        out.append(line)
+        prev_blank = False
+    return "\n".join(out)
+
+
+def _in_code_span(line: str, pos: int) -> bool:
+    """True when offset `pos` of a one-line `line` is inside an inline `code span`."""
+    return any(m.start() < pos < m.end() - 1 for m in re.finditer(r"(`+)(?:(?!\1).)+?\1", line))
+
+
 def parse_decision(text: str) -> dict:
     """Options are bullets like `- **(a) Title.** ...`; the recommendation line names letters.
 
     A card can hold several questions, each opened by `**1. Title.**` or `### 1. Title`, with its
     own options and recommendation. Option ids are then "1a", "2b"... so answers stay per question.
     """
+    text = mask_code(text)  # options, questions and a Recommendation in code (quoted example cards) aren't this card's
     groups, cur = [], {"q": "", "title": "", "options": [], "recommended": [], "rec_text": ""}
     for line in text.splitlines():
         q = QUESTION.match(line)
@@ -132,7 +168,7 @@ def parse_decision(text: str) -> dict:
             cur["options"].append((o.group(1), o.group(2).strip().rstrip(".")))
             continue
         r = RECO.search(line)
-        if r and not cur["rec_text"]:
+        if r and not cur["rec_text"] and not _in_code_span(line, r.start()):
             cur["rec_text"] = r.group(1).strip().rstrip(".")
             head = re.split(r",|\b(?:changed|then|from|was|instead|rather|not|so|but|unless|after|before)\b", r.group(1), 1)[0]
             cur["recommended"] = re.findall(r"\(([a-z])\)", head)
@@ -453,6 +489,7 @@ RESOLVED = re.compile(r"^\*\*(outcome|decision|resolved|moot|done|applied)\b", r
 def resolved_line(text: str):
     """The card's own outcome line, read only from the lead (before the first ## section),
     so an "**Outcome:**" inside a sub-check section doesn't mark a live card resolved."""
+    text = mask_code(text)  # a quoted example card's "**Outcome:**" in a code block is not this card's
     return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
 
 

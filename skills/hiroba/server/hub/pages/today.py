@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
-from hub.drafts import STATUS_ORDER, drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
+from hub.drafts import STATUS_ORDER, mask_code, drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
@@ -35,7 +35,7 @@ GO_LINE = re.compile(r"""\bgo line\b[^"“`\n]*["“`]([^"”`\n]{6,200})["”`]
 
 def go_line(text: str, title: str) -> str:
     """What the confirm step says it authorizes: the card's go line, else its title."""
-    m = GO_LINE.search(text)
+    m = GO_LINE.search(mask_code(text))  # a quoted example card's go line, in a code block, isn't this card's
     return m.group(1).strip() if m else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
 
 

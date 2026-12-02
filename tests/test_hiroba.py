@@ -1227,6 +1227,116 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("'['", out)
         self.assertFalse((self.tmp / "slack" / "[evil] x.md").exists())
 
+    def test_a_japanese_card_title_round_trips(self):
+        st = self.ref_on()
+        auth = {"Authorization": "Bearer secret-abc"}
+        titles = ("[decision] 本番デプロイの確認", "[decision] 設定変更 2")
+        paths = []
+        for t in titles:
+            code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": t, "content": CARD}, headers=auth)
+            self.assertEqual(code, 201, out)
+            paths.append(json.loads(out.split("\r\n\r\n", 1)[1])["path"])
+            self.assertTrue((self.tmp / paths[-1]).exists())
+        self.assertEqual(len({p.lower() for p in paths}), 2)  # two titles, two files
+        home = self.call("GET", "/")[1]
+        for rel in paths:
+            self.assertIn("data-path='" + rel + "'", home)       # in the listing, escaped but not mangled
+            self.assertIn("href='/" + urllib.parse.quote(rel) + "'", home)
+        code, page = self.call("GET", "/" + urllib.parse.quote(paths[0]))
+        self.assertEqual(code, 200)
+        self.assertIn("本番デプロイの確認", page)
+        self.assertIn(urllib.parse.quote(paths[0]), self.call("GET", "/today?q=" + urllib.parse.quote("デプロイ"))[1])
+        self.assertNotIn(urllib.parse.quote(paths[1]), self.call("GET", "/today?q=" + urllib.parse.quote("デプロイ"))[1])
+        for rel in paths:  # a click records, and the two cards land as two reference entries
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)})[0], 200)
+            self.assertEqual(self.log()[-1]["path"], rel)
+        ids_ = [e["ref"] for e in st.index()["entries"] if e["ref"].startswith("decision/")]
+        self.assertEqual(len(set(ids_)), 2, ids_)
+
+    def test_two_japanese_titles_with_the_same_text_get_two_reference_entries(self):
+        st = self.ref_on()
+        for t in ("[decision] 一つ目 deploy", "[decision] 二つ目 deploy", "[decision] 三つ目 deploy"):
+            (self.tmp / "decisions" / (t + ".md")).write_text(CARD)
+            rel = "decisions/" + t + ".md"
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(len([e for e in st.index()["entries"] if e["ref"].startswith("decision/")]), 3)
+
+    def test_a_decomposed_japanese_title_is_stored_composed(self):
+        self.s.config.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        nfd, nfc = "ホ\u3099ンド", "ボンド"
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": nfd, "content": "x"}, headers=auth)
+        self.assertEqual(code, 201, out)
+        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["path"], "slack/" + nfc + ".md")
+        self.assertEqual(self.call("POST", "/api/draft", {"platform": "slack", "title": nfc, "content": "y"}, headers=auth)[0], 409)
+
+    def test_unsafe_title_characters_are_refused_whatever_the_script(self):
+        self.s.config.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        bad = {"control": "日本\x07語", "newline": "日本\n語", "leading dot": ".日本語",
+               "dotdot": "日本..語", "bidi override": "日本\u202e語", "bidi isolate": "日本\u2068語",
+               "zero width space": "日本\u200b語", "zero width joiner": "日本\u200d語", "bom": "\ufeff日本語",
+               "word joiner": "日本\u2060語", "ideographic space": "日本\u3000語", "emoji": "日本\U0001F600", "quote": "日本\"語",
+               "leading mark": "\u3099日本", "lt": "<日本>"}
+        for name, t in bad.items():
+            code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": t, "content": "x"}, headers=auth)
+            self.assertEqual(code, 400, name)
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "日本\u202e語", "content": "x"}, headers=auth)
+        self.assertIn("U+202E", out)       # the message names the refused character
+        self.assertIn("Allowed:", out)
+        self.assertEqual(self.call("POST", "/api/draft", {"platform": "slack", "title": "日本" * 40, "content": "x"}, headers=auth)[0], 400)
+        self.assertEqual(self.call("POST", "/api/draft", {"platform": "日本", "title": "x", "content": "x"}, headers=auth)[0], 400)  # platforms stay ASCII
+        self.assertEqual(sorted(p.name for p in (self.tmp / "slack").iterdir()), ["[reply] fix.md"])
+        # A separator never reaches a path: it is collapsed to "-" as before.
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "日本/語", "content": "x"}, headers=auth)
+        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["path"], "slack/日本-語.md")
+
+    # A card that quotes a whole example card in code: none of the example's structure is the card's own.
+    QUOTING = (
+        "Destination: https://github.com/o/r/pull/9\n\n**Go line: `deploy the quoted example`**\n\n## Decision\n\n"
+        "Here is the format I mean:\n\n"
+        "```markdown\n**Outcome:** shipped.\n\n**1. Quoted question (choose any).**\n\n- **(a) Quoted one.** x\n- **(b) Quoted two.** y\n\n"
+        "**Recommendation: (b).** because\n```\n\n"
+        "~~~\n- **(c) Tilde option.** z\n~~~\n\n"
+        "    - **(d) Indented code option.** w\n    **Recommendation: (d).**\n\n"
+        "Inline: `- **(e) Span option.** v` and `**Recommendation: (e)**` stay prose.\n\n"
+        "Options:\n- **(a) Real one.** Do it.\n- **(b) Real two.** Don't.\n\n**Recommendation: (a).** Cheaper.\n")
+
+    def test_options_inside_code_blocks_are_not_options(self):
+        d = self.s.parse_decision(self.QUOTING)
+        self.assertEqual([o[1] for o in d["options"]], ["Real one", "Real two"])
+        self.assertEqual(d["recommended"], ["a"])
+        self.assertFalse(d["multi"])
+        self.assertFalse(d["groups"][0]["combinable"])  # the quoted "(choose any)" is not this card's
+        self.assertEqual(d["rec_text"], "(a)")
+
+    def test_a_card_with_options_only_in_code_has_no_buttons(self):
+        d = self.s.parse_decision("Intro\n\n```\n- **(a) x.** y\n```\n\n    - **(b) z.** w\n")
+        self.assertEqual((d["options"], d["groups"]), ([], []))
+        # A normal nested list (an option's continuation) still reads.
+        d = self.s.parse_decision("- **(a) One.** text\n\n    more text of one\n- **(b) Two.** text\n")
+        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
+
+    def test_a_quoting_card_page_has_only_its_own_options(self):
+        rel = "decisions/[decision] quoting.md"
+        (self.tmp / rel).write_text(self.QUOTING)
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertEqual(page.count("data-l='a'"), 1)
+        self.assertEqual(page.count("title='Real "), 2)
+        self.assertNotIn("title='Quoted", page)
+        self.assertNotIn("title='Tilde", page)
+
+    def test_a_quoted_outcome_line_in_code_does_not_resolve_a_card(self):
+        self.assertIsNone(self.s.resolved_line(self.QUOTING))
+        self.assertTrue(self.s.resolved_line("**Outcome:** shipped.\n\n```\nx\n```\n"))
+        self.assertIsNone(self.s.resolved_line("```\n**Outcome:** shipped.\n```\n\n## Notes\n"))
+
+    def test_a_quoted_go_line_in_code_is_not_the_cards_go_line(self):
+        from hub.pages.today import go_line
+        text = "```\nGo line: \"type the quoted line\"\n```\n\nGo line: `type the real line`\n"
+        self.assertEqual(go_line(text, "[go] x"), "type the real line")
+        self.assertEqual(go_line("```\nGo line: \"type the quoted line\"\n```\n", "[go] restart api"), "restart api")
+
     def test_every_page_loads_the_home_screen_gestures(self):
         self.put("slack/Some card.md", "Destination: x\n\n## Draft\n\nhi")
         for path in ("/", "/settings", "/board", "/slack/Some%20card.md"):

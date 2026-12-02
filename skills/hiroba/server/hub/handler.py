@@ -1170,6 +1170,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         if raw_title.startswith(".") or ".." in title or not TITLE_SEG.match(title):
             return self.send(400, title_problem(title).encode(), "text/plain")
+        if len(title.encode("utf-8")) > 200:  # a file name is at most 255 bytes, and Japanese is 3 bytes a character
+            return self.send(400, b"title is too long: at most 200 bytes in UTF-8 (about 66 Japanese characters)", "text/plain")
         # Who the card belongs to: optional, so older clients keep working. Kept in owners.json.
         sid = str(body.get("sid") or "")
         rec = None
