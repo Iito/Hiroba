@@ -3,6 +3,7 @@ Layer: config -> store -> refs. agent_name and resolved_line come from hub.sessi
 Not ref.py (the store itself); this is the hub's glue around it."""
 from __future__ import annotations  # "dict | None" hints on Python 3.9
 
+import hashlib
 import json
 import os
 import re
@@ -176,7 +177,7 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
         cid = agent_name(title) or ("decision-" + card_sha[:8])
         existing = st.get("decision", cid)
         if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
-            cid = f"{cid}-{card_sha[:8]}"
+            cid = f"{cid}-{hashlib.sha256((rel + card_sha).encode()).hexdigest()[:8]}"  # rel too: same text, other title
         st.put("decision", cid, title[:refmod.MAX_TITLE], body,
                {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300]},
                source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True)

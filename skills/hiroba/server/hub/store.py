@@ -10,6 +10,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 
@@ -25,33 +26,63 @@ def sha(data: bytes) -> str:
 
 def sanitize_seg(s: str) -> str:
     # Collapse one path segment to something safe: no separators or colons (the title convention),
-    # and no leading/trailing dot so it can't become a dotfile, "." or ".." traversal.
-    return re.sub(r"[/:\\]", "-", s).strip().strip(".").strip()
+    # and no leading/trailing dot so it can't become a dotfile, "." or ".." traversal. NFC, so the
+    # same Japanese title typed on a Mac (decomposed) and elsewhere is one file.
+    return re.sub(r"[/:\\]", "-", unicodedata.normalize("NFC", s)).strip().strip(".").strip()
 
 
 # A clean segment after sanitizing: starts alphanumeric, no "..". Anything else is rejected (400)
-# rather than mangled into a junk folder like "-..-etc".
+# rather than mangled into a junk folder like "-..-etc". Platform names stay ASCII.
 SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._+#&()-]*$")
 # A card title may also start with a kind tag SKILL.md names cards by, and may hold commas and
 # apostrophes: every place a title is used escapes it (URL quote, HTML esc, dataset, CSS.escape,
-# JSON), and none puts it in a shell or an inline JS string.
+# JSON), and none puts it in a shell or an inline JS string. Letters, digits and marks of any script
+# are allowed (a title is often Japanese); control, format (zero-width, bidi), separator and symbol
+# characters are not.
 TITLE_TAGS = ("go", "done", "decision", "reply", "comment", "approval", "requests")
-TITLE_BODY_CHARS = "A-Za-z0-9 ._+#&(),'-"
-TITLE_SEG = re.compile(r"^(?:\[(?:" + "|".join(TITLE_TAGS) + r")\] ?)?[A-Za-z0-9][" + TITLE_BODY_CHARS + "]*$", re.I)
-TITLE_ALLOWED = "letters, digits, space and . _ + # & ( ) , ' -; an optional leading [go], [done], [decision], [reply], [comment], [approval] or [requests]"
+TITLE_PUNCT = frozenset(" ._+#&(),'-")
+TITLE_ALLOWED = ("letters, digits and marks of any script, space and . _ + # & ( ) , ' -; an optional leading "
+                 "[go], [done], [decision], [reply], [comment], [approval] or [requests]")
+_TAG_RE = re.compile(r"^\[(?:" + "|".join(TITLE_TAGS) + r")\] ?", re.I)
+
+
+def _title_char_ok(c: str) -> bool:
+    return c in TITLE_PUNCT or unicodedata.category(c)[0] in "LNM"
+
+
+def _char_name(c: str) -> str:
+    if unicodedata.category(c)[0] in "CZ":
+        n = unicodedata.name(c, "")
+        return "U+%04X" % ord(c) + (" " + n if n else "")
+    return repr(c)
+
+
+class _TitleSeg:
+    """TITLE_SEG.match(title): a clean card title (NFC, allowed characters, starts with a letter or digit
+    after an optional tag), the same test title_problem() explains."""
+
+    @staticmethod
+    def match(title: str):
+        rest = _TAG_RE.sub("", title, count=1)
+        if not title or unicodedata.normalize("NFC", title) != title or not all(_title_char_ok(c) for c in rest):
+            return None
+        return title if rest[:1] and unicodedata.category(rest[0])[0] in "LN" else None
+
+
+TITLE_SEG = _TitleSeg()
 
 
 def title_problem(title: str) -> str:
     """Why a card title is refused, naming the characters, or a general reason."""
-    rest = re.sub(r"^\[(?:" + "|".join(TITLE_TAGS) + r")\] ?", "", title, flags=re.I)
+    rest = _TAG_RE.sub("", title, count=1)
     bad = []
     for c in rest:
-        if not re.match("[" + TITLE_BODY_CHARS + "]", c) and c not in bad:
+        if not _title_char_ok(c) and c not in bad:
             bad.append(c)
     if not title:
         return "title is empty"
     if bad:
-        return f"title has characters that are not allowed: {' '.join(repr(c) for c in bad)}. Allowed: {TITLE_ALLOWED}"
+        return f"title has characters that are not allowed: {' '.join(_char_name(c) for c in bad)}. Allowed: {TITLE_ALLOWED}"
     if title.startswith(".") or ".." in title:
         return "title must not start with a dot or contain '..'"
     return "title must start with a letter or digit (after an optional tag)"

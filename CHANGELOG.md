@@ -4,6 +4,12 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **A card that quotes an example card** no longer grows that card's buttons. Options, question headings, `(choose any)`, a Recommendation line, an `**Outcome:**` line and a go line inside code (fenced, indented or an inline span) are ignored, so the page's inline picks stay on.
+- **Card titles can be Japanese** (any letters, digits and marks), normalised to NFC. Control, zero-width and bidi-override characters are still refused, and the 400 names them; a title is at most 200 bytes. Two cards with different titles but the same text now get separate reference-store entries.
+- `python3 -m unittest tests.test_hiroba` works without `PYTHONNOUSERSITE=1` where a stray `tests` package sits in site-packages.
+
 ## 0.21.1
 
 - **A click or message now reaches a Claude Code session as one short line**, such as `hiroba · go on "<card>"` or `hiroba · 2 messages from beta · 1 click`. The phone app drew the whole notice, a paragraph of instructions and the raw click data, every time. The agent still reads all of it, in a row you don't see. Plugin only: the hub is unchanged.
