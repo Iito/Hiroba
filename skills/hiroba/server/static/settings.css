@@ -96,3 +96,5 @@
  .set .back:before{content:'';width:10px;height:10px;border:solid var(--link);border-width:0 0 2.5px 2.5px;transform:rotate(45deg);margin:0 2px 0 6px}
  .set .spt h2{font-size:26px;margin:0 0 6px}
 }
+
+.set [hidden]{display:none!important}

@@ -17,7 +17,7 @@ from hub.drafts import drafts
 from hub.pairing import listening
 from hub.refs import ref_on
 from hub.settings import feature, logo_colour, pinfo, platform_table
-from hub.update import update_status
+from hub.update import channel_label, update_status
 
 HERE = Path(__file__).resolve().parent.parent.parent  # the server folder
 
@@ -54,6 +54,7 @@ def _js(name: str) -> str:
 # The mark: a musubi-bumi (結び文), a letter folded into a strip and tied, in the colour chosen under Settings,
 # Appearance (hub/logo.py). Every page links the icons; each URL carries the colour and a hash of its bytes.
 DEV_ORANGE = "#f97316"  # the dev strip, whatever the logo colour
+CHANNEL_BLUE = "#1d4ed8"  # the strip of a real hub that runs Main or a branch
 
 
 def logo_url(base: str = "logo.svg") -> str:
@@ -105,6 +106,10 @@ def version_footer() -> str:
         # A dev hub runs a branch, often ahead of any release: name the branch and commit, and don't
         # link to release notes that may not exist yet.
         return f"<div class='sfoot'>{esc(f'Hiroba v{HUB_VERSION} · ' + dev_label())}</div>"
+    off = channel_label(update_status())
+    if off:
+        # Off Releases (Main or a branch): name it, and don't link to release notes the running code may be past.
+        return f"<div class='sfoot'>{esc(f'Hiroba v{HUB_VERSION} · ' + off)}</div>"
     label = f"Hiroba v{HUB_VERSION}"
     repo = str(update_status().get("repo") or "")
     if re.fullmatch(r"https://[\w.-]+/[\w.-]+/[\w.-]+", repo):
@@ -124,9 +129,17 @@ def dev_label() -> str:
 
 
 def dev_strip() -> str:
-    """The fixed orange strip every page of a dev hub carries, with the room it takes."""
+    """The fixed orange strip every page of a dev hub carries, with the room it takes. A real hub that runs Main or a
+    branch carries a blue one naming the channel instead; never both."""
     if not config.DEV:
-        return ""
+        off = channel_label(update_status())
+        if not off:
+            return ""
+        return (f"<style>html{{padding-top:22px}}.side{{top:22px!important}}#topbar{{top:22px}}"
+                f"#chanstrip{{position:fixed;top:0;left:0;right:0;height:22px;line-height:22px;z-index:2147483647;background:{CHANNEL_BLUE};"
+                "color:#fff;font:700 12px/22px system-ui,sans-serif;letter-spacing:.06em;text-align:center;pointer-events:none;"
+                "white-space:nowrap;overflow:hidden;text-overflow:ellipsis}</style>"
+                f"<div id='chanstrip' role='note'>{esc(off)}</div>")
     return (f"<style>html{{padding-top:22px}}.side{{top:22px!important}}#topbar{{top:22px}}"
             f"#devstrip{{position:fixed;top:0;left:0;right:0;height:22px;line-height:22px;z-index:2147483647;background:{DEV_ORANGE};"
             "color:#1a1100;font:700 12px/22px system-ui,sans-serif;letter-spacing:.06em;text-align:center;pointer-events:none;"

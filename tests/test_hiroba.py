@@ -3399,6 +3399,254 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(code, (401, 403, 404), path)
         self.assertFalse((d / "request.json").exists())
 
+    # ---------- channels: Releases, Main or a branch, chosen on Settings ----------
+
+    def channel_ready(self, channel="releases", allow=("releases", "main", "branch"), **st):
+        shas = {"next-0.22": "c" * 40, "main": "d" * 40, "credits": "e" * 40}
+        base = {"channel": channel, "track": channel, "allow_channels": list(allow), "repo": "https://github.com/Iito/Hiroba",
+                "running": {"sha": "a" * 40, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0"},
+                "branches": [{"name": n, "sha": v} for n, v in shas.items()]}
+        return self.updater_ready(**{**base, **st})
+
+    def chan_post(self, body, cookie, **kw):
+        return self.call("POST", "/api/update/channel", body, ip="10.0.0.5", headers=cookie, **kw)
+
+    def test_changing_channel_needs_a_session_the_passcode_and_an_allowed_channel(self):
+        d = self.channel_ready(allow=("releases", "main"))
+        cookie = self.reviewer()
+        ok = {"channel": "main", "passcode": "correct horse"}
+        self.assertEqual(self.call("POST", "/api/update/channel", ok, ip="10.0.0.5")[0], 401)  # no session
+        self.assertEqual(self.chan_post({"channel": "main"}, cookie)[0], 401)                   # session, no re-auth
+        self.assertEqual(self.chan_post({"channel": "main", "passcode": "nope"}, cookie)[0], 401)
+        self.assertEqual(self.chan_post({**ok, "channel": "branch", "branch": "next-0.22"}, cookie)[0], 409)  # not allowed here
+        for bad in ("nightly", "", None, 5, ["main"], {"a": 1}):
+            self.assertEqual(self.chan_post({**ok, "channel": bad}, cookie)[0], 400, bad)
+        self.assertFalse((d / "request.json").exists())  # nothing written by any of those
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")
+        code, out = self.chan_post(ok, cookie)
+        self.assertEqual(code, 202, out)
+        req = json.loads((d / "request.json").read_text())
+        self.assertEqual((req["action"], req["channel"]), ("channel", "main"))
+        self.assertNotIn("branch", req)
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "queued")
+        self.assertEqual(self.chan_post(ok, cookie)[0], 409)  # busy: a second click is refused
+
+    def test_changing_to_a_branch_checks_the_name_and_never_sends_a_hidden_branch(self):
+        d = self.channel_ready()
+        cookie = self.reviewer()
+        post = lambda b: self.chan_post({"channel": "branch", "passcode": "correct horse", **b}, cookie)[0]
+        for name in ("../x", "a..b", "x.lock", "--upload-pack=x", "a b", "$(id)", "a;b", "a" * 101, 5, ["main"], {"a": 1}, "credits"):
+            self.assertEqual(post({"branch": name}), 400, name)
+        self.channel_ready(hidden_branches=["secret-tree"])
+        self.assertEqual(post({"branch": "secret-tree"}), 400)
+        self.assertFalse((d / "request.json").exists())
+        self.assertEqual(post({"branch": "next-0.22"}), 202)
+        req = json.loads((d / "request.json").read_text())
+        self.assertEqual((req["action"], req["channel"], req["branch"]), ("channel", "branch", "next-0.22"))
+        self.channel_ready()
+        self.assertEqual(post({}), 202)  # no list yet: switch first, then List branches
+        self.assertNotIn("branch", json.loads((d / "request.json").read_text()))
+
+    def test_the_channel_path_is_reviewer_only_and_an_agent_cannot_use_it(self):
+        self.assertIn("/api/update/channel", importlib.import_module("hub.reviewer").REVIEWER_PATHS)
+        d = self.channel_ready()
+        self.s.config.TOKEN = "secret-abc"
+        self.reviewer()
+        code = self.agent("POST", "/api/update/channel", {"channel": "main", "passcode": "correct horse"})[0]
+        self.assertIn(code, (401, 403, 404))
+        self.assertFalse((d / "request.json").exists())
+
+    def test_a_channel_change_is_refused_when_the_host_listed_no_channels(self):
+        d = self.updater_ready(track="releases")  # an older updater: no allow_channels
+        cookie = self.reviewer()
+        self.assertEqual(self.chan_post({"channel": "main", "passcode": "correct horse"}, cookie)[0], 409)
+        self.assertFalse((d / "request.json").exists())
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Channel <b class='uv'>Releases</b>", page)
+        self.assertNotIn("id='upch'", page)
+
+    def test_a_status_naming_unlisted_channels_does_not_unlock_them(self):
+        d = self.channel_ready(allow=("main", 5, None, ["branch"]))  # junk entries are ignored; Releases always stays
+        cookie = self.reviewer()
+        self.assertEqual(self.chan_post({"channel": "branch", "passcode": "correct horse"}, cookie)[0], 409)
+        self.assertEqual(self.chan_post({"channel": "releases", "passcode": "correct horse"}, cookie)[0], 202)
+
+    def test_settings_offers_the_channels_the_host_allows(self):
+        self.channel_ready()
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Channel <b class='uv'>Releases</b>", page)
+        for c, n in (("releases", "Releases"), ("main", "Main"), ("branch", "Branch")):
+            self.assertIn(f"<option value='{c}'{' selected' if c == 'releases' else ''}>{n}</option>", page)
+        self.assertIn("id='upchgo'", page)
+        self.assertIn("hasn&#x27;t been released, on your real cards, with your agents connected. Tests still run first and you can roll back.", page)
+        # Only Releases allowed: no control, and it says so.
+        self.channel_ready(allow=("releases",))
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Tagged versions only. Fixed on this server.", page)
+        for gone in ("id='upch'", "id='upchgo'", "Change channel"):
+            self.assertNotIn(gone, page)
+        # On Main, with Branch allowed, the picker lists branches but never credits or a flagged one.
+        self.channel_ready("main", branches=[{"name": "next-0.22", "sha": "c" * 40}, {"name": "credits", "sha": "e" * 40},
+                                             {"name": "wip", "sha": "f" * 40, "hidden": True}, {"name": "okay", "sha": "1" * 40}])
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Channel <b class='uv'>Main</b>", page)
+        self.assertIn("<option value='main' selected>Main</option>", page)
+        picker = page[page.index("id='upchbr'"):page.index("</select>", page.index("id='upchbr'"))]
+        self.assertIn("next-0.22", picker)
+        self.assertIn("okay", picker)
+        for hidden in ("credits", "wip"):
+            self.assertNotIn(hidden, picker)
+        self.assertNotIn("Deploy ", page)
+        self.assertIn("Check for updates", page)
+
+    def test_the_branch_picker_drops_credits_even_when_an_old_updater_lists_it(self):
+        self.branch_ready(branches=[{"name": "credits", "sha": "e" * 40}, {"name": "feature/x", "sha": "c" * 40}])
+        page = self.call("GET", "/settings/version")[1]
+        self.assertNotIn("credits", page)
+        self.assertIn("feature/x", page)
+        cookie = self.reviewer()
+        self.assertEqual(self.call("POST", "/api/update/apply", {"branch": "credits", "sha": "e" * 40, "passcode": "correct horse"},
+                                   ip="10.0.0.5", headers=cookie)[0], 400)
+
+    def test_the_hub_and_the_updater_hide_the_same_branches(self):
+        upd = importlib.import_module("hub.update")
+        src = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "updater" / "updater.py").read_text()
+        m = re.search(r'HIROBA_SKIP_BRANCHES", "([^"]*)"', src)
+        self.assertEqual(set(m.group(1).split(",")), set(upd.HIDDEN_BRANCHES))
+
+    def test_a_branch_channel_hub_shows_branch_controls_and_a_main_hub_does_not(self):
+        self.channel_ready("branch", branch="next-0.22")
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Channel <b class='uv'>Branch</b>", page)
+        self.assertIn("Branch next-0.22: code under test.", page)
+        self.assertIn("List branches", page)
+        self.assertIn(">Deploy next-0.22</button>", page)
+        self.channel_ready("main")
+        for gone in ("List branches", "id='upbr'"):
+            self.assertNotIn(gone, self.call("GET", "/settings/version")[1])
+        cookie = self.reviewer()
+        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 409)
+
+    def test_a_dev_hub_on_releases_can_still_copy_when_the_host_has_a_source(self):
+        self.s.config.DEV = True
+        self.channel_ready("releases")
+        self.assertNotIn("Copy prod", self.call("GET", "/settings/version")[1])
+        d = self.channel_ready("releases", copy_available=True)
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Copy prod's cards again", page)
+        self.assertNotIn("data-warn='Th", page)  # a dev hub gets no warning about real cards
+        cookie = self.reviewer()
+        self.assertEqual(self.call("POST", "/api/update/copy", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 202)
+        self.s.config.DEV = False
+        self.channel_ready("releases", copy_available=True)  # a real hub never copies on Releases
+        self.assertEqual(self.call("POST", "/api/update/copy", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
+
+    def test_coming_back_to_a_release_from_other_code_is_one_allowed_non_fast_forward(self):
+        lat = {"sha": "b" * 40, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0", "checked": time.time(), "fast_forward": False, "commits": []}
+        d = self.channel_ready("releases", latest=lat)
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("data-nonff='1'", page)
+        self.assertIn(">Switch to v0.22.0</button>", page)
+        self.assertNotIn("Update to ", page)
+        self.assertNotIn("deploy by hand", page)
+        cookie = self.reviewer()
+        body = {"sha": "b" * 40, "passcode": "correct horse"}
+        self.assertEqual(self.call("POST", "/api/update/apply", {**body, "allow_non_ff": True}, ip="10.0.0.5", headers=cookie)[0], 202)
+        self.assertIs(json.loads((d / "request.json").read_text())["allow_non_ff"], True)
+        # Not offered, and refused, when the update is a fast-forward or the hub is on Main.
+        for st in ({"latest": {**lat, "fast_forward": True}}, {"channel": "main", "track": "main"}):
+            d = self.channel_ready(**st)
+            (d / "request.json").unlink(missing_ok=True)
+            self.assertEqual(self.call("POST", "/api/update/apply", {**body, "allow_non_ff": True}, ip="10.0.0.5", headers=cookie)[0], 409)
+            self.assertFalse((d / "request.json").exists())
+        self.channel_ready("releases", latest={**lat, "fast_forward": True})
+        self.assertNotIn("data-nonff", self.call("GET", "/settings/version")[1])
+
+    def test_a_real_hub_off_releases_carries_a_strip_naming_the_channel(self):
+        run = {"sha": "abc1234" + "0" * 33, "subject": "x"}
+        self.channel_ready("main", running=run)
+        for path in ("/", "/settings", "/board", "/login"):
+            out = self.call("GET", path)[1]
+            self.assertIn("<div id='chanstrip' role='note'>MAIN · abc1234</div>", out, path)
+            self.assertNotIn("devstrip", out, path)
+        self.assertIn("Hiroba v0.22.0 · MAIN · abc1234</div>", self.call("GET", "/")[1])
+        self.channel_ready("branch", branch="feat/<b>x", running=run)
+        out = self.call("GET", "/settings")[1]
+        self.assertNotIn("feat/<b>x", out)
+        self.assertIn("<div id='chanstrip' role='note'>BRANCH · abc1234</div>", out)  # a name the hub wouldn't accept is left out
+        self.channel_ready("branch", branch="next-0.22", running=run)
+        out = self.call("GET", "/")[1]
+        self.assertIn("<div id='chanstrip' role='note'>BRANCH next-0.22 · abc1234</div>", out)
+        self.assertIn("Hiroba v0.22.0 · BRANCH next-0.22 · abc1234</div>", out)
+        # Releases: no strip, the usual linked footer.
+        self.channel_ready("releases", running=run)
+        out = self.call("GET", "/")[1]
+        self.assertNotIn("chanstrip", out)
+        self.assertIn("releases/tag/v0.22.0", out)
+        # A dev hub keeps its orange strip alone, even off Releases.
+        self.s.config.DEV = True
+        self.channel_ready("branch", branch="next-0.22", running=run)
+        out = self.call("GET", "/")[1]
+        self.assertIn("<div id='devstrip' role='note'>DEV · next-0.22 @ abc1234</div>", out)
+        self.assertNotIn("chanstrip", out)
+
+    def test_the_hub_version_row_names_the_channel(self):
+        def row():
+            page = self.call("GET", "/settings")[1]
+            return html.unescape(re.search(r"href='/settings/version'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)<", page).group(1))
+        run = {"sha": "abc1234" + "0" * 33, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0"}
+        lat = {**run, "checked": time.time(), "fast_forward": True, "commits": []}
+        self.channel_ready("releases", running=run, latest=lat)
+        self.assertEqual(row(), "v0.22.0 · up to date")
+        self.channel_ready("main", running=run, latest=lat)
+        self.assertEqual(row(), "main @ abc1234")
+        self.channel_ready("branch", branch="next-0.22", running=run, latest=None)
+        self.assertEqual(row(), "branch next-0.22 @ abc1234")
+
+    def test_a_hostile_status_never_breaks_or_injects_into_the_settings_page(self):
+        boom = "<img src=x onerror=alert(1)>"
+        d = self.updater_ready()
+        for st in (
+            {"channel": boom, "track": boom, "allow_channels": [boom, 5, None, {"a": 1}], "branch": boom,
+             "branches": [boom, 5, None, {"name": boom, "sha": boom}, {"name": ["x"], "sha": 5}],
+             "running": [boom], "latest": boom, "previous": 5, "state": ["x"], "message": {"a": boom}, "log": boom, "updated": boom,
+             "repo": boom, "hidden_branches": boom, "copy_available": boom},
+            {"channel": 7, "allow_channels": "main", "running": {"sha": 5, "subject": boom, "tag": ["v1"]},
+             "latest": {"sha": boom, "subject": [boom], "commits": [boom, 5, {"sha": boom, "subject": boom}], "checked": boom,
+                        "fast_forward": "no", "tag": {"a": 1}}, "log": [boom, 5, None], "state": boom, "message": boom, "updated": [1]},
+            {"channel": "main", "allow_channels": ["main", "branch"], "running": {"sha": boom, "subject": boom},
+             "latest": {"sha": "b" * 40, "subject": boom, "tag": boom, "commits": [{"sha": boom, "subject": boom}], "checked": 1e300}},
+        ):
+            (d / "status.json").write_text(json.dumps(st))
+            for path in ("/settings", "/settings/version", "/"):
+                code, out = self.call("GET", path)
+                self.assertEqual(code, 200, (path, st))
+                self.assertNotIn(boom, out, path)
+        (d / "status.json").write_text("[1, 2]")
+        self.assertEqual(self.call("GET", "/settings/version")[0], 200)
+
+    def test_a_service_install_explains_that_channels_need_the_container(self):
+        with mock.patch("hub.pages.settings.in_container", return_value=False):
+            page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Self-update isn't set up here", page)
+        self.assertIn("This hub runs as a service. Channels and self-update need the container install", page)
+        self.assertIn("<code>git pull</code> and <code>install.sh</code>", page)
+        self.assertNotIn("id='upch'", page)
+        with mock.patch("hub.pages.settings.in_container", return_value=True):
+            page = self.call("GET", "/settings/version")[1]
+        self.assertIn("ADMIN.md", page)
+        self.assertNotIn("runs as a service", page)
+        self.assertNotIn("chanstrip", self.call("GET", "/")[1])
+
+    def test_the_settings_script_sends_the_channel_and_binds_its_controls_without_inline_handlers(self):
+        js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
+        self.assertIn("if(upChannel)b.channel=upChannel;", js)
+        self.assertIn("b.allow_non_ff=true", js)
+        self.channel_ready()
+        page = self.call("GET", "/settings/version")[1]
+        row = page[page.index("id='upchan'"):page.index("id='upacts'")]
+        self.assertNotRegex(row, r"\son\w+=")
+
     def test_the_hub_refuses_to_write_a_branch_name_the_updater_would_refuse(self):
         upd = importlib.import_module("hub.update")
         for good in ("main", "feature/x-1.2", "a" * 100):
