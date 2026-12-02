@@ -20,9 +20,8 @@ from hub.store import visible
 SETTINGS = REVIEW / "settings.json"
 FEATURES = {
     "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
-    "today_sessions": ("Sessions on Today", "The column of sessions next to the Today lane.", True),
-    "feed": ("Recent clicks", "Your last clicks on Today, with a tick once the card's session picked them up.", True),
-    "claims": ("Card claims", "Which session holds which card, on the board and the Today lane.", True),
+    "feed": ("Recent clicks", "Your last clicks on the Inbox, with a tick once the card's session picked them up.", True),
+    "claims": ("Card claims", "Which session holds which card, on the board and the Inbox lane.", True),
     "backlog": ("Backlog", "The ready-backlog table on the Sessions page.", True),
     "prompts": ("Show last prompts", "Each session's last prompt on the board. Off by default: every allowed device can read it.", False),
     "messages": ("Agent messages", "What sessions say to each other (board.py send), on the Sessions page. Every allowed device can read them.", True),

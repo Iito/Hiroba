@@ -295,8 +295,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"key": push_keys()["public"]})
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
             return self.send(200, logo.asset("favicon.svg", logo_colour()), "image/svg+xml")
-        if url.path in ("/today", "/today/") or (url.path == "/" and not url.query):
-            return self.send(200, today_page(urllib.parse.parse_qs(url.query)))
+        if url.path in ("/today", "/today/"):  # the old Today page: it is the Inbox now
+            return self.send(302, b"", "text/plain", {"Location": "/" + ("?" + url.query if url.query else "")})
+        if url.path == "/":
+            qs = urllib.parse.parse_qs(url.query)
+            sp = card_search.params(qs)  # the lane, or a search through every card, whose pending results are cards
+            return self.send(200, today_page(qs) if sp["show"] == "needs" or (sp["show"] == "all" and sp["on"]) else self.listing(Path(""), qs))
         if url.path in ("/settings", "/settings/"):
             return self.send(200, settings_page())
         if url.path == "/api/settings":
@@ -362,11 +366,11 @@ class Handler(BaseHTTPRequestHandler):
         key = urllib.parse.unquote(url.path).strip("/")
         if target is None and key in platform_table():
             # a platform set up in Settings whose folder doesn't exist yet: an empty tab, ready for drafts
-            self.send(200, self.listing(Path(key), urllib.parse.parse_qs(url.query).get("show", ["pending"])[0], urllib.parse.parse_qs(url.query)))
+            self.send(200, self.listing(Path(key), urllib.parse.parse_qs(url.query)))
         elif target is None:
             self.send(404, page("Not found", "<div class='empty'>Not found. It may have been sent and removed.</div>"))
         elif target.is_dir():
-            self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query).get("show", ["pending"])[0], urllib.parse.parse_qs(url.query)))
+            self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query)))
         elif target.suffix.lower() == ".md":
             self.send(200, self.draft(target, rel))
         else:
@@ -1462,31 +1466,26 @@ class Handler(BaseHTTPRequestHandler):
         )
         return page(target.stem, body + edit_bar, relp, attrs, items)
 
-    def listing(self, rel: Path, show: str, qs: dict | None = None) -> bytes:
+    def listing(self, rel: Path, qs: dict | None = None) -> bytes:
+        """The Inbox's listing views (every status but "Needs you" at /, and every status in a platform's
+        folder): rows under the search box, the status row and the chips."""
         sp = card_search.params(qs or {})
-        if sp["on"]:
-            show = sp["show"]
+        show = sp["show"]
         items = drafts()
         plat = rel.parts[0] if rel.parts else ""
         mine = [d for d in items if not plat or d["platform"] == plat]
-        order = STATUS_ORDER
-        counts = {s: sum(1 for d in mine if d["status"] == s) for s in order}
-        shown = mine if show == "all" else [d for d in mine if d["status"] == show]
+        counts = {s: sum(1 for d in mine if d["status"] == s) for s in STATUS_ORDER}
+        want = "pending" if show == "needs" else show
+        shown = mine if show == "all" else [d for d in mine if d["status"] == want]
         base = href(plat) if plat else "/"
-        tabs = "".join(
-            f"<a class='{'on' if show == s else ''}' href='{base}?show={s}'>{s.title()} {counts.get(s, len(mine))}</a>"
-            for s in [x for x in order if x == "pending" or counts[x] or show == x] + ["all"]
-        )
         title = pinfo(plat)[0] if plat else "Inbox"
         rows = "".join(row(d) for d in shown) or "<div class='empty'>Nothing here. All caught up.</div>"
-        if sp["on"]:  # a search: the same status tabs, but they keep the query and filters
+        if sp["on"]:  # a search: the same status row, which keeps the query and filters
             who, blocked = urgency_context() if sp["sort"] == "urgency" else ({}, set())
             found, total, terms = card_search.find(mine, sp, card_kind, who, blocked)
-            tabs = "".join(
-                f"<a class='{'on' if sp['show'] == s else ''}' href='{esc(card_search.url(base, sp, show=s))}'>{s.title()} {counts.get(s, len(mine))}</a>"
-                for s in [x for x in order if x == "pending" or counts[x] or sp["show"] == x] + ["all"])
             rows = card_search.results(found, total, terms, sp, base)
-        body = f"<h1>{esc(title)}</h1>{card_search.box(base, sp)}<div class='tabs'>{tabs}</div><div class='inbox'>{rows}</div>"
+        status = card_search.status_row(base, sp, counts, len(mine))
+        body = f"<h1>{esc(title)}</h1>{card_search.box(base, sp, status)}<div class='inbox'>{rows}</div>"
         return page(title, body, plat, "", items)
 
     def send(self, code: int, data: bytes, ctype: str = "text/html; charset=utf-8", headers: dict | None = None):

@@ -8,7 +8,7 @@ Hiroba (広場) is the place for my agents to gather: every session reports what
 A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from a browser: **Accept**, **Reject**, **Edit**, or pick an option.
 Every click lands in a log the agent watches and acts on.
 
-![The Today page: decisions and messages waiting for review](docs/today.jpg)
+![The Inbox: decisions and messages waiting for review](docs/today.jpg)
 
 ## Why
 
@@ -46,7 +46,7 @@ Two kinds of cards.
 
 ![A decision card with options, a recommendation, and a Go line](docs/decision-card.jpg)
 
-The **Inbox** view lists everything across platforms with a tab per status, when I'd rather scan than work the Today lane.
+The Inbox's status row (All, Accepted, Dismissed...) lists everything across platforms, one row per card, when I'd rather scan than work the "Needs you" lane.
 
 ![The Inbox list, grouped by platform](docs/inbox.jpg)
 

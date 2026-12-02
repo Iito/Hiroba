@@ -1,4 +1,4 @@
-"""Card search on Today and the Inbox listings: the query's parameters, the filters, the one urgency
+"""Card search and the status/filter rows of the Inbox page: the query's parameters, the filters, the one urgency
 order, the results and the chips. The index itself is hub/search.py."""
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
@@ -26,7 +26,10 @@ def params(qs: dict) -> dict:
         return v if v in ok else default
     q = re.sub(r"\s+", " ", (qs.get("q") or [""])[0])[:QUERY_MAX].strip()
     p = {"q": q, "sort": one("sort", SORTS, "recent"), "range": one("range", (*RANGES, "all"), "all"),
-         "type": one("type", ("all", *TYPES), "all"), "show": one("show", ("all", *STATUS_ORDER), "all")}
+         "type": one("type", ("all", *TYPES), "all"), "show": one("show", ("needs", "all", *STATUS_ORDER), "")}
+    # The status: "needs" is the default view, and the old "pending" tab is that same view. A text search with
+    # no status chosen looks through every card, as Today's search always did.
+    p["show"] = "needs" if p["show"] == "pending" else p["show"] or ("all" if q else "needs")
     p["on"] = bool(q) or any(k in qs and one(k, (*SORTS, *RANGES, "all", *TYPES), "") for k in ("sort", "range", "type"))
     return p
 
@@ -68,7 +71,7 @@ def find(items: list, p: dict, kind_of, who: dict | None = None, blocked: set | 
             continue
         if cutoff is not None and d["mtime"] < cutoff:
             continue
-        if p["show"] != "all" and d["status"] != p["show"]:
+        if p["show"] != "all" and d["status"] != ("pending" if p["show"] == "needs" else p["show"]):
             continue
         if p["type"] != "all" and card_type(d) != p["type"]:
             continue
@@ -152,25 +155,35 @@ def results(shown: list, total: int, terms: list, p: dict, base: str, render_car
 def url(base: str, p: dict, **over) -> str:
     """base?... with p's parameters that differ from the defaults, `over` replacing some."""
     q = {**p, **over}
-    keep = {"q": "", "sort": "recent", "range": "all", "type": "all", "show": "all"}
+    keep = {"q": "", "sort": "recent", "range": "all", "type": "all", "show": "all" if q["q"] else "needs"}
     pairs = [(k, q[k]) for k in keep if q[k] and q[k] != keep[k]]
     return base + ("?" + urllib.parse.urlencode(pairs) if pairs else "")
 
 
-def box(base: str, p: dict, counts: dict | None = None, ranges: bool = True) -> str:
-    """The search box and the chip row. A plain GET form, so it works without JS. `counts` ({status: n}) adds
-    status chips (Today); the listings have their own status tabs."""
+def status_row(base: str, p: dict, counts: dict, total: int) -> str:
+    """The status filter: "Needs you" (the pending cards, the default), "All", then each other status that
+    has cards (and the one chosen), each with its count. Wrapping chips; the query and filters are kept."""
+    def a(v, label):
+        return f"<a class='{'on' if p['show'] == v else ''}' href='{esc(url(base, p, show=v))}'>{esc(label)}</a>"
+    out = [a("needs", f"Needs you {counts.get('pending', 0)}"), a("all", f"All {total}")]
+    out += [a(s, f"{s.title()} {counts[s]}") for s in STATUS_ORDER if s != "pending" and (counts.get(s) or p["show"] == s)]
+    return "<div class='tabs'>" + "".join(out) + "</div>"
+
+
+def box(base: str, p: dict, status: str = "", ranges: bool = True) -> str:
+    """The search box, the status row (`status_row`, passed in) and the chip row. A plain GET form, so it works without JS. The time ranges are left
+    out on the "Needs you" lane: it is about what waits now."""
     hidden = "".join(f"<input type='hidden' name='{k}' value='{esc(p[k])}'>" for k, d in
-                     (("sort", "recent"), ("range", "all"), ("type", "all"), ("show", "all")) if p[k] != d)
+                     (("sort", "recent"), ("range", "all"), ("type", "all")) if p[k] != d)
+    if p["show"] not in ("needs", "all") or (p["show"] == "needs" and p["q"]):  # a typed query alone searches All
+        hidden += f"<input type='hidden' name='show' value='{esc(p['show'])}'>"
     def group(key, opts):
         return "".join(f"<a class='fc{' on' if p[key] == v else ''}' href='{esc(url(base, p, **{key: v}))}'>{esc(t)}</a>" for v, t in opts)
     chips = group("sort", (("recent", "Recent"), ("urgency", "Urgent")))
-    if ranges:  # Today leaves the time ranges out: it is about what waits now
+    if ranges:
         chips += "<i></i>" + group("range", (("24h", "24 h"), ("7d", "7 days"), ("all", "Any time")))
-    if counts is not None:
-        chips += "<i></i>" + group("show", [("all", "All")] + [(s, f"{s.title()} {n}") for s, n in counts.items() if n])
     chips += "<i></i>" + group("type", [("all", "All types")] + [(t, t.title()) for t in TYPES])
     return (f"<form class='sf' method='get' action='{esc(base)}' role='search'>"
             f"<input id='q' type='search' name='q' value='{esc(p['q'])}' placeholder='Search cards ( / )' maxlength='{QUERY_MAX}' "
             "enterkeyhint='search' autocomplete='off' autocapitalize='off' autocorrect='off' aria-label='Search cards'>"
-            f"{hidden}<button type='submit'>Search</button></form><div class='fchips'>{chips}</div>")
+            f"{hidden}<button type='submit'>Search</button></form>{status}<div class='fchips'>{chips}</div>")

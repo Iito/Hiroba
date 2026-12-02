@@ -2,7 +2,7 @@
 
 Layout: <root>/<platform>/<title>.md (e.g. slack/, github/, linear/, decisions/).
 Each draft gets Accept / Reject / Edit / Update / Ask; decision cards get option buttons,
-one set per question. The home page (Today) lists every pending card with inline actions.
+one set per question. The home page (the Inbox) lists every pending card with inline actions.
 Every action is appended to <root>/.review/decisions.jsonl with the sha256 of the
 exact text decided on, so an agent can watch the log, or long-poll /api/wait, and act on it.
 
