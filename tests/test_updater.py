@@ -550,7 +550,7 @@ class BranchTrackTest(UpdaterTest):
 
     # -- listing
     def test_branches_lists_heads_only_and_checks_every_name(self):
-        self.env["HIROBA_BRANCH_PREFIX"] = ""  # this test is about arbitrary names (heads, pull refs, odd characters), not the prefix
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"  # this test is about arbitrary names (heads, pull refs, odd characters), not the prefix
         fx = self.branch("dev/x")
         self.g("push", "-q", "origin", f"{fx}:refs/pull/1/head")  # a pull request: never deployable
         self.branch("é-branch")                                   # git allows it, the updater's pattern doesn't
@@ -604,11 +604,11 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("next/", ["next/a"]))
         self.assertEqual(self.ask_b("apply", "dev/x", self.g("rev-parse", "dev/x"))["state"], "failed")
         self.assertEqual(self.ask_b("apply", "next/a", a)["state"], "done")
-        self.env["HIROBA_BRANCH_PREFIX"] = ""  # the one way to "any branch": on purpose, in the environment form
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"  # the one way to "any branch": on purpose, in the environment form
         st = self.ask_b("branches")
         self.assertEqual((st["branch_prefix"], sorted(b["name"] for b in st["branches"])), ("", ["dev/x", "main", "next/a"]))
-        for junk in ("dev", "/", "a/b/", "-x/", "x" * 40 + "/", "a b/", "dev/\n"):
-            self.env["HIROBA_BRANCH_PREFIX"] = junk  # a bad value never means "any branch"
+        for junk in ("", "dev", "/", "a/b/", "-x/", "x" * 40 + "/", "a b/", "dev/\n"):
+            self.env["HIROBA_BRANCH_PREFIX"] = junk  # a bad or blank value never means "any branch"
             st = self.ask_b("branches")
             self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("dev/", ["dev/x"]), junk)
 
@@ -620,7 +620,7 @@ class BranchTrackTest(UpdaterTest):
 
     def test_the_credits_branch_is_not_listed_and_cannot_be_deployed(self):
         # `credits` holds only the README's generated table: it is never a hub.
-        self.env["HIROBA_BRANCH_PREFIX"] = ""  # so only the skip list stands between `credits` and the picker
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"  # so only the skip list stands between `credits` and the picker
         c = self.branch("credits")
         st = self.ask_b("branches")
         self.assertEqual([b["name"] for b in st["branches"]], ["main"])
@@ -706,7 +706,7 @@ class BranchTrackTest(UpdaterTest):
                "a b", "a@{b", "@{-1}", "HEAD", "a/b.", "main\n", "main;id", "$(id)", "`id`", "a\\b", "é", "a" * 101, "feature.", "", None, 5, ["main"], {"a": 1}]
 
     def test_hostile_branch_names_stop_before_git(self):
-        self.env["HIROBA_BRANCH_PREFIX"] = ""  # name validation on its own: with the prefix most of these fail on that first
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"  # name validation on its own: with the prefix most of these fail on that first
         fx = self.branch("dev/x")
         for name in self.HOSTILE:
             st = self.ask_b("apply", name, fx)
@@ -1613,7 +1613,7 @@ class HubModeTest(UpdaterTest):
             return sha
         push("dev/x")
         n = push("next/a")
-        self.env["HIROBA_BRANCH_PREFIX"] = ""  # a decoy: --hub ignores it
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"  # a decoy: --hub ignores it
         self.go_to("branch")
         st = self.ask_hub("branches")
         self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("dev/", ["dev/x"]))

@@ -46,7 +46,7 @@ builds (the test image, `compose up --build`) never run at once. The test runs t
 rollback waits for it at most HIROBA_ROLLBACK_LOCK_WAIT seconds (default 120) before building anyway.
 Branch channel: HIROBA_PROD_DEPLOY (the real hub's server folder, default ~/hiroba-server) is never deployed to,
 HIROBA_APPLY_INTERVAL (default 60 s) is the least time between two branch deploys, and
-HIROBA_BRANCH_PREFIX (default "dev/"; "" = any branch) limits the branches offered and deployed.
+HIROBA_BRANCH_PREFIX (default "dev/"; "*" = any branch) limits the branches offered and deployed.
 """
 from __future__ import annotations
 
@@ -294,16 +294,19 @@ SKIP_BRANCHES = frozenset(b for b in os.environ.get("HIROBA_SKIP_BRANCHES", "cre
 # Only branches named <prefix>... may be listed, picked or deployed: `dev/0.22`, `dev/inbox-merge`. The default
 # lives here (DEFAULT_BRANCH_PREFIX) and in hub/update.py (the hub side repeats it, so an older host updater that
 # says nothing still gets it). A hub's host config can't empty it; only the environment form can, by setting
-# HIROBA_BRANCH_PREFIX to the empty string on purpose (a hand-made install that deploys any branch).
+# HIROBA_BRANCH_PREFIX to "*" on purpose (a hand-made install that deploys any branch).
 DEFAULT_BRANCH_PREFIX = "dev/"
 BRANCH_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,30}/")
 
 
 def env_branch_prefix() -> str:
-    """HIROBA_BRANCH_PREFIX: unset is the default, "" means any branch, anything else must be a valid prefix
-    (a bad value falls back to the default, never to "any")."""
+    """HIROBA_BRANCH_PREFIX: unset or empty is the default, "*" alone means any branch, anything else must be a
+    valid prefix (a bad value falls back to the default, never to "any"). An empty value is not "any": a unit
+    line left blank by mistake must not open every branch."""
     v = os.environ.get("HIROBA_BRANCH_PREFIX")
-    if v is None or (v != "" and not BRANCH_PREFIX_RE.fullmatch(v)):
+    if v == "*":
+        return ""
+    if not v or not BRANCH_PREFIX_RE.fullmatch(v):
         return DEFAULT_BRANCH_PREFIX
     return v
 
