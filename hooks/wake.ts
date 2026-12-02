@@ -207,6 +207,28 @@ export const compactOf = (items: readonly Item[]): string => {
   return ["hiroba", ...parts].join(" · ") + "  (ctrl+o to read)";
 };
 
+/**
+ * The prompt a notice is submitted as: one short line, the same on every surface (the phone app draws
+ * a plugin prompt in full, so the full notice there was a screen of instructions and JSON). The model
+ * reads the full notice in a row appended just before it, which the person does not see as typed. A single click names its card; a title is hub
+ * data, so it is cut, put on one line and quoted.
+ */
+export const shortOf = (items: readonly Item[]): string => {
+  const base = compactOf(items).replace(/ {2}\(ctrl\+o to read\)$/, "");
+  const clicks = items.filter((i) => i.kind === "click");
+  if (clicks.length !== 1 || items.length !== 1) return base;
+  try {
+    const c = JSON.parse((clicks[0] as { line: string }).line) as { path?: unknown; action?: unknown; note?: unknown };
+    if (typeof c.path !== "string" || typeof c.action !== "string") return base;
+    const title = oneLine(c.path.replace(/^.*\//, "").replace(/\.md$/, "")).replace(/["“”]/g, "'").slice(0, 80);
+    const act = oneLine(c.action).slice(0, 20);
+    const pick = c.action === "chose" && typeof c.note === "string" ? oneLine(c.note.split("|")[0] ?? "").trim().slice(0, 20) : "";
+    return `hiroba · ${pick !== "" ? pick : act} on "${title}"`;
+  } catch {
+    return base;
+  }
+};
+
 /** Compact rows of the notices this load submitted, by their text; after a reload a row falls back to its head. */
 const compacts = new Map<string, string>();
 const remember = (text: string, items: readonly Item[]): void => {
@@ -286,10 +308,17 @@ const deliver = async ($: EngineInterface, live: Live): Promise<void> => {
   if (live.delivery === "next-prompt" || live.starts >= MAX_STARTS) return;
   const batch = live.saved.queue;
   const notice = noticeOf(whoStr(live), batch, false);
-  remember(notice, batch);
-  const sent = await $.prompt.submit({ text: notice });
-  if ("drop" in sent && sent.drop !== undefined) return;
-  live.starts += 1;
+  // The model reads the notice as a row the person does not see as typed (it rides the next request);
+  // the prompt that starts the turn is one short line. A plugin's own hooks never hear its own
+  // prompt, so the notice cannot ride as that prompt's context.
+  const row = await $.session.append({ message: { type: "user", content: [{ type: "text", text: notice }] } });
+  const isHidden = !("deny" in row && row.deny !== undefined);
+  if (!isHidden) remember(notice, batch);
+  const sent = await $.prompt.submit({ text: isHidden ? shortOf(batch) : notice });
+  const isDropped = "drop" in sent && sent.drop !== undefined;
+  // A dropped prompt with the row appended: the row still reaches the model with the next turn.
+  if (isDropped && !isHidden) return;
+  if (!isDropped) live.starts += 1;
   live.saved.queue = live.saved.queue.filter((i) => !batch.includes(i));
   await save($, live);
 };
