@@ -14,7 +14,8 @@ from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
-from hub.update import update_busy, update_status, valid_branch
+from hub.update import (CHANNEL_NAMES, allowed_channels, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
+                        update_channel, update_status, valid_branch)
 from hub import logo
 from hub.pages.base import _asset, _css, _js, ago, esc, page
 
@@ -66,9 +67,8 @@ def _ver_label(obj: dict) -> str:
 
 
 def _branch_controls(st: dict) -> str:
-    """A dev hub: list the repo's branches, pick one, deploy it, or copy the real hub's cards again."""
-    names = [b for b in (st.get("branches") or []) if isinstance(b, dict) and valid_branch(b.get("name"))
-             and re.fullmatch(r"[0-9a-f]{40}", str(b.get("sha") or ""))]
+    """The Branch channel: list the repo's branches, pick one, deploy it. (Copying prod's cards is separate.)"""
+    names = offered_branches(st)
     cur = st.get("branch") or ""
     first = next((b["name"] for b in names if b["name"] == cur), names[0]["name"] if names else "")
     out = "<button class='sm' onclick=\"updAct('branches')\">List branches</button>"
@@ -77,37 +77,79 @@ def _branch_controls(st: dict) -> str:
                        f"{esc(b['name'])} ({esc(b['sha'][:7])})</option>" for b in names)
         out += (f"<select id='upbr' onchange='updBr()' aria-label='Branch'>{opts}</select>"
                 f"<button class='sm pri' id='updeploy' onclick='updDeploy()'>Deploy {esc(first)}</button>")
-    out += "<button class='sm' onclick=\"updShow('copy','','Copy the cards from prod again')\">Copy prod's cards again</button>"
     return out
+
+
+CHANNEL_WARN = ("This hub will run code that hasn't been released, on your real cards, with your agents connected. "
+                "Tests still run first and you can roll back.")
+_CHANNEL_HINT = {"releases": "Tagged versions only.", "main": "The tip of main, not yet released."}
+
+
+def _channel_row(st: dict, busy: bool) -> str:
+    """Settings → Hub version → Channel: what the hub follows, and (when the host allows more than one) the control
+    to change it. The host decides what is allowed; this only offers what status.json says it allows."""
+    cur = update_channel(st)
+    allowed = allowed_channels(st)
+    br = channel_branch(st)
+    hint = (f"Branch {esc(br)}: code under test." if br else "A branch: code under test.") if cur == "branch" else _CHANNEL_HINT[cur]
+    if allowed and len(allowed) < 2:
+        hint += " Fixed on this server."
+    ctl = ""
+    if len(allowed) > 1:
+        opts = "".join(f"<option value='{c}'{' selected' if c == cur else ''}>{CHANNEL_NAMES[c]}</option>" for c in allowed)
+        names = offered_branches(st)
+        bopts = "".join(f"<option value='{esc(b['name'])}'{' selected' if b['name'] == br else ''}>{esc(b['name'])} ({esc(b['sha'][:7])})</option>"
+                        for b in names)
+        brsel = (f"<select id='upchbr' aria-label='Branch' hidden>{bopts}</select>" if names else
+                 "<span id='upchnb' class='meta' hidden>No branch list yet: change channel, then List branches.</span>")
+        warn = "" if config.DEV else esc(CHANNEL_WARN)
+        hide = ' style="display:none"' if busy else ""
+        ctl = (f"<div class='inl' id='upchctl' data-cur='{cur}' data-curbr='{esc(br)}' data-warn='{warn}'{hide}>"
+               f"<select id='upch' aria-label='Channel'>{opts}</select>{brsel}"
+               "<button class='sm' id='upchgo' type='button'>Change channel</button></div>"
+               "<div id='upchw' class='meta' hidden></div>")
+    return (f"<div class='row2' id='upchan'><div class='t'><div class='uhead'>Channel <b class='uv'>{CHANNEL_NAMES[cur]}</b></div>"
+            f"<span>{hint}</span>{ctl}</div></div>")
 
 
 def update_html() -> str:
     """Settings → Hub version."""
-    st = update_status()
+    st = status_view(update_status())
     if not st:
+        if in_container():
+            why = "Install the updater on the server (ADMIN.md, \"Self-update\") to update the hub from this page."
+        else:
+            why = ("This hub runs as a service. Channels and self-update need the container install: "
+                   "update with <code>git pull</code> and <code>install.sh</code>.")
         return ("<h2 id='sec-update'>Hub version</h2><div class='card'><div class='row2 none'><div class='t'><b>Self-update isn't set up here</b>"
-                "<span>Install the updater on the server (ADMIN.md, \"Self-update\") to update the hub from this page.</span>"
-                "</div></div></div>")
-    run, lat, prev = st.get("running") or {}, st.get("latest") or {}, st.get("previous") or {}
+                f"<span>{why}</span></div></div></div>")
+    run, lat, prev = st["running"], st["latest"], st["previous"]
     busy = update_busy(st)
-    on_branch = st.get("track") == "branch"
+    chan = update_channel(st)
+    on_branch = chan == "branch"
     # The name comes from status.json, which the updater writes; show it only if the hub would accept it.
     shown_branch = st.get("branch") if valid_branch(st.get("branch")) else ""
     shown_branch = shown_branch or "a branch"
-    running = (f"<b class='uv'>{esc(shown_branch)}</b> <span class='us'>({esc((run.get('sha') or '')[:7])})</span>"
-               if on_branch else _ver_badge(run, st.get("repo")))
+    running = (f"<b class='uv'>{esc(shown_branch)}</b> <span class='us'>({esc(run.get('sha', '')[:7])})</span>"
+               if on_branch else
+               f"<b class='uv'>main</b> <span class='us'>({esc(run.get('sha', '')[:7])})</span>" if chan == "main" else
+               _ver_badge(run, st.get("repo")))
     rows = (f"<div class='row2'><div class='t'><div class='uhead'>Running {running}</div>"
             f"<span>{esc(run.get('subject') or '')}</span></div></div>")
+    rows += _channel_row(st, busy)
     newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
+    non_ff_back = chan == "releases" and lat.get("fast_forward") is False and bool(lat.get("tag"))
     if lat:
         cs = ""
-        for c in (lat.get("commits") or [])[:15]:
-            csha = esc((c.get("sha") or "")[:7])
-            cver = _ver_of(c.get("subject") or "")
+        for c in lat.get("commits", [])[:15]:
+            csha = esc(c["sha"][:7])
+            cver = _ver_of(c["subject"])
             head = f"<b>v{esc(cver)}</b> <span class='us'>({csha})</span>" if cver else f"<span class='us'>({csha})</span>"
-            cs += f"<div class='uc'>{head} — {esc(c.get('subject') or '')}</div>"
-        rel = st.get("track") == "releases"
-        if newer:
+            cs += f"<div class='uc'>{head} — {esc(c['subject'])}</div>"
+        rel = chan == "releases" and "releases" in (st.get("channel"), st.get("track"))  # no word from the updater: as before
+        if non_ff_back:
+            head = "Latest release: " + _ver_badge(lat, st.get('repo'))
+        elif newer:
             head = ("Newer release: " if rel else "Newer on main: ") + _ver_badge(lat, st.get('repo'))
         elif lat.get("ahead"):
             head = f"Ahead of the latest release ({esc(lat.get('tag') or '')})"
@@ -115,16 +157,20 @@ def update_html() -> str:
             head = "No release tagged yet"
         else:
             head = "Up to date with the latest release" if rel else "Up to date with main"
+        note = ""
+        if lat.get("fast_forward", True) is False:
+            note = (" · What runs isn't behind this release, so switching is a one-off jump, and newer code may have changed your data."
+                    if non_ff_back else
+                    " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
         rows += (f"<div class='row2'><div class='t'><div class='uhead'>{head}</div>"
-                 f"<span>checked {esc(ago(lat.get('checked') or 0))}"
-                 + ("" if lat.get("fast_forward", True) else " · <b style='color:var(--no)'>not a fast-forward of what runs: deploy by hand</b>")
-                 + "</span>" + (f"<div class='ucommits'>{cs}</div>" if newer and cs else "") + "</div></div>")
+                 f"<span>checked {esc(ago(lat.get('checked') or 0))}{note}</span>"
+                 + (f"<div class='ucommits'>{cs}</div>" if newer and cs else "") + "</div></div>")
     # Last outcome, at rest. While an update runs, the live progress view below shows this instead.
     if st.get("state") and not busy:
         color = "var(--no)" if st["state"] in ("failed", "rolled-back") else "var(--muted)"
         rows += (f"<div class='row2'><div class='t'><b style='color:{color}'>{esc(st['state'])}</b><span>{esc(st.get('message') or '')} · "
                  f"{esc(ago(st.get('updated') or 0))}</span>"
-                 + (f"<details><summary class='meta'>Log</summary><pre>{esc(chr(10).join((st.get('log') or [])[-40:]))}</pre></details>" if st.get("log") else "")
+                 + (f"<details><summary class='meta'>Log</summary><pre>{esc(chr(10).join(st['log'][-40:]))}</pre></details>" if st.get("log") else "")
                  + "</div></div>")
     pk = bool(getattr(_req, "pk_host", "")) and bool(passkeys(_req.pk_host))
     # Action row: "Check" needs no auth (plain inline button); apply/rollback open the confirm overlay.
@@ -132,36 +178,43 @@ def update_html() -> str:
     btns = ""
     if on_branch:
         btns += _branch_controls(st)
+    elif non_ff_back:
+        lbl = esc(_ver_label(lat))
+        btns += (f"<button class='sm pri' data-upshow='apply' data-sha='{esc(lat['sha'])}' data-nonff='1' "
+                 f"data-title='Switch to {lbl}'>Switch to {lbl}</button>")
     elif newer and lat.get("fast_forward", True):
         lbl = esc(_ver_label(lat))
         btns += f"<button class='sm pri' onclick=\"updShow('apply','{esc(lat['sha'])}','Update to {lbl}')\">Update to {lbl}</button>"
     if not on_branch:
         btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
+    if copy_allowed(st, config.DEV):
+        btns += "<button class='sm' onclick=\"updShow('copy','','Copy the cards from prod again')\">Copy prod's cards again</button>"
     if prev.get("sha"):
         lbl = esc(_ver_label(prev))
         btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
     acts_hidden = " style='display:none'" if busy else ""
     rows += (f"<div class='row2' id='upacts'{acts_hidden}><div class='t'>"
              f"<div class='inl' style='margin-top:0'>{btns}</div>"
-             f"<span class='hint'>Updating or rolling back asks for the passcode{' or a passkey' if pk else ''} again.</span>"
+             f"<span class='hint'>Updating, rolling back or changing channel asks for the passcode{' or a passkey' if pk else ''} again.</span>"
              "<div id='upm' class='meta'></div></div></div>")
     # Live progress, seeded server-side so a reload mid-update (or a second tab) shows real state at once.
     seed = esc(st.get("state") or "") + ((" — " + esc(st.get("message"))) if st.get("message") else "")
     rows += (f"<div class='row2 uprog{' open' if busy else ''}' id='upprog'><div class='t' style='width:100%'>"
              "<div class='uprog-track'><div class='uprog-bar' id='upbar'></div></div>"
              f"<b id='upstate'>{seed}</b>"
-             f"<pre class='ulog' id='uplog'>{esc(chr(10).join((st.get('log') or [])[-12:]))}</pre>"
+             f"<pre class='ulog' id='uplog'>{esc(chr(10).join(st['log'][-12:]))}</pre>"
              "<div id='updone' class='meta'></div></div></div>")
     pk_opt = "<label class='meta'><input type='checkbox' id='uppk'> use my passkey</label>" if pk else ""
     overlay = ("<div class='ovl' id='upov'><div class='ovl-box'>"
                "<h3 id='uptitle'>Confirm</h3>"
+               "<div class='meta' id='upwarn' hidden></div>"
                f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
                "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>"
                f"{pk_opt}<div id='upovm' class='meta'></div>"
                "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
                "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
     js = _js("update.js") + ("<script>upT0=Date.now();upPoll();</script>" if busy else "")
-    return f"<h2 id='sec-update'>Hub version</h2><div class='card{' attn' if newer else ''}'>{rows}{overlay}</div>{js}"
+    return f"<h2 id='sec-update'>Hub version</h2><div class='card{' attn' if newer and not non_ff_back else ''}'>{rows}{overlay}</div>{js}"
 
 
 _UPDATE_JS = _asset("update.js")
@@ -479,16 +532,21 @@ def section_summaries(st: dict) -> dict:
         wait = len(pending_pairs())
         out["machines"] = (_n(len(load_devices()), "machine") + (f" · {wait} waiting for a PIN" if wait else ""), bool(wait))
     # Hub version
-    us = update_status()
+    us = status_view(update_status())
     if not us:
         out["version"] = ("Self-update isn't set up", False)
     else:
-        run, lat = us.get("running") or {}, us.get("latest") or {}
-        ver = (us.get("branch") if valid_branch(us.get("branch")) else "a branch") if us.get("track") == "branch" else _ver_label(run)
-        newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha")
-        tail = (" · updating…" if update_busy(us) else
-                (" · newer release" if us.get("track") == "releases" else " · newer on main") if newer else
-                " · up to date" if lat else "")
+        run, lat = us["running"], us["latest"]
+        ch = update_channel(us)
+        sha7 = run.get("sha", "")[:7]
+        newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha") and not (ch == "releases" and lat.get("fast_forward") is False)
+        if ch == "releases":
+            ver = _ver_label(run)
+            tail = (" · updating…" if update_busy(us) else " · newer release" if newer else " · up to date" if lat else "")
+        else:
+            name = ("branch " + (us["branch"] if valid_branch(us.get("branch")) else "a branch")) if ch == "branch" else "main"
+            ver = name + (f" @ {sha7}" if sha7 else "")
+            tail = " · updating…" if update_busy(us) else " · newer on main" if newer and ch == "main" else " · newer on the branch" if newer else ""
         out["version"] = (ver + tail, newer)
     # Reviewer
     tries = _login_seen["n"] if reviewer_required() else 0

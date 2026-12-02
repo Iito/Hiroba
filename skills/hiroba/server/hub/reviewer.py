@@ -35,7 +35,7 @@ REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
 REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke", "/api/reviewer/passcode-login",
                   "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
-                  "/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy",
+                  "/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy", "/api/update/channel",
                   "/api/push/subscribe", "/api/push/remove", "/api/push/test"}
 _rev_lock = threading.Lock()
 _login_fails: dict = {}  # address -> (wrong tries in a row, ts of the last one)
