@@ -106,6 +106,22 @@ class InstallContainerTest(unittest.TestCase):
         return json.loads((self.cfgdir / f"{name}.json").read_text())
 
     # -- create
+    def test_branch_prefix_is_validated_and_never_empty(self):
+        for bad in ("", "dev", "/", "dev//", "a b/", "../", "-x/", "a/b/", "x" * 32 + "/"):
+            r = self.container("--name", "bp", "--port", str(self.port + 5), "--src-url", str(self.origin), f"--branch-prefix={bad}", expect=1)
+            self.assertIn("branch_prefix", r.stdout + r.stderr, repr(bad))
+            self.assertFalse((self.cfgdir / "bp.json").exists(), repr(bad))
+        self.assertEqual(self.calls(), [])  # nothing ran
+        self.create_default("--branch-prefix", "next/")
+        self.assertEqual(self.cfg()["branch_prefix"], "next/")
+        # An existing hub: --branch-prefix isn't a key that can be rewritten with --allow-channels.
+        self.container("--allow-channels", "main", "--branch-prefix", "x/", expect=1)
+        self.assertEqual(self.cfg()["branch_prefix"], "next/")
+
+    def test_a_hub_made_without_the_option_gets_the_default_prefix(self):
+        self.create_default()
+        self.assertEqual(self.cfg()["branch_prefix"], "dev/")
+
     def test_create_writes_everything_the_design_names(self):
         r = self.create_default()
         h = self.home
@@ -116,7 +132,8 @@ class InstallContainerTest(unittest.TestCase):
                                "data": f"{h}/drafts", "config_dir": f"{h}/.config/hiroba", "project": "container", "container": "hiroba",
                                "image": "hiroba:latest", "test_image": "hiroba-test", "allow_channels": ["releases", "main", "branch"],
                                "min_base": "", "copy_from": "", "supplies_updater": True, "git_ssh_command": "",
-                               "state": f"{h}/.local/state/hiroba-updater/default", "allow_compose_changes": False})
+                               "state": f"{h}/.local/state/hiroba-updater/default", "allow_compose_changes": False,
+                               "branch_prefix": "dev/"})
         self.assertEqual((h / "hiroba-server" / ".deployed").read_text().strip(), self.sha)
         self.assertEqual((h / "hiroba-server" / "container" / "compose.yml").read_text(), "services: {}\n")
         env = (h / "hiroba-server" / "container" / ".env")
@@ -157,7 +174,11 @@ class InstallContainerTest(unittest.TestCase):
         self.assertEqual((cfg["src"], cfg["deploy"], cfg["data"], cfg["config_dir"]), (f"{h}/hiroba-dev-src", f"{h}/hiroba-dev-server",
                                                                                       f"{h}/drafts-dev", f"{h}/.config/hiroba-dev"))
         self.assertEqual((cfg["dev"], cfg["supplies_updater"], cfg["copy_from"], cfg["port"]), (True, False, str(prod), other))
-        self.assertEqual(json.loads((h / ".local/state/hiroba-updater/dev/channel.json").read_text())["channel"], "branch")
+        # The dev flag is the only difference: the same channels, and the same start on Releases.
+        self.assertEqual(json.loads((h / ".local/state/hiroba-updater/dev/channel.json").read_text())["channel"], "releases")
+        self.assertEqual(cfg["allow_channels"], self.cfg()["allow_channels"])
+        self.assertEqual(cfg["allow_channels"], ["releases", "main", "branch"])
+        self.assertEqual(cfg["branch_prefix"], self.cfg()["branch_prefix"])
         self.assertIn("HIROBA_DEV=1\n", (h / "hiroba-dev-server" / "container" / ".env").read_text())
         self.assertEqual(json.loads((h / ".config" / "hiroba-dev" / "config.json").read_text()), {"port": other, "dev": True})
         self.assertIn("PathExists=%h/drafts-dev/.review/update/request.json\nUnit=hiroba-dev-updater.service", (self.units / "hiroba-dev-updater.path").read_text())
@@ -385,16 +406,16 @@ class InstallContainerTest(unittest.TestCase):
         cfg = self.cfg()
         self.assertEqual(cfg, {"name": "default", "dev": False, "port": 8790, "src": f"{h}/hiroba-src", "deploy": f"{h}/hiroba-server",
                                "data": f"{h}/drafts", "config_dir": f"{h}/.config/hiroba", "project": "container", "container": "hiroba",
-                               "image": "hiroba:latest", "test_image": "hiroba-test", "allow_channels": ["releases"], "min_base": "",
+                               "image": "hiroba:latest", "test_image": "hiroba-test", "allow_channels": ["releases", "main", "branch"], "min_base": "",
                                "copy_from": "", "supplies_updater": True, "git_ssh_command": "ssh -i %s/.ssh/hiroba_deploy -o IdentitiesOnly=yes" % h,
-                               "state": f"{h}/.cache/hiroba-updater", "allow_compose_changes": False})
+                               "state": f"{h}/.cache/hiroba-updater", "allow_compose_changes": False, "branch_prefix": "dev/"})
         self.container("--name", "dev", "--adopt")
         dev = self.cfg("dev")
         self.assertEqual(dev, {"name": "dev", "dev": True, "port": self.port + 1, "src": f"{h}/hiroba-dev-src", "deploy": f"{h}/hiroba-dev-server",
                                "data": f"{h}/drafts-dev", "config_dir": f"{h}/.config/hiroba-dev", "project": "hiroba-dev", "container": "hiroba-dev",
-                               "image": "hiroba-dev:latest", "test_image": "hiroba-dev-test", "allow_channels": ["releases", "branch"],
+                               "image": "hiroba-dev:latest", "test_image": "hiroba-dev-test", "allow_channels": ["releases", "main", "branch"],
                                "min_base": "v0.20.0", "copy_from": f"{h}/drafts", "supplies_updater": False, "git_ssh_command": "",
-                               "state": f"{h}/.cache/hiroba-dev-updater", "allow_compose_changes": False})
+                               "state": f"{h}/.cache/hiroba-dev-updater", "allow_compose_changes": False, "branch_prefix": "dev/"})
         self.assertEqual(json.loads((h / ".cache/hiroba-dev-updater/channel.json").read_text())["channel"], "branch")
         self.assertEqual(json.loads((h / ".cache/hiroba-updater/channel.json").read_text())["channel"], "releases")
         self.assertEqual((h / ".cache" / "hiroba-updater" / "branch.json").read_text(), "{}")  # the existing state folder is kept
@@ -413,6 +434,20 @@ class InstallContainerTest(unittest.TestCase):
         self.assertTrue(backups[0].endswith("-default") or backups[1].endswith("-default"))
         # the host updater is in place, and a status for the Settings page needs no docker either
         self.assertTrue((h / ".local/share/hiroba-updater/updater.py").is_file())
+
+    def test_adopt_allows_every_channel_and_keeps_the_current_one(self):
+        self.hand_made()
+        # A real hub whose unit runs Main, and a dev hub whose unit runs Releases: nothing changes at adoption.
+        d = self.units / "hiroba-updater.service.d" / "src.conf"
+        d.write_text(d.read_text() + "Environment=HIROBA_TRACK=main\n")
+        dsvc = self.units / "hiroba-dev-updater.service"
+        dsvc.write_text(dsvc.read_text().replace("HIROBA_TRACK=branch", "HIROBA_TRACK=releases"))
+        self.container("--adopt")
+        self.container("--name", "dev", "--adopt")
+        self.assertEqual(self.cfg()["allow_channels"], ["releases", "main", "branch"])
+        self.assertEqual(self.cfg("dev")["allow_channels"], ["releases", "main", "branch"])
+        self.assertEqual(json.loads((self.home / ".cache/hiroba-updater/channel.json").read_text())["channel"], "main")
+        self.assertEqual(json.loads((self.home / ".cache/hiroba-dev-updater/channel.json").read_text())["channel"], "releases")
 
     def test_unadopt_restores_every_old_file_byte_for_byte(self):
         self.hand_made()
@@ -490,7 +525,6 @@ class InstallContainerTest(unittest.TestCase):
             "odd health url": lambda: svc.write_text(good.replace(f"http://127.0.0.1:{self.port + 1}/login", "http://evil.example/login")),
             "unknown channel": lambda: svc.write_text(good.replace("HIROBA_TRACK=branch", "HIROBA_TRACK=nightly")),
             "unbalanced quote": lambda: svc.write_text(good + 'Environment="A=b\n'),
-            "dev env without HIROBA_DEV": lambda: env.write_text(good_env.replace("HIROBA_DEV=1\n", "")),
             "env without a project": lambda: env.write_text(good_env.replace("COMPOSE_PROJECT_NAME=hiroba-dev\n", "")),
             "env names the real hub's project": lambda: env.write_text(good_env.replace("COMPOSE_PROJECT_NAME=hiroba-dev", "COMPOSE_PROJECT_NAME=container")),
         }

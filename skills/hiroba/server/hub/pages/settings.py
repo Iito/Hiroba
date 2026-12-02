@@ -14,7 +14,7 @@ from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
-from hub.update import (CHANNEL_NAMES, allowed_channels, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
+from hub.update import (CHANNEL_NAMES, allowed_channels, branch_prefix, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
                         update_channel, update_status, valid_branch)
 from hub import logo
 from hub.pages.base import _asset, _css, _js, ago, esc, page
@@ -71,13 +71,14 @@ def _branch_controls(st: dict) -> str:
     names = offered_branches(st)
     cur = st.get("branch") or ""
     first = next((b["name"] for b in names if b["name"] == cur), names[0]["name"] if names else "")
+    hint = f"<span class='meta'>Only branches named {esc(branch_prefix(st))}… are offered.</span>"
     out = "<button class='sm' onclick=\"updAct('branches')\">List branches</button>"
     if names:
         opts = "".join(f"<option value='{esc(b['name'])}' data-sha='{esc(b['sha'])}'{' selected' if b['name'] == first else ''}>"
                        f"{esc(b['name'])} ({esc(b['sha'][:7])})</option>" for b in names)
         out += (f"<select id='upbr' onchange='updBr()' aria-label='Branch'>{opts}</select>"
                 f"<button class='sm pri' id='updeploy' onclick='updDeploy()'>Deploy {esc(first)}</button>")
-    return out
+    return out + hint
 
 
 CHANNEL_WARN = ("This hub will run code that hasn't been released, on your real cards, with your agents connected. "
@@ -101,7 +102,8 @@ def _channel_row(st: dict, busy: bool) -> str:
         bopts = "".join(f"<option value='{esc(b['name'])}'{' selected' if b['name'] == br else ''}>{esc(b['name'])} ({esc(b['sha'][:7])})</option>"
                         for b in names)
         brsel = (f"<select id='upchbr' aria-label='Branch' hidden>{bopts}</select>" if names else
-                 "<span id='upchnb' class='meta' hidden>No branch list yet: change channel, then List branches.</span>")
+                 f"<span id='upchnb' class='meta' hidden>No branch list yet: change channel, then List branches. "
+                 f"Only branches named {esc(branch_prefix(st))}… are offered.</span>")
         warn = "" if config.DEV else esc(CHANNEL_WARN)
         hide = ' style="display:none"' if busy else ""
         ctl = (f"<div class='inl' id='upchctl' data-cur='{cur}' data-curbr='{esc(br)}' data-warn='{warn}'{hide}>"

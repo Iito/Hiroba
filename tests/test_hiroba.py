@@ -3285,8 +3285,8 @@ class HirobaTest(unittest.TestCase):
     # ---------- the dev channel: pick a branch on Settings ----------
 
     def branch_ready(self, **st):
-        shas = {"feature/x": "c" * 40, "main": "d" * 40, "fix/<b>": "e" * 40, "evil'><script>": "f" * 40, "badsha": "short"}
-        base = {"track": "branch", "branch": "feature/x", "running": {"sha": "c" * 40, "subject": "work in progress"}, "latest": None,
+        shas = {"dev/x": "c" * 40, "dev/y": "d" * 40, "main": "9" * 40, "dev/<b>": "e" * 40, "dev/evil'><script>": "f" * 40, "dev/badsha": "short"}
+        base = {"track": "branch", "branch": "dev/x", "running": {"sha": "c" * 40, "subject": "work in progress"}, "latest": None,
                 "branches": [{"name": n, "sha": v} for n, v in shas.items()]}
         return self.updater_ready(**{**base, **st})
 
@@ -3297,16 +3297,17 @@ class HirobaTest(unittest.TestCase):
     def test_settings_shows_the_running_branch_and_the_branch_picker(self):
         self.branch_ready()
         page = self.call("GET", "/settings/version")[1]
-        self.assertIn("Running <b class='uv'>feature/x</b> <span class='us'>(ccccccc)</span>", page)
+        self.assertIn("Running <b class='uv'>dev/x</b> <span class='us'>(ccccccc)</span>", page)
         self.assertIn("List branches", page)
-        self.assertIn("<option value='feature/x' data-sha='" + "c" * 40 + "' selected>feature/x (ccccccc)</option>", page)
-        self.assertIn("<option value='main' data-sha='" + "d" * 40 + "'>main (ddddddd)</option>", page)
-        self.assertIn(">Deploy feature/x</button>", page)
+        self.assertIn("<option value='dev/x' data-sha='" + "c" * 40 + "' selected>dev/x (ccccccc)</option>", page)
+        self.assertIn("<option value='dev/y' data-sha='" + "d" * 40 + "'>dev/y (ddddddd)</option>", page)
+        self.assertNotIn("value='main'", page)  # not under the prefix
+        self.assertIn(">Deploy dev/x</button>", page)
         self.assertIn("Copy prod's cards again", page)
         self.assertNotIn("Check for updates", page)
         # A name the updater would refuse is never offered, whatever status.json says.
         self.assertNotIn("script>", page[page.index("id='upbr'"):page.index("</select>")])
-        self.assertNotIn("fix/&lt;b&gt;", page)
+        self.assertNotIn("dev/&lt;b&gt;", page)
         self.assertNotIn("badsha", page)  # a sha that isn't 40 hex can't be sent back, so it isn't offered
         # The script puts the chosen branch into the request the page posts.
         js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
@@ -3349,7 +3350,7 @@ class HirobaTest(unittest.TestCase):
         d = self.branch_ready()
         cookie = self.reviewer()
         post = lambda body: self.call("POST", "/api/update/apply", body, ip="10.0.0.5", headers=cookie)[0]
-        good = {"branch": "feature/x", "sha": "c" * 40}
+        good = {"branch": "dev/x", "sha": "c" * 40}
         self.assertEqual(post(good), 401)
         self.assertEqual(post({**good, "passcode": "nope"}), 401)
         for name in ("../x", "a..b", "a//b", "a/", "x.lock", "a.lock/b", "a/.b", ".x", "-x", "--upload-pack=x", "a b", "a@{b",
@@ -3362,8 +3363,67 @@ class HirobaTest(unittest.TestCase):
         code, out = self.call("POST", "/api/update/apply", {**good, "passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)
         self.assertEqual(code, 202, out)
         req = json.loads((d / "request.json").read_text())
-        self.assertEqual((req["action"], req["branch"], req["sha"]), ("apply", "feature/x", "c" * 40))
+        self.assertEqual((req["action"], req["branch"], req["sha"]), ("apply", "dev/x", "c" * 40))
         self.assertEqual(json.loads((d / "status.json").read_text())["state"], "queued")
+
+    def test_the_branch_picker_offers_only_dev_branches_and_says_so(self):
+        names = ["main", "release/1.0", "feature/y", "next-0.22", "dev/", "devx", "DEV/x", "dev//x", "dev/../x", "dev/x", "dev/0.22"]
+        self.branch_ready(branches=[{"name": n, "sha": "c" * 40} for n in names])
+        page = self.call("GET", "/settings/version")[1]
+        picker = page[page.index("id='upbr'"):page.index("</select>", page.index("id='upbr'"))]
+        self.assertEqual(re.findall(r"<option value='([^']*)'", picker), ["dev/x", "dev/0.22"])
+        self.assertIn("Only branches named dev/… are offered.", page)
+        self.branch_ready(branches=[{"name": "main", "sha": "c" * 40}])
+        page = self.call("GET", "/settings/version")[1]
+        self.assertNotIn("id='upbr'", page)
+        self.assertIn("Only branches named dev/… are offered.", page)  # the hint is there when the list is empty
+        self.channel_ready("main", branches=[{"name": "main", "sha": "c" * 40}])
+        self.assertIn("Only branches named dev/… are offered.", self.call("GET", "/settings/version")[1])
+
+    def test_a_branch_outside_the_prefix_is_refused_with_400_and_nothing_is_written(self):
+        d = self.branch_ready()
+        cookie = self.reviewer()
+        post = lambda body: self.call("POST", "/api/update/apply", body, ip="10.0.0.5", headers=cookie)[0]
+        for name in ("main", "release/1.0", "feature/y", "next-0.22", "dev/", "dev", "devx", "DEV/x", "Dev/x", "dev//x", "dev/../x", " dev/x"):
+            self.assertEqual(post({"branch": name, "sha": "c" * 40, "passcode": "correct horse"}), 400, name)
+        self.assertFalse((d / "request.json").exists())
+        d = self.channel_ready()
+        for name in ("main", "release/1.0", "dev/", "DEV/x", "devx"):
+            code = self.chan_post({"channel": "branch", "branch": name, "passcode": "correct horse"}, cookie)[0]
+            self.assertEqual(code, 400, name)
+        self.assertFalse((d / "request.json").exists())
+        self.assertEqual(self.chan_post({"channel": "branch", "branch": "dev/x", "passcode": "correct horse"}, cookie)[0], 202)
+
+    def test_a_status_cannot_widen_the_prefix(self):
+        cookie = self.reviewer()
+        post = lambda b: self.call("POST", "/api/update/apply", {"branch": b, "sha": "c" * 40, "passcode": "correct horse"},
+                                   ip="10.0.0.5", headers=cookie)[0]
+        for bad in ("", "dev", "/", "a b/", "dev/\n", "../", 5, None, ["dev/"], {"a": 1}, "x" * 40 + "/"):
+            d = self.branch_ready(branch_prefix=bad, branches=[{"name": n, "sha": "c" * 40} for n in ("main", "dev/x", "feature/y")])
+            page = self.call("GET", "/settings/version")[1]
+            picker = page[page.index("id='upbr'"):page.index("</select>", page.index("id='upbr'"))]
+            self.assertEqual(re.findall(r"<option value='([^']*)'", picker), ["dev/x"], repr(bad))
+            self.assertEqual(post("main"), 400, repr(bad))
+            self.assertEqual(post("feature/y"), 400, repr(bad))
+            self.assertFalse((d / "request.json").exists(), repr(bad))
+        # A valid prefix from the host is followed (the host enforces it; the hub only narrows to it).
+        self.branch_ready(branch_prefix="next/", branches=[{"name": n, "sha": "c" * 40} for n in ("next/a", "dev/x")])
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Only branches named next/… are offered.", page)
+        self.assertIn("value='next/a'", page)
+        self.assertNotIn("value='dev/x'", page)
+        upd = importlib.import_module("hub.update")
+        self.assertEqual(upd.status_view({"state": "idle", "branch_prefix": "next/"})["branch_prefix"], "next/")
+        self.assertEqual(upd.status_view({"state": "idle", "branch_prefix": ""})["branch_prefix"], "dev/")
+        self.assertEqual(upd.status_view({"state": "idle"})["branch_prefix"], "dev/")  # an older updater says nothing
+
+    def test_the_hub_and_the_updater_share_the_default_prefix(self):
+        upd = importlib.import_module("hub.update")
+        src = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "updater" / "updater.py").read_text()
+        m = re.search(r'^DEFAULT_BRANCH_PREFIX = "([^"]*)"', src, re.M)
+        self.assertEqual(m.group(1), upd.DEFAULT_BRANCH_PREFIX)
+        m = re.search(r'^BRANCH_PREFIX_RE = re.compile\(r"([^"]*)"\)', src, re.M)
+        self.assertEqual(m.group(1), upd.BRANCH_PREFIX_RE.pattern)
 
     def test_copying_the_cards_again_needs_the_passcode(self):
         d = self.branch_ready()
@@ -3402,7 +3462,7 @@ class HirobaTest(unittest.TestCase):
     # ---------- channels: Releases, Main or a branch, chosen on Settings ----------
 
     def channel_ready(self, channel="releases", allow=("releases", "main", "branch"), **st):
-        shas = {"next-0.22": "c" * 40, "main": "d" * 40, "credits": "e" * 40}
+        shas = {"dev/0.22": "c" * 40, "main": "d" * 40, "credits": "e" * 40}
         base = {"channel": channel, "track": channel, "allow_channels": list(allow), "repo": "https://github.com/Iito/Hiroba",
                 "running": {"sha": "a" * 40, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0"},
                 "branches": [{"name": n, "sha": v} for n, v in shas.items()]}
@@ -3418,7 +3478,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/update/channel", ok, ip="10.0.0.5")[0], 401)  # no session
         self.assertEqual(self.chan_post({"channel": "main"}, cookie)[0], 401)                   # session, no re-auth
         self.assertEqual(self.chan_post({"channel": "main", "passcode": "nope"}, cookie)[0], 401)
-        self.assertEqual(self.chan_post({**ok, "channel": "branch", "branch": "next-0.22"}, cookie)[0], 409)  # not allowed here
+        self.assertEqual(self.chan_post({**ok, "channel": "branch", "branch": "dev/0.22"}, cookie)[0], 409)  # not allowed here
         for bad in ("nightly", "", None, 5, ["main"], {"a": 1}):
             self.assertEqual(self.chan_post({**ok, "channel": bad}, cookie)[0], 400, bad)
         self.assertFalse((d / "request.json").exists())  # nothing written by any of those
@@ -3437,12 +3497,12 @@ class HirobaTest(unittest.TestCase):
         post = lambda b: self.chan_post({"channel": "branch", "passcode": "correct horse", **b}, cookie)[0]
         for name in ("../x", "a..b", "x.lock", "--upload-pack=x", "a b", "$(id)", "a;b", "a" * 101, 5, ["main"], {"a": 1}, "credits"):
             self.assertEqual(post({"branch": name}), 400, name)
-        self.channel_ready(hidden_branches=["secret-tree"])
-        self.assertEqual(post({"branch": "secret-tree"}), 400)
+        self.channel_ready(hidden_branches=["dev/secret-tree"])
+        self.assertEqual(post({"branch": "dev/secret-tree"}), 400)
         self.assertFalse((d / "request.json").exists())
-        self.assertEqual(post({"branch": "next-0.22"}), 202)
+        self.assertEqual(post({"branch": "dev/0.22"}), 202)
         req = json.loads((d / "request.json").read_text())
-        self.assertEqual((req["action"], req["channel"], req["branch"]), ("channel", "branch", "next-0.22"))
+        self.assertEqual((req["action"], req["channel"], req["branch"]), ("channel", "branch", "dev/0.22"))
         self.channel_ready()
         self.assertEqual(post({}), 202)  # no list yet: switch first, then List branches
         self.assertNotIn("branch", json.loads((d / "request.json").read_text()))
@@ -3486,24 +3546,24 @@ class HirobaTest(unittest.TestCase):
         for gone in ("id='upch'", "id='upchgo'", "Change channel"):
             self.assertNotIn(gone, page)
         # On Main, with Branch allowed, the picker lists branches but never credits or a flagged one.
-        self.channel_ready("main", branches=[{"name": "next-0.22", "sha": "c" * 40}, {"name": "credits", "sha": "e" * 40},
-                                             {"name": "wip", "sha": "f" * 40, "hidden": True}, {"name": "okay", "sha": "1" * 40}])
+        self.channel_ready("main", branches=[{"name": "dev/0.22", "sha": "c" * 40}, {"name": "credits", "sha": "e" * 40},
+                                             {"name": "dev/wip", "sha": "f" * 40, "hidden": True}, {"name": "dev/okay", "sha": "1" * 40}])
         page = self.call("GET", "/settings/version")[1]
         self.assertIn("Channel <b class='uv'>Main</b>", page)
         self.assertIn("<option value='main' selected>Main</option>", page)
         picker = page[page.index("id='upchbr'"):page.index("</select>", page.index("id='upchbr'"))]
-        self.assertIn("next-0.22", picker)
-        self.assertIn("okay", picker)
-        for hidden in ("credits", "wip"):
+        self.assertIn("dev/0.22", picker)
+        self.assertIn("dev/okay", picker)
+        for hidden in ("credits", "dev/wip"):
             self.assertNotIn(hidden, picker)
         self.assertNotIn("Deploy ", page)
         self.assertIn("Check for updates", page)
 
     def test_the_branch_picker_drops_credits_even_when_an_old_updater_lists_it(self):
-        self.branch_ready(branches=[{"name": "credits", "sha": "e" * 40}, {"name": "feature/x", "sha": "c" * 40}])
+        self.branch_ready(branches=[{"name": "credits", "sha": "e" * 40}, {"name": "dev/x", "sha": "c" * 40}])
         page = self.call("GET", "/settings/version")[1]
         self.assertNotIn("credits", page)
-        self.assertIn("feature/x", page)
+        self.assertIn("dev/x", page)
         cookie = self.reviewer()
         self.assertEqual(self.call("POST", "/api/update/apply", {"branch": "credits", "sha": "e" * 40, "passcode": "correct horse"},
                                    ip="10.0.0.5", headers=cookie)[0], 400)
@@ -3515,12 +3575,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(set(m.group(1).split(",")), set(upd.HIDDEN_BRANCHES))
 
     def test_a_branch_channel_hub_shows_branch_controls_and_a_main_hub_does_not(self):
-        self.channel_ready("branch", branch="next-0.22")
+        self.channel_ready("branch", branch="dev/0.22")
         page = self.call("GET", "/settings/version")[1]
         self.assertIn("Channel <b class='uv'>Branch</b>", page)
-        self.assertIn("Branch next-0.22: code under test.", page)
+        self.assertIn("Branch dev/0.22: code under test.", page)
         self.assertIn("List branches", page)
-        self.assertIn(">Deploy next-0.22</button>", page)
+        self.assertIn(">Deploy dev/0.22</button>", page)
         self.channel_ready("main")
         for gone in ("List branches", "id='upbr'"):
             self.assertNotIn(gone, self.call("GET", "/settings/version")[1])
