@@ -6,6 +6,8 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- A dev hub's menu footer names what it runs ("Hiroba v0.22.0 · DEV · next-0.22 @ 26db94e"), with no
+  link to release notes that may not exist yet.
 - A dev hub's branch picker no longer lists `credits` (it holds only the README's generated table),
   and the updater refuses to deploy it. `HIROBA_SKIP_BRANCHES` names others.
 - Card titles accept Japanese punctuation: 「」『』【】（）［］〈〉《》・、。〜～！？：…‥ and the ideographic

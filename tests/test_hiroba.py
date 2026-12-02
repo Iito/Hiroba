@@ -2774,6 +2774,15 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(mine & shared, set(), page)
         self.assertIn("saveOut(", self.call("GET", "/settings/features")[1])
 
+    def test_a_dev_hubs_footer_names_the_branch_and_commit_and_links_nowhere(self):
+        version = json.loads((SERVER / "version.json").read_text())["version"]
+        self.s.config.DEV = True
+        self.updater_ready(track="branch", branch="next-0.22", repo="https://github.com/Iito/Hiroba",
+                           running={"sha": "abc1234" + "0" * 33, "subject": "x"})
+        page = self.call("GET", "/settings")[1]
+        self.assertIn(f"<div class='sfoot'>Hiroba v{version} · DEV · next-0.22 @ abc1234</div>", page)
+        self.assertNotIn(f"/releases/tag/v{version}", page)
+
     def test_the_menu_ends_with_the_hub_version(self):
         version = json.loads((SERVER / "version.json").read_text())["version"]
         plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
