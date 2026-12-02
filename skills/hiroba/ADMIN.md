@@ -73,79 +73,94 @@ The hub can tell the reviewer's phone or computer that a new card is waiting, wi
 - The hub only sends to those push services. `"push_hosts": ["push.example.net"]` adds another, and `"push_subject"` sets the contact URL or `mailto:` the hub signs its pushes with (default: this project's page).
 - The hub's push key pair lives in `<root>/.review/vapid.json` (mode 600); the subscribed devices in `push.json`. Settings lists each device with a **Test** and a **Remove** button. A device the push service reports as gone is dropped on its own.
 
-### Self-update
+### Self-update and channels
 
-When the hub runs in the container, the user can update it from Settings → **Hub version**: **Check for updates** shows the newest release, **Update to …** installs it, **Roll back to …** goes back one version. A release is a `vX.Y.Z` tag on `main`; untagged pushes are never offered. Updating or rolling back asks for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs what the clone's remote tagged, after its tests pass: point the clone only at a repo you trust.
+A hub that runs in the container updates itself from Settings → **Hub version**, on a **channel** you choose. **Check for updates** shows what is newer, **Update to …** (or **Deploy**) installs it, **Roll back to …** goes back one version. Updating, rolling back and changing channel ask for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs what the clone's remote holds, after its tests pass: point the clone only at a repo you trust.
 
-The hub itself never touches Docker. It writes `<root>/.review/update/request.json`; `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page:
+| Channel | What the hub runs | Moves when |
+|---|---|---|
+| **Releases** (default) | the newest `vX.Y.Z` tag that `main` contains, only as a fast-forward of what runs | you click **Update to …** |
+| **Main** | the tip of `main` | you click it; nothing follows `main` by itself |
+| **Branch** | any branch of the repo, picked on the page (never `credits` or a pull-request ref) | you click **Deploy** |
 
-1. Fetch `main` and its tags into its own clone. Only the highest `vX.Y.Z` tag that `main` contains is deployed, and only as a fast-forward of what runs (a rewritten `main` needs a hand deploy). A hub running ahead of the newest release is offered nothing until a release passes it. To follow every push to `main` instead, set `HIROBA_TRACK=main` in the drop-in below.
-2. Run `tests/test_hiroba.py`, `tests/test_hiroba_ids.py`, `tests/test_reference_store.py` and `tests/test_webpush.py` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
-3. Copy the running server folder to `<server>.prev`, copy the new version in (keeping `container/.env`), `docker compose up -d --build`.
-4. Wait up to 90 s for `/login` to answer; if it doesn't, put `<server>.prev` back.
+A channel change deploys nothing: it runs a check, and the page then offers the next step. The hub's own page only lists the channels the host config allows (`allow_channels`; Releases is always allowed, so a hub can always come back). Coming back to Releases from a commit that isn't an ancestor of the newest tag offers **Switch to vX.Y.Z**, one allowed non-fast-forward with a note that newer code may have changed data.
 
-One-time setup on the server (as the user that runs the container, with linger on):
+Off Releases a real (non-dev) hub runs code that hasn't been released, on your real cards, with your agents connected. So: the page asks for the passcode and says so, every page carries a strip ("MAIN · abc1234", "BRANCH name · abc1234"), the tests still run first, `.prev` and rollback still work, and when it first leaves Releases the updater copies `.review` to `<data>.before-main` (or `-branch`) beside the drafts folder (mode 700, no `update/`, links not followed). A tree whose `container/compose.yml` isn't byte-identical to a released one (the newest release on `main`, or the newest the tree itself contains) is refused off Releases, because a compose file can mount any host folder; set `allow_compose_changes` in the host config to deploy one anyway. `min_base` (a tag the tree must contain) applies on Main and Branch. Deploys on Branch are limited to one per `HIROBA_APPLY_INTERVAL` seconds (default 60).
+
+The hub itself never touches Docker. It writes `<root>/.review/update/request.json` (`id`, `action`, `sha`, `branch`, `channel`, `allow_non_ff`, `ts`, `by`); `server/updater/updater.py`, started on the host by a systemd user path unit, does the work and writes `status.json` for the page. For a release it:
+
+1. Fetches `main` and its tags into its own clone. A hub running ahead of the newest release is offered nothing until a release passes it.
+2. Runs the test files named in `updater/tests.txt` in a throwaway container (`container/Dockerfile.test`). A failure stops here; the running hub is untouched.
+3. Copies the running server folder to `<server>.prev`, copies the new version in (keeping `container/.env`), `docker compose up -d --build`.
+4. Waits up to 90 s for `/login` to answer; if it doesn't, puts `<server>.prev` back.
+
+#### The installer
+
+One installer for everything. `install.sh` with no `--container` installs the non-container service as before; with `--container` it sets up a container hub and its updater:
 
 ```bash
-git clone https://github.com/Iito/hiroba.git ~/hiroba-src                   # or your fork; no key needed
-git -C ~/hiroba-src rev-parse v0.15.0^{commit} > ~/hiroba-server/.deployed   # the release the running copy is exactly
-mkdir -p ~/.config/systemd/user && cp ~/hiroba-server/updater/hiroba-updater.{path,service} ~/.config/systemd/user/
-systemctl --user daemon-reload && systemctl --user enable --now hiroba-updater.path
-python3 ~/hiroba-server/updater/updater.py --init                               # first status for the page
+install.sh --container [--name N] [--port P] [--dev] [--copy-from ROOT] [--src-url URL]
+           [--allow-channels releases,main,branch] [--channel releases|main|branch]
+install.sh --container [--name N] --remove [--yes] [--purge-data] | --adopt | --unadopt
+install.sh --container [--name N] --allow-channels LIST      # a hub that exists: rewrites only that key
+install.sh --updater-rollback
 ```
 
-If the clone isn't `~/hiroba-src`, or it is a private fork fetched with a read-only deploy key, add a drop-in (`systemctl --user edit hiroba-updater.service`):
+Every form takes `--dry-run`, which prints exactly what would be written and run and changes nothing. A new hub gets all three channels allowed (Releases chosen, or Branch for `--dev`). The default hub is the one without `--name` and keeps today's names; a named hub derives everything from its name (the name is `[a-z0-9][a-z0-9-]{0,20}`; `default`, `test`, `updater` and anything ending `-test` are refused):
 
-```ini
-[Service]
-Environment=HIROBA_SRC=%h/my-hiroba
-Environment="GIT_SSH_COMMAND=ssh -i %h/.ssh/hiroba_deploy -o IdentitiesOnly=yes -o BatchMode=yes"
-```
+| | default | `--name dev` |
+|---|---|---|
+| project / container / image | `container` / `hiroba` / `hiroba:latest` | `hiroba-dev` / `hiroba-dev` / `hiroba-dev:latest` |
+| server, clone, data | `~/hiroba-server`, `~/hiroba-src`, `~/drafts` | `~/hiroba-dev-server`, `~/hiroba-dev-src`, `~/drafts-dev` |
+| hub config | `~/.config/hiroba` | `~/.config/hiroba-dev` |
+| units | `hiroba-updater.{path,service}` | `hiroba-dev-updater.{path,service}` |
+| test image | `hiroba-test` | `hiroba-dev-test` |
 
-### Dev channel
+A named hub needs its own `--port`. Creating a hub writes the folders and the clone, deploys the newest release once, writes `container/.env`, the host config and the units, starts the container through the updater and runs `--init`. `--remove` deletes only what that hub's host config lists, keeps the drafts folder unless `--purge-data`, and refuses the default hub without `--yes`. The host updater itself is put in `~/.local/share/hiroba-updater/updater.py` and is never replaced by an older tree.
 
-A second hub, on the same machine, for trying a branch of the repo on a copy of the real hub's cards. Settings → **Hub version** on the dev hub lists the repo's branches, **Deploy** puts the chosen one on dev after its tests pass, and **Copy prod's cards again** refreshes the copy. Only a click deploys: dev never follows a branch by itself. The real hub is never written to.
+**The host config**, `~/.config/hiroba-updater/<name>.json` (folder 700, file 600, written only by `install.sh --container`, never mounted into a container): `name`, `dev`, `port`, `src`, `deploy`, `data`, `config_dir`, `project`, `container`, `image`, `test_image`, `allow_channels`, `min_base`, `copy_from`, `supplies_updater`, `git_ssh_command`, `state`, `allow_compose_changes`. Paths are absolute, plain characters, and resolve inside your home folder; an unknown key or a bad value stops the updater before it runs anything. The updater passes project, container, image, dev flag, data and config folder to compose as environment from this file (compose lets the environment win over `container/.env`), so `.env` is a generated convenience for `docker compose` by hand, and the updater refuses to run if it disagrees. The state folder (`~/.local/state/hiroba-updater/<name>/`: `lock`, `channel.json`, `branch.json`, `last-apply`) is host-only too: the channel lives there.
 
-What dev is: `"dev": true` in its config. It answers no agent (no token, no paired keys, no same-machine rule: agent calls get 403), pairs nothing, sends no push, and every page carries an orange DEV strip with the branch and commit. It has its own port, container, image, compose project, server folder, drafts folder, config folder, clone, updater units and passcode. Nothing of the real hub's is shared except the build lock.
+The units are a generated pair per hub and carry no settings: `PathExists=<data>/.review/update/request.json` and `ExecStart=/usr/bin/python3 %h/.local/share/hiroba-updater/updater.py --hub <name>`. Only `install.sh` writes them; don't edit them or add drop-ins.
+
+#### What the host believes
+
+The hub's container can write its data folder, and on Main or Branch it runs unreleased code, so nothing in `request.json` is trusted beyond four things: an action from a fixed list; a channel name, if it is in that hub's `allow_channels`; a branch name that passes `valid_branch`, is in a fresh `ls-remote --heads` and isn't hidden; a sha equal to the tip the updater fetched itself. Paths, port, project and image names, the clone's remote, `min_base`, `copy_from`, `dev`, `allow_channels` and `allow_compose_changes` are host-only. So `allow_channels` is the real lock: a hub bug can at worst deploy a branch of the repo you already trust, after tests, and only if you allowed that channel. To change it: `install.sh --container --name N --allow-channels releases,main`.
+
+Before any docker call, for every hub, the updater checks that its project, container, image, test image, port, config folder, data folder, deploy folder, clone and state folder differ from those of every other registered hub (and that no folder contains another's, nor the updater's own folders), that a named hub uses none of the default names, and that `copy_from` (honoured only on a dev hub) overlaps nothing but another hub's data folder. One unreadable config file in `~/.config/hiroba-updater/` stops them all.
+
+**Which updater code runs.** The host runs one copy of `updater.py` for every hub. It is replaced only by `install.sh`, run by you, or by the updater itself after it deploys a verified release tag (`vX.Y.Z`, merged in `origin/main`, higher than the installed version) to a hub that is on Releases, has `supplies_updater: true` and came up healthy. That file is taken with `git show <tag>:…` from the hub's clone, kept as `updater.py.prev`, and `install.sh --updater-rollback` puts the previous one back and stops that release being promoted again. A hub on Main or Branch never supplies host code, and the copy that was just deployed is never run on the host: the refresh after a switch runs the host copy. Dev hubs get `supplies_updater: false` (their clone may point at a fork); the cost is that an updater change can't be tried on a dev hub.
+
+#### A second hub for trying a branch (dev)
+
+A second hub on the same machine, for trying a branch of the repo on a copy of the real hub's cards: `install.sh --container --name dev --port 8791 --dev --copy-from ~/drafts`. Its Settings → **Hub version** lists the repo's branches, **Deploy** puts the chosen one on dev after its tests pass, and **Copy prod's cards again** refreshes the copy (offered on any channel of a dev hub that has a copy source). Only a click deploys. The real hub is never written to. Dev is separate from channel: any hub can be on any allowed channel.
+
+What dev is: `"dev": true` in its hub config. It answers no agent (no token, no paired keys, no same-machine rule: agent calls get 403), pairs nothing, sends no push, and every page carries an orange DEV strip with the branch and commit. It has its own port, container, image, compose project, server folder, drafts folder, config folder, clone, units and passcode. Nothing of the real hub's is shared except the build lock.
 
 What the copy takes from the real hub's drafts folder, with `rsync --delete --safe-links`, after the tests pass and before the new hub starts, and again on **Copy prod's cards again**: the cards, `state.json`, `decisions.jsonl`, `findings.jsonl`, owners, settings, versions. What it never takes (and never deletes on the dev side): `reviewer.json` (passcode and sessions), `devices.json`, `push.json` and `vapid.json`, `polls.json`, `update/` (a copied `request.json` would start the dev updater), a local `reference.sqlite3`, `.watch_cursor` and `*.tmp`. The real folder is only the source: no hard links, nothing removed from it, and the updater refuses folders that contain each other.
 
-Sample cards: a dev hub also starts with one `SAMPLE - ...` card of each kind (Slack, GitHub and email drafts, a decision, a three-question decision, a `[go]`, a `[done]`, a findings card, two reports, a backlog item), shipped in `dev_samples/`, so a UI change can be checked on every kind. They are copied over the drafts folder at every start (the deploy and the card copy both restart the hub), reset to pending, and nothing happens on any click; no other file is touched, and a normal hub never gets them.
+Sample cards: a dev hub also starts with one `SAMPLE - ...` card of each kind (Slack, GitHub and email drafts, a decision, a three-question decision, a `[go]`, a `[done]`, a findings card, two reports, a backlog item), shipped in `dev_samples/`, so a UI change can be checked on every kind. They are copied over the drafts folder at every start, reset to pending, and nothing happens on any click; no other file is touched, and a normal hub never gets them.
 
-Read-only reference: give dev a Postgres role that can only `SELECT` and set `"database_url"` to it. A dev hub opens the reference without creating tables or seeding rules, browses and searches it, and answers every save with 403 "The reference is read-only on this hub." The grants are the barrier, not the hub. With the default SQLite store the copy leaves `reference.sqlite3` out, so dev starts with an empty reference.
+Read-only reference: give dev a Postgres role that can only `SELECT` and set `"database_url"` to it in `~/.config/hiroba-dev/config.json`. A dev hub opens the reference without creating tables or seeding rules, browses and searches it, and answers every save with 403 "The reference is read-only on this hub." The grants are the barrier, not the hub. With the default SQLite store the copy leaves `reference.sqlite3` out, so dev starts with an empty reference.
 
-Setup, next to a working hub (every name below is a placeholder; none is shared with the real hub):
+What the installer doesn't do for dev:
 
 1. A read-only database role, if the real hub uses Postgres: `CREATE ROLE hiroba_ro LOGIN PASSWORD '...' NOSUPERUSER NOCREATEDB NOCREATEROLE CONNECTION LIMIT 5; GRANT CONNECT ON DATABASE hiroba TO hiroba_ro;`, then in that database `GRANT USAGE ON SCHEMA public TO hiroba_ro; REVOKE CREATE ON SCHEMA public FROM hiroba_ro; GRANT SELECT ON ALL TABLES IN SCHEMA public TO hiroba_ro; ALTER DEFAULT PRIVILEGES FOR ROLE hiroba IN SCHEMA public GRANT SELECT ON TABLES TO hiroba_ro;`. Check `pg_hba.conf` lets the role in.
-2. Its own clone and server folder: `git clone <repo> ~/hiroba-dev-src`, then copy `skills/hiroba/server` of a release that has the dev channel to `~/hiroba-dev-server` and deploy it by hand once. Its `container/.env` must keep it off the real hub:
-   ```
-   COMPOSE_PROJECT_NAME=hiroba-dev
-   HIROBA_NAME=hiroba-dev
-   HIROBA_IMAGE=hiroba-dev:latest
-   HIROBA_DEV=1
-   HIROBA_DATA=/home/<you>/drafts-dev
-   HIROBA_CONFIG_DIR=/home/<you>/.config/hiroba-dev
-   HIROBA_UID=...   HIROBA_GID=...
-   ```
-   Without the project name a dev `up` would replace the real container. The updater doesn't take that on trust: in branch mode, before any `docker` call, it reads this file (the updater's own environment wins, as in compose) and refuses the request, touching nothing, unless `COMPOSE_PROJECT_NAME` is not `container`, `HIROBA_NAME` is not `hiroba`, `HIROBA_IMAGE` is not `hiroba:latest`, `HIROBA_DEV` is `1`, `HIROBA_CONFIG_DIR` is not `~/.config/hiroba` and `HIROBA_DATA` is the updater's `HIROBA_DATA`. It also refuses if its deploy folder is the real hub's (`HIROBA_PROD_DEPLOY`, default `~/hiroba-server`) or the drafts folder overlaps it, and it passes `-p <project>` on every compose call. Prod's calls pass `-p` too (its `COMPOSE_PROJECT_NAME` if set, else `container`).
-   Needs Docker Compose v2.3.3 or later (the compose file's top-level `name:`); check `docker compose version`.
-3. Its config, `~/.config/hiroba-dev/config.json` (mode 600), with its own port and no `token`: `{"port": 8791, "host": "0.0.0.0", "dev": true, "hostnames": ["dev.inbox.example.com"], "trusted_proxies": [...same as the real hub], "allowed_ips": [...same], "database_url": "postgresql://hiroba_ro:...@127.0.0.1:5432/hiroba"}`. Make the first copy by hand with the rsync line above (the excludes matter), then start it.
-4. Its updater, as user units (copy the real ones and rename them `hiroba-dev-updater.{path,service}`; the path unit watches `%h/drafts-dev/.review/update/request.json`). The service copies the updater from the real hub's deploy, so the only code that runs on the host outside a container is released code (the cost: an updater change can't be tried on dev):
-   ```ini
-   ExecStartPre=/bin/cp %h/hiroba-server/updater/updater.py %h/.cache/hiroba-dev-updater.py
-   ExecStart=/usr/bin/python3 %h/.cache/hiroba-dev-updater.py
-   Environment=HIROBA_SRC=%h/hiroba-dev-src HIROBA_DEPLOY=%h/hiroba-dev-server HIROBA_DATA=%h/drafts-dev
-   Environment=HIROBA_TRACK=branch HIROBA_HEALTH=http://127.0.0.1:8791/login HIROBA_COPY_FROM=%h/drafts
-   Environment=HIROBA_MIN_BASE=v0.20.0 HIROBA_UPDATER_STATE=%h/.cache/hiroba-dev-updater HIROBA_TEST_IMAGE=hiroba-dev-test
-   ```
-   `HIROBA_MIN_BASE` is the first release that has the dev channel (v0.20.0): a branch that doesn't contain it (so has the old fixed container name) is refused. Enable the path unit and run the updater once with `--init`.
-5. A name, a proxy host and a certificate for the dev hub, the way the real hub's were made; a firewall rule only for the proxy. Then set its own passcode: `docker exec -it hiroba-dev python3 /app/serve.py set-passcode`. `reviewer.json` is never copied, because dev runs code you haven't released yet.
+2. Its hub config, `~/.config/hiroba-dev/config.json` (mode 600; the installer writes `port` and `dev`): add `"host": "0.0.0.0"`, `"hostnames": ["dev.inbox.example.com"]`, `"trusted_proxies": [...same as the real hub]`, `"allowed_ips": [...same]`, `"database_url": "postgresql://hiroba_ro:...@127.0.0.1:5432/hiroba"`, and no `token`.
+3. A name, a proxy host and a certificate for the dev hub, the way the real hub's were made; a firewall rule only for the proxy. Then set its own passcode: `docker exec -it hiroba-dev python3 /app/serve.py set-passcode`. `reviewer.json` is never copied, because dev runs code you haven't released yet.
 
 Passkeys are per hostname (the passkey's relying party is the name in the address bar), so on the dev name you sign in with the dev passcode once and add a dev passkey in Settings → Passkeys; the phone then holds one per name. Cookies are per host as well, so the real hub's sign-in is never sent to dev.
 
-Every image build (the test image, `compose up --build`) takes the build lock (`HIROBA_BUILD_LOCK`, default `~/.cache/hiroba-build.lock`) that the real updater takes too, so the two never build at once on a small machine. The test runs themselves are outside it, and a rollback waits for it at most `HIROBA_ROLLBACK_LOCK_WAIT` seconds (default 120) and then restores without it. The copy's restart is `up -d --no-build`: it never builds, so if the dev image is missing it fails and says so (deploy a branch instead). Branch deploys are limited to one per `HIROBA_APPLY_INTERVAL` seconds (default 60); a request inside that window is refused with the wait. The copy leaves `polls.json` out, so a click copied from the real hub shows on dev as not picked up. The updater lists only `refs/heads/*` of the repo (never pull-request refs), checks every branch name again, and fetches only the chosen branch by an explicit refspec. Branch code runs in a host-networked container as the dev user: it can read the dev folder and the read-only database password. Deploy only branches of a repo you trust.
+Every image build (the test image, `compose up --build`) takes the build lock (`HIROBA_BUILD_LOCK`, default `~/.cache/hiroba-build.lock`) that every updater on the machine shares, so two never build at once on a small machine. The test runs themselves are outside it, and a rollback waits for it at most `HIROBA_ROLLBACK_LOCK_WAIT` seconds (default 120) and then restores without it. The copy's restart is `up -d --no-build`: it never builds, so if the dev image is missing it fails and says so (deploy a branch instead). The updater lists only `refs/heads/*` of the repo (never pull-request refs), checks every branch name again, and fetches only the chosen branch by an explicit refspec. Branch code runs in a host-networked container as the hub's user: on a dev hub it can read the dev folder and the read-only database password; on a real hub, everything that hub can. Deploy only branches of a repo you trust.
 
-Removal: `systemctl --user disable --now hiroba-dev-updater.path`; `docker compose -f container/compose.yml down` in `~/hiroba-dev-server`; `docker rmi hiroba-dev:latest hiroba-dev-test`; delete `~/hiroba-dev-server{,.prev}`, `~/hiroba-dev-src`, `~/drafts-dev`, `~/.config/hiroba-dev`, `~/.cache/hiroba-dev-updater`, the two unit files, the proxy host, DNS record and firewall rule; `DROP OWNED BY hiroba_ro; DROP ROLE hiroba_ro;`. The real hub is untouched.
+A private fork fetched with a read-only deploy key: put `git_ssh_command` in the hub's host config (the installer writes it from a unit's `GIT_SSH_COMMAND` when it adopts one).
+
+#### An existing hand-made install
+
+The unit files from before still work: `updater.py` without `--hub` reads the environment (`HIROBA_SRC`, `HIROBA_DEPLOY`, `HIROBA_DATA`, `HIROBA_TRACK`, `HIROBA_MIN_BASE`, `HIROBA_COPY_FROM`, `HIROBA_HEALTH`, `HIROBA_UPDATER_STATE`, `HIROBA_TEST_IMAGE`, `GIT_SSH_COMMAND`) exactly as it did, and has no channels. Its unit copies the deployed `updater.py` before each run, so on `HIROBA_TRACK=main` the copy of the updater that runs is the deployed one; adopting closes that.
+
+`install.sh --container [--name N] --adopt` turns one such hub into a registered one without touching Docker. Run it with `--dry-run` first. It takes the updater's lock (and refuses while an update runs), reads the unit's environment and drop-ins and `container/.env`, refuses if they disagree about the drafts folder or name something unsafe, writes the host config with the values it found (the channel from `HIROBA_TRACK`; `allow_channels` is Releases plus that channel; a dev hub gets `supplies_updater: false`; the existing state folder is kept), copies the old units and drop-ins to `~/.config/hiroba-updater/backup-<date>-<name>/`, installs the host updater, rewrites the two units under the same names, removes the drop-ins, reloads systemd and restarts the path unit. `--unadopt` restores the backed-up files byte for byte and removes the host config. Afterwards `install.sh --container --name N --allow-channels releases,main,branch` opens the channels, and `python3 ~/.local/share/hiroba-updater/updater.py --hub N --init` refreshes the page's status.
+
+The non-container service install has no channels: this hub runs as a service, so update it with `git pull` and `install.sh`.
 
 ### Reference store setup
 

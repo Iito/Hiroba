@@ -24,6 +24,17 @@ just finds no request and exits.
 
 It writes <drafts>/.review/update/status.json for the page. Stdlib only, like the hub.
 
+Two ways to say which hub this is. `updater.py --hub NAME` reads ~/.config/hiroba-updater/NAME.json, a file
+only install.sh writes (see load_config): paths, port, compose names, the channel a hub may ask for. Nothing in
+a request can change any of it. The channel itself (releases, main or branch) is host state in
+<state>/channel.json; a `channel` request moves it, but only to a channel the config's allow_channels lists
+("releases" always). Every compose call is preceded by the isolation guard across ALL registered hubs, and
+the compose environment comes from the config, so container/.env can only agree with it. The host runs one
+copy of this script (~/.local/share/hiroba-updater/updater.py) for every hub; it is replaced only by install.sh
+or by promote_updater (after a healthy deploy of a verified release tag on a hub that is on Releases). A hub
+on Main or Branch never supplies host code, and nothing deployed is ever run on the host.
+
+Without --hub it reads the environment as it always did (old units keep working):
 Paths (environment overrides): HIROBA_SRC (a clone of the repo; the public one over HTTPS
 needs no key), HIROBA_DEPLOY (the server folder compose runs from), HIROBA_DATA (the drafts
 folder the container mounts), HIROBA_TRACK ("releases", the default: the newest vX.Y.Z tag on
@@ -44,6 +55,7 @@ import json
 import re
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -78,6 +90,16 @@ MARK = ".deployed"  # the commit a server folder holds, written by this script
 LOCK = Path(os.environ.get("HIROBA_UPDATER_STATE", HOME / ".cache" / "hiroba-updater")) / "lock"
 BRANCH_FILE = LOCK.parent / "branch.json"  # host-only: the branch and commit the dev hub runs (and the one before)
 APPLY_FILE = LOCK.parent / "last-apply"  # host-only: when the last branch deploy started
+
+CHANNELS = ("releases", "main", "branch")
+HUB: dict | None = None  # the validated host config of the hub this run serves (--hub); None: environment form
+HUB_NAME = ""
+ALLOWED: list = [TRACK]  # the channels a request may move to
+SWITCH_BACK = False  # channel.json: this hub just came back to Releases, so one non-fast-forward is allowed
+CONFIG_DIR = HOME / ".config" / "hiroba-updater"
+SHARE_DIR = HOME / ".local" / "share" / "hiroba-updater"
+HOST_UPDATER = SHARE_DIR / "updater.py"
+HOST_VERSION = ""
 
 status: dict = {}
 _dir_fd = -1
@@ -115,6 +137,11 @@ def read_file(name: str) -> str | None:
 
 def save() -> None:
     status["updated"] = int(time.time())
+    status.update(channel=TRACK, allow_channels=list(ALLOWED),
+                  copy_available=bool(COPY_FROM) and (HUB is not None or TRACK == "branch"),
+                  hidden_branches=sorted(SKIP_BRANCHES))
+    if HUB is not None:
+        status.update(hub=HUB_NAME, host_updater=HOST_VERSION)
     tmp = f".status.{os.getpid()}.tmp"
     try:
         os.unlink(tmp, dir_fd=_dir_fd)
@@ -138,9 +165,9 @@ def step(state: str, message: str) -> None:
     log(f"[{state}] {message}")
 
 
-def run(cmd: list, cwd: Path | None = None, timeout: int = 600, check: bool = True) -> str:
+def run(cmd: list, cwd: Path | None = None, timeout: int = 600, check: bool = True, env: dict | None = None) -> str:
     log("$ " + " ".join(str(c) for c in cmd))
-    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run([str(c) for c in cmd], cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
     out = (r.stdout + r.stderr).strip()
     for line in out.splitlines()[-30:]:
         log("  " + line)
@@ -231,6 +258,12 @@ def check() -> str:
     status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
     # Running something newer than the latest release (deployed by hand, or from main before): nothing
     # to offer until a release passes it.
+    if TRACK == "releases" and SWITCH_BACK and tip and run_sha and tip != run_sha and not ancestor(run_sha, tip):
+        # Back on Releases from main or a branch: the newest release isn't a fast-forward of what runs, once.
+        status["latest"] = {"sha": tip, "subject": commit(tip).get("subject", ""), "checked": int(time.time()),
+                            "fast_forward": False, "switch_back": True, "commits": [], "tag": tag}
+        step("idle", f"back on Releases: switch to {tag}")
+        return tip
     ahead = bool(tag) and tip != run_sha and ancestor(tip, run_sha)
     if not tip or ahead:
         status["latest"] = {"sha": run_sha, "subject": commit(run_sha).get("subject", ""), "checked": int(time.time()),
@@ -342,7 +375,7 @@ def rate_limit() -> None:
 
 
 def apply_branch(branch, want) -> None:
-    dev_guard()
+    guard()
     if not valid_branch(branch):
         raise RuntimeError("that isn't a branch name this updater will deploy")
     want = want if isinstance(want, str) else ""
@@ -359,6 +392,7 @@ def apply_branch(branch, want) -> None:
         record_branch(branch, tip)
         step("idle", "already running that version")
         return
+    check_compose(tip)
     rate_limit()
     old_sha = deployed(DEPLOY)
     before = {"branch": running_branch(old_sha), "sha": old_sha}
@@ -369,7 +403,348 @@ def apply_branch(branch, want) -> None:
         step("done", f"running {branch} at {tip[:7]}")
 
 
-# ---------- what keeps the dev hub off the real one ----------
+# ---------- the host config, and what keeps every hub off every other ----------
+# ~/.config/hiroba-updater/<name>.json is written only by install.sh. The hub's container can't reach it
+# (never mounted), and nothing in a request can change a value in it. Everything is validated on load: a
+# value that fails stops the updater before it touches git, rsync or docker.
+
+class ConfigError(Exception):
+    pass
+
+
+HUB_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,20}")
+SAFE_PATH_RE = re.compile(r"/[A-Za-z0-9._@+/-]+")  # no spaces, quotes, $, %, newlines: safe in units, .env and argv
+PROJECT_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+CONTAINER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9_./-]{0,60}(?::[A-Za-z0-9_.-]{1,40})?")
+MIN_BASE_RE = re.compile(r"v[0-9][0-9A-Za-z.-]{0,30}")
+CONFIG_KEYS = frozenset(("name", "dev", "port", "src", "deploy", "data", "config_dir", "project", "container", "image",
+                         "test_image", "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command",
+                         "state", "allow_compose_changes"))
+
+
+def valid_hub_name(name, allow_default: bool = False) -> bool:
+    """A hub name an installer may create, or (allow_default) the name of the default hub's config file.
+    `test`, `updater` and `*-test` are refused: they would collide with the derived image names."""
+    if not isinstance(name, str) or not HUB_NAME_RE.fullmatch(name):
+        return False
+    if name == "default":
+        return allow_default
+    return name not in ("test", "updater") and not name.endswith("-test")
+
+
+def default_names(home: Path = HOME) -> dict:
+    """What the default hub is called: the names a named hub must never use."""
+    return {"project": "container", "container": "hiroba", "image": "hiroba:latest", "test_image": "hiroba-test",
+            "src": home / "hiroba-src", "deploy": home / "hiroba-server", "data": home / "drafts",
+            "config_dir": home / ".config" / "hiroba", "state": home / ".cache" / "hiroba-updater"}
+
+
+def derived_names(name: str, home: Path = HOME) -> dict:
+    """What a hub called `name` is called by default (the default hub keeps today's names)."""
+    if name == "default":
+        return default_names(home)
+    return {"project": f"hiroba-{name}", "container": f"hiroba-{name}", "image": f"hiroba-{name}:latest",
+            "test_image": f"hiroba-{name}-test", "src": home / f"hiroba-{name}-src", "deploy": home / f"hiroba-{name}-server",
+            "data": home / f"drafts-{name}", "config_dir": home / ".config" / f"hiroba-{name}",
+            "state": home / ".local" / "state" / "hiroba-updater" / name}
+
+
+def _path_value(raw: dict, key: str, home_real: Path, required: bool = True) -> str:
+    v = raw.get(key, "")
+    if v == "" and not required:
+        return ""
+    if not isinstance(v, str) or not SAFE_PATH_RE.fullmatch(v) or "//" in v or v.endswith("/") \
+            or any(part in ("", ".", "..") for part in v.split("/")[1:]):
+        raise ConfigError(f"{key} must be an absolute path made of letters, digits and . _ @ + - /")
+    real = Path(os.path.realpath(v))  # symlinks resolved: a link can't carry a path out of the home folder
+    if real == home_real or home_real not in real.parents:
+        raise ConfigError(f"{key} ({v}) isn't inside {home_real}")
+    return str(real)
+
+
+def _text_value(raw: dict, key: str, pattern, default: str) -> str:
+    v = raw.get(key, default)
+    if not isinstance(v, str) or not pattern.fullmatch(v):
+        raise ConfigError(f"{key} isn't a valid value")
+    return v
+
+
+def validate_config(raw, name: str, home: Path = HOME) -> dict:
+    """The host config as a normalized dict, or ConfigError. Paths come back resolved and inside `home`."""
+    if not isinstance(raw, dict):
+        raise ConfigError("the config isn't a JSON object")
+    unknown = sorted(str(k)[:40] for k in set(raw) - CONFIG_KEYS)
+    if unknown:
+        raise ConfigError("unknown key(s): " + ", ".join(unknown))
+    if raw.get("name") != name:
+        raise ConfigError(f"name must be {name!r}")
+    home_real = Path(os.path.realpath(home))
+    d = derived_names(name, home_real)
+    out: dict = {"name": name}
+    for key, default in (("dev", False), ("supplies_updater", None), ("allow_compose_changes", False)):
+        v = raw.get(key, default)
+        if key == "supplies_updater" and v is None:
+            v = not out["dev"]
+        if not isinstance(v, bool):
+            raise ConfigError(f"{key} must be true or false")
+        out[key] = v
+    out["supplies_updater"] = out["supplies_updater"] and not out["dev"]  # a dev clone may point at a fork
+    port = raw.get("port")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ConfigError("port must be a number from 1 to 65535")
+    out["port"] = port
+    for key in ("src", "deploy", "data", "config_dir", "state"):
+        out[key] = _path_value({key: raw.get(key, str(d[key]))}, key, home_real)
+    out["project"] = _text_value(raw, "project", PROJECT_RE, d["project"])
+    out["container"] = _text_value(raw, "container", CONTAINER_RE, d["container"])
+    out["image"] = _text_value(raw, "image", IMAGE_RE, d["image"])
+    out["test_image"] = _text_value(raw, "test_image", IMAGE_RE, d["test_image"])
+    ac = raw.get("allow_channels", ["releases"])
+    if not isinstance(ac, list) or any(c not in CHANNELS for c in ac):
+        raise ConfigError("allow_channels must be a list of releases, main, branch")
+    out["allow_channels"] = [c for c in CHANNELS if c == "releases" or c in ac]  # releases is always allowed
+    mb = raw.get("min_base", "")
+    if mb != "" and not (isinstance(mb, str) and MIN_BASE_RE.fullmatch(mb)):
+        raise ConfigError("min_base isn't a version tag")
+    out["min_base"] = mb
+    out["copy_from"] = _path_value(raw, "copy_from", home_real, required=False)
+    g = raw.get("git_ssh_command", "")
+    if not isinstance(g, str) or len(g) > 300 or any(ord(c) < 32 or ord(c) == 127 for c in g):
+        raise ConfigError("git_ssh_command isn't a single printable line")
+    out["git_ssh_command"] = g
+    return out
+
+
+def _safe_stat(path: Path, want_dir: bool) -> None:
+    st = os.lstat(path)  # lstat: a symlink is refused, not followed
+    if not (stat.S_ISDIR(st.st_mode) if want_dir else stat.S_ISREG(st.st_mode)):
+        raise ConfigError(f"{path} isn't a plain {'folder' if want_dir else 'file'}")
+    if st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise ConfigError(f"{path} must be owned by this user and not writable by anyone else")
+
+
+def read_config(name: str, home: Path = HOME) -> dict:
+    if not valid_hub_name(name, allow_default=True):
+        raise ConfigError(f"{name!r} isn't a hub name")
+    cfgdir = Path(home) / ".config" / "hiroba-updater"
+    path = cfgdir / f"{name}.json"
+    try:
+        _safe_stat(cfgdir, True)
+        _safe_stat(path, False)
+        with open(path) as f:
+            raw = json.loads(f.read(200_000))
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"can't read {path}: {type(e).__name__}") from None
+    try:
+        return validate_config(raw, name, home)
+    except ConfigError as e:
+        raise ConfigError(f"{path}: {e}") from None
+
+
+def load_registry(home: Path = HOME) -> dict:
+    """{name: config} of every registered hub. One unreadable or invalid file refuses the lot: a neighbour
+    that can't be read can't be checked against."""
+    cfgdir = Path(home) / ".config" / "hiroba-updater"
+    try:
+        names = sorted(os.listdir(cfgdir))
+    except OSError:
+        return {}
+    return {f[:-5]: read_config(f[:-5], home) for f in names if f.endswith(".json")}  # backup-... folders are skipped
+
+
+def overlaps(a: Path, b: Path) -> bool:
+    return a == b or a in b.parents or b in a.parents
+
+
+def hub_paths(cfg: dict) -> dict:
+    deploy, data = Path(cfg["deploy"]), Path(cfg["data"])
+    return {"src": Path(cfg["src"]), "deploy": deploy, "deploy.prev": deploy.with_name(deploy.name + ".prev"),
+            "deploy.swap": deploy.with_name(deploy.name + ".swap"), "data": data,
+            "data.before-main": data.with_name(data.name + ".before-main"),
+            "data.before-branch": data.with_name(data.name + ".before-branch"),
+            "config_dir": Path(cfg["config_dir"]), "state": Path(cfg["state"])}
+
+
+def _image_key(image: str) -> str:
+    return image if ":" in image.rsplit("/", 1)[-1] else image + ":latest"
+
+
+def isolation_problems(cfg: dict, others: dict, home: Path = HOME) -> list:
+    """Every way this hub could touch another one (or the host's own files); [] when it can't. Pure: runs nothing."""
+    home_real = Path(os.path.realpath(home))
+    name, bad = cfg["name"], []
+    mine = hub_paths(cfg)
+    labels = sorted(mine)
+    for i, a in enumerate(labels):  # a hub's own folders must not sit inside each other
+        for b in labels[i + 1:]:
+            if overlaps(mine[a], mine[b]):
+                bad.append(f"{a} ({mine[a]}) and {b} ({mine[b]}) overlap")
+    reserved = {"the updater's config folder": home_real / ".config" / "hiroba-updater",
+                "the host updater's folder": home_real / ".local" / "share" / "hiroba-updater"}
+    for label, p in mine.items():
+        for what, r in reserved.items():
+            if overlaps(p, r):
+                bad.append(f"{label} ({p}) overlaps {what}")
+    if name != "default":
+        d = default_names(home_real)
+        for key in ("project", "container", "test_image"):
+            if cfg[key] == d[key]:
+                bad.append(f"{key} {cfg[key]!r} is the default hub's")
+        if _image_key(cfg["image"]) == _image_key(d["image"]):
+            bad.append(f"image {cfg['image']!r} is the default hub's")
+        for key in ("src", "deploy", "data", "config_dir", "state"):
+            if overlaps(mine[key], Path(d[key])):
+                bad.append(f"{key} ({mine[key]}) is, or holds, the default hub's {d[key]}")
+    mine_images = {_image_key(cfg["image"]), _image_key(cfg["test_image"])}
+    for oname, o in sorted(others.items()):
+        if oname == name:
+            continue
+        for key in ("project", "container", "port"):
+            if cfg[key] == o[key]:
+                bad.append(f"{key} {cfg[key]!r} is also hub {oname}'s")
+        if mine_images & {_image_key(o["image"]), _image_key(o["test_image"])}:
+            bad.append(f"an image name is also hub {oname}'s")
+        theirs = hub_paths(o)
+        for a, pa in mine.items():
+            for b, pb in theirs.items():
+                if overlaps(pa, pb):
+                    bad.append(f"{a} ({pa}) and hub {oname}'s {b} ({pb}) overlap")
+    if cfg["dev"] and cfg["copy_from"]:  # copy_from is honoured only on a dev hub, so only then is it checked
+        src = Path(cfg["copy_from"])
+        for label, p in mine.items():
+            if overlaps(src, p):
+                bad.append(f"copy_from ({src}) overlaps this hub's {label}")
+        for oname, o in sorted(others.items()):
+            if oname == name:
+                continue
+            for label, p in hub_paths(o).items():
+                if overlaps(src, p) and not (label == "data" and src == p):
+                    bad.append(f"copy_from ({src}) overlaps hub {oname}'s {label}")
+        for what, r in reserved.items():
+            if overlaps(src, r):
+                bad.append(f"copy_from overlaps {what}")
+    return bad
+
+
+def parse_env_text(text: str) -> dict:
+    out: dict = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$", line)
+        if m:
+            v = m.group(2)
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            out[m.group(1)] = v
+    return out
+
+
+def env_problems(cfg: dict) -> list:
+    """container/.env is a generated convenience for `docker compose` by hand; where it names something it must
+    say what the host config says. (A missing line is fine: the environment supplies it.)"""
+    try:
+        env = parse_env_text((Path(cfg["deploy"]) / "container" / ".env").read_text())
+    except OSError:
+        return []
+    bad = []
+    for key, want in (("COMPOSE_PROJECT_NAME", cfg["project"]), ("HIROBA_NAME", cfg["container"]), ("HIROBA_IMAGE", cfg["image"])):
+        if key in env and env[key] != want:
+            bad.append(f"container/.env {key}={env[key]!r} but the host config says {want!r}")
+    if "HIROBA_DEV" in env and (env["HIROBA_DEV"].lower() in ("1", "true", "yes", "on")) != cfg["dev"]:
+        bad.append(f"container/.env HIROBA_DEV={env['HIROBA_DEV']!r} disagrees with dev={cfg['dev']}")
+    for key, want in (("HIROBA_DATA", cfg["data"]), ("HIROBA_CONFIG_DIR", cfg["config_dir"])):
+        if env.get(key) and real_path(env[key], Path(cfg["deploy"]) / "container") != Path(want):
+            bad.append(f"container/.env {key}={env[key]!r} but the host config says {want!r}")
+    return bad
+
+
+def hub_guard() -> str:
+    """Refuse (raise) unless this hub is isolated from every other registered hub; returns its compose project.
+    Run before every compose call and before any request: nothing has been run or changed when it raises."""
+    try:
+        reg = load_registry(HOME)
+    except ConfigError as e:
+        raise RuntimeError(f"refusing: {e}") from None
+    if reg.get(HUB_NAME) != HUB:
+        raise RuntimeError("refusing: the host config changed since this run started: run the updater again")
+    bad = isolation_problems(HUB, reg, HOME) + env_problems(HUB)
+    if bad:
+        raise RuntimeError("refusing: this hub isn't isolated from the others: " + "; ".join(bad))
+    return HUB["project"]
+
+
+COMPOSE_STRIP = ("COMPOSE_PROJECT_NAME", "COMPOSE_FILE", "COMPOSE_PATH_SEPARATOR", "COMPOSE_PROFILES", "COMPOSE_ENV_FILES",
+                 "HIROBA_NAME", "HIROBA_IMAGE", "HIROBA_DEV", "HIROBA_CONFIG_DIR", "HIROBA_DATA")
+
+
+def compose_env() -> dict:
+    """The environment of a compose call: ours, minus anything that names a hub, plus this hub's names from the
+    host config (compose lets the environment win over container/.env)."""
+    env = {k: v for k, v in os.environ.items() if k not in COMPOSE_STRIP}
+    env.update(COMPOSE_PROJECT_NAME=HUB["project"], HIROBA_NAME=HUB["container"], HIROBA_IMAGE=HUB["image"],
+               HIROBA_DEV="1" if HUB["dev"] else "", HIROBA_CONFIG_DIR=HUB["config_dir"], HIROBA_DATA=HUB["data"])
+    return env
+
+
+def read_channel() -> tuple:
+    """(channel, switch_back) from the host-only <state>/channel.json. Missing, unreadable or no longer allowed:
+    the hub's default (Branch for a dev hub if allowed, else Releases)."""
+    default = "branch" if HUB["dev"] and "branch" in ALLOWED else "releases"
+    try:
+        d = json.loads((LOCK.parent / "channel.json").read_text())
+    except (OSError, ValueError):
+        d = {}
+    d = d if isinstance(d, dict) else {}
+    ch = d.get("channel")
+    if ch not in CHANNELS:
+        ch = default
+    if ch not in ALLOWED:
+        ch = "releases"
+    return ch, d.get("switch_back") is True and ch == "releases"
+
+
+def write_channel(channel: str, switch_back: bool) -> None:
+    global TRACK, SWITCH_BACK
+    LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    f = LOCK.parent / "channel.json"
+    tmp = f.with_name("channel.json.tmp")
+    tmp.write_text(json.dumps({"channel": channel, "switch_back": switch_back, "changed": int(time.time())}))
+    os.replace(tmp, f)
+    TRACK, SWITCH_BACK = channel, switch_back and channel == "releases"
+
+
+def installed_version() -> tuple:
+    """The host updater's release as (major, minor, patch), from the file install.sh or a promotion wrote next to it."""
+    try:
+        m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", (SHARE_DIR / "updater.version").read_text().strip())
+    except OSError:
+        m = None
+    return tuple(int(x) for x in m.groups()) if m else (0, 0, 0)
+
+
+def configure_hub(name: str) -> None:
+    """Switch every module setting from the environment to the host config of hub `name`. The environment's
+    HIROBA_SRC, _DEPLOY, _DATA, _TRACK and the rest are then ignored: only the config says."""
+    global HUB, HUB_NAME, SRC, DEPLOY, PREV, DATA, DIR, TRACK, MIN_BASE, COPY_FROM, TEST_IMAGE, HEALTH, LOCK
+    global BRANCH_FILE, APPLY_FILE, ALLOWED, SWITCH_BACK, HOST_VERSION
+    cfg = read_config(name, HOME)
+    HUB, HUB_NAME = cfg, name
+    SRC, DEPLOY, DATA = Path(cfg["src"]), Path(cfg["deploy"]), Path(cfg["data"])
+    PREV = DEPLOY.with_name(DEPLOY.name + ".prev")
+    DIR = DATA / ".review" / "update"
+    MIN_BASE, TEST_IMAGE = cfg["min_base"], cfg["test_image"]
+    COPY_FROM = cfg["copy_from"] if cfg["dev"] else ""
+    HEALTH = f"http://127.0.0.1:{cfg['port']}/login"
+    LOCK = Path(cfg["state"]) / "lock"
+    BRANCH_FILE, APPLY_FILE = LOCK.parent / "branch.json", LOCK.parent / "last-apply"
+    ALLOWED = list(cfg["allow_channels"])
+    TRACK, SWITCH_BACK = read_channel()
+    HOST_VERSION = ".".join(map(str, installed_version())) if (SHARE_DIR / "updater.version").is_file() else ""
+    if cfg["git_ssh_command"]:
+        os.environ["GIT_SSH_COMMAND"] = cfg["git_ssh_command"]
+
+
+# ---------- what keeps the dev hub off the real one (the environment form, without --hub) ----------
 # The dev hub's isolation (container, image, project, config folder, data folder) lives in its hand-written
 # container/.env. A missing line would make a dev `stop` stop the real hub, a dev `up` replace its container, or
 # mount the real config folder into dev. So in branch mode every compose call is preceded by this check.
@@ -398,10 +773,6 @@ def real_path(value: str, base: Path) -> Path:
     value = value.replace("${HOME}", str(HOME)).replace("$HOME", str(HOME))
     p = Path(value).expanduser()
     return (p if p.is_absolute() else base / p).resolve()
-
-
-def overlaps(a: Path, b: Path) -> bool:
-    return a == b or a in b.parents or b in a.parents
 
 
 def dev_guard() -> str:
@@ -442,12 +813,22 @@ def prod_project() -> str:
 
 
 def container_name() -> str:
+    if HUB is not None:
+        return HUB["container"]
     return read_env(DEPLOY).get("HIROBA_NAME") or "hiroba"
 
 
+def guard() -> str:
+    """The isolation check that runs before any docker call; returns the compose project name."""
+    if HUB is not None:
+        return hub_guard()
+    return dev_guard() if TRACK == "branch" else prod_project()
+
+
 def compose(folder: Path, *args, timeout: int = 1200) -> str:
-    project = dev_guard() if TRACK == "branch" else prod_project()
-    return run(["docker", "compose", "-p", project, "-f", "container/compose.yml", *args], cwd=folder, timeout=timeout)
+    project = guard()
+    return run(["docker", "compose", "-p", project, "-f", "container/compose.yml", *args], cwd=folder, timeout=timeout,
+               env=compose_env() if HUB is not None else None)
 
 
 def check_min_base(tip: str) -> None:
@@ -488,9 +869,10 @@ def sync_cards() -> None:
 
 
 def copy_cards() -> None:
-    dev_guard()
+    guard()
     if not COPY_FROM:
-        raise RuntimeError("HIROBA_COPY_FROM isn't set: there is nothing to copy from")
+        raise RuntimeError("this hub's host config has no copy_from: there is nothing to copy from" if HUB is not None
+                           else "HIROBA_COPY_FROM isn't set: there is nothing to copy from")
     if not (DEPLOY / "container" / "compose.yml").is_file():
         raise RuntimeError("no dev hub deployed yet")
     sync_cards()
@@ -506,7 +888,7 @@ def copy_cards() -> None:
 
 def prune_images() -> None:
     """Drop the dangling images this project's builds leave behind (never anything the real hub owns)."""
-    project = dev_guard()
+    project = guard()
     run(["docker", "image", "prune", "-f", "--filter", f"label=com.docker.compose.project={project}"], check=False)
 
 
@@ -596,17 +978,24 @@ def test(tip: str) -> None:
             run(cmd, timeout=1800)
 
 
-def apply(want: str) -> None:
+def apply(want: str, allow_non_ff: bool = False) -> None:
     tip = check()
     where = f"the latest release ({status['latest'].get('tag')})" if TRACK == "releases" else BRANCH
     if not want or not tip.startswith(want):
         raise RuntimeError(f"{where} is at {tip[:7]}, not {want[:7]}: check again and pick the new version")
     if not status["latest"]["fast_forward"]:
-        raise RuntimeError(f"{where} isn't a fast-forward of what runs (history was rewritten?): deploy by hand")
+        # One non-fast-forward is allowed: coming back to Releases from a commit that isn't an ancestor of the tag.
+        if not (allow_non_ff and SWITCH_BACK and status["latest"].get("switch_back")):
+            raise RuntimeError(f"{where} isn't a fast-forward of what runs (history was rewritten?): deploy by hand")
     if tip == deployed(DEPLOY):
         step("idle", "already running that version")
         return
+    if TRACK != "releases":
+        check_min_base(tip)
+        check_compose(tip)
     deploy(tip)
+    if status.get("state") == "done" and SWITCH_BACK:
+        write_channel("releases", False)  # back on a release: the one-off permission is spent
 
 
 def deploy(tip: str) -> None:
@@ -627,7 +1016,7 @@ def deploy(tip: str) -> None:
         # leaving a half-old/half-new deploy.
         copy_tree(SRC / SUB, DEPLOY, keep_host_files=True)
         (DEPLOY / MARK).write_text(tip + "\n")
-        if TRACK == "branch" and COPY_FROM:
+        if COPY_FROM and (HUB is not None or TRACK == "branch"):  # a dev hub with a copy source, on any channel
             sync_cards()  # after the tests, before the new hub starts
         compose_up(DEPLOY)
         step("health", "waiting for the hub to answer")
@@ -662,8 +1051,8 @@ def restore() -> None:
 
 
 def rollback() -> None:
-    if TRACK == "branch":
-        dev_guard()
+    if HUB is not None or TRACK == "branch":
+        guard()
     if not PREV.exists():
         raise RuntimeError("no previous version kept")
     step("rolling-back", f"going back to {deployed(PREV)[:7] or 'the previous version'}")
@@ -678,6 +1067,154 @@ def rollback() -> None:
         status["branch"] = running_branch(deployed(DEPLOY))
     status["running"], status["previous"] = commit(deployed(DEPLOY)), commit(deployed(PREV))
     step("done", f"rolled back; running {deployed(DEPLOY)[:7] or 'the previous version'}")
+
+
+def git_blob(ref: str, path: str) -> bytes | None:
+    r = subprocess.run(["git", "-C", str(SRC), "show", f"{ref}:{path}"], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def releases_in(*merged_into: str) -> list:
+    """The vX.Y.Z tags that every one of the given refs contains, highest first."""
+    sets = []
+    for ref in merged_into:
+        out = subprocess.run(["git", "-C", str(SRC), "tag", "-l", "v[0-9]*", "--sort=-v:refname", "--merged", ref],
+                             capture_output=True, text=True).stdout.split()
+        sets.append(out)
+    return [t for t in sets[0] if all(t in other for other in sets[1:]) and len(t[1:].split(".")) == 3
+            and all(p.isdigit() for p in t[1:].split("."))]
+
+
+def check_compose(tip: str) -> None:
+    """Off Releases, a tree's container/compose.yml must be byte-identical to a released one: a branch's compose
+    file can mount any host folder into a container that runs with the user's rights. The baselines are the newest
+    release on main and the newest release the tree itself contains. Hub mode only, and `allow_compose_changes`
+    in the host config turns it off."""
+    if HUB is None or TRACK == "releases" or HUB["allow_compose_changes"]:
+        return
+    path = f"{SUB}/container/compose.yml"
+    want = git_blob(tip, path)
+    if want is None:
+        raise RuntimeError("that tree has no container/compose.yml")
+    git("fetch", "--quiet", "--tags", "--force", "origin", BRANCH, timeout=120)
+    baselines = set()
+    for tags in (releases_in(f"origin/{BRANCH}"), releases_in(f"origin/{BRANCH}", tip)):
+        if tags:
+            baselines.add(git_blob(tags[0], path))
+    if want not in baselines:
+        raise RuntimeError("its container/compose.yml differs from the released one (a compose file can mount host folders): "
+                           "set allow_compose_changes in this hub's host config to deploy it anyway")
+
+
+def snapshot_review(to: str) -> None:
+    """Before a real hub leaves Releases: a copy of its .review (cards, state, passcode) beside the drafts folder,
+    for going back. Refused if .review is anything but a plain folder of ours; links inside are not followed."""
+    src = DATA / ".review"
+    st = os.lstat(src)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise RuntimeError(f"{src} isn't a plain folder of this user: not snapshotting, not changing channel")
+    dst = DATA.with_name(DATA.name + ".before-" + to)
+    dst.mkdir(mode=0o700, exist_ok=True)
+    os.chmod(dst, 0o700)
+    step("snapshot", f"keeping a copy of .review in {dst}")
+    (dst / ".review").mkdir(mode=0o700, exist_ok=True)
+    run(["rsync", "-rtp", "--no-links", "--delete", "--exclude", "/update/", f"{src}/", f"{dst}/.review/"], timeout=1800)
+
+
+def change_channel(want) -> None:
+    """A channel request. The hub may only ask for one the host config allows ("releases" always). A change
+    deploys nothing; it ends in a check, so the page can offer what to deploy next."""
+    if HUB is None:
+        raise RuntimeError("the channel is fixed by this updater's unit (it was started without --hub)")
+    if not isinstance(want, str) or want not in CHANNELS or want not in ALLOWED:
+        raise RuntimeError(f"this hub may not use the channel {str(want)[:20]!r}")
+    if want == TRACK:
+        step("idle", f"already on {want}")
+        return
+    hub_guard()
+    if TRACK == "releases" and not HUB["dev"]:
+        snapshot_review(want)
+    write_channel(want, switch_back=(want == "releases"))
+    status["track"] = TRACK
+    for k in ("latest", "branches", "branch"):
+        status.pop(k, None)
+    check()
+
+
+def promote_updater() -> None:
+    """After a healthy deploy of a verified release on a hub that is on Releases and supplies the updater: replace
+    the host copy with that release's updater.py, if it is a higher version than the installed one. The file is
+    taken with `git show <tag>:...` from the clone, never from the deployed folder, and kept as updater.py.prev."""
+    if HUB is None or TRACK != "releases" or not HUB["supplies_updater"] or status.get("state") != "done":
+        return
+    tag, sha = newest_release()
+    if not tag or sha != deployed(DEPLOY):
+        return  # what runs isn't exactly the newest release on main
+    new = tuple(int(x) for x in tag[1:].split("."))
+    if new <= installed_version():
+        return
+    try:  # install.sh --updater-rollback leaves the version it went back from here: not promoted again
+        hold = tuple(int(x) for x in (SHARE_DIR / "updater.hold").read_text().strip().split("."))
+    except (OSError, ValueError):
+        hold = (0, 0, 0)
+    if new <= hold:
+        return
+    if not healthy():
+        return
+    blob = git_blob(tag, f"{SUB}/updater/updater.py")
+    if not blob or len(blob) > 2_000_000:
+        log(f"not promoting {tag}: no updater.py in it")
+        return
+    try:
+        compile(blob, "updater.py", "exec")
+    except (SyntaxError, ValueError):
+        log(f"not promoting {tag}: its updater.py doesn't compile")
+        return
+    global HOST_VERSION
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    if HOST_UPDATER.is_file():
+        shutil.copy2(HOST_UPDATER, HOST_UPDATER.with_name("updater.py.prev"))
+        if (SHARE_DIR / "updater.version").is_file():
+            shutil.copy2(SHARE_DIR / "updater.version", SHARE_DIR / "updater.version.prev")
+    tmp = HOST_UPDATER.with_name("updater.py.new")
+    tmp.write_bytes(blob)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, HOST_UPDATER)
+    vtmp = SHARE_DIR / "updater.version.tmp"
+    vtmp.write_text(tag[1:] + "\n")
+    os.replace(vtmp, SHARE_DIR / "updater.version")
+    HOST_VERSION = tag[1:]
+    log(f"the host updater is now {tag}")
+
+
+def refresh_with_host() -> None:
+    """After a switch or rollback on a hub with a host config: one check by the HOST copy of this script (which
+    may just have been promoted). Never the deployed copy: on Main or Branch that is unreleased code."""
+    global status
+    if not HOST_UPDATER.is_file():
+        return refresh()
+    keep = {k: status.get(k) for k in ("state", "message")}
+    try:
+        r = subprocess.run([sys.executable, str(HOST_UPDATER), "--hub", HUB_NAME, "--refresh"], capture_output=True,
+                           text=True, timeout=300, env={**os.environ, "HIROBA_UPDATER_LOCK_HELD": "1"})
+        if r.returncode:
+            log(f"the host updater's check exited {r.returncode}")
+    except Exception as e:
+        log(f"the host updater's check didn't run: {type(e).__name__}")
+    status = load_status() or status
+    status.update(keep)
+    save()
+
+
+def start_hub() -> None:
+    """--start (install.sh, once): the guard, then `compose up -d --build` of the deployed release, and the health check."""
+    hub_guard()
+    step("switching", f"starting {HUB['container']}")
+    compose_up(DEPLOY)
+    step("health", "waiting for the hub to answer")
+    if not healthy():
+        raise RuntimeError(f"the hub didn't answer within {HEALTH_WAIT} s")
+    step("done", "started")
 
 
 def load_status() -> dict:
@@ -721,21 +1258,50 @@ def refresh() -> None:
     save()
 
 
+def parse_args(argv: list) -> tuple:
+    """(hub name or None, the remaining arguments). `--hub NAME` or `--hub=NAME`."""
+    hub, rest, i = None, [], 0
+    while i < len(argv):
+        if argv[i] == "--hub" and i + 1 < len(argv):
+            hub, i = argv[i + 1], i + 2
+        elif argv[i].startswith("--hub="):
+            hub, i = argv[i][len("--hub="):], i + 1
+        else:
+            rest.append(argv[i])
+            i += 1
+    return hub, rest
+
+
 def main() -> None:
     global status, _dir_fd
-    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    hub, args = parse_args(sys.argv[1:])
+    if "--hub" in sys.argv[1:] and hub is None or (hub is not None and not valid_hub_name(hub, allow_default=True)):
+        sys.exit("usage: updater.py [--hub NAME] [--init | --refresh | --start]")
+    if hub is not None:
+        try:
+            configure_hub(hub)
+        except ConfigError as e:
+            sys.exit(f"hiroba-updater: {e}")
+    LOCK.parent.mkdir(mode=0o700 if HUB is not None else 0o777, parents=True, exist_ok=True)
     lock = open(LOCK, "w")
     try:
-        if os.environ.get("HIROBA_UPDATER_LOCK_HELD") != "1" or sys.argv[1:] != ["--refresh"]:
+        if os.environ.get("HIROBA_UPDATER_LOCK_HELD") != "1" or args != ["--refresh"]:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # another run is going; it picks up the new request when it's done
     _dir_fd = open_dir()
     status = load_status()
-    if sys.argv[1:] == ["--refresh"]:
+    if args == ["--refresh"]:
         return refresh()
-    if sys.argv[1:] == ["--init"]:  # first setup: record what runs and fetch main once
+    if args == ["--init"]:  # first setup: record what runs and fetch main once
         check()
+        return
+    if args == ["--start"] and HUB is not None:
+        try:
+            start_hub()
+        except Exception as e:
+            step("failed", str(e))
+            sys.exit(1)
         return
     while True:
         raw = read_file("request.json")
@@ -753,20 +1319,38 @@ def main() -> None:
         status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
         if TRACK == "branch":
             status["request"]["branch"] = str(req.get("branch") or "")[:100]
+        if req.get("action") == "channel":
+            status["request"]["channel"] = str(req.get("channel") or "")[:20]
         status["log"] = []
         try:
+            if HUB is not None:
+                hub_guard()  # every hub against every other, before anything runs
             actions = {"check": lambda: check(), "rollback": rollback,
                        "apply": lambda: apply_branch(req.get("branch"), req.get("sha")) if TRACK == "branch"
-                       else apply(str(req.get("sha") or ""))}
+                       else apply(str(req.get("sha") or ""), req.get("allow_non_ff") is True),
+                       "channel": lambda: change_channel(req.get("channel"))}
             if TRACK == "branch":
-                actions.update(branches=lambda: check_branches(), copy=copy_cards)
+                actions.update(branches=lambda: check_branches())
+            if (HUB["dev"] if HUB is not None else TRACK == "branch"):
+                actions.update(copy=copy_cards)
+            if HUB is None:
+                actions.pop("channel")
             actions.get(req.get("action"), lambda: step("failed", "unknown request"))()
         except Exception as e:
             step("failed", str(e))
+        done = req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back")
+        if HUB is not None:
+            if done and req.get("action") == "apply":
+                try:
+                    promote_updater()  # only ever a verified release, from a Releases hub (see its docstring)
+                except Exception as e:
+                    log(f"the host updater wasn't promoted: {type(e).__name__}: {e}")
+            if done:
+                refresh_with_host()
         # A switch or rollback that ended: the page should show the new version's own status fields.
         # Not on the branch channel: the deployed copy of this script is the branch's own code, and the
         # dev updater runs only released code on the host.
-        if TRACK != "branch" and req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back"):
+        elif TRACK != "branch" and done:
             refresh_with_deployed()
 
 

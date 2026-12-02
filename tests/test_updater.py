@@ -939,3 +939,725 @@ class BranchTrackTest(UpdaterTest):
     # The inherited tests drive the main channel; this class has its own.
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
         locals()[_n] = None
+
+
+FAKE_DOCKER_ENV = FAKE_DOCKER.replace(
+    "  compose*) ", '  compose*) echo "$COMPOSE_PROJECT_NAME|$HIROBA_NAME|$HIROBA_IMAGE|$HIROBA_DEV|$HIROBA_DATA|$HIROBA_CONFIG_DIR" '
+                   '>> "$FAKE_DIR/composeenv"; echo "$COMPOSE_FILE|$COMPOSE_PROFILES|$COMPOSE_ENV_FILES|$COMPOSE_PATH_SEPARATOR" '
+                   '>> "$FAKE_DIR/composeextra"; ', 1)
+
+
+class HubModeTest(UpdaterTest):
+    """`updater.py --hub NAME`: everything comes from ~/.config/hiroba-updater/NAME.json (HOME is the temp folder)."""
+
+    def setUp(self):
+        super().setUp()
+        self.rt = Path(os.path.realpath(self.t))
+        self.cfgdir = self.t / ".config" / "hiroba-updater"
+        self.cfgdir.mkdir(parents=True)
+        self.cfgdir.chmod(0o700)
+        (self.t / "bin" / "docker").write_text(FAKE_DOCKER_ENV)
+        self.port = int(self.health.rsplit(":", 1)[1].split("/")[0])
+        # Decoys: with --hub the environment's hub settings are ignored. (HIROBA_DATA stays: the stub updater reads it.)
+        self.env = {k: v for k, v in self.env.items() if k not in ("HIROBA_SRC", "HIROBA_DEPLOY", "HIROBA_HEALTH", "HIROBA_UPDATER_STATE")}
+        self.env.update(HOME=str(self.t), HIROBA_TRACK="main", HIROBA_SRC="/nonexistent", HIROBA_DEPLOY="/nonexistent",
+                        HIROBA_APPLY_INTERVAL="0", HIROBA_HEALTH="http://127.0.0.1:1/login", COMPOSE_PROJECT_NAME="evil")
+        self.write_cfg()
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    # -- fixtures
+    def cfg_dict(self, name="default", **over):
+        d = {"name": name, "port": self.port, "src": str(self.rt / "src"), "deploy": str(self.rt / "hiroba-server"),
+             "data": str(self.rt / "drafts"), "config_dir": str(self.rt / f"cfg-{name}"), "state": str(self.rt / "state"),
+             "project": "container", "container": "hiroba", "image": "hiroba:latest", "test_image": "hiroba-test",
+             "allow_channels": ["releases", "main", "branch"], "min_base": "", "dev": False}
+        d.update(over)
+        return {k: v for k, v in d.items() if v is not None}
+
+    def write_cfg(self, name="default", mode=0o600, **over):
+        f = self.cfgdir / f"{name}.json"
+        f.write_text(json.dumps(self.cfg_dict(name, **over)))
+        f.chmod(mode)
+        return f
+
+    def second(self, name="dev", **over):
+        """A second registered hub, distinct in everything unless `over` says otherwise."""
+        base = dict(port=self.port + 1, src=str(self.rt / f"hiroba-{name}-src"), deploy=str(self.rt / f"hiroba-{name}-server"),
+                    data=str(self.rt / f"drafts-{name}"), config_dir=str(self.rt / f"cfg-{name}"), state=str(self.rt / f"state-{name}"),
+                    project=f"hiroba-{name}", container=f"hiroba-{name}", image=f"hiroba-{name}:latest", test_image=f"hiroba-{name}-test")
+        base.update(over)
+        return self.write_cfg(name, **base)
+
+    def run_hub(self, *args, name="default", env=None):
+        return subprocess.run([sys.executable, str(UPDATER), "--hub", name, *args], env=env or self.env,
+                              capture_output=True, text=True, timeout=120)
+
+    def ask_hub(self, action, hub="default", drafts=None, **fields):
+        d = Path(drafts) if drafts else self.dir
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "request.json").write_text(json.dumps({"id": "r1", "action": action, **fields}))
+        r = self.run_hub(name=hub)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads((d / "status.json").read_text())
+
+    def docker_log(self):
+        f = self.t / "docker.log"
+        return f.read_text() if f.exists() else ""
+
+    def composeenv(self):
+        f = self.fake / "composeenv"
+        return f.read_text().splitlines() if f.exists() else []
+
+    def channel_file(self):
+        f = self.t / "state" / "channel.json"
+        return json.loads(f.read_text()) if f.exists() else None
+
+    def release(self, label, tag, updater=None):
+        sha = self.push(label, updater)
+        self.tag(tag, sha)
+        return sha
+
+    def push_compose(self, label, text):
+        self.commit(label)
+        (self.work / SUB / "container" / "compose.yml").write_text(text)
+        self.g("add", "-A")
+        self.g("commit", "-q", "--amend", "--no-edit")
+        self.g("push", "-q", "origin", "main")
+        return self.g("rev-parse", "HEAD")
+
+    def go_to(self, channel):
+        st = self.ask_hub("channel", channel=channel)
+        self.assertEqual((st["state"], st["channel"]), ("idle", channel), st.get("log"))
+
+    # -- package 1: --hub and the host config
+    def test_the_config_decides_and_the_environment_is_ignored(self):
+        two = self.release("v2", "v0.2.0")
+        st = self.ask_hub("check")
+        self.assertEqual((st["state"], st["hub"], st["channel"], st["track"]), ("idle", "default", "releases", "releases"), st.get("log"))
+        self.assertEqual(st["allow_channels"], ["releases", "main", "branch"])
+        self.assertEqual(st["latest"]["sha"], two)  # HIROBA_TRACK=main and a bogus HIROBA_SRC in the environment changed nothing
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        self.assertEqual(self.composeenv(), ["container|hiroba|hiroba:latest||" + f"{self.rt}/drafts|{self.rt}/cfg-default"])
+        self.assertIn("compose -p container -f container/compose.yml up -d --build", self.docker_log())
+
+    def test_compose_files_and_profiles_from_our_environment_do_not_reach_compose(self):
+        two = self.release("v2", "v0.2.0")
+        self.env.update(COMPOSE_FILE="/etc/evil.yml", COMPOSE_PROFILES="x", COMPOSE_ENV_FILES="/etc/passwd", COMPOSE_PATH_SEPARATOR=":",
+                        HIROBA_NAME="evil", HIROBA_IMAGE="evil", HIROBA_CONFIG_DIR="/etc")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((self.fake / "composeextra").read_text().strip(), "|||")
+        self.assertEqual(self.composeenv()[0].split("|")[1:3], ["hiroba", "hiroba:latest"])
+
+    def test_the_guard_also_stands_in_front_of_compose_itself(self):
+        self.second(project="container")  # collides with the default hub
+        u = load_updater()
+        u.HOME = self.t
+        u.configure_hub = None
+        u.HUB_NAME, u.HUB = "default", u.read_config("default", self.t)
+        ran = []
+        u.run = lambda *a, **k: ran.append(a)
+        with self.assertRaises(RuntimeError) as cm:
+            u.compose(self.deploy, "up", "-d")
+        self.assertIn("isn't isolated", str(cm.exception))
+        self.assertEqual(ran, [])
+        (self.cfgdir / "dev.json").unlink()
+        u.compose(self.deploy, "up", "-d")
+        self.assertEqual(len(ran), 1)
+        self.write_cfg(allow_channels=["releases"])  # the config changed after this run started
+        with self.assertRaises(RuntimeError) as cm:
+            u.compose(self.deploy, "up", "-d")
+        self.assertIn("changed since", str(cm.exception))
+        self.assertEqual(len(ran), 1)
+
+    def test_a_dev_hub_passes_dev_and_its_own_names_to_compose(self):
+        self.write_cfg(dev=True, allow_channels=["releases", "branch"])
+        two = self.release("v2", "v0.2.0")
+        self.assertEqual(self.ask_hub("check")["channel"], "branch")  # a dev hub starts on Branch
+        self.go_to("releases")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual(self.composeenv()[-1].split("|")[3], "1")
+        self.assertEqual(self.composeenv()[-1].split("|")[0], "container")  # the env wins over the evil COMPOSE_PROJECT_NAME
+
+    def test_no_config_or_a_bad_one_stops_before_anything_runs(self):
+        bad = {
+            "unknown key": {"surprise": 1},
+            "relative path": {"deploy": "hiroba-server"},
+            "dotdot": {"data": f"{self.rt}/x/../drafts"},
+            "outside home": {"data": "/tmp/drafts"},
+            "the home folder": {"data": str(self.rt)},
+            "space in a path": {"data": f"{self.rt}/my drafts"},
+            "shell in a path": {"src": f"{self.rt}/$(id)"},
+            "bad port": {"port": 0},
+            "string port": {"port": "8790"},
+            "bool port": {"port": True},
+            "bad project": {"project": "A b"},
+            "bad container": {"container": "a b"},
+            "bad image": {"image": "x y"},
+            "bad test image": {"test_image": "$(id)"},
+            "image with a shell": {"image": "x;rm"},
+            "bad channel": {"allow_channels": ["releases", "nightly"]},
+            "bad min_base": {"min_base": "main"},
+            "bad ssh command": {"git_ssh_command": "ssh\nrm -rf /"},
+            "name mismatch": {"name": "other"},
+            "dev as a string": {"dev": "yes"},
+        }
+        for label, over in bad.items():
+            self.write_cfg(**over)
+            r = self.run_hub()
+            self.assertNotEqual(r.returncode, 0, label)
+            self.assertIn("hiroba-updater:", r.stderr, label)
+        self.assertEqual(self.docker_log(), "")
+        (self.cfgdir / "default.json").unlink()
+        self.assertNotEqual(self.run_hub().returncode, 0)
+        self.assertNotEqual(self.run_hub(name="../x").returncode, 0)
+        r = subprocess.run([sys.executable, str(UPDATER), "--hub"], env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_a_config_that_isnt_ours_alone_is_refused(self):
+        f = self.write_cfg(mode=0o664)
+        self.assertNotEqual(self.run_hub().returncode, 0)  # group-writable
+        f.chmod(0o600)
+        self.assertEqual(self.run_hub().returncode, 0)
+        real = self.t / "real.json"
+        f.rename(real)
+        f.symlink_to(real)
+        self.assertNotEqual(self.run_hub().returncode, 0)  # a symlink is not followed
+        f.unlink()
+        real.rename(f)
+        self.cfgdir.chmod(0o770)
+        self.assertNotEqual(self.run_hub().returncode, 0)  # a folder others can write to
+        self.cfgdir.chmod(0o700)
+
+    def test_a_path_that_links_out_of_home_is_refused(self):
+        out = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        (self.t / "linked").symlink_to(out)
+        self.write_cfg(data=str(self.rt / "linked"))
+        r = self.run_hub()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("isn't inside", r.stderr)
+        self.write_cfg(data=str(self.rt / "linked" / "sub"))
+        self.assertNotEqual(self.run_hub().returncode, 0)
+
+    def test_the_config_can_be_turned_down_but_releases_stays_allowed(self):
+        self.write_cfg(allow_channels=[])
+        st = self.ask_hub("check")
+        self.assertEqual(st["allow_channels"], ["releases"])
+        st = self.ask_hub("channel", channel="releases")
+        self.assertEqual(st["state"], "idle")
+
+    def test_git_ssh_command_comes_from_the_config(self):
+        (self.t / "bin" / "git").write_text('#!/bin/sh\necho "$GIT_SSH_COMMAND" >> "$FAKE_DIR/ssh.log"\nexec "$REAL_GIT" "$@"\n')
+        (self.t / "bin" / "git").chmod(0o755)
+        self.env["REAL_GIT"] = shutil.which("git")
+        self.env["GIT_SSH_COMMAND"] = "from-the-environment"
+        self.write_cfg(git_ssh_command="ssh -i /k -o BatchMode=yes")
+        self.ask_hub("check")
+        self.assertEqual(set((self.fake / "ssh.log").read_text().splitlines()), {"ssh -i /k -o BatchMode=yes"})
+
+    def test_without_hub_a_channel_request_is_unknown(self):
+        env = {k: v for k, v in self.env.items() if k != "HOME"}
+        env.update(HIROBA_SRC=str(self.t / "src"), HIROBA_DEPLOY=str(self.deploy), HIROBA_HEALTH=self.health,
+                   HIROBA_UPDATER_STATE=str(self.t / "legacy-state"), HIROBA_TRACK="releases")
+        self.dir.mkdir(parents=True, exist_ok=True)
+        (self.dir / "request.json").write_text(json.dumps({"id": "r", "action": "channel", "channel": "main"}))
+        subprocess.run([sys.executable, str(UPDATER)], env=env, check=True, capture_output=True, timeout=60)
+        st = json.loads((self.dir / "status.json").read_text())
+        self.assertEqual((st["state"], st["message"]), ("failed", "unknown request"))
+        self.assertEqual((st["channel"], st["allow_channels"], st["copy_available"]), ("releases", ["releases"], False))
+        self.assertNotIn("hub", st)
+        self.assertEqual(st["hidden_branches"], ["credits"])
+
+    # -- package 2: the isolation guard
+    def problems(self, name="default", others=(), **over):
+        u = load_updater()
+        raw = self.cfg_dict(name, **over)
+        cfg = u.validate_config(raw, name, self.t)
+        reg = {}
+        for oname, oover in others:
+            reg[oname] = u.validate_config(self.cfg_dict(oname, **oover), oname, self.t)
+        return u.isolation_problems(cfg, reg, self.t)
+
+    def dev_over(self, **over):
+        name = over.pop("name", "dev")
+        base = dict(port=self.port + 1, src=str(self.rt / f"hiroba-{name}-src"), deploy=str(self.rt / f"hiroba-{name}-server"),
+                    data=str(self.rt / f"drafts-{name}"), config_dir=str(self.rt / f"cfg-{name}"), state=str(self.rt / f"state-{name}"),
+                    project=f"hiroba-{name}", container=f"hiroba-{name}", image=f"hiroba-{name}:latest", test_image=f"hiroba-{name}-test")
+        base.update(over)
+        return base
+
+    def test_two_distinct_hubs_have_no_problems(self):
+        self.assertEqual(self.problems("default", others=[("dev", self.dev_over())]), [])
+        self.assertEqual(self.problems("dev", others=[("default", {})], **self.dev_over()), [])
+
+    def test_every_collision_between_two_hubs_is_refused(self):
+        rt = self.rt
+        cases = {
+            "project": {"project": "container"}, "container": {"container": "hiroba"}, "port": {"port": self.port},
+            "image": {"image": "hiroba:latest"}, "image without a tag": {"image": "hiroba"}, "image as their test image": {"image": "hiroba-test"},
+            "test image": {"test_image": "hiroba-test"}, "test image as their image": {"test_image": "hiroba:latest"},
+            "src": {"src": str(rt / "src")}, "deploy": {"deploy": str(rt / "hiroba-server")}, "data": {"data": str(rt / "drafts")},
+            "config_dir": {"config_dir": str(rt / "cfg-default")}, "state": {"state": str(rt / "state")},
+            "data inside theirs": {"data": str(rt / "drafts" / "dev")}, "deploy inside theirs": {"deploy": str(rt / "hiroba-server" / "dev")},
+            "config inside theirs": {"config_dir": str(rt / "cfg-default" / "dev")},
+            "state inside theirs": {"state": str(rt / "state" / "dev")}, "src inside theirs": {"src": str(rt / "src" / "dev")},
+            "theirs inside data": {"data": str(rt)}.copy() and {"data": str(rt / "dr")},  # replaced below
+            "their .prev": {"deploy": str(rt / "hiroba-server.prev")}, "their .swap": {"deploy": str(rt / "hiroba-server.swap")},
+            "their snapshot": {"data": str(rt / "drafts.before-main")},
+            "my data in my deploy": {"data": str(rt / "hiroba-dev-server" / "d")},
+            "the updater's config": {"config_dir": str(rt / ".config" / "hiroba-updater")},
+            "inside the updater's config": {"state": str(rt / ".config" / "hiroba-updater" / "s")},
+            "the host updater's folder": {"src": str(rt / ".local" / "share" / "hiroba-updater")},
+        }
+        cases["theirs inside data"] = {"data": str(rt / "drafts-dev"), "src": str(rt / "drafts-dev" / "src")}  # my src inside my data
+        for label, over in cases.items():
+            if label == "theirs inside data":
+                continue
+            found = self.problems("dev", others=[("default", {})], **self.dev_over(**over))
+            self.assertTrue(found, label)
+        # My folder holding theirs: the default hub's data sits inside dev's.
+        found = self.problems("dev", others=[("default", {"data": str(self.rt / "dd" / "drafts")})], **self.dev_over(data=str(self.rt / "dd")))
+        self.assertTrue(found)
+        self.assertTrue(self.problems("dev", **self.dev_over(src=str(self.rt / "drafts-dev" / "src"))))  # my own folders nested
+
+    def test_every_collision_between_two_named_hubs_is_refused_on_its_own(self):
+        # Neither hub is the default one, so only the pairwise rules can answer here.
+        first = self.dev_over(name="a")
+        self.assertEqual(self.problems("b", others=[("a", first)], **self.dev_over(name="b", port=self.port + 2)), [])
+        for key in ("project", "container", "port", "image", "test_image", "src", "deploy", "data", "config_dir", "state"):
+            over = self.dev_over(name="b", port=self.port + 2)
+            over[key] = first[key]
+            self.assertTrue(self.problems("b", others=[("a", first)], **over), key)
+        over = self.dev_over(name="b", port=self.port + 2, image="hiroba-a-test:latest")  # my image is their test image
+        self.assertTrue(self.problems("b", others=[("a", first)], **over))
+        self.assertTrue(self.problems("b", others=[("a", first)], **self.dev_over(name="b", port=self.port + 2, image="hiroba-a")))  # no tag means :latest
+
+    def test_a_named_hub_may_not_use_the_default_names_even_when_no_default_is_registered(self):
+        for label, over in {"project": {"project": "container"}, "container": {"container": "hiroba"},
+                            "image": {"image": "hiroba:latest"}, "image notag": {"image": "hiroba"}, "test image": {"test_image": "hiroba-test"},
+                            "deploy": {"deploy": str(self.rt / "hiroba-server")}, "data": {"data": str(self.rt / "drafts")},
+                            "src": {"src": str(self.rt / "hiroba-src")}, "config": {"config_dir": str(self.rt / ".config" / "hiroba")},
+                            "state": {"state": str(self.rt / ".cache" / "hiroba-updater")},
+                            "inside the default's data": {"data": str(self.rt / "drafts" / "x")}}.items():
+            self.assertTrue(self.problems("dev", **self.dev_over(**over)), label)
+        self.assertEqual(self.problems("default"), [])  # the default hub itself may
+
+    def test_copy_from_is_checked_only_on_a_dev_hub_and_may_name_the_real_hubs_data(self):
+        rt = self.rt
+        dev = self.dev_over(dev=True)
+        self.assertEqual(self.problems("dev", others=[("default", {})], **{**dev, "copy_from": str(rt / "drafts")}), [])
+        for label, src in {"my data": rt / "drafts-dev", "inside my data": rt / "drafts-dev" / "x", "my deploy": rt / "hiroba-dev-server",
+                           "their deploy": rt / "hiroba-server", "their config": rt / "cfg-default", "their src": rt / "src",
+                           "holding their data": rt, "inside their data": rt / "drafts" / "x", "updater config": rt / ".config" / "hiroba-updater"}.items():
+            over = {**dev, "copy_from": str(src)}
+            if label == "holding their data":
+                continue  # the home folder itself is refused by the config validator, below
+            self.assertTrue(self.problems("dev", others=[("default", {})], **over), label)
+        with self.assertRaises(Exception) as cm:  # the home folder itself is no copy source
+            self.problems("dev", others=[("default", {})], **{**dev, "copy_from": str(rt)})
+        self.assertEqual(type(cm.exception).__name__, "ConfigError")
+        # Not dev: the key is ignored (and never checked), because it is never used.
+        self.assertEqual(self.problems("dev", others=[("default", {})], **{**self.dev_over(), "copy_from": str(rt / "drafts-dev")}), [])
+
+    def test_a_collision_stops_every_request_before_docker(self):
+        two = self.release("v2", "v0.2.0")
+        self.second(project="container")
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("refusing", st["message"])
+        self.assertEqual(self.docker_log(), "")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
+        (self.cfgdir / "dev.json").unlink()
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+
+    def test_a_neighbour_that_cannot_be_read_stops_the_hub(self):
+        two = self.release("v2", "v0.2.0")
+        (self.cfgdir / "dev.json").write_text("{not json")
+        (self.cfgdir / "dev.json").chmod(0o600)
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("dev.json", st["message"])
+        self.assertEqual(self.docker_log(), "")
+        (self.cfgdir / "dev.json").unlink()
+        (self.cfgdir / "backup-20261202-000000-dev").mkdir()  # a backup folder isn't a hub
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+
+    def test_container_env_must_agree_with_the_config(self):
+        two = self.release("v2", "v0.2.0")
+        env = self.deploy / "container" / ".env"
+        for line in ("COMPOSE_PROJECT_NAME=other", "HIROBA_NAME=other", "HIROBA_IMAGE=other:1", "HIROBA_DEV=1",
+                     f"HIROBA_DATA={self.rt}/elsewhere", f"HIROBA_CONFIG_DIR={self.rt}/elsewhere"):
+            env.write_text("HIROBA_GID=1003\n" + line + "\n")
+            st = self.ask_hub("apply", sha=two)
+            self.assertEqual(st["state"], "failed", line)
+            self.assertIn("container/.env", st["message"], line)
+        self.assertEqual(self.docker_log(), "")
+        env.write_text(f"HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=container\nHIROBA_NAME=hiroba\nHIROBA_DEV=\nHIROBA_DATA={self.rt}/drafts\n")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+
+    def test_dev_in_the_env_file_must_match_the_config_the_other_way_too(self):
+        two = self.release("v2", "v0.2.0")
+        self.write_cfg(dev=True)
+        self.go_to("releases")
+        (self.deploy / "container" / ".env").write_text("HIROBA_DEV=\n")
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("HIROBA_DEV", st["message"])
+
+    def test_copy_works_on_a_dev_hub_with_a_source_and_is_unknown_otherwise(self):
+        prod = self.t / "drafts-prod"
+        prod.mkdir()
+        (prod / "card.md").write_text("prod card\n")
+        self.write_cfg(copy_from=str(self.rt / "drafts-prod"))
+        self.assertEqual(self.ask_hub("copy")["message"], "unknown request")  # not a dev hub: copy_from is not honoured
+        self.assertFalse((self.t / "drafts" / "card.md").exists())
+        two = self.release("v2", "v0.2.0")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")  # and a deploy doesn't copy either
+        self.assertFalse((self.t / "drafts" / "card.md").exists())
+        self.assertFalse(any("rsync" in l and "drafts-prod" in l for l in self.docker_log().splitlines()))
+        (self.deploy / ".deployed").write_text(self.first + "\n")
+        self.write_cfg(dev=True, copy_from=str(self.rt / "drafts-prod"))
+        self.go_to("releases")  # any channel
+        st = self.ask_hub("copy")
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertTrue(st["copy_available"])
+        self.assertEqual((self.t / "drafts" / "card.md").read_text(), "prod card\n")
+        self.write_cfg(dev=True)
+        st = self.ask_hub("copy")
+        self.assertEqual(st["state"], "failed")
+        self.assertFalse(st["copy_available"])
+
+    # -- package 3: the channel
+    def test_a_channel_outside_allow_channels_is_refused_and_releases_never_is(self):
+        self.write_cfg(allow_channels=["releases", "main"])
+        for bad in ("branch", "nightly", "", None, 5, ["main"], "main\n", "MAIN", {"a": 1}):
+            st = self.ask_hub("channel", channel=bad)
+            self.assertEqual(st["state"], "failed", bad)
+            self.assertIsNone(self.channel_file(), bad)
+        self.go_to("main")
+        self.assertEqual(self.channel_file()["channel"], "main")
+        st = self.ask_hub("channel", channel="branch")
+        self.assertEqual((st["state"], st["channel"]), ("failed", "main"))
+        self.go_to("releases")
+        self.assertEqual(self.channel_file()["channel"], "releases")
+
+    def test_a_request_cannot_set_a_path_a_port_or_a_name(self):
+        two = self.release("v2", "v0.2.0")
+        evil = {"deploy": "/etc", "data": "/etc", "src": "/etc", "port": 1, "project": "x", "container": "x", "image": "x", "name": "x",
+                "state": "/etc", "config_dir": "/etc", "min_base": "v0.0.1", "copy_from": "/", "dev": True, "allow_channels": ["branch"],
+                "allow_compose_changes": True, "supplies_updater": True, "HOME": "/x", "env": {"HIROBA_DATA": "/etc"}}
+        st = self.ask_hub("apply", sha=two, **evil)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual(self.composeenv(), ["container|hiroba|hiroba:latest||" + f"{self.rt}/drafts|{self.rt}/cfg-default"])
+        self.assertEqual(st["allow_channels"], ["releases", "main", "branch"])
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        st = self.ask_hub("channel", channel="main", **evil)
+        self.assertEqual(st["channel"], "main")
+        self.assertEqual(self.composeenv()[-1:], self.composeenv()[:1])
+
+    def test_the_channel_lives_on_the_host_and_a_stale_one_falls_back_to_releases(self):
+        self.go_to("main")
+        self.assertEqual(self.ask_hub("check")["channel"], "main")
+        self.write_cfg(allow_channels=["releases"])  # the admin turned Main off
+        st = self.ask_hub("check")
+        self.assertEqual((st["channel"], st["allow_channels"]), ("releases", ["releases"]))
+        (self.t / "state" / "channel.json").write_text("garbage")
+        self.assertEqual(self.ask_hub("check")["channel"], "releases")
+        self.write_cfg(dev=True)
+        self.assertEqual(self.ask_hub("check")["channel"], "branch")  # a dev hub's own default
+        # Nothing the hub can write holds it: the data folder has no channel file.
+        self.assertEqual([p.name for p in (self.t / "drafts").rglob("channel*")], [])
+
+    def test_main_follows_the_tip_and_a_release_is_ff_only(self):
+        two = self.release("v2", "v0.2.0")
+        self.go_to("main")
+        three = self.push("v3")
+        st = self.ask_hub("check")
+        self.assertEqual((st["track"], st["latest"]["sha"]), ("main", three))
+        st = self.ask_hub("apply", sha=three)
+        self.assertEqual(st["state"], "done", st.get("log"))  # compose.yml equals the release's
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), three)
+
+    def test_switching_back_to_releases_allows_one_non_fast_forward(self):
+        two = self.release("v2", "v0.2.0")
+        self.go_to("main")
+        three = self.push("v3")
+        self.assertEqual(self.ask_hub("apply", sha=three)["state"], "done")
+        st = self.ask_hub("channel", channel="releases")
+        self.assertEqual((st["state"], st["latest"]["sha"], st["latest"]["switch_back"], st["latest"]["fast_forward"]), ("idle", two, True, False), st.get("log"))
+        st = self.ask_hub("apply", sha=two)  # without the explicit switch it is still a non-fast-forward
+        self.assertEqual(st["state"], "failed")
+        st = self.ask_hub("apply", sha=two, allow_non_ff=True)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        self.assertFalse(self.channel_file()["switch_back"])  # spent
+        self.assertNotIn("switch_back", self.ask_hub("check")["latest"])
+
+    def test_switch_is_ignored_on_a_hub_that_never_left_releases(self):
+        two = self.release("v2", "v0.2.0")
+        self.g("checkout", "-q", "--orphan", "other")
+        other = self.commit("unrelated")
+        (self.deploy / ".deployed").write_text(other + "\n")  # what runs isn't an ancestor of the release
+        self.g("checkout", "-q", "main")
+        st = self.ask_hub("apply", sha=two, allow_non_ff=True)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("fast-forward", st["message"])
+        self.assertEqual(self.docker_log(), "")
+
+    def test_leaving_releases_snapshots_review_for_a_real_hub_only(self):
+        rev = self.t / "drafts" / ".review"
+        (rev / "update").mkdir(parents=True, exist_ok=True)
+        (rev / "reviewer.json").write_text("PASSCODE")
+        (rev / "state.json").write_text("{}")
+        (rev / "update" / "old.json").write_text("x")
+        (rev / "link").symlink_to("/etc/hosts")
+        (self.t / "drafts" / "card.md").write_text("not in the snapshot")
+        self.go_to("main")
+        snap = self.t / "drafts.before-main" / ".review"
+        self.assertEqual(sorted(p.name for p in snap.iterdir()), ["reviewer.json", "state.json"])
+        self.assertEqual((snap / "reviewer.json").read_text(), "PASSCODE")
+        self.assertEqual(oct((self.t / "drafts.before-main").stat().st_mode & 0o777), "0o700")
+        self.go_to("branch")  # Main to Branch isn't leaving Releases
+        self.assertFalse((self.t / "drafts.before-branch").exists())
+        (rev / "state.json").write_text('{"later": 1}')
+        self.go_to("releases")
+        self.go_to("main")  # leaving again takes a fresh snapshot
+        self.assertEqual((snap / "state.json").read_text(), '{"later": 1}')
+        # A dev hub has nothing to protect.
+        shutil.rmtree(self.t / "drafts.before-main")
+        self.write_cfg(dev=True)
+        self.ask_hub("channel", channel="releases")
+        self.go_to("main")
+        self.assertFalse((self.t / "drafts.before-main").exists())
+
+    def test_a_snapshot_that_fails_leaves_the_channel_alone(self):
+        (self.t / "bin" / "rsync").write_text("#!/bin/sh\nexit 23\n")
+        (self.t / "bin" / "rsync").chmod(0o755)
+        st = self.ask_hub("channel", channel="main")
+        self.assertEqual((st["state"], st["channel"]), ("failed", "releases"))
+        self.assertIsNone(self.channel_file())
+        # and .review as a link, swapped in after the status folder was opened, is not copied
+        u = load_updater()
+        u.DATA = self.t / "d2"
+        (u.DATA).mkdir()
+        (self.t / "elsewhere").mkdir()
+        (u.DATA / ".review").symlink_to(self.t / "elsewhere")
+        u.step = lambda *a: None
+        with self.assertRaises(RuntimeError):
+            u.snapshot_review("main")
+        self.assertFalse((self.t / "d2.before-main").exists())
+
+    def test_off_releases_a_changed_compose_file_is_refused_unless_the_config_allows_it(self):
+        two = self.release("v2", "v0.2.0")
+        self.go_to("main")
+        evil = self.push_compose("v3", "services: {hiroba: {volumes: ['/:/host']}}\n")
+        st = self.ask_hub("apply", sha=evil)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("compose.yml", st["message"])
+        self.assertEqual(self.docker_log(), "")
+        self.write_cfg(allow_compose_changes=True)
+        st = self.ask_hub("apply", sha=evil)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        # On Releases the tag is the trust, so there is no such check there.
+        self.write_cfg()
+        self.go_to("releases")
+        newer = self.push_compose("v4", "services: {}\n# a release may change it\n")
+        self.tag("v0.3.0", newer)
+        self.assertEqual(self.ask_hub("apply", sha=newer, allow_non_ff=True)["state"], "done")
+
+    def test_a_branch_with_a_changed_compose_file_is_refused_and_an_unchanged_one_deploys(self):
+        self.release("v2", "v0.2.0")
+        self.write_cfg(dev=True)
+        self.go_to("branch")
+        self.g("checkout", "-q", "-B", "feature/ok")
+        ok = self.commit("ok")
+        self.g("push", "-q", "origin", "feature/ok:refs/heads/feature/ok")
+        self.g("checkout", "-q", "-B", "feature/mount", "main")
+        mount = self.push_compose_branch("feature/mount", "services: {hiroba: {volumes: ['/:/host']}}\n")
+        self.g("checkout", "-q", "main")
+        st = self.ask_hub("apply", branch="feature/mount", sha=mount)
+        self.assertEqual((st["state"], st["branch"] if "branch" in st else ""), ("failed", ""))
+        self.assertIn("compose.yml", st["message"])
+        self.assertEqual(self.docker_log(), "")
+        st = self.ask_hub("apply", branch="feature/ok", sha=ok)
+        self.assertEqual((st["state"], st["branch"]), ("done", "feature/ok"), st.get("log"))
+
+    def push_compose_branch(self, branch, text):
+        self.commit(branch)
+        (self.work / SUB / "container" / "compose.yml").write_text(text)
+        self.g("add", "-A")
+        self.g("commit", "-q", "--amend", "--no-edit")
+        self.g("push", "-q", "-f", "origin", f"{branch}:refs/heads/{branch}")
+        return self.g("rev-parse", "HEAD")
+
+    def test_off_releases_with_no_release_at_all_the_compose_file_cannot_be_checked(self):
+        self.go_to("main")
+        three = self.push("v3")
+        st = self.ask_hub("apply", sha=three)
+        self.assertEqual(st["state"], "failed")
+
+    def test_min_base_now_holds_on_main_and_branch(self):
+        self.write_cfg(min_base="v0.5.0")
+        released = self.release("v2", "v0.2.0")
+        self.g("checkout", "-q", "-B", "side", self.first)
+        side = self.commit("side")
+        self.g("push", "-q", "origin", "side:refs/heads/side")
+        self.tag("v0.5.0", side)  # exists, but main doesn't contain it
+        self.g("checkout", "-q", "main")
+        self.go_to("main")
+        three = self.push("v3")
+        st = self.ask_hub("apply", sha=three)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("v0.5.0", st["message"])
+        self.assertEqual(self.docker_log(), "")
+
+    def test_branches_are_listed_without_the_hidden_one_on_the_branch_channel_only(self):
+        self.g("checkout", "-q", "-B", "credits")
+        self.commit("credits")
+        self.g("push", "-q", "origin", "credits:refs/heads/credits")
+        self.g("checkout", "-q", "main")
+        self.assertEqual(self.ask_hub("branches")["message"], "unknown request")  # on Releases
+        self.go_to("branch")
+        st = self.ask_hub("branches")
+        self.assertEqual([b["name"] for b in st["branches"]], ["main"])
+        cred = self.g("rev-parse", "credits")
+        st = self.ask_hub("apply", branch="credits", sha=cred)
+        self.assertEqual(st["state"], "failed")
+
+    def test_the_rate_limit_and_branch_state_live_in_the_state_folder(self):
+        self.release("v2", "v0.2.0")
+        self.go_to("branch")
+        self.env["HIROBA_APPLY_INTERVAL"] = "600"
+        self.g("checkout", "-q", "-B", "feature/a")
+        a = self.commit("a")
+        self.g("push", "-q", "origin", "feature/a:refs/heads/feature/a")
+        self.g("checkout", "-q", "main")
+        self.assertEqual(self.ask_hub("apply", branch="feature/a", sha=a)["state"], "done")
+        self.assertTrue((self.t / "state" / "last-apply").exists())
+        self.assertEqual(json.loads((self.t / "state" / "branch.json").read_text())["branch"], "feature/a")
+        self.assertEqual(self.ask_hub("apply", branch="feature/a", sha=a)["message"], "already running that version")
+
+    # -- which updater runs
+    def host_updater(self, text, version="0.1.0"):
+        share = self.t / ".local" / "share" / "hiroba-updater"
+        share.mkdir(parents=True, exist_ok=True)
+        (share / "updater.py").write_text(text)
+        (share / "updater.version").write_text(version + "\n")
+        return share
+
+    def test_a_healthy_release_promotes_its_updater_and_keeps_the_old_one(self):
+        share = self.host_updater(self.stub("host"))
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual(st["state"], "done", st.get("log"))
+        self.assertEqual((share / "updater.py").read_text(), self.stub("v2"))
+        self.assertEqual((share / "updater.py.prev").read_text(), self.stub("host"))
+        self.assertEqual((share / "updater.version").read_text().strip(), "0.2.0")
+        self.assertEqual(oct((share / "updater.py").stat().st_mode & 0o777), "0o755")
+        self.assertEqual(self.refresh_log(), ["v2 --hub default --refresh"])  # the new host copy checks, once
+        self.assertEqual(st["host_updater"], "0.2.0")
+
+    def test_promotion_needs_a_releases_hub_that_supplies_the_updater(self):
+        share = self.host_updater(self.stub("host"))
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        # a hub that doesn't supply it
+        self.write_cfg(supplies_updater=False)
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        # a dev hub can't, even if its config says so
+        (self.deploy / ".deployed").write_text(self.first + "\n")
+        self.write_cfg(supplies_updater=True, dev=True)
+        self.go_to("releases")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        # a hub on Main or Branch never supplies host code, even when it runs the tagged commit
+        self.write_cfg(supplies_updater=True)
+        (self.deploy / ".deployed").write_text(self.first + "\n")
+        (self.t / "state" / "channel.json").unlink()
+        self.go_to("main")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done", )
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        self.assertEqual(self.refresh_log(), ["host --hub default --refresh"] * len(self.refresh_log()))
+
+    def test_a_rolled_back_updater_is_not_promoted_again(self):
+        share = self.host_updater(self.stub("host"), version="0.1.0")
+        (share / "updater.hold").write_text("0.2.0\n")  # install.sh --updater-rollback left this
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        three = self.release("v3", "v0.3.0", updater=self.stub("v3"))
+        self.assertEqual(self.ask_hub("apply", sha=three)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("v3"))  # a newer release is
+
+    def test_a_rollback_never_promotes(self):
+        share = self.host_updater(self.stub("host"), version="0.1.0")
+        two = self.release("v2", "v0.2.0")  # no updater in it
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        three = self.release("v3", "v0.3.0", updater=self.stub("v3"))
+        self.go_to("main")
+        four = self.push("v4")
+        (self.deploy / ".deployed").write_text(three + "\n")  # as if v0.3.0 ran, then a commit on main replaced it
+        self.assertEqual(self.ask_hub("apply", sha=four)["state"], "done")
+        self.go_to("releases")
+        st = self.ask_hub("rollback")  # lands exactly on the newest release, on Releases
+        self.assertEqual((st["state"], st["running"]["sha"]), ("done", three), st.get("log"))
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        self.assertEqual((share / "updater.version").read_text().strip(), "0.1.0")
+
+    def test_promotion_never_goes_down_or_sideways(self):
+        share = self.host_updater(self.stub("host"), version="9.0.0")
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        self.assertFalse((share / "updater.py.prev").exists())
+        (share / "updater.version").write_text("0.2.0\n")  # the same version again
+        (self.deploy / ".deployed").write_text(self.first + "\n")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+
+    def test_a_release_that_does_not_come_up_or_has_a_broken_updater_is_not_promoted(self):
+        share = self.host_updater(self.stub("host"))
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        (self.fake / "broken").write_text(two + "\n")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "rolled-back")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        (self.fake / "broken").unlink()
+        three = self.release("v3", "v0.3.0", updater="def broken(:\n")
+        st = self.ask_hub("apply", sha=three)
+        self.assertEqual(st["state"], "done")
+        self.assertEqual((share / "updater.py").read_text(), self.stub("host"))
+        self.assertTrue(any("doesn't compile" in l for l in st["log"]))
+
+    def test_the_deployed_updater_never_runs_on_the_host_on_any_channel(self):
+        self.host_updater(self.stub("host"))
+        self.release("v2", "v0.2.0")
+        self.go_to("main")
+        three = self.push("v3", self.stub("deployed-main"))
+        self.assertEqual(self.ask_hub("apply", sha=three)["state"], "done")
+        (self.deploy / "updater").mkdir(exist_ok=True)
+        (self.deploy / "updater" / "updater.py").write_text(self.stub("deployed-main"))
+        st = self.ask_hub("rollback")
+        self.assertEqual(st["state"], "done", st.get("log"))
+        log = self.refresh_log()
+        self.assertTrue(log)
+        self.assertEqual({l.split()[0] for l in log}, {"host"})  # today's HIROBA_TRACK=main ran the deployed copy
+        self.go_to("branch")
+        self.g("checkout", "-q", "-B", "feature/stub")
+        sha = self.commit("stub", self.stub("deployed-branch"))
+        self.g("push", "-q", "origin", "feature/stub:refs/heads/feature/stub")
+        self.g("checkout", "-q", "main")
+        self.assertEqual(self.ask_hub("apply", branch="feature/stub", sha=sha)["state"], "done")
+        self.assertEqual({l.split()[0] for l in self.refresh_log()}, {"host"})
+
+    def test_without_a_host_copy_the_refresh_is_done_in_process(self):
+        self.write_cfg(supplies_updater=False)
+        two = self.release("v2", "v0.2.0", updater=self.stub("v2"))
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual((st["state"], st["running"]["sha"]), ("done", two))
+        self.assertEqual(self.refresh_log(), [])
+        self.assertIn("latest", st)
+
+    for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
+        locals()[_n] = None

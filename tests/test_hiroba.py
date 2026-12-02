@@ -4159,6 +4159,19 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.mac_of("192.0.2.99"), "")  # incomplete entry
         self.assertEqual(self.s.mac_of("192.0.2.5"), "")
 
+    def test_serve_help_prints_usage_and_does_not_start_a_hub(self):
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        env = {**os.environ, "HOME": str(home), "HIROBA_ROOT": str(home / "root"), "HIROBA_CONFIG": str(home / "c.json"),
+               "HIROBA_PORT": "1"}
+        for flag in ("--help", "-h"):
+            r = subprocess.run([sys.executable, str(SERVER / "serve.py"), flag], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("usage: serve.py", r.stdout)
+            self.assertIn("set-passcode", r.stdout)
+            self.assertNotIn("Serving", r.stdout)
+        self.assertFalse((home / "root").exists())
+
     def test_install_sh_sets_up_a_systemd_user_service_on_linux(self):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
