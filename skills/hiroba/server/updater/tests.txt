@@ -3,3 +3,4 @@ tests/test_hiroba.py
 tests/test_hiroba_ids.py
 tests/test_reference_store.py
 tests/test_webpush.py
+tests/test_install.py

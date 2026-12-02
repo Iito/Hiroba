@@ -2,10 +2,18 @@
 # Install the hiroba server as a service that starts on its own and restarts on crash:
 # a LaunchAgent on macOS, a systemd user service on Linux (a Raspberry Pi, say).
 #   install.sh [--root DIR] [--port N] [--host ADDR] [--python /path/to/python3]
+#   install.sh --container [--name N] ...   a container hub and its updater (see ADMIN.md, "Installer and channels")
 # Settings beyond root/port (allowed MACs/IPs) go in ~/.config/hiroba/config.json.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+# The container install (create, remove, adopt, unadopt a hub, and the host updater) is updater/hubctl.py.
+# Every argument goes to it as is; it validates them, and nothing is passed through a shell.
+for arg in "$@"; do
+  case "$arg" in
+    --container|--updater-rollback) exec python3 -I "$here/updater/hubctl.py" "$@" ;;
+  esac
+done
 root="${HIROBA_ROOT:-$HOME/Documents/drafts}"
 port="${HIROBA_PORT:-8790}"
 host="${HIROBA_HOST:-}"

@@ -1,11 +1,16 @@
 # Changelog
 
 Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, never an
-untagged push (see ADMIN.md, "Self-update"). The version lives in `.claude-plugin/plugin.json`
+untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- `python3 serve.py --help` (or `-h`) prints a short usage text and exits; it used to start a hub.
+- **`install.sh --container` sets up a container hub and its updater**: create one (`--name`, `--port`, `--dev`, `--copy-from`), `--remove` it, `--adopt` a hand-made one and `--unadopt` it again, and `--dry-run` any of them to see what would be written and run. Each hub gets a generated unit pair and a host config (`~/.config/hiroba-updater/<name>.json`, written only by the installer) that holds its paths, port, names and allowed channels; the updater takes them from there with `--hub <name>`. Units written by hand keep working. See ADMIN.md, "Self-update and channels".
+- **Update channels.** A hub on the container install can follow Releases (the default), Main or a Branch, if the host config's `allow_channels` lets it; a request from the hub can only pick a channel on that list, and Releases is always allowed. Off Releases a real hub snapshots `.review`, refuses a `compose.yml` that differs from a released one (unless `allow_compose_changes`), and only deploys on a click.
+- **The updater checks every hub against every other** before any docker call: project, container, image, ports and folders must all differ, a named hub may not use the default hub's names, and `copy_from` is honoured only on a dev hub.
+- **One host copy of the updater** (`~/.local/share/hiroba-updater/updater.py`) serves every hub. It is replaced only by `install.sh` or after a healthy deploy of a verified release on a hub that is on Releases; a hub on Main or Branch never supplies host code, and a deployed `updater.py` is no longer run on the host after a switch. `install.sh --updater-rollback` puts the previous one back.
 - A dev hub's menu footer names what it runs ("Hiroba v0.22.0 · DEV · next-0.22 @ 26db94e"), with no
   link to release notes that may not exist yet.
 - A dev hub's branch picker no longer lists `credits` (it holds only the README's generated table),
@@ -63,7 +68,7 @@ and `hosts/pi/package.json`.
 
 ### Dev channel
 
-- **A second, quiet hub can run beside the real one** and deploy any branch, so a PR can be tried before it's merged. ADMIN.md, "Dev channel", explains the setup.
+- **A second, quiet hub can run beside the real one** and deploy any branch, so a PR can be tried before it's merged. ADMIN.md, "Self-update and channels", explains the setup.
 - **Dev mode** answers no agent, pairs nothing and sends no notifications. It shows an orange "DEV" strip, title and icon on every page.
 - **It works on a copy of the real hub's cards,** taken without the passcode, devices, push keys or tokens. The real hub's folder is only ever read. The reference store opens read-only.
 - **The real hub is protected:** the updater refuses any dev deploy whose settings could reach the real hub's container, config or data. The two hubs never build at the same time, and a rollback never waits more than two minutes.

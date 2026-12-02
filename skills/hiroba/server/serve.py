@@ -175,8 +175,15 @@ def main() -> None:
     print("Stopped", flush=True)
 
 
+USAGE = """usage: serve.py              serve the inbox (settings from the environment and the config file)
+       serve.py set-passcode  set the reviewer passcode (reads it from the terminal)
+       serve.py --help        this text
+"""
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["set-passcode"]:
+    if sys.argv[1:] in (["--help"], ["-h"]):
+        print(USAGE, end="")
+    elif sys.argv[1:] == ["set-passcode"]:
         cli_set_passcode()
     else:
         main()
