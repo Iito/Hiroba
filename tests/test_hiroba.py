@@ -1104,7 +1104,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_today_lists_pending_cards_with_inline_actions(self):
         page = self.call("GET", "/")[1]
-        self.assertIn("<title>Today (3) · Hiroba</title>", page)
+        self.assertIn("<title>Inbox (3) · Hiroba</title>", page)
         self.assertLess(page.index("Decisions (2)"), page.index("Messages to send (1)"))
         self.assertIn("data-path='decisions/[decision] pr 8.md'", page)
         self.assertIn("data-multi='1' data-qs='[&quot;1&quot;, &quot;2&quot;]' data-rec='1:b 2:a+b'", page)
@@ -1113,11 +1113,107 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;@U9&gt; the fix is in", page)  # the platform text, escaped
         self.assertIn("<div id='lane' class='lane'>", page)
         self.assertIn("<div id='rail' class='lane rail'>", page)
-        # Same page at /today. Ages ("0m ago") are compared out: on a loaded machine the two renders
-        # can fall on either side of a boundary.
+        # /?show=pending is the same view as the default: "Needs you" and the old Pending tab are one set.
+        # Ages ("0m ago") are compared out: on a loaded machine the two renders can fall on either side of a boundary.
         strip = lambda html: re.sub(r"<span class='age'>[^<]*</span>", "", html)
-        self.assertEqual(strip(self.call("GET", "/today")[1]), strip(page))
-        self.assertIn("<h1>Inbox</h1>", self.call("GET", "/?show=pending")[1])
+        self.assertEqual(strip(self.call("GET", "/?show=pending")[1]), strip(page))
+        self.assertIn("<h1>Inbox</h1>", page)
+
+    def test_today_redirects_to_the_inbox_and_keeps_its_query(self):
+        code, out = self.call("GET", "/today?q=fix&sort=urgency")
+        self.assertIn("302", out.split("\r\n")[0])
+        self.assertIn("Location: /?q=fix&sort=urgency\r\n", out)
+        self.assertIn("Location: /\r\n", self.call("GET", "/today")[1])
+        self.assertIn("Location: /\r\n", self.call("GET", "/today/")[1])
+
+    def test_the_inbox_opens_on_the_needs_you_lane_with_a_status_row(self):
+        page = self.call("GET", "/")[1]
+        self.assertIn("<h1>Inbox</h1>", page)
+        self.assertIn("<div id='lane' class='lane'>", page)
+        self.assertIn("Decisions (2)", page)
+        self.assertIn("data-act='accepted'", page)
+        self.assertIn("today.js?v=", page)
+        self.assertIn("<div class='tabs'><a class='on' href='/'>Needs you 3</a><a class='' href='/?show=all'>All 3</a></div>", page)
+        self.assertNotIn("Sessions · <a", page)  # the sessions strip moved to the Sessions page
+        self.assertNotIn("Pending ", page)  # "Needs you" is the pending view: no second chip for the same cards
+
+    def test_each_status_chip_lists_what_the_old_tab_listed(self):
+        a, b = "slack/[reply] fix.md", "decisions/[decision] pr 7.md"
+        self.call("POST", "/api/decision", {"path": a, "action": "accepted", "sha": self.sha(a)})
+        self.call("POST", "/api/decision", {"path": b, "action": "dismissed", "sha": self.sha(b)})
+        every = [d["rel"] for d in self.s.drafts()]
+        for show, want in (("all", every), ("accepted", [a]), ("dismissed", [b]),
+                           ("pending", [d["rel"] for d in self.s.drafts() if d["status"] == "pending"])):
+            code, page = self.call("GET", "/?show=" + show)
+            self.assertEqual(code, 200, show)
+            rows = page.split("<div class='inbox'>")[1] if show not in ("pending",) else page
+            for rel in every:
+                href = "href='/" + urllib.parse.quote(rel) + "'"
+                self.assertEqual(href in rows, rel in want, (show, rel))
+        page = self.call("GET", "/?show=accepted")[1]
+        self.assertIn("<a class='on' href='/?show=accepted'>Accepted 1</a>", page)
+        self.assertIn(">Dismissed 1</a>", page)
+        self.assertNotIn("data-act=", page)  # rows, not action cards
+        self.assertNotIn("today.js", page)
+        self.assertIn("<a class='' href='/'>Needs you 1</a>", page)
+
+    def test_show_pending_is_the_needs_you_view(self):
+        strip = lambda html: re.sub(r"<span class='age'>[^<]*</span>", "", html)
+        self.assertEqual(strip(self.call("GET", "/?show=pending")[1]), strip(self.call("GET", "/")[1]))
+        self.assertEqual(strip(self.call("GET", "/?show=needs")[1]), strip(self.call("GET", "/")[1]))
+
+    def test_the_menu_has_one_inbox_entry_with_the_pending_count(self):
+        for url in ("/", "/?show=all", "/slack", "/board", "/settings"):
+            page = self.call("GET", url)[1]
+            self.assertEqual(page.count("<span class='lbl'>Inbox</span>"), 1, url)
+            self.assertNotIn("<span class='lbl'>Today</span>", page, url)
+            self.assertNotIn("All cards", page, url)
+        self.assertIn("<span class='lbl'>Inbox</span><span class='pill n'>3</span>", self.call("GET", "/")[1])
+        self.assertIn("<span class='lbl'>Slack</span><span class='pill n'>1</span>", self.call("GET", "/")[1])
+
+    def test_a_platform_page_is_the_listing_with_the_same_status_row(self):
+        page = self.call("GET", "/slack")[1]
+        self.assertIn("<h1>Slack</h1>", page)
+        self.assertIn("<a class='on' href='/slack'>Needs you 1</a><a class='' href='/slack?show=all'>All 1</a>", page)
+        self.assertIn("class='row'", page)
+        self.assertEqual(self.call("GET", "/slack?show=pending")[1].split("<div class='inbox'>")[1], page.split("<div class='inbox'>")[1])
+        self.assertIn("24 h</a>", page)  # the time ranges belong to the listing views
+        self.assertEqual(self.call("GET", "/decisions?show=all")[0], 200)
+
+    def test_search_and_filters_work_on_the_lane_and_on_the_listing_views(self):
+        self.put("slack/[reply] budget.md", "Destination: x\n\n## Draft\n\nforecast slipped\n")
+        rel = "slack/[reply] fix.md"
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        lane = self.call("GET", "/")[1]
+        self.assertNotIn(">24 h</a>", lane)  # no time ranges on the lane
+        every = self.call("GET", "/?q=forecast")[1]  # a search with no status looks through every card
+        self.assertIn("<a class='on' href='/?q=forecast'>All ", every)
+        self.assertIn("<mark>forecast</mark>", every)
+        self.assertIn("data-act='accepted'", every)  # a pending hit is a card with its buttons
+        self.assertIn(">24 h</a>", every)
+        only = self.call("GET", "/?q=fix&show=accepted")[1]
+        self.assertIn("fix", only)
+        self.assertNotIn("forecast", self.call("GET", "/?q=fix&show=accepted")[1])
+        self.assertNotIn("budget", only)
+        needs = self.call("GET", "/?q=forecast&show=needs")[1]  # explicitly "Needs you": pending cards only
+        self.assertIn("budget", needs)
+        self.assertNotIn("data-path='slack/[reply] fix.md'", self.call("GET", "/?q=fix&show=needs")[1])
+        urgent = self.call("GET", "/?sort=urgency")[1]  # a filter alone keeps the "Needs you" view
+        self.assertIn("<a class='on' href='/?sort=urgency'>Needs you ", urgent)
+        listing = self.call("GET", "/?show=accepted&range=24h")[1]
+        self.assertIn("<a class='on' href='/?range=24h&amp;show=accepted'>Accepted 1</a>", listing)
+        self.assertIn("fix", listing)
+        self.assertEqual(self.call("GET", "/slack?q=forecast&show=all")[0], 200)
+        self.assertIn("<mark>forecast</mark>", self.call("GET", "/slack?q=forecast&show=all")[1])
+
+    def test_the_inbox_has_no_inline_handlers_and_no_leftover_today_links(self):
+        for url in ("/", "/?show=all", "/?show=accepted", "/slack", "/?q=fix"):
+            page = self.call("GET", url)[1]
+            self.assertNotRegex(page, r"\son[a-z]+=", url)
+            self.assertNotIn("href='/today", page, url)
+        for f in ("today.js", "app.js", "search.js", "standalone.js", "sw.js"):
+            self.assertNotIn("/today", self.read_static(f), f)
+        self.assertEqual(json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])["start_url"], "/")
 
     def test_today_drops_handled_cards_and_marks_picked_up_clicks(self):
         rel = "slack/[reply] fix.md"
@@ -1402,7 +1498,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("secret prompt", page)  # prompts are off by default
         self.assertNotIn("secret prompt", self.call("GET", "/api/board")[1])
         today = self.call("GET", "/")[1]
-        self.assertIn("Sessions · <a href='/board'>board</a>", today)
+        self.assertNotIn("Sessions · <a href='/board'>board</a>", today)  # the strip lives on the Sessions page
 
     def test_card_owner_is_who_posted_it_else_the_claim_else_the_status_card(self):
         rel = "decisions/[decision] pr 7.md"
@@ -2066,10 +2162,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;b&gt;<a href='https://y.io/z'", html)
 
     def test_links_in_plain_html_are_real_links_not_raw_markdown(self):
-        # Status points on the board and on Today's Sessions column.
+        # Status points on the board.
         a = self.hub_id("s-links", "alpha")
         self.s.board.set_status(self.tmp, a, "task", points=["see https://github.com/o/r/pull/42"], from_cwd=False, label="alpha")
-        for page in (self.call("GET", "/board")[1], self.call("GET", "/")[1]):
+        for page in (self.call("GET", "/board")[1],):
             self.assertIn("see <a href='https://github.com/o/r/pull/42' target='_blank' rel='noopener'>#42</a>", page)
             self.assertNotIn("[#42](", page)
         # The Today bubble is the exact text Accept sends: full URLs, Slack's <url|label> intact.
@@ -2436,7 +2532,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("quiet: <b>2</b>", page)
         self.assertIn("idle: <b>1</b>", page)
         today = self.call("GET", "/")[1]
-        self.assertIn("short-idle", today)
+        self.assertNotIn("short-idle", today)  # the Inbox has no sessions strip
         self.assertNotIn("left-open", today)
 
     # ---------- behind a proxy, and passkeys ----------
@@ -2601,7 +2697,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("showChoices(", js)
 
     def test_today_has_no_time_chips_and_the_chip_row_wraps(self):
-        today, inbox = self.call("GET", "/today")[1], self.call("GET", "/?q=x")[1]
+        today, inbox = self.call("GET", "/")[1], self.call("GET", "/?show=all")[1]
         for label in ("24 h", "7 days", "Any time"):
             self.assertNotIn(f">{label}</a>", today)
             self.assertIn(f">{label}</a>", inbox)
@@ -5917,12 +6013,12 @@ class HirobaTest(unittest.TestCase):
         sp = self.srch()
         self.assertEqual(sp.mark(evil, ["img"]), "&lt;<mark>img</mark> src=x onerror=1&gt;")
         self.assertEqual(sp.mark("Boom, boom", ["boom"]), "<mark>Boom</mark>, <mark>boom</mark>")
-        for url in ("/today?q=img+boom", "/?q=img+boom", "/slack?q=img+boom"):
+        for url in ("/?q=img+boom", "/?show=all&q=img+boom", "/slack?q=img+boom"):
             code, html = self.call("GET", url)
             self.assertEqual(code, 200, url)
             self.assertNotIn("<img src=x", html, url)
             self.assertIn("&lt;<mark>img</mark> src=x onerror=1&gt;", html, url)
-        html = self.call("GET", "/today?q=%3Cimg+src%3Dx+onerror%3D1%3E")[1]
+        html = self.call("GET", "/?q=%3Cimg+src%3Dx+onerror%3D1%3E")[1]
         self.assertNotIn("<img src=x", html)  # the query comes back escaped, in the box and the heading
         self.assertIn("value='&lt;img src=x onerror=1&gt;'", html)
 
@@ -5936,7 +6032,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(names(range="7d"), ["hour note", "day note", "week note"])
         self.assertEqual(names(range="all"), ["hour note", "day note", "week note", "old note"])
         self.assertEqual(self.sfind("shared", range="bogus")[0], self.sfind("shared")[0])  # unknown value: the default
-        html = self.call("GET", "/today?range=24h")[1]  # a filter without a query lists the cards
+        html = self.call("GET", "/?range=24h")[1]  # a filter without a query lists the cards
         self.assertIn("newest first", html)
         self.assertIn("hour note", html)
         self.assertNotIn("old note", html)
@@ -5968,7 +6064,7 @@ class HirobaTest(unittest.TestCase):
         fd = next(d for d in self.s.drafts() if d["rel"] == "findings/audit.md")
         closed = {**fd, "findings": [{**f, "closed": True} for f in fd["findings"]]}
         self.assertEqual(sp.urgency(closed, "findings"), 4)  # no open high finding
-        self.assertIn("Prod go", self.call("GET", "/today?sort=urgency")[1])
+        self.assertIn("Prod go", self.call("GET", "/?sort=urgency")[1])
 
     def test_search_caps_results_and_query_length(self):
         sp = self.srch()
@@ -5976,11 +6072,11 @@ class HirobaTest(unittest.TestCase):
             self.put(f"slack/n{n:03}.md", "Destination: x\n\n## Draft\n\nneedle\n")
         got, total, _ = self.sfind("needle")
         self.assertEqual((len(got), total), (sp.RESULT_MAX, sp.RESULT_MAX + 7))
-        self.assertIn(f"first {sp.RESULT_MAX}", self.call("GET", "/today?q=needle")[1])
+        self.assertIn(f"first {sp.RESULT_MAX}", self.call("GET", "/?q=needle")[1])
         p = sp.params({"q": ["needle " + "x" * 5000]})
         self.assertEqual(len(p["q"]), sp.QUERY_MAX)
-        self.assertEqual(self.call("GET", "/today?q=" + "y" * 100000)[0], 200)
-        self.assertIn(f"maxlength='{sp.QUERY_MAX}'", self.call("GET", "/today")[1])
+        self.assertEqual(self.call("GET", "/?q=" + "y" * 100000)[0], 200)
+        self.assertIn(f"maxlength='{sp.QUERY_MAX}'", self.call("GET", "/")[1])
         self.assertEqual(self.sfind("needle " + "z" * 5000)[0], [])  # the cut word does not match
 
     def test_search_never_reads_outside_the_drafts_folder(self):
@@ -5993,7 +6089,7 @@ class HirobaTest(unittest.TestCase):
         self.put("slack/ok.md", "Destination: x\n\nvisibleword")
         for w in ("hiddenword", "outsideword"):
             self.assertEqual(self.sfind(w)[0], [], w)
-            self.assertNotIn("secret", self.call("GET", f"/today?q={w}")[1])
+            self.assertNotIn("secret", self.call("GET", f"/?q={w}")[1])
         self.assertEqual(self.sfind("visibleword")[0], ["slack/ok.md"])
         idx = importlib.import_module("hub.search").INDEX
         self.assertTrue(all("secret" not in r for r in idx.docs))
@@ -6001,19 +6097,19 @@ class HirobaTest(unittest.TestCase):
 
     def test_search_page_works_without_js_as_a_plain_get_form(self):
         self.put("slack/[reply] budget.md", "Destination: x\n\n## Draft\n\nforecast slipped\n")
-        for url, action in (("/today", "/today"), ("/", "/"), ("/slack", "/slack")):
-            html = self.call("GET", url + "?q=forecast")[1]
+        for url, action in (("/", "/"), ("/?show=all", "/"), ("/slack", "/slack")):
+            html = self.call("GET", url + ("&" if "?" in url else "?") + "q=forecast")[1]
             self.assertRegex(html, rf"<form class='sf' method='get' action='{action}' role='search'>", url)
             self.assertIn("name='q' value='forecast'", html, url)
             self.assertIn("<mark>forecast</mark>", html, url)
             self.assertRegex(html, r"<script src='/_static/search\.js\?v=[0-9a-f]{10}'></script>", url)
             self.assertNotRegex(html, r"\son(click|submit|input|change|keydown)=", url)
-            self.assertIn(f"href='{action}?q=forecast&amp;sort=urgency'", html, url)  # chips are links
-        self.assertIn("href='/today?q=forecast&amp;type=drafts'", self.call("GET", "/today?q=forecast")[1])
-        self.assertIn("href='/today?sort=urgency'", self.call("GET", "/today")[1])
-        self.assertNotIn("<mark>", self.call("GET", "/today")[1])  # Today and the listing are unchanged without a query
+            self.assertRegex(html, rf"href='{action}\?q=forecast&amp;(show=all&amp;)?sort=urgency'", url)  # chips are links
+        self.assertIn("href='/?q=forecast&amp;type=drafts'", self.call("GET", "/?q=forecast")[1])
+        self.assertIn("href='/?sort=urgency'", self.call("GET", "/")[1])
+        self.assertNotIn("<mark>", self.call("GET", "/")[1])  # Today and the listing are unchanged without a query
         self.assertIn("class='tabs'", self.call("GET", "/slack?show=all")[1])
-        self.assertIn("data-act='accepted'", self.call("GET", "/today?q=forecast")[1])  # a pending result keeps its buttons
+        self.assertIn("data-act='accepted'", self.call("GET", "/?q=forecast")[1])  # a pending result keeps its buttons
 
     def test_search_status_and_type_filters(self):
         self.put("slack/a.md", "Destination: x\n\n## Draft\n\nsame\n")
@@ -6039,7 +6135,7 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(self.sfind("nomatchatall")[0], [])
         self.assertEqual(rd.call_count, 0)
         with mock.patch.object(idx, "read", wraps=idx.read) as rd:  # the page reads the one match, for its snippet
-            self.call("GET", "/today?q=alpha")
+            self.call("GET", "/?q=alpha")
         self.assertEqual([c.args[0].name for c in rd.call_args_list], ["one.md"])
         self.put("slack/one.md", "Destination: x\n\ncharlie plus more")  # a different size
         with mock.patch.object(idx, "read", wraps=idx.read) as rd:
@@ -6076,7 +6172,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(sp.mark("Le café", ["cafe"]), "Le <mark>café</mark>")  # shown with its own spelling
         self.assertEqual(sp.snippet("来週の予算会議", ["予算"]), "来週の<mark>予算</mark>会議")
         self.assertEqual(importlib.import_module("hub.search").fold("ＡＢＣ Éé ß"), "abc ee ß")
-        self.assertIn("<mark>予算</mark>", self.call("GET", "/today?q=" + urllib.parse.quote("予算"))[1])
+        self.assertIn("<mark>予算</mark>", self.call("GET", "/?q=" + urllib.parse.quote("予算"))[1])
 
     def test_the_search_script_is_served_parses_and_has_no_inline_handlers(self):
         code, js = self.call("GET", "/_static/search.js")
@@ -6330,7 +6426,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("data-act=", card)  # no whole-card Accept / Reject / Not now
         self.assertIn("2 of 3 open", card)
         self.assertIn("href='/findings'><b>2</b> <span>findings open</span>", page)
-        self.assertIn("<title>Today (4) · Hiroba</title>", page)  # the three cards from setUp, and one findings card: "need you" counts cards, not findings
+        self.assertIn("<title>Inbox (4) · Hiroba</title>", page)  # the three cards from setUp, and one findings card: "need you" counts cards, not findings
         # a verdict takes F2 off the rows and into the one-line summary
         self.assertEqual(self.verdict(rel, "F2")[0], 200)
         lane = self.lane()
@@ -6338,7 +6434,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("1 being fixed", lane)
         self.verdict(rel, "F3", "later")
         self.assertNotIn("Findings (", self.lane())  # nothing undecided: the card leaves Today
-        self.assertIn("<title>Today (3) · Hiroba</title>", self.call("GET", "/")[1])  # only setUp's cards still need you
+        self.assertIn("<title>Inbox (3) · Hiroba</title>", self.call("GET", "/")[1])  # only setUp's cards still need you
         self.assertIn("<b>2</b> <span>findings open</span>", self.call("GET", "/")[1])  # decided but not closed: still open
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run finding.js")
@@ -6387,7 +6483,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<summary>3 more to decide</summary>", lane)  # one card has 9 undecided: six rows, three folded
         self.assertIn("To read (7)", lane)
         self.assertIn("<summary>2 more reports</summary>", lane)
-        self.assertIn("<title>Today (10) · Hiroba</title>", self.call("GET", "/")[1])  # three cards from setUp, seven findings cards; no report asks anything
+        self.assertIn("<title>Inbox (10) · Hiroba</title>", self.call("GET", "/")[1])  # three cards from setUp, seven findings cards; no report asks anything
 
     def test_today_orders_findings_cards_high_first_then_oldest(self):
         a = self.put("findings/A normal old.md", "### F1. a\n")
@@ -6417,7 +6513,7 @@ class HirobaTest(unittest.TestCase):
         for label in ("Open</a>", "data-act='asked'", "data-act='dismissed'"):
             self.assertIn(label, card(asks))
         self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", card(asks))
-        self.assertIn("<title>Today (4) · Hiroba</title>", page)  # setUp's three, and only the report with questions needs you
+        self.assertIn("<title>Inbox (4) · Hiroba</title>", page)  # setUp's three, and only the report with questions needs you
         self.assertNotIn("Older, still pending", lane)
         self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
         self.assertIn("To read (1)", self.lane())
@@ -6532,7 +6628,7 @@ class HirobaTest(unittest.TestCase):
         self.put("reports/Why not teams.md", self.REPORT)
         plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
         tab = self.call("GET", "/findings")[1]
-        self.assertIn("Pending 1", tab)
+        self.assertIn("Needs you 1", tab)
         self.assertIn("Closed 1", tab)
         self.assertIn("2 of 3 open · 1 high · 2 to decide", tab)
         self.assertNotIn("Finished", tab.split("class='inbox'")[1])  # the closed one is under Closed
@@ -7218,7 +7314,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("/_static/favicon-orange.svg", out, path)
             self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
             self.assertIn("name='theme-color' content='#f97316'", out, path)
-        self.assertIn("Today (", self.call("GET", "/")[1])
+        self.assertIn("Inbox (", self.call("GET", "/")[1])
 
     def test_the_dev_strip_names_the_branch_and_commit_from_the_updater_status(self):
         self.s.config.DEV = True

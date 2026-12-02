@@ -13,7 +13,7 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
                 "address. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
                 "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>).</div>")
     elif signed_in:
-        body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to Today</a></div>"
+        body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to the Inbox</a></div>"
     else:
         pk = ""
         if not passcode_login_allowed():  # passkey-only: no passcode box, and the way back in said plainly

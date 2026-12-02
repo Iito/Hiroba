@@ -189,8 +189,7 @@ def sidebar(active: str, items: list) -> str:
         "if(e.key==='m'&&!e.metaKey&&!e.ctrlKey){t();e.stopImmediatePropagation()}else if(e.key==='Escape')b.classList.remove('nav-open')},true)})()</script>"
         + "<aside class='side'><div class='shead'><a class='brand' href='/'>" + lg + "<span class='txt'>Hiroba</span></a>"
         "<button class='navb' id='hb' aria-label='Hide menu' title='Hide menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><rect x='2.5' y='3.5' width='13' height='11' rx='2' fill='none' stroke='currentColor' stroke-width='1.5'/><path d='M7 3.5v11' stroke='currentColor' stroke-width='1.5'/></svg></button></div>",
-        f"<a class='it{' on' if active == 'today' else ''}' href='/'><span class='lbl'>Today</span></a>",
-        f"<a class='it{' on' if active == '' else ''}' href='/?show=pending'><span class='lbl'>All cards</span>"
+        f"<a class='it{' on' if active in ('inbox', '') else ''}' href='/'><span class='lbl'>Inbox</span>"
         + (f"<span class='pill n'>{pend}</span>" if pend else "")
         + "</a>",
         (f"<a class='it{' on' if active == 'board' else ''}' href='/board'><span class='lbl'>Sessions</span></a>" if feature("board") else "")
@@ -217,7 +216,7 @@ def sidebar(active: str, items: list) -> str:
                 on = " on" if x["rel"] == active else ""
                 out.append(f"<a class='it{on}' href='{href(x['rel'])}' title='{esc(x['name'])}'><span class='dot {x['status']}'></span><span class='lbl'>{esc(x['name'])}</span></a>")
             out.append("</div>")
-    if active == "today":
+    if active == "inbox":
         out.append(version_footer() + "</aside>")
         return "".join(out)
     out.append(keys_hint(active, items) + version_footer() + "</aside>")

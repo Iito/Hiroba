@@ -1,4 +1,5 @@
-"""The Today page: what needs the reviewer now, and the feed."""
+"""The Inbox page's "Needs you" view (the default): what needs the reviewer now, and the feed. The other
+views are Handler.listing."""
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import ids
@@ -410,17 +411,7 @@ def today_page(qs: dict | None = None) -> bytes:
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     if sp["on"]:
         shown, total, terms = search.find(items, sp, _kind, who, {n for n, *_ in stk}, now)
-        lane = search.results(shown, total, terms, sp, "/today", _card, who)
-    rail = "".join(
-        f"<div class='s'><span class='d {st}'></span><div style='min-width:0'><div class='nm' title='{esc(id_)}'>{esc(n)}</div>"
-        f"<div class='x'>{esc({'waiting': 'needs you', 'stale': 'stale'}.get(st, st))} · {ago(b['ts']) if b else '-'}"
-        + (f" · <code>{esc(b['branch'])}</code>" if b.get("branch") and b["branch"] != "main" else "") + "</div>"
-        + (f"<div class='p'>{esc(s['task'])}</div>" if s.get("task") else "")
-        + (f"<div class='x'>{linkify(s['points'][-1]['text'])}</div>" if s.get("points") else "")
-        + (f"<div class='x' style='color:var(--no)'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else "")
-        + "</div></div>"
-        for _, _, id_, n, b, s, st in sess
-    ) or "<div class='x' style='padding:10px 0'>No session has reported yet.</div>"
+        lane = search.results(shown, total, terms, sp, "/", _card, who)
     def kpi(n: int, label: str, hot: bool = False) -> str:
         return f"<span class='kpi{' hot' if hot else ''}{' zero' if not n else ''}'><b>{n}</b> <span>{label}</span></span>"
     kpis = ("<div class='kpis'>" + kpi(need, "need you", bool(need))
@@ -429,18 +420,18 @@ def today_page(qs: dict | None = None) -> bytes:
             + kpi(working, "working") + kpi(idle, "idle") + kpi(len(waiting), "waiting in a tab") + "</div>")
     f = load_settings()["features"]
     side = ""
-    if f["today_sessions"] and f["board"]:
-        side += f"<h2>Sessions · <a href='/board'>board</a></h2><div class='box'>{rail}</div>"
     if f["feed"]:
         side += f"<h2>Your recent clicks</h2><div class='box feed'>{_feed()}</div><div class='hint'>✓ picked up by the agent · … not yet</div>"
     side = f"<div id='rail' class='lane rail'>{side}"
+    counts = {s_: sum(1 for d in items if d["status"] == s_) for s_ in STATUS_ORDER}
     body = (
-        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Today</h1>{kpis}</div>{search.box('/today', sp, {s_: sum(1 for d in items if d['status'] == s_) for s_ in STATUS_ORDER}, ranges=False)}"
+        f"<div class='tw'>{signed_out_banner()}<div class='top'><h1>Inbox</h1>{kpis}</div>"
+        f"{search.box('/', sp, search.status_row('/', sp, counts, len(items)), ranges=sp['show'] != 'needs')}"
         f"<div id='lane' class='lane'>{lane}</div>"
         + side + "</div></div>"
     )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>" + icon_links() +
-        f"<title>{esc(site_title(f'Today ({need})'))}</title>{_css('app.css', 'today.css')}</head>"
-        f"<body>{dev_strip()}{sidebar('today', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
+        f"<title>{esc(site_title(f'Inbox ({need})'))}</title>{_css('app.css', 'today.css')}</head>"
+        f"<body>{dev_strip()}{sidebar('inbox', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
     ).encode()

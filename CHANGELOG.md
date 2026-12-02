@@ -9,6 +9,7 @@ and `hosts/pi/package.json`.
 - **A card that quotes an example card** no longer grows that card's buttons. Options, question headings, `(choose any)`, a Recommendation line, an `**Outcome:**` line and a go line inside code (fenced, indented or an inline span) are ignored, so the page's inline picks stay on.
 - **Card titles can be Japanese** (any letters, digits and marks), normalised to NFC. Control, zero-width and bidi-override characters are still refused, and the 400 names them; a title is at most 200 bytes. Two cards with different titles but the same text now get separate reference-store entries.
 - `python3 -m unittest tests.test_hiroba` works without `PYTHONNOUSERSITE=1` where a stray `tests` package sits in site-packages.
+- Today and All cards are now one page, the Inbox, at `/`. It opens on "Needs you" (the lane of pending cards with their buttons, the KPIs, "Your recent clicks", the blocked-or-unanswered lane), and a status row under the search box switches to All or any status, with counts, in the same wrapping-chips layout. `/today` redirects to `/`, `/?show=pending` is "Needs you", and the menu has a single Inbox entry. The sessions column is gone from this page; the Sessions page has it, and the "Sessions on Today" setting with it.
 
 ## 0.21.1
 
