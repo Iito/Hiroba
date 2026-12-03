@@ -18,8 +18,8 @@ from hub import messages
 from hub.config import ROOT, _req
 from hub.sessions import CLAIMS, _read_json, _status_file
 from hub.settings import feature, forget_days
-from hub.pages.base import _css, _js, ago, esc, href, linkify, page, sess_href
-from hub.pages.board import is_quiet, say_html, session_state
+from hub.pages.base import _css, ago, esc, href, linkify, page, sess_href
+from hub.pages.board import PANES, layout, pane_page, say_html, session_state
 
 PAGE = 50   # timeline rows per page
 FILTERS = {  # chip name -> the event types it keeps; None keeps all
@@ -48,6 +48,11 @@ def _shell(title: str, inner: str) -> bytes:
     return page(title, f"{_css('board.css', 'session.css')}{inner}", "board")
 
 
+def _in_list(rec: dict, pane: str) -> str:
+    """The session's pane beside the Sessions list (on a phone, alone with a way back)."""
+    return layout(rec["id"], "", pane, False)
+
+
 def _notfound(title: str, text: str) -> bytes:
     return _shell(title, f"<h1>{esc(title)}</h1><div class='empty'>{text}</div><p><a href='/board'>Back to Sessions</a></p>")
 
@@ -58,6 +63,9 @@ def route(seg: str, query: str = "") -> tuple:
     seg = urllib.parse.unquote(seg).strip("/")
     if not seg or len(seg) > 64 or "/" in seg:
         return 404, _notfound("Not found", "No such session."), ""
+    if seg in dict(PANES):   # Messages, Inbox, Backlog, Claims: not sessions, and never an id
+        out = pane_page(seg)
+        return (200, out, "") if out else (404, _notfound("Not found", "That part of the Sessions page is off or empty."), "")
     rec = ids.get(ROOT, seg)
     if rec is not None and not rec.get("merged"):
         if rec["id"] != seg:   # a folded id, or the id in another case: the survivor's page
@@ -162,7 +170,7 @@ def event_html(ev: dict, by_id: dict, mine: set, f, show_bodies: bool) -> str:
         mid = ev.get("msg")
         mid = mid if isinstance(mid, int) and not isinstance(mid, bool) else 0
         arrow = "to" if t == "msg_out" else "from"
-        link = f"<a href='/board#m{mid}'>#{mid}</a>" if mid else "message"
+        link = f"<a href='/board/messages#m{mid}'>#{mid}</a>" if mid else "message"
         head = f"message {link} {arrow} {_who(by_id, ev.get('peer'))}"
         m = read_message(f, ev, mine) if show_bodies else None
         if m is not None:
@@ -280,6 +288,11 @@ def _events(id_list, cur: str, before) -> list:
 # ---- the page ---------------------------------------------------------------------------------
 
 def session_page(rec: dict, query: str = "") -> bytes:
+    return page(rec.get("name") or rec["id"], _in_list(rec, session_pane(rec, query)), "board")
+
+
+def session_pane(rec: dict, query: str = "") -> str:
+    """What the pane shows for one session: its header, summary, now, details, compose box and timeline."""
     q = urllib.parse.parse_qs(query or "")
     cur = q.get("f", ["all"])[0]
     cur = cur if cur in FILTERS else "all"
@@ -308,7 +321,7 @@ def session_page(rec: dict, query: str = "") -> bytes:
                                  f"aka {esc(', '.join(pub['aka']))}" if pub["aka"] else "",
                                  f"includes {esc(', '.join(sorted(mine - {rid})))}" if len(mine) > 1 else "") if x)
     title = esc(rec.get("name") or rid)
-    head = (f"<header class='sh'><h1>{title}<code class='sid'>{esc(rid)}</code></h1>"
+    head = (f"<header class='sh'><h2 class='sname'>{title}<code class='sid'>{esc(rid)}</code></h2>"
             f"<span class='st {esc(st)}'>{esc(LABEL.get(st, st))}{' · ' + esc(ago(since)) if since else ''}</span>"
             f"{f'<div class=meta>{aka}</div>' if aka else ''}</header>")
 
@@ -394,5 +407,5 @@ def session_page(rec: dict, query: str = "") -> bytes:
             f"<section class='now'><h2>Now</h2>{now_rows}</section>"
             f"<section><h2>Details</h2>{details}</section>"
             f"<section><h2>Message</h2>{compose}</section>"
-            f"<section>{timeline}</section></div>{_js('session.js')}")
-    return _shell(f"{rec.get('name') or rid}", body)
+            f"<section>{timeline}</section></div>")
+    return body

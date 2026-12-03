@@ -11,7 +11,7 @@ from hub.messages import msg_state, polls, recent_messages
 from hub.sessions import board_data
 from hub.settings import load_settings
 from hub.store import card_owners, stats_of
-from hub.pages.base import _asset, _css, ago, chip, esc, href, linkify, page, sess_href, tabs_js
+from hub.pages.base import _asset, _css, _js, ago, chip, esc, href, linkify, page, sess_href
 
 
 BOARD_CSS = _asset("board.css")
@@ -108,105 +108,153 @@ def owner_cell(label: str, oid: str = "", extra: str = "") -> str:
     return f"<td title='{esc(oid)}'{extra}>{text}</td>" if oid else f"<td{extra}>{text}</td>"
 
 
-def board_page() -> bytes:
-    d = board_data()
-    now, sessions, claims = d["now"], d["sessions"], d["claims"]
-    f = load_settings()["features"]
-    order = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "quiet": 4, "ended": 5}
-    rows = []
-    for id_, sx in sessions.items():
+LABEL = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}
+ORDER = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "quiet": 4, "ended": 5}
+PANES = (("messages", "Messages"), ("inbox", "Inbox"), ("backlog", "Backlog"), ("claims", "Claims"))
+# /board/<slug> for these shows the part of the old board that is not a session. None is an id (ids.is_id wants
+# 4 to 6 characters and a digit, and "inbox" and "claims" fail the letters), so a session id never lands on one.
+
+
+def session_rows(d: dict) -> list:
+    """The board's sessions as dicts, in list order: needs you, working, idle, stale, ended; the latest first within a state."""
+    now, out = d["now"], []
+    for id_, sx in d["sessions"].items():
         b, s = sx["beat"], sx["stat"]
         st = session_state(b, s, now)
-        rows.append((order.get(st, 5), -(b.get("ts") or s.get("ts") or 0), id_, sx, b, s, st))
-    rows.sort()
+        out.append({"id": id_, "sx": sx, "b": b, "s": s, "st": st, "ts": b.get("ts") or s.get("ts") or 0,
+                    "quiet": is_quiet(st, b, s, now), "blocked": bool(s.get("blocker"))})
+    out.sort(key=lambda r: (ORDER.get(r["st"], 5), -r["ts"], r["id"]))
+    return out
+
+
+def default_session(rows: list) -> str:
+    """The session /board opens on: the first that needs the reviewer (waiting on them, or blocked), else the
+    most recently active. Ended sessions only when nothing else is left. "" when there are none."""
+    live = [r for r in rows if r["st"] != "ended"] or rows
+    need = [r for r in live if r["st"] == "waiting" or r["blocked"]]
+    pick = need[0] if need else max(live, key=lambda r: r["ts"], default=None)
+    return pick["id"] if pick else ""
+
+
+def row_html(r: dict, cur: str) -> str:
+    """One session in the list: name and id, its state, the task cut to a line, BLOCKED, the machine when it is not this one."""
+    sx, st, b = r["sx"], r["st"], r["b"]
+    name, id_ = sx["name"], r["id"]
+    host = b.get("host") or sx.get("host") or ""
+    label = esc(LABEL.get(st, st))
+    cls = f"srow ses {st}" + (" blocked" if r["blocked"] else "") + (" quiet" if r["quiet"] else "")
+    task = r["s"].get("task") or ""
+    cur_attr = " aria-current='page'" if id_ == cur else ""
+    sid = f"<code class='sid'>{esc(id_)}</code>" if name else ""
+    blocked = "<span class='bk'>BLOCKED</span>" if r["blocked"] else ""
+    where = f"<span class='ss'>on {esc(host)}</span>" if host else ""
+    return (f"<a class='{cls}' href='{sess_href(id_)}' data-k='{esc(id_)}'{cur_attr}><span class='sx'>"
+            f"<span class='sl1'><b class='sn'>{esc(name or id_)}{sid}</b>"
+            f"{blocked}<span class='st {esc(st)}'>{label}</span></span>"
+            f"<span class='ss task'>{esc(task) if task else '<i>no task reported</i>'}</span>"
+            f"{where}</span><i class='chev' aria-hidden='true'></i></a>")
+
+
+def pane_rows(d: dict, f: dict, items: list) -> list:
+    """[(slug, name, summary, needs you)] for the parts of the old board that are not sessions."""
+    pending = sum(1 for x in items if x["status"] == "pending")
+    backlog = sum(1 for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating"))
+    out = []
+    if f["messages"]:
+        out.append(("messages", "Messages", "Between sessions, and from you", False))
+    out.append(("inbox", "Inbox", f"{pending} pending" if pending else "Nothing pending", bool(pending)))
+    if f["backlog"]:
+        out.append(("backlog", "Backlog", f"{backlog} open" if backlog else "Empty", False))
+    n = len(other_claims(d, items))
+    if n and f["claims"]:
+        out.append(("claims", "Claims", f"{n} held", False))
+    return out
+
+
+def other_claims(d: dict, items: list) -> list:
+    return [c for c in d["claims"] if c["card"] not in {x["rel"] for x in items}]
+
+
+def list_html(rows: list, panes: list, cur: str) -> str:
     counts = {}
-    cards, quiet = [], []
-    for _, _, id_, sx, b, s, st in rows:
-        q = is_quiet(st, b, s, now)
-        counts["quiet" if q else st] = counts.get("quiet" if q else st, 0) + 1
-        cls = st + (" blocked" if s.get("blocker") else "")
-        label = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}.get(st, st)
-        since = ago(b["ts"]) if b else (ago(s["ts"]) if s.get("ts") else "")
-        where = ""
-        if b.get("cwd"):
-            where = esc(b["cwd"].replace(str(Path.home()), "~")) + (f" @ <code>{esc(b['branch'])}</code>" if b.get("branch") else "")
-        if b.get("host"):  # a session on another machine, reported over /api/beat
-            where = f"<b>{esc(b['host'])}</b>" + (f": {where}" if where else "")
-        name = sx["name"]
-        title = (f"{esc(name)}<code class='sid' title='board.py send --to {esc(id_)}'>{esc(id_)}</code>" if name else esc(id_))
-        title = f"<a class='sl' href='{sess_href(id_)}'>{title}</a>"
-        names_line = " · ".join(x for x in (f"was {esc(sx['was'])}" if sx["was"] else "",
-                                            f"aka {esc(', '.join(sx['aka']))}" if sx["aka"] else "") if x)
-        names_line = (f"<div class='meta' title='{esc('names: ' + ', '.join(sx['names']))}'>{names_line}</div>"
-                      if names_line else "")
-        task = f"<div class='task'>{esc(s['task'])}</div>" if s.get("task") else "<div class='meta'>no task reported</div>"
-        card = f"<div class='meta'>card: <a href='{href(s['card'])}'>{esc(Path(s['card']).stem)}</a></div>" if s.get("card") else ""
-        mine = {id_, *ids.names_of(ids.get(ROOT, id_) or {})}
-        held = "" if not f["claims"] else "".join(
-            f"<div class='meta'>holds: <a href='{href(c['card'])}'>{esc(Path(c['card']).stem)}</a> until {datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</div>"
-            for c in claims if (c.get("owner_id") or c.get("owner")) in mine)
-        # linkify, not autolink: these are plain <li>s, which the page doesn't run Markdown on.
-        pts = "".join(f"<li>{linkify(p['text'])}</li>" for p in reversed(s.get("points", [])[-3:]))
-        pts = f"<ul>{pts}</ul>" if pts else ""
-        blk = f"<div class='blk'>blocked: {esc(s['blocker'])}</div>" if s.get("blocker") else ""
-        wait = f"<div class='blk'>{esc(b.get('detail', ''))}</div>" if st == "waiting" and b.get("detail") else ""
-        ask = f"<div class='ask' title='{esc(b['last_prompt'])}'>last ask: {esc(b['last_prompt'])}</div>" if f["prompts"] and b.get("last_prompt") else ""
-        lis = listen_html(ids.get(ROOT, id_)) if f["messages"] else ""
-        (quiet if q else cards).append(
-            f"<div class='sc {cls}'><h3>{title}<span class='st {st}'>{label} · {esc(since)}</span></h3>"
-            f"<div class='meta'>{where}</div>{names_line}{task}{card}{held}{pts}{blk}{wait}{lis}{ask}</div>"
-        )
-    summary = "".join(f"<span>{k}: <b>{v}</b></span>" for k, v in sorted(counts.items(), key=lambda kv: order.get(kv[0], 9)))
+    for r in rows:
+        k = "quiet" if r["quiet"] else r["st"]
+        counts[k] = counts.get(k, 0) + 1
+    summary = "".join(f"<span>{k}: <b>{v}</b></span>" for k, v in sorted(counts.items(), key=lambda kv: ORDER.get(kv[0], 9)))
+    main = "".join(row_html(r, cur) for r in rows if not r["quiet"])
+    quiet = [r for r in rows if r["quiet"]]
+    out = f"<h1>Sessions</h1><div class='summary'>{summary}</div>"
+    out += (f"<div class='sgrp'>{main}</div>" if main else "" if quiet else "<div class='empty'>No session has reported yet.</div>")
+    if quiet:
+        out += (f"<details class='quiet'{' open' if any(r['id'] == cur for r in quiet) else ''}><summary class='sgh'>Quiet ({len(quiet)})"
+                f"<span> idle for over {QUIET_AFTER // 3600}h</span></summary><div class='sgrp'>{''.join(row_html(r, cur) for r in quiet)}</div></details>")
+    if panes:
+        out += "<h2 class='sgh'>More</h2><div class='sgrp'>" + "".join(
+            f"<a class='srow' href='/board/{slug}' data-k='{slug}'{' aria-current=page' if slug == cur else ''}><span class='sx'>"
+            f"<b class='sn'>{name}</b><span class='ss'>{esc(text)}</span></span>"
+            + ("<i class='sdot' aria-hidden='true'></i><span class='vh'>needs you</span>" if attn else "")
+            + "<i class='chev' aria-hidden='true'></i></a>" for slug, name, text, attn in panes) + "</div>"
+    return f"<nav class='slist' aria-label='Sessions'>{out}</nav>"
+
+
+def layout(cur: str, title: str, pane: str, home: bool, active: str = "") -> str:
+    """The Sessions pages' body: the list, and beside it the pane (on a phone, one of the two: /board is the
+    list, /board/<x> is the pane with a way back). `title` is empty for a session, whose page has its own header."""
+    d = board_data()
+    f = load_settings()["features"]
     items = drafts()
-    pending = [x for x in items if x["status"] == "pending"]
+    rows = session_rows(d)
+    h2 = f"<h2 id='stitle' tabindex='-1'>{esc(title)}</h2>" if title else ""
+    return (f"{_css('layout.css', 'board.css', 'session.css')}<div class='lay bd {'home' if home else 'sec'}' data-cur='{esc(cur)}'><div class='slay'>"
+            + list_html(rows, pane_rows(d, f, items), cur)
+            + f"<section class='spane' data-cur='{esc(cur)}' aria-label='{esc(title or 'Session')}'><div class='spt'>"
+              f"<a class='back' href='/board' aria-label='Back to Sessions'>Sessions</a>{h2}</div>{pane}</section></div></div>"
+            + _js("session.js"))
+
+
+def pane_html(slug: str) -> tuple | None:
+    """(title, html) of one of the non-session panes, or None when it is off or has nothing to show."""
+    d = board_data()
+    f = load_settings()["features"]
+    items = drafts()
+    if slug not in {p[0] for p in pane_rows(d, f, items)}:
+        return None
+    claims = d["claims"]
     owner_of = card_owners(claims, stats_of(d))
-    inbox = "".join(
-        f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
-        f"{owner_cell(*owner_of.get(x['rel'], ('', '', ''))[::2])}<td>{ago(x['mtime'])}</td></tr>"
-        for x in pending
-    ) or "<tr><td colspan=4>Nothing pending.</td></tr>"
-    backlog = [x for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating")]
-    bl = "".join(
-        f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
-        f"{owner_cell(*(owner_of[x['rel']][::2] if x['rel'] in owner_of else ('open', '')))}<td>{ago(x['mtime'])}</td></tr>"
-        for x in backlog
-    ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
-    other = [c for c in claims if c["card"] not in {x["rel"] for x in items}]
-    oc = "".join(f"<tr><td>{esc(c['card'])}</td>{owner_cell(c['owner'], c.get('owner_id', ''))}<td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>" for c in other)
-    seen = {k: v.get("msg", 0) for k, v in polls().items()}  # how far each session has read
-    msgs = "".join(message_html(m, seen) for m in recent_messages()) if f["messages"] else ""
-    msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
-    people = sorted(((i, sx["name"]) for i, sx in sessions.items() if sx["state"] not in ("ended", "stale")),
-                    key=lambda t: (t[1] or t[0], t[0]))
-    body = (
-        f"{_css('board.css')}<h1>Sessions</h1>"
-        + "<nav class='stab' role='tablist'>"
-        + "".join(f"<a href='#{t}' role='tab'{' class=flag' if hot else ''}>{lbl}<span class='n'>{n}</span></a>"
-                  for t, lbl, n, hot, on in (
-                      ("sessions", "Sessions", len(cards), counts.get("waiting", 0) > 0, True),
-                      ("messages", "Messages", len(recent_messages()) if f["messages"] else 0, False, f["messages"]),
-                      ("inbox", "Inbox", len(pending), bool(pending), True),
-                      ("backlog", "Backlog", len(backlog), False, f["backlog"]),
-                      ("claims", "Claims", len(other), False, bool(other) and f["claims"]),
-                  ) if on)
-        + "</nav>"
-        + f"<div class='tp' data-t='sessions'><div class='summary'>{summary}</div>"
-        f"<div class='grid'>{''.join(cards) or ('' if quiet else '<div class=empty>No session has reported yet.</div>')}</div>"
-        + (f"<details class='quiet'><summary><h2>Quiet ({len(quiet)})</h2><span class='meta'>idle or silent for over {QUIET_AFTER // 3600}h</span></summary>"
-           f"<div class='grid'>{''.join(quiet)}</div></details>" if quiet else "")
-        + "</div>"
-        + (f"<div class='tp' data-t='messages' hidden>{say_html(people)}<div class='msgs'>{msgs}</div></div>" if f["messages"] else "")
-        + f"<div class='tp' data-t='inbox' hidden><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table></div>"
-        + (f"<div class='tp' data-t='backlog' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table></div>" if f["backlog"] else "")
-        + (f"<div class='tp' data-t='claims' hidden><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table></div>" if oc and f["claims"] else "")
-        + tabs_js("sessions")
-        + "<script>setInterval(()=>{const b=document.getElementById('say-body');"
-          "if((b&&b.value)||(document.activeElement&&document.activeElement!==document.body))return;location.reload()},20000);"
-          "const sf=document.getElementById('say');if(sf)sf.addEventListener('submit',async e=>{e.preventDefault();"
-          "const b=document.getElementById('say-body'),st=document.getElementById('say-st');if(!b.value.trim())return;"
-          "const r=await fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},"
-          "body:JSON.stringify({to:document.getElementById('say-to').value,body:b.value,"
-          "urgent:document.getElementById('say-urgent').checked})});"
-          "if(r.ok){b.value='';location.reload()}else{const t=await r.text();let m=t;try{m=JSON.parse(t).message||t}catch(_){}st.textContent=m}});</script>"
-    )
-    return page("Sessions", body, "board", "", items)
+    if slug == "messages":
+        seen = {k: v.get("msg", 0) for k, v in polls().items()}  # how far each session has read
+        msgs = "".join(message_html(m, seen) for m in recent_messages())
+        msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
+        people = sorted(((i, sx["name"]) for i, sx in d["sessions"].items() if sx["state"] not in ("ended", "stale")),
+                        key=lambda t: (t[1] or t[0], t[0]))
+        return "Messages", f"<div class='tp'>{say_html(people)}<div class='msgs'>{msgs}</div></div>"
+    if slug == "inbox":
+        inbox = "".join(
+            f"<tr><td>{chip(x['platform'])}</td><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
+            f"{owner_cell(*owner_of.get(x['rel'], ('', '', ''))[::2])}<td>{ago(x['mtime'])}</td></tr>"
+            for x in items if x["status"] == "pending") or "<tr><td colspan=4>Nothing pending.</td></tr>"
+        return "Inbox", f"<div class='tp'><table class='cl'><tr><th></th><th>Card</th><th>Owner</th><th>Updated</th></tr>{inbox}</table></div>"
+    if slug == "backlog":
+        bl = "".join(
+            f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
+            f"{owner_cell(*(owner_of[x['rel']][::2] if x['rel'] in owner_of else ('open', '')))}<td>{ago(x['mtime'])}</td></tr>"
+            for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating")
+        ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
+        return "Backlog", f"<div class='tp'><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table></div>"
+    oc = "".join(f"<tr><td>{esc(c['card'])}</td>{owner_cell(c['owner'], c.get('owner_id', ''))}<td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>"
+                 for c in other_claims(d, items))
+    return "Claims", f"<div class='tp'><table class='cl'><tr><th>Task</th><th>Owner</th><th>Until</th><th>Note</th></tr>{oc}</table></div>"
+
+
+def board_page() -> bytes:
+    """/board: the list, and the default session beside it."""
+    from hub.pages.session import session_pane   # session.py imports this module
+    cur = default_session(session_rows(board_data()))
+    rec = ids.get(ROOT, cur) if cur else None
+    pane = session_pane(rec) if rec is not None else "<div class='empty'>No session has reported yet.</div>"
+    return page("Sessions", layout(cur, "", pane, True), "board", "", drafts())
+
+
+def pane_page(slug: str) -> bytes | None:
+    got = pane_html(slug)
+    return page(got[0], layout(slug, got[0], got[1], False), "board", "", drafts()) if got else None

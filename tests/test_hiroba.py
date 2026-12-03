@@ -379,9 +379,9 @@ class HirobaTest(unittest.TestCase):
         tail = self.agent("GET", "/api/inbox?as=beta&after=5")[1]["messages"]
         self.assertEqual([(m["from"], m.get("urgent")) for m in tail], [("alpha", None), ("user", True)])
         self.assertEqual(self.s.signal_counts(b, 0, 5)["urgent"], 1)
-        page = self.call("GET", "/board", headers=cookie)[1]
+        page = self.call("GET", "/board/messages", headers=cookie)[1]
         self.assertIn("id='say-urgent'", page)
-        self.assertIn("urgent:document.getElementById('say-urgent').checked", page)
+        self.assertIn("urgent: $('say-urgent').checked", (SERVER / "static" / "session.js").read_text())
 
     def test_wake_mode_sleeps_through_what_is_not_worth_a_turn(self):
         mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
@@ -1490,7 +1490,7 @@ class HirobaTest(unittest.TestCase):
         card = card[:card.index("</article>")]
         self.assertIn("<span class='own' title='posted by alpha'>alpha</span>", card)
         self.assertEqual(page.count("class='own'"), 1)  # the other cards have no owner
-        board = self.call("GET", "/board")[1]
+        board = self.call("GET", "/board/inbox")[1]
         self.assertIn("<th>Card</th><th>Owner</th>", board)
         self.assertNotIn("Claimed by", board)
         self.assertIn("<td>alpha</td>", board)
@@ -1508,7 +1508,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("alpha", page)
         self.assertIn("fix the thing", page)
-        self.assertIn("holds: <a", page)
+        self.assertIn("holds <a", page)  # the default session's pane
         self.assertNotIn("secret prompt", page)  # prompts are off by default
         self.assertNotIn("secret prompt", self.call("GET", "/api/board")[1])
         today = self.call("GET", "/")[1]
@@ -1902,7 +1902,10 @@ class HirobaTest(unittest.TestCase):
         saved = json.loads((self.tmp / ".sessions" / "s9.json").read_text())
         self.assertEqual((saved["state"], saved["host"]), ("working", "studio"))
         self.assertNotIn("last_prompt", saved)  # prompts are off by default
-        self.assertIn("<b>studio</b>: /w/app", self.call("GET", "/board")[1])
+        page = self.call("GET", "/board")[1]
+        self.assertIn("<dd>studio", page)  # the pane's Machine row
+        self.assertIn("/w/app", page)
+        self.assertIn("<span class='ss'>on studio</span>", page)  # and the list row names the machine
         self.call("POST", "/api/settings", {"features": {"prompts": True}})
         self.agent("POST", "/api/beat", beat)
         self.assertEqual(json.loads((self.tmp / ".sessions" / "s9.json").read_text())["last_prompt"], "my secret")
@@ -2136,31 +2139,29 @@ class HirobaTest(unittest.TestCase):
         a, b = self.id_of("alpha"), self.id_of("beta")
         self.s.post_message(a, b, "ping")
         self.s.post_message(a, "*", "to all")
-        page = self.call("GET", "/board")[1]
-        self.assertIn("<div class='meta ls off'>messages: never listened · <b>2 unread</b></div>", page)  # beta
-        self.assertIn("<div class='meta ls off'>messages: never listened</div>", page)  # alpha: its own broadcast isn't unread
+        pane = lambda i: self.call("GET", f"/board/{i}")[1].split("<section class='spane'")[1]
+        self.assertIn("never listened", pane(b))
+        page = self.call("GET", "/board/messages")[1]
         self.assertIn("<span class='tk' title='not read by beta yet'>…</span>#1", page)
         self.assertEqual(page.count("class='tk"), 1)  # a broadcast has no single reader to tick
         self.agent("GET", f"/api/inbox?as={b}&after=2")
-        page = self.call("GET", "/board")[1]
-        self.assertIn("<div class='meta ls on'>messages: listening</div>", page)
-        self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", page)
+        self.assertIn("listening for messages", pane(b))
+        self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", self.call("GET", "/board/messages")[1])
         self.s.MSG_LISTENERS[b]["ts"] = time.time() - 600
-        since = time.strftime("%H:%M", time.localtime(self.s.msg_state(b)["last"]))
-        self.assertIn(f"<div class='meta ls off'>messages: deaf since {since}</div>", self.call("GET", "/board")[1])
+        self.assertIn("not listening, last listened", pane(b))
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
-        self.assertNotIn("class='meta ls", self.call("GET", "/board")[1])
+        self.assertNotIn("listening", pane(b))
+        self.assertEqual(self.call("GET", "/board/messages")[0], 404)  # the Messages part is off with the feature
 
     def test_board_shows_agent_messages_newest_first_and_escaped(self):
-        page = self.call("GET", "/board")[1]
-        self.assertIn("<a href='#messages' role='tab'>Messages<span class='n'>0</span></a>", page)
-        self.assertIn("<div class='tp' data-t='messages' hidden>", page)
-        self.assertIn("<div class='tp' data-t='sessions'>", page)  # the tab shown before the script runs
+        self.assertIn("href='/board/messages' data-k='messages'", self.call("GET", "/board")[1])  # its row in the list
+        page = self.call("GET", "/board/messages")[1]
+        self.assertIn("<h2 id='stitle' tabindex='-1'>Messages</h2>", page)
         self.assertIn("No messages yet.", page)
         self.s.post_message("alpha", "beta", "parser is yours, see https://example.com/pr/1")
         self.s.post_message("beta", "*", "deploying at 18:00")
         self.s.post_message("gamma", "alpha", "<script>alert(1)</script>\nline two", 1)
-        page = self.call("GET", "/board")[1]
+        page = self.call("GET", "/board/messages")[1]
         self.assertNotIn("No messages yet.", page)
         self.assertLess(page.index("id='m3'"), page.index("id='m2'"))  # newest first
         self.assertLess(page.index("id='m2'"), page.index("id='m1'"))
@@ -2328,10 +2329,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<h2 id='stitle' tabindex='-1'>Voice</h2>", page)
         self.assertIn("document.getElementById('stitle')", page)  # focus moves to the title
         self.assertEqual(re.findall(r"<a class='srow[^']*' href='/settings/([a-z]+)' aria-current", page), ["voice"])
-        self.assertIn("<div class='set sec' data-sec='voice'>", page)
-        self.assertIn("<div class='set home' data-sec=''>", self.call("GET", "/settings")[1])
-        css = (SERVER / "static" / "settings.css").read_text()
-        self.assertRegex(css, r"\.set\.home \.spane,\.set\.sec \.slist[^{]*\{display:none\}")  # a phone shows one of the two
+        self.assertIn("<div class='set lay sec' data-sec='voice'>", page)
+        self.assertIn("<div class='set lay home' data-sec=''>", self.call("GET", "/settings")[1])
+        css = (SERVER / "static" / "layout.css").read_text()
+        self.assertRegex(css, r"\.lay\.home \.spane,\.lay\.sec \.slist[^{]*\{display:none\}")  # a phone shows one of the two
 
     def test_the_save_bar_belongs_only_to_sections_with_something_to_save(self):
         for slug in ("features", "voice", "platforms", "appearance"):
@@ -2617,10 +2618,10 @@ class HirobaTest(unittest.TestCase):
         loner = next(s for s in d.values() if s["name"] == "loner")
         self.assertNotIn("sid", loner["stat"])  # a malformed id is dropped, not stored
         page = self.call("GET", "/board")[1]
-        self.assertEqual(page.count("<div class='sc "), 2)  # hiroba and loner, no third card
-        self.assertIn("aka coordinator", page)
+        self.assertEqual(page.count("class='srow ses "), 2)  # hiroba and loner, no third row
+        self.assertIn("aka coordinator", self.call("GET", f"/board/{i}")[1])
         self.assertNotIn("· tab: ", page)
-        self.assertIn("idle", re.search(r"<h3><a class='sl' href='/board/\w+'>hiroba<code class='sid'[^>]*>[^<]*</code></a><span class='st (\w+)'", page).group(1))
+        self.assertIn("idle", re.search(r"<b class='sn'>hiroba<code class='sid'>[^<]*</code></b><span class='st (\w+)'", page).group(1))
         # board.py sends the id Claude Code gives every command it runs.
         board = self.s.board
         with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "11569f3b-d82c"}):
@@ -2638,11 +2639,12 @@ class HirobaTest(unittest.TestCase):
         page = self.call("GET", "/board")[1]
         self.assertIn("Quiet (2)", page)
         grid, quiet = page.split("<details class='quiet'>")
+        row = lambda n: rf"<a class='srow ses [^']*' href='/board/\w+' data-k='\w+'[^>]*><span class='sx'><span class='sl1'><b class='sn'>{n}<"
         for n in ("busy", "short-idle"):
-            self.assertRegex(grid, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
+            self.assertRegex(grid, row(n))
         for n in ("left-open", "old-check"):
-            self.assertRegex(quiet, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
-            self.assertNotRegex(grid, rf"<h3><a class='sl' href='/board/\w+'>{n}<")
+            self.assertRegex(quiet, row(n))
+            self.assertNotRegex(grid, row(n))
         self.assertIn("quiet: <b>2</b>", page)
         self.assertIn("idle: <b>1</b>", page)
         today = self.call("GET", "/")[1]
@@ -3878,13 +3880,13 @@ class HirobaTest(unittest.TestCase):
         say = lambda body=None, **kw: self.call("POST", "/api/say", body or {"to": "Beta", "body": "use the staging key"}, **kw)[0]
         # No passcode: any allowed device could post, so the endpoint and the box stay off.
         self.assertEqual(say(), 409)
-        page = self.call("GET", "/board")[1]
+        page = self.call("GET", "/board/messages")[1]
         self.assertNotIn("<form id='say'", page)
         self.assertIn("set a reviewer passcode", page)
         cookie = self.signed_in()
         self.assertEqual(say(), 401)
         self.assertEqual(say(headers={"Authorization": "Bearer secret-abc"}), 401)  # an agent key is not the reviewer
-        self.assertNotIn("<form id='say'", self.call("GET", "/board")[1])
+        self.assertNotIn("<form id='say'", self.call("GET", "/board/messages")[1])
         self.assertEqual(say({"to": "user", "body": "x"}, headers=cookie), 400)
         self.assertEqual(say({"to": "beta", "body": "  "}, headers=cookie), 400)
         self.assertEqual(say(headers=cookie), 201)
@@ -3892,7 +3894,7 @@ class HirobaTest(unittest.TestCase):
         got = self.agent("GET", "/api/inbox?as=beta")[1]["messages"]
         self.assertEqual([(m["from"], m["to"], m["verified"], m["body"]) for m in got],
                          [("user", "beta", True, "use the staging key"), ("user", "*", True, "pause deploys")])
-        page = self.call("GET", "/board", headers=cookie)[1]
+        page = self.call("GET", "/board/messages", headers=cookie)[1]
         self.assertIn("<form id='say'", page)
         self.assertIn(f"<option value='{b}'>beta · {b}</option>", page)
         self.assertIn("<b>user</b><span class='vf'", page)
@@ -3906,7 +3908,7 @@ class HirobaTest(unittest.TestCase):
         evil = "<img src=x onerror=alert(1)><script>x</script>"
         self.assertEqual(self.call("POST", "/api/say", {"to": "beta", "body": evil}, headers=cookie)[0], 201)
         self.s.post_message("alpha", "beta", "hi")
-        page = self.call("GET", "/board", headers=cookie)[1]
+        page = self.call("GET", "/board/messages", headers=cookie)[1]
         self.assertNotIn(evil, page)
         self.assertNotIn("<img src=x", page)
         self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
@@ -5404,17 +5406,17 @@ class HirobaTest(unittest.TestCase):
         self.agent("POST", "/api/status", {"as": "coordinator", "sid": "abc-123", "task": "t"})
         page = self.call("GET", "/board")[1]
         self.assertIn("'>beta<code class='sid'", page)
-        self.assertIn(f"board.py send --to {i}'>{i}</code>", page)
-        self.assertIn("was alpha", page)
+        self.assertIn(f"<code class='sid'>{i}</code></b>", page)
+        self.assertIn("was alpha", page)   # the default session's pane
         self.assertIn("aka coordinator", page)
-        self.assertEqual(page.count("<div class='sc "), 1)
+        self.assertEqual(page.count("class='srow ses "), 1)
         self.assertNotIn("· tab: ", page)
 
     def test_two_sessions_with_one_name_are_two_cards(self):
         self.s.config.TOKEN = "secret-abc"
         x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
         page = self.call("GET", "/board")[1]
-        self.assertEqual(page.count("<div class='sc "), 2)
+        self.assertEqual(page.count("class='srow ses "), 2)
         self.assertIn(f">{x}</code>", page)
         self.assertIn(f">{y}</code>", page)
 
@@ -5434,20 +5436,20 @@ class HirobaTest(unittest.TestCase):
     def test_the_messages_tab_shows_ids_and_ticks_by_the_readers_id(self):
         a, b = self.pair_of()
         self.agent("POST", "/api/message", {"from": a, "to": b, "body": "hi"})
-        page = self.call("GET", "/board")[1]
+        page = self.call("GET", "/board/messages")[1]
         self.assertIn(f"<b>alpha</b><code class='sid'>{a}</code>", page)
         self.assertIn(f"<b>beta</b><code class='sid'>{b}</code>", page)
         self.assertIn("<span class='tk' title='not read by beta yet'>…</span>#1", page)
         self.agent("GET", f"/api/inbox?as={b}&after=0")
         self.agent("GET", f"/api/inbox?as={b}&after=1")
-        self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", self.call("GET", "/board")[1])
+        self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", self.call("GET", "/board/messages")[1])
 
     def test_the_compose_box_addresses_sessions_by_id(self):
         a, b = self.pair_of()
         cookie = self.signed_in()
-        page = self.call("GET", "/board", headers=cookie)[1]
+        page = self.call("GET", "/board/messages", headers=cookie)[1]
         self.assertIn(f"<option value='{b}'>beta · {b}</option>", page)
-        self.assertIn("JSON.parse(t).message", page)
+        self.assertIn("JSON.parse(t).message", (SERVER / "static" / "session.js").read_text())
 
     def test_board_list_prints_ids_and_still_reads_a_hub_without_them(self):
         a, b = self.pair_of()
@@ -5801,7 +5803,7 @@ class HirobaTest(unittest.TestCase):
         for want in ("alpha", f"<code class='sid'>{a}</code>", "build the page", "waiting on you", "did one thing",
                      "claude-x", "high", "acceptEdits", "2.1.3", "0.19.0", "Darwin arm64", "/w/x", "feat",
                      "claimed <a href='/decisions/%5Bdecision%5D%20pr%207.md'>[decision] pr 7</a>", "hello alpha",
-                     f"<a href='/board#m1'>#1</a> from <a href='/board/{b}'>", "/_static/session.css?v=", "/_static/session.js?v=",
+                     f"<a href='/board/messages#m1'>#1</a> from <a href='/board/{b}'>", "/_static/session.css?v=", "/_static/session.js?v=",
                      "Hiroba client"):
             self.assertIn(want, html)
         self.assertNotIn("<form id='say'", html)    # no passcode set: the compose box stays closed, as on /board
@@ -5817,7 +5819,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("has ended", html)
         self.assertIn("<span class='nr'>not reported</span>", html)
         self.assertNotIn("<form id='say'", html)
-        self.assertEqual([m for m in re.findall(r"<span class='st (\w+)'", html)], ["ended"])
+        self.assertEqual([m for m in re.findall(r"<span class='st (\w+)'", html.split("<section class='spane'")[1])], ["ended"])
         self.assertIn("<li class='ev end'>", html)
         live = self.sp(self.hub_id("s-b", "beta"), cookie)[1]
         self.assertIn("<form id='say'", live)
@@ -5849,14 +5851,104 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("forgotten after 3 days", html)
         self.assertEqual(self.sp(a)[0], 200)
 
+    # ---------- the Sessions page: the list beside the session ----------
+
+    def test_sessions_page_is_a_list_with_the_default_session_beside_it_like_settings(self):
+        a, b = self.pair_of()
+        page = self.call("GET", "/board")[1]
+        self.assertIn("<div class='lay bd home'", page)
+        self.assertIn("<nav class='slist' aria-label='Sessions'><h1>Sessions</h1>", page)
+        self.assertIn("<section class='spane'", page)
+        self.assertIn("<a class='back' href='/board' aria-label='Back to Sessions'>Sessions</a>", page)
+        self.assertIn("/_static/layout.css?v=", page)
+        self.assertEqual(page.count("class='srow ses "), 2)
+        one = self.call("GET", f"/board/{a}")[1]
+        self.assertIn(f"<div class='lay bd sec' data-cur='{a}'>", one)   # a phone shows the pane alone
+        self.assertEqual(one.count("class='srow ses "), 2)                # the same list
+        self.assertEqual(re.findall(r"<a class='srow[^']*' href='/board/(\w+)' data-k='\w+' aria-current", one), [a])
+        self.assertEqual(re.findall(r"<a class='srow[^']*' href='/board/(\w+)' data-k='\w+' aria-current",
+                                    self.call("GET", f"/board/{b}")[1]), [b])
+        self.assertEqual(self.call("GET", "/board/zzzz9")[0], 404)
+        css = (SERVER / "static" / "layout.css").read_text()
+        self.assertRegex(css, r"\.lay\.home \.spane,\.lay\.sec \.slist[^{]*\{display:none\}")
+        self.assertIn("@media (max-width:900px)", css)
+        self.assertNotIn(".slay", (SERVER / "static" / "settings.css").read_text())   # one copy of the layout
+
+    def test_sessions_page_opens_on_the_first_session_that_needs_you_else_the_latest(self):
+        import hub.pages.board as pb
+        row = lambda i, st, ts, blocked=False: {"id": i, "st": st, "ts": ts, "blocked": blocked}
+        self.assertEqual(pb.default_session([]), "")
+        self.assertEqual(pb.default_session([row("a", "working", 5), row("b", "idle", 9), row("c", "stale", 1)]), "b")
+        self.assertEqual(pb.default_session([row("a", "working", 5), row("b", "idle", 9, True)]), "b")      # blocked
+        self.assertEqual(pb.default_session([row("w", "waiting", 1), row("a", "working", 9, True)]), "w")    # list order
+        self.assertEqual(pb.default_session([row("e", "ended", 9, True), row("a", "idle", 1)]), "a")         # ended: last resort
+        self.assertEqual(pb.default_session([row("e", "ended", 9)]), "e")
+        a, b = self.pair_of()
+        cur = lambda: re.search(r"<div class='lay bd home' data-cur='(\w+)'", self.call("GET", "/board")[1]).group(1)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": a, "task": "t"})[0], 200)
+        self.agent("POST", "/api/beat", {"sid": "s-b", "state": "idle", "name": "beta"})
+        time.sleep(1.1)
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha"})
+        self.assertEqual(cur(), a)                      # nobody needs you: the latest
+        self.agent("POST", "/api/status", {"as": b, "task": "t", "blocker": "the key"})
+        page = self.call("GET", "/board")[1]
+        self.assertEqual(cur(), b)                      # blocked beats working
+        self.assertEqual(re.findall(r"data-k='(\w+)' aria-current", page), [b])
+        self.assertIn("<span class='bk'>BLOCKED</span>", page)
+        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "waiting", "name": "alpha", "detail": "permission to run rm"})
+        self.assertEqual(cur(), a)                      # waiting comes first in the list
+
+    def test_the_list_rows_show_state_task_machine_and_a_quiet_group_and_escape_everything(self):
+        evil = "<img src=x onerror=1>"
+        self.s.config.TOKEN = "secret-abc"
+        a = self.hub_id("s-a", evil, host="studio")
+        self.agent("POST", "/api/status", {"as": a, "task": evil + " " + "long task " * 40, "blocker": evil})
+        old = self.hub_id("s-old", "sleeper")
+        bf = self.tmp / ".sessions" / "s-old.json"
+        d = json.loads(bf.read_text())
+        d["ts"] = time.time() - 8 * 3600
+        bf.write_text(json.dumps(d))
+        page = self.call("GET", "/board")[1]
+        self.assertNotIn(evil, page)
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;img src=x onerror=1&gt;", page)
+        rows = re.findall(r"<a class='srow ses ([^']*)' href='/board/(\w+)'.*?</a>", page)
+        self.assertIn("<span class='ss'>on studio</span>", page)
+        self.assertIn("<span class='bk'>BLOCKED</span>", page)
+        self.assertEqual(dict((i, c) for c, i in rows)[old].split()[-1], "quiet")
+        quiet = page.split("<details class='quiet'>")[1].split("</details>")[0]
+        self.assertIn(f"data-k='{old}'", quiet)            # collapsed: no `open`
+        self.assertNotIn(f"data-k='{a}'", quiet)
+        self.assertIn("<details class='quiet' open>", self.call("GET", f"/board/{old}")[1])   # open when it is the one shown
+
+    def test_inbox_backlog_claims_and_messages_are_rows_at_the_bottom_of_the_list(self):
+        import ids as ids_mod
+        for slug in ("messages", "inbox", "backlog", "claims"):
+            self.assertFalse(ids_mod.is_id(slug), slug)          # never collides with a session id
+        self.pair_of()
+        page = self.call("GET", "/board")[1]
+        tail = page.split("<h2 class='sgh'>More</h2>")[1].split("</nav>")[0]
+        self.assertEqual(re.findall(r"href='/board/(\w+)'", tail), ["messages", "inbox", "backlog"])   # no claims held: no row
+        self.assertLess(page.index("class='srow ses "), page.index("<h2 class='sgh'>More</h2>"))
+        code, out = self.call("GET", "/board/backlog")
+        self.assertEqual(code, 200)
+        self.assertIn("<h2 id='stitle' tabindex='-1'>Backlog</h2>", out)
+        self.assertIn("Empty. Ready tasks go in backlog/.", out)
+        self.assertIn("href='/board/backlog' data-k='backlog' aria-current=page", out)
+        self.assertEqual(out.count("aria-current"), 1)
+        self.assertEqual(self.call("GET", "/board/claims")[0], 404)   # nothing to show
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"backlog": False}})[0], 200)
+        self.assertEqual(self.call("GET", "/board/backlog")[0], 404)
+        self.assertNotIn("data-k='backlog'", self.call("GET", "/board")[1])
+
     def test_session_page_is_linked_from_the_board_messages_and_owners(self):
         a, b = self.pair_of()
         rel = self.card_of(a)
         self.agent("POST", "/api/message", {"from": a, "to": b, "body": "hi"})
         board = self.call("GET", "/board")[1]
-        self.assertRegex(board, rf"<h3><a class='sl' href='/board/{a}'>alpha<code class='sid'")
-        self.assertIn(f"<a class='sl' href='/board/{b}'><b>beta</b>", board)
-        self.assertIn(f"<td title='{a}'><a href='/board/{a}'>alpha</a></td>", board)
+        self.assertRegex(board, rf"<a class='srow ses [^']*' href='/board/{a}' data-k='{a}'[^>]*><span class='sx'><span class='sl1'><b class='sn'>alpha<code class='sid'")
+        self.assertIn(f"<a class='sl' href='/board/{b}'><b>beta</b>", self.call("GET", "/board/messages")[1])
+        self.assertIn(f"<td title='{a}'><a href='/board/{a}'>alpha</a></td>", self.call("GET", "/board/inbox")[1])
         today = self.call("GET", "/")[1]
         self.assertIn(f"<a class='own' href='/board/{a}'", today)
         self.assertEqual(self.call("GET", "/board/" + a)[0], 200)
@@ -6070,7 +6162,7 @@ class HirobaTest(unittest.TestCase):
         html = self.sp(a, cookie)[1]
         self.assertIn("m4", html)
         self.assertEqual(calls, [])
-        self.call("GET", "/board")
+        self.call("GET", "/board/messages")
         self.assertTrue(calls)      # the patch does reach the readers: the board page does scan
 
     def test_history_local_mode_writes_the_same_events_without_a_hub(self):

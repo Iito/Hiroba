@@ -1,0 +1,30 @@
+/* The list-and-pane layout of Settings and Sessions: a list in a 290px column with the chosen page beside it; at 900px and below, one of the two. */
+.lay .slay{display:grid;grid-template-columns:290px minmax(0,1fr);gap:0 32px;align-items:start}
+.lay .slist{position:sticky;top:20px}.lay .slist h1{margin:0 0 6px}
+.lay .sgh{margin:20px 0 6px 4px;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.lay .sgrp{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.lay .srow{display:flex;align-items:center;gap:10px;min-height:46px;padding:6px 14px;color:var(--fg);text-decoration:none;border-top:1px solid var(--line)}
+.lay .srow:first-child{border-top:0}.lay .srow:hover{background:var(--code);text-decoration:none}
+.lay .srow:focus-visible{outline:2px solid var(--link);outline-offset:-2px}
+.lay .sx{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.lay .sn{font-weight:600;font-size:15px}.lay .ss{color:var(--muted);font-size:13px;}
+.lay .sdot{flex:none;width:9px;height:9px;border-radius:50%;background:var(--warn)}
+.lay .chev{flex:none;width:8px;height:8px;border:solid var(--muted);border-width:2px 2px 0 0;transform:rotate(45deg);margin:0 3px 0 2px;opacity:.7}
+.lay .srow[aria-current]{background:var(--code)}.lay .srow[aria-current] .sn{color:var(--link)}
+.lay .spt{margin:0 0 4px}.lay .spt h2{margin:0 0 8px;font-size:22px;scroll-margin-top:68px}
+.lay .spt h2:focus{outline:none}
+.lay .back{display:none}
+.lay .spane .tp>*:first-child{margin-top:0}
+.lay .vh{position:absolute;width:1px;height:1px;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.lay [hidden]{display:none!important}
+@media (max-width:900px){
+ .lay .slay{display:block}
+ .lay .slist{position:static}
+ .lay.home .spane,.lay.sec .slist{display:none}
+ .lay .srow{min-height:56px;padding:8px 16px}
+ .lay .srow[aria-current]{background:none}.lay .srow[aria-current] .sn{color:inherit}
+ .lay .spt{display:flex;flex-direction:column;align-items:flex-start;gap:2px;margin:-4px 0 6px}
+ .lay .back{display:inline-flex;align-items:center;gap:6px;min-height:44px;margin-left:-6px;padding:0 8px 0 4px;color:var(--link);font-size:16px;text-decoration:none}
+ .lay .back:before{content:'';width:10px;height:10px;border:solid var(--link);border-width:0 0 2.5px 2.5px;transform:rotate(45deg);margin:0 2px 0 6px}
+ .lay .spt h2{font-size:26px;margin:0 0 6px}
+}
