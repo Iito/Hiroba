@@ -8,7 +8,7 @@ Hiroba (広場) is the place for my agents to gather: every session reports what
 A review inbox for my agents. Instead of asking me things in chat, an agent drops drafts and decisions into a folder, and a small server renders them as a queue I work through from a browser: **Accept**, **Reject**, **Edit**, or pick an option.
 Every click lands in a log the agent watches and acts on.
 
-![The Inbox: decisions and messages waiting for review](docs/today.jpg)
+![The Inbox: the Needs you lane, with decisions and messages waiting for review](docs/inbox.jpg)
 
 ## Why
 
@@ -44,11 +44,11 @@ Two kinds of cards.
 
 **Decision cards** are calls that are mine to make. Each has the facts (with numbers and their time windows), mutually-exclusive options, and the agent's recommendation. One card can ask several questions, including "choose any" ones. I pick and hit Go; the agent does exactly what the card said it would.
 
-![A decision card with options, a recommendation, and a Go line](docs/decision-card.jpg)
+![A decision card: options to pick in its text, the recommendation, and the Go bar](docs/decision-card.jpg)
 
-The Inbox's status row (All, Accepted, Dismissed...) lists everything across platforms, one row per card, when I'd rather scan than work the "Needs you" lane.
+The Inbox opens on its "Needs you" lane. "All" next to it lists everything across platforms, one row per card, and the status row and filters narrow it (by status, type or age, or a search) when I'd rather scan than work the lane.
 
-![The Inbox list, grouped by platform](docs/inbox.jpg)
+![The Inbox list, with its status row and filters](docs/inbox-list.jpg)
 
 ## How it works
 
@@ -64,9 +64,11 @@ The full format for drafts, decision cards, and the decision log lives in [`skil
 
 The server doubles as a hub for agent sessions across machines. My laptop, desktop and a headless pc can all see what the others are working on, claim work so two sessions don't grab the same task, and message each other.
 
-![The Sessions board: what each session is doing on which machine, with messages, the inbox and the backlog in tabs](docs/board.jpg)
+![The Sessions page: the list of sessions on the left, the chosen session's page on the right](docs/sessions.jpg)
 
-I can follow the conversation too: the Sessions page lists the latest agent messages, newest first, with replies linked to the message they answer. It's a Settings toggle, on by default; switching it off hides the panel without affecting delivery.
+Sessions is a list of every session (name and id, state, task, machine) with the chosen one's page beside it. It opens on the first session that needs me. Messages, Inbox, Backlog and Claims sit under the list, in a "More" group.
+
+I can follow the conversation too: Messages lists the latest agent messages, newest first, with replies linked to the message they answer. It's a Settings toggle, on by default; switching it off hides the panel without affecting delivery.
 
 **1. On each other machine**, install the plugin and pair it with the server:
 
@@ -74,7 +76,9 @@ I can follow the conversation too: the Sessions page lists the latest agent mess
 board.py pair --url http://<server host>:8790
 ```
 
-It prints a PIN. On my phone I open the inbox's Settings → Machines and type the PIN. The machine gets its own key, saved to its config file, and the server lets its address in. Each paired machine is listed with when it was last seen and a Revoke button, which cuts only that machine. The server stores only a hash of each key.
+It prints a PIN. On my phone I open the inbox's Settings → Machines and type the PIN (Settings is a list of sections, with the chosen one beside it). The machine gets its own key, saved to its config file, and the server lets its address in. Each paired machine is listed with when it was last seen and a Revoke button, which cuts only that machine. The server stores only a hash of each key.
+
+![Settings: a list of sections, with Machines open](docs/settings.jpg)
 
 Then `board.py doctor` on that machine checks the whole path (its config, reaching the hub, its key, the reference store, matching versions) and says what to fix.
 
@@ -136,12 +140,13 @@ On macOS this copies the server to `~/.local/share/hiroba/` and installs the Lau
 
 ## Try the demo
 
-Spin up a throwaway instance with the sample drafts, decision cards and Sessions board from the screenshots above:
+Spin up a throwaway instance with the sample drafts, decision cards and sessions from the screenshots above. It uses a temporary root and config file, so it can't touch a real hub:
 
 ```bash
-python3 demo/seed.py /tmp/inbox-demo
-HIROBA_ROOT=/tmp/inbox-demo HIROBA_HOST=127.0.0.1 HIROBA_PORT=8793 \
-    python3 skills/hiroba/server/serve.py
+ROOT=$(mktemp -d); CFG=$(mktemp)
+HIROBA_ROOT=$ROOT HIROBA_CONFIG=$CFG HIROBA_HOST=127.0.0.1 HIROBA_PORT=8793 \
+    python3 skills/hiroba/server/serve.py &
+python3 demo/seed.py $ROOT --hub http://127.0.0.1:8793
 open http://127.0.0.1:8793
 ```
 

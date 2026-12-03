@@ -6764,6 +6764,14 @@ class HirobaTest(unittest.TestCase):
         without = self.FINDINGS.replace("**Fixed:** commit 3f2a9c1\n", "")
         self.assertEqual(self.s.parse_findings(without)[0]["sha"], a["F1"])
 
+    def test_a_card_preview_skips_the_destination_line_and_bold_marks(self):
+        go = self.put("decisions/Pick.md", "Destination: https://example.com/pull/1\n\n**Go = I do the picked option now.**\n\n"
+                      "## Decision\n\nOptions:\n\n- **(a) Yes.** Do it.\n- **(b) No.** Skip it.\n")
+        dr = self.put("slack/Reply.md", "Destination: #x\n\n## Draft (markdown)\n\nhello there\n\n## Slack (mrkdwn)\n\n```\nhello there\n```\n")
+        got = {d["rel"]: d["preview"] for d in self.s.drafts()}
+        self.assertEqual(got[go], "Go = I do the picked option now.")
+        self.assertEqual(got[dr], "hello there")
+
     def test_a_verdict_is_logged_per_finding_and_derives_the_card_status(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
         quoted = "/" + urllib.parse.quote(rel)
