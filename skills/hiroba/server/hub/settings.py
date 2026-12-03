@@ -17,6 +17,7 @@ from hub.store import visible
 
 # Reviewer preferences, edited on /settings and read by agents from GET /api/settings. Network access
 # (allowed MACs/IPs, host, port) is deliberately NOT here: it stays in the config file on this machine.
+# The one exception is "other_machines" (lan_open below): whether any machine but this one may reach the hub.
 SETTINGS = REVIEW / "settings.json"
 FEATURES = {
     "board": ("Sessions board", "The Sessions page and menu entry: what each agent session is doing.", True),
@@ -77,6 +78,44 @@ def logo_colour() -> str:
     return got if isinstance(got, str) and got in logo.PALETTE else default_logo()
 
 
+def lan_default() -> bool:
+    """Whether "Other machines" starts on for a hub that never saved a choice. On when the hub already lets
+    other machines in, so the update cuts nobody off: an allowlisted MAC or IP, a shared token, a trusted
+    proxy, a paired machine, a host that listens beyond this machine, or a hub in a container (its own
+    machine's requests arrive from the Docker gateway, which counts as another machine). Off otherwise."""
+    from hub import update
+    from hub.pairing import load_devices
+    if update.in_container() or config.ALLOWED_MACS or config.ALLOWED_IPS or config.TOKEN or config.TRUSTED_PROXIES:
+        return True
+    if config.HOST_EXPLICIT.lower() not in ("", "127.0.0.1", "::1", "localhost"):
+        return True
+    return bool(load_devices())
+
+
+def lan_open() -> bool:
+    """Whether machines other than this one may be admitted at all (then the allowlist, pairing, token, proxy
+    and passcode rules decide). Read from settings.json on every call, so flipping it needs no restart:
+    the saved choice, else lan_default()."""
+    saved = _read_json(SETTINGS)
+    saved = saved.get("other_machines") if isinstance(saved, dict) else None
+    return saved if isinstance(saved, bool) else lan_default()
+
+
+def migrate_lan() -> None:
+    """At start: write the choice down once, so a hub that let other machines in keeps doing so even after
+    the allowlist, token or last paired machine is later removed, and a fresh hub stays closed even after one
+    of them is added to the config. Never overwrites a saved choice."""
+    try:
+        saved = json.loads(SETTINGS.read_text())
+    except FileNotFoundError:
+        saved = {}
+    except (OSError, ValueError):
+        return  # unreadable or damaged: never overwrite the reviewer's settings; lan_open() falls back to the default
+    if isinstance(saved, dict) and not isinstance(saved.get("other_machines"), bool):
+        saved["other_machines"] = lan_default()
+        save_settings(saved)
+
+
 def default_settings() -> dict:
     return {
         "session_forget_days": ids.FORGET_DAYS,
@@ -91,6 +130,7 @@ def default_settings() -> dict:
 def load_settings() -> dict:
     out = default_settings()
     saved = _read_json(SETTINGS)
+    out["other_machines"] = lan_open()
     out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
     out["appearance"]["logo"] = logo_colour()
     for k in out["features"]:
@@ -195,6 +235,10 @@ def clean_settings(body) -> dict:
         raise ValueError("appearance.logo must be one of: " + ", ".join(logo.PALETTE))
     if "logo" in app:
         cur["appearance"]["logo"] = app["logo"]
+    if "other_machines" in body:
+        if not isinstance(body["other_machines"], bool):
+            raise ValueError("other_machines must be true or false")
+        cur["other_machines"] = body["other_machines"]
     if "session_forget_days" in body:
         days = _forget_days_of(body["session_forget_days"])
         if days is None:

@@ -2354,7 +2354,7 @@ class HirobaTest(unittest.TestCase):
             m = re.search(rf"<a class='srow( attn)?' href='/settings/{slug}'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)</span></span>(<i class='sdot')?", page)
             return m.group(2).replace("&#x27;", "'"), bool(m.group(1))
         self.assertEqual(row("features"), (f"{sum(1 for v in self.s.load_settings()['features'].values() if v)} on", False))
-        self.assertEqual(row("machines"), ("0 machines", False))
+        self.assertEqual(row("machines"), ("Others in · 0 machines", False))  # the setUp allowlist starts Other machines on
         self.assertEqual(row("voice"), ("Persona", False))
         self.assertEqual(row("appearance")[0], "Cream")
         self.assertEqual(row("platforms")[0], "4 of 8 on")
@@ -2375,10 +2375,10 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(row("version")[1])
         # Machines: a count, and a waiting request that needs a PIN.
         dev = self.pair(name="laptop", ip="10.0.0.9")
-        self.assertEqual(row("machines"), ("0 machines · 1 waiting for a PIN", True))
+        self.assertEqual(row("machines"), ("Others in · 0 machines · 1 waiting for a PIN", True))
         self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
         self.pair(name="desk", ip="10.0.0.8")
-        self.assertEqual(row("machines"), ("1 machine · 1 waiting for a PIN", True))
+        self.assertEqual(row("machines"), ("Others in · 1 machine · 1 waiting for a PIN", True))
 
     def test_settings_rows_for_the_reviewer_passkeys_and_notifications(self):
         def row(slug, **kw):
@@ -2459,6 +2459,228 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 401)
         self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
         self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 404)
+
+    # ---------- Other machines (LAN access): security-sensitive ----------
+
+    def lan_off(self):
+        """Other machines off, with everything that used to admit another machine still set: an allowlisted IP
+        (10.0.0.5) and MAC (""), the shared token, a paired machine's key, a trusted proxy. Returns the paired key."""
+        self.s.config.ALLOWED_MACS.add("")  # call() resolves every MAC to "": this makes any address an allowlisted MAC
+        self.s.config.TOKEN = "secret-abc"
+        key = "paired-key"
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(key.encode()), "ip": "10.0.0.9"}])
+        self.proxied()
+        self.s.save_settings({"other_machines": False})
+        self.assertFalse(self.s.lan_open())
+        return key
+
+    def test_a_fresh_hub_keeps_other_machines_out_and_this_machine_in_by_every_name(self):
+        for s in (self.s.config.ALLOWED_IPS, self.s.config.ALLOWED_MACS):
+            s.clear()
+        net = importlib.import_module("hub.net")
+        net._own = (time.time(), {"127.0.0.1", "::1", "192.0.2.10"})
+        with mock.patch("hub.update.in_container", return_value=False):
+            self.assertFalse(self.s.lan_open())
+            for ip, host in (("127.0.0.1", "127.0.0.1:8790"), ("127.0.0.1", "localhost:8790"), ("::1", "[::1]:8790"),
+                             ("192.0.2.10", "192.0.2.10:8790")):
+                self.assertEqual(self.call("GET", "/", ip=ip, headers={"Host": host})[0], 200, (ip, host))
+            with mock.patch("socket.gethostname", return_value="Studio.local"):
+                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "studio.local:8790"})[0], 200)
+            for ip in ("10.0.0.5", "10.0.0.9", "192.0.2.11"):
+                self.assertEqual(self.call("GET", "/", ip=ip, headers={"Host": "192.0.2.10:8790"})[0], 403, ip)
+
+    def test_other_machines_off_refuses_every_way_in_but_this_machine(self):
+        key = self.lan_off()
+        auth, paired = {"Authorization": "Bearer secret-abc"}, {"Authorization": f"Bearer {key}"}
+        self.s.set_passcode("correct horse")
+        out = self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="127.0.0.1")[1]  # a reviewer signed in on this machine
+        cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        for ip in ("10.0.0.5", "10.0.0.9", "192.0.2.77"):  # allowlisted IP, the paired machine's IP, an allowlisted MAC
+            for path in ("/", "/settings", "/login", "/board", "/api/settings", "/api/inbox?as=x", "/_static/app.js"):
+                for hdrs in ({}, auth, paired, cookie):
+                    self.assertEqual(self.call("GET", path, ip=ip, headers=hdrs)[0], 403, (ip, path, hdrs))
+            for path, b in (("/api/message", body), ("/api/draft", {}), ("/api/login", {"passcode": "correct horse"}),
+                            ("/api/decision", {}), ("/api/pair/approve", {"pin": "123-456"}), ("/api/passkey/login/options", {})):
+                for hdrs in ({}, auth, paired, cookie):
+                    self.assertEqual(self.call("POST", path, b, ip=ip, headers=hdrs)[0], 403, (ip, path, hdrs))
+            self.assertEqual(self.call("GET", "/api/wait?as=alpha&timeout=0", ip=ip, headers=paired)[0], 403)
+        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.5")[0], 403)  # a trusted proxy relaying an allowlisted client
+        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.5", **cookie)[0], 403)
+        self.assertEqual(self.via_proxy("POST", "/api/message", body, real="10.0.0.5", **auth)[0], 403)
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "laptop"}, real="10.0.0.5")[0], 403)
+        # Pairing is shut as well: no request is recorded, none can be polled.
+        d = {"name": "laptop"}
+        self.assertEqual(self.call("POST", "/api/pair/start", d, ip="10.0.0.9")[0], 403)
+        self.assertEqual(self.call("GET", "/api/pair/poll?id=abcd&timeout=0", ip="10.0.0.9")[0], 403)
+        self.assertEqual(self.s.pending_pairs(), [])
+        # This machine, with and without its own credentials, is untouched.
+        self.assertEqual(self.call("GET", "/")[0], 200)
+        self.assertEqual(self.call("GET", "/login")[0], 200)
+        self.assertEqual(self.call("GET", "/_static/app.js")[0], 200)
+        self.assertEqual(self.call("GET", "/settings", headers=cookie)[0], 200)
+        self.assertEqual(self.call("POST", "/api/message", body, headers=auth)[0], 201)
+        self.assertEqual(self.call("POST", "/api/pair/start", d)[0], 201)
+
+    def test_other_machines_on_changes_nothing_about_the_existing_rules(self):
+        key = self.lan_off()
+        paired = {"Authorization": f"Bearer {key}"}
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403 if not self.s.lan_open() else 200)
+        self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": True})[0], 200)  # this machine turns it on, no restart
+        self.assertTrue(self.s.lan_open())
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowlisted
+        self.assertEqual(self.call("GET", "/", ip="192.0.2.77")[0], 200)  # an allowlisted MAC
+        self.s.config.ALLOWED_MACS.discard("")
+        self.assertEqual(self.call("GET", "/", ip="192.0.2.77")[0], 403)  # no rule matches: as before
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.9")[0], 200)  # the paired machine's address
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.50", headers=paired)[0], 403)  # a paired key opens the agent API only
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.50", headers=paired)[0], 201)
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.5", headers={"Authorization": "Bearer secret-abc"})[0], 201)
+        self.assertEqual(self.via_proxy("GET", "/")[0], 200)
+        self.assertRegex(self.pair(ip="10.0.0.77")["pin"], r"^\d{3}-\d{3}$")  # pairing opens again
+        self.assertEqual(self.call("GET", "/api/pair/poll?id=abcd&timeout=0", ip="10.0.0.77")[0], 404)
+        self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": False})[0], 200)  # and off again, at once
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403)
+
+    def test_a_hub_that_already_lets_other_machines_in_starts_with_them_on(self):
+        cfg = self.s.config
+        for s in (cfg.ALLOWED_IPS, cfg.ALLOWED_MACS):
+            s.clear()
+        base = (cfg.TOKEN, cfg.TRUSTED_PROXIES, cfg.HOST_EXPLICIT)
+        self.addCleanup(lambda: (setattr(cfg, "TOKEN", base[0]), setattr(cfg, "TRUSTED_PROXIES", base[1]), setattr(cfg, "HOST_EXPLICIT", base[2])))
+        cfg.TOKEN = ""
+        cfg.TRUSTED_PROXIES = set()
+        with mock.patch("hub.update.in_container", return_value=False):
+            self.assertFalse(self.s.lan_default())
+            cfg.HOST_EXPLICIT = "127.0.0.1"
+            self.assertFalse(self.s.lan_default())  # an explicit loopback host is not an opening
+            cfg.HOST_EXPLICIT = ""
+            cases = (("an allowlisted IP", lambda: cfg.ALLOWED_IPS.add("10.0.0.5"), lambda: cfg.ALLOWED_IPS.clear()),
+                     ("an allowlisted MAC", lambda: cfg.ALLOWED_MACS.add("aa:bb:cc:dd:ee:ff"), lambda: cfg.ALLOWED_MACS.clear()),
+                     ("a token", lambda: setattr(cfg, "TOKEN", "t"), lambda: setattr(cfg, "TOKEN", "")),
+                     ("a trusted proxy", lambda: setattr(cfg, "TRUSTED_PROXIES", {"172.17.0.2"}), lambda: setattr(cfg, "TRUSTED_PROXIES", set())),
+                     ("a paired machine", lambda: self.s.save_devices([{"id": "aa", "name": "l", "token_sha": "x", "ip": "10.0.0.9"}]),
+                      lambda: self.s.save_devices([])),
+                     ("host 0.0.0.0", lambda: setattr(cfg, "HOST_EXPLICIT", "0.0.0.0"), lambda: setattr(cfg, "HOST_EXPLICIT", "")),
+                     ("host ::", lambda: setattr(cfg, "HOST_EXPLICIT", "::"), lambda: setattr(cfg, "HOST_EXPLICIT", "")),
+                     ("a LAN host address", lambda: setattr(cfg, "HOST_EXPLICIT", "192.0.2.10"), lambda: setattr(cfg, "HOST_EXPLICIT", "")))
+            for name, on, off in cases:
+                on()
+                self.assertTrue(self.s.lan_default(), name)
+                self.assertTrue(self.s.lan_open(), name)  # nothing saved yet: the migration rule decides
+                off()
+                self.assertFalse(self.s.lan_open(), name)
+        with mock.patch("hub.update.in_container", return_value=True):
+            self.assertTrue(self.s.lan_open())  # in a container the host's own requests are "other machines"
+
+    def test_the_first_start_writes_the_choice_down_and_never_overwrites_one(self):
+        cfg, settings = self.s.config, self.tmp / ".review" / "settings.json"
+        with mock.patch("hub.update.in_container", return_value=False):
+            # A hub that let others in: written on, and it stays on when the allowlist is later emptied.
+            self.s.migrate_lan()
+            self.assertTrue(json.loads(settings.read_text())["other_machines"])
+            cfg.ALLOWED_IPS.clear()
+            self.assertTrue(self.s.lan_open())
+            # A fresh hub: written off, and it stays off when a token is added to the config later.
+            settings.unlink()
+            self.s.migrate_lan()
+            self.assertFalse(json.loads(settings.read_text())["other_machines"])
+            cfg.TOKEN = "t"
+            self.assertFalse(self.s.lan_open())
+            # A saved choice is never replaced, and the other settings in the file are kept.
+            settings.write_text(json.dumps({"other_machines": True, "voice": {"tone": "formal"}}))
+            cfg.TOKEN = ""
+            self.s.migrate_lan()
+            self.assertEqual(json.loads(settings.read_text()), {"other_machines": True, "voice": {"tone": "formal"}})
+            settings.write_text(json.dumps({"voice": {"tone": "formal"}}))
+            self.s.migrate_lan()
+            self.assertEqual(json.loads(settings.read_text())["voice"], {"tone": "formal"})
+            # A damaged file is left alone for the owner to fix.
+            settings.write_text("{not json")
+            self.s.migrate_lan()
+            self.assertEqual(settings.read_text(), "{not json")
+            # Saving another setting keeps the choice.
+            self.s.save_settings({"other_machines": False})
+            self.assertEqual(self.jcall("POST", "/api/settings", {"voice": {"tone": "concise"}})[0], 200)
+            self.assertFalse(json.loads(settings.read_text())["other_machines"])
+
+    def test_flipping_other_machines_needs_this_machine_or_a_signed_in_reviewer(self):
+        flip = lambda on, ip="127.0.0.1", headers=None: self.jcall("POST", "/api/settings", {"other_machines": on}, ip=ip, headers=headers)[0]
+        self.s.save_settings({"other_machines": False})
+        # No passcode: this machine turns it on, no sign-in; another machine can't change it, ever.
+        self.assertEqual(flip(True), 200)
+        self.assertTrue(self.s.lan_open())
+        self.assertEqual(flip(False, ip="10.0.0.5"), 403)
+        self.assertTrue(self.s.lan_open())
+        self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": "yes"})[0], 400)
+        # With a passcode: even this machine needs the reviewer's session.
+        ck = self.signed_in()
+        self.assertEqual(flip(False), 401)
+        self.assertTrue(self.s.lan_open())
+        self.assertEqual(flip(False, ip="10.0.0.5"), 401)
+        self.assertEqual(flip(False, headers=ck), 200)
+        self.assertFalse(self.s.lan_open())
+        self.assertEqual(flip(True, headers=ck), 200)
+        # A signed-in reviewer on another machine may turn it off: that browser is out at once.
+        self.assertEqual(flip(False, ip="10.0.0.5", headers=ck), 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5", headers=ck)[0], 403)
+        self.assertEqual(flip(True, ip="10.0.0.5", headers=ck), 403)  # and can't turn it back on from there
+        self.assertFalse(self.s.lan_open())
+        # A session left in reviewer.json after the passcode is gone is not a reviewer: another machine still can't flip it.
+        self.assertEqual(flip(True, headers=ck), 200)
+        rev = self.tmp / ".review" / "reviewer.json"
+        d = json.loads(rev.read_text())
+        d.pop("passcode")
+        rev.write_text(json.dumps(d))
+        self.assertFalse(self.s.reviewer_required())
+        self.assertEqual(flip(False, ip="10.0.0.5", headers=ck), 403)
+        self.assertTrue(self.s.lan_open())
+
+    def test_the_machines_section_shows_the_switch_and_what_it_means(self):
+        with mock.patch("hub.update.in_container", return_value=False), mock.patch("hub.pages.settings.in_container", return_value=False):
+            self.s.save_settings({"other_machines": False})
+            off = self.call("GET", "/settings/machines")[1]
+            self.assertIn("id='lan-sw'", off)
+            self.assertNotRegex(off, r"id='lan-sw'[^>]* checked")
+            self.assertIn("Other machines", self.call("GET", "/settings")[1])
+            self.assertIn("Others out", self.call("GET", "/settings")[1])
+            self.assertIn("src='/_static/lan.js?v=", off)
+            self.s.save_settings({"other_machines": True})
+            on = self.call("GET", "/settings/machines")[1]
+            self.assertRegex(on, r"id='lan-sw'[^>]* checked")
+            self.assertIn("Set a reviewer passcode", on)  # on, and no passcode yet: recommended
+            self.assertNotIn("turning this off cuts this browser off", on)  # from this machine: nothing to warn about
+            self.assertIn("data-here='1'", on)
+            self.signed_in()
+            self.assertNotIn("Set a reviewer passcode", self.call("GET", "/settings/machines", headers=self.cookie_for("correct horse"))[1])
+            # From another machine, signed in: the page warns it cuts that very browser off.
+            away = self.call("GET", "/settings/machines", ip="10.0.0.5", headers=self.cookie_for("correct horse"))[1]
+            self.assertIn("turning this off cuts this browser off", away)
+            self.assertIn("data-here='0'", away)
+            self.assertNotRegex(away, r"id='lan-sw'[^>]* disabled")
+        # No passcode, another machine: the switch is locked and says why.
+        (self.tmp / ".review" / "reviewer.json").unlink()
+        locked = self.call("GET", "/settings/machines", ip="10.0.0.5")[1]
+        self.assertRegex(locked, r"id='lan-sw'[^>]* disabled")
+        self.assertIn("Change this from the hub's own machine", locked)
+        # In a container the page says the host's own requests count as another machine.
+        with mock.patch("hub.pages.settings.in_container", return_value=True):
+            self.assertIn("Docker's gateway", self.call("GET", "/settings/machines")[1])
+
+    def test_the_hub_listens_on_every_address_unless_told_otherwise(self):
+        probe = "import sys;sys.path.insert(0,sys.argv[1]);from hub import config;print(config.HOST)"
+        cfg = self.tmp / "cfg.json"
+
+        def host(env=None, conf=None):
+            e = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+            e.update({"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(cfg), **(env or {})})
+            cfg.write_text(json.dumps(conf or {}))
+            return subprocess.run([sys.executable, "-c", probe, str(SERVER)], env=e, capture_output=True, text=True, timeout=30).stdout.strip()
+        self.assertEqual(host(), "0.0.0.0")  # fresh: not 127.0.0.1
+        self.assertEqual(host(conf={"allowed_ips": ["10.0.0.5"]}), "0.0.0.0")
+        self.assertEqual(host(conf={"host": "127.0.0.1"}), "127.0.0.1")  # an explicit host still wins
+        self.assertEqual(host(env={"HIROBA_HOST": "192.0.2.20"}, conf={"host": "127.0.0.1"}), "192.0.2.20")
 
     def test_cross_site_posts_are_refused(self):
         import urllib.error
@@ -4362,6 +4584,39 @@ class HirobaTest(unittest.TestCase):
         b.send_signal(sig.SIGTERM)
         self.assertEqual(b.wait(10), 0)
 
+    def test_a_fresh_hub_started_for_real_listens_on_every_address_and_this_machine_reaches_it_by_its_lan_address(self):
+        import signal as sig
+        import socket
+        import urllib.request
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        lan = ""
+        try:  # this machine's LAN address: the one a connection to a LAN peer leaves from (nothing is sent)
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.connect(("192.0.2.1", 9))
+                lan = u.getsockname()[0]
+        except OSError:
+            pass
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update({"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"), "HIROBA_PORT": str(port),
+                    "HIROBA_DATABASE_URL": "off"})
+        log = (self.tmp / "fresh.log").open("w")
+        self.addCleanup(log.close)
+        p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=env, stdout=log, stderr=log)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.send_signal, sig.SIGTERM)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/login", timeout=1).read()
+                break
+            except OSError:
+                time.sleep(0.1)
+        self.assertIn(f"on http://0.0.0.0:{port}", (self.tmp / "fresh.log").read_text())
+        self.assertFalse(json.loads((self.tmp / ".review" / "settings.json").read_text())["other_machines"])  # written at start
+        if lan and not lan.startswith("127."):
+            self.assertEqual(urllib.request.urlopen(f"http://{lan}:{port}/login", timeout=5).status, 200)
+
     def test_a_socket_wider_than_host_is_refused(self):
         import socket
         wider = self.s.wider_than_host
@@ -4405,9 +4660,9 @@ class HirobaTest(unittest.TestCase):
                                 "--python", sys.executable, *extra], env={**base, **env}, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             return [l for l in sock.read_text().splitlines() if l.startswith("ListenStream=")][0]
-        self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # nothing lets others in: this machine only
+        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # a fresh install listens on every address; Other machines (off) is the gate
         cfg.write_text(json.dumps({"allowed_ips": ["192.0.2.9"]}))
-        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # an allowlist opens it to the LAN
+        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # an allowlist changes nothing here
         cfg.write_text(json.dumps({"host": "127.0.0.1", "token": "t"}))
         self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # from the config file
         self.assertEqual(install(HIROBA_HOST="192.0.2.20"), "ListenStream=192.0.2.20:8790")
@@ -4573,7 +4828,7 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse((home / "Library" / "LaunchAgents").exists())  # no macOS LaunchAgent on Linux
         # The socket unit holds the port; the service sits behind it.
         units = home / ".config" / "systemd" / "user"
-        self.assertIn("ListenStream=127.0.0.1:8790", (units / "hiroba.socket").read_text())
+        self.assertIn("ListenStream=0.0.0.0:8790", (units / "hiroba.socket").read_text())  # every address; Other machines is checked per request
         self.assertIn("Requires=hiroba.socket", unit)
         # First install: the old process may hold the port itself, so it stops once before the socket takes over.
         self.assertLess(calls.index("systemctl --user stop hiroba.service"), calls.index("systemctl --user restart hiroba.socket"))
