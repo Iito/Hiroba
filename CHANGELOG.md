@@ -6,6 +6,9 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- **The hub's own machine reaches it by its host name** on macOS (`studio`, `studio.local`), Linux (`jerry`, `jerry.local`, a full name like `jerry.lan`) and Windows (`DESKTOP-4F2K9QZ`), not only by IP address or `localhost`; it used to answer 403. By name only from one of the machine's LAN addresses, not loopback, where a proxy on the same host would pass the name on. A hub in a container sees the container's name, not the host's: list the host's name in `hostnames` there. Security-sensitive: `hub/handler.py` and `hub/net.py`, with their own test.
+- **`install.sh` on macOS no longer fails when re-run while the hub runs.** `launchctl bootout` returns before launchd has removed the old job, and the bootstrap right after failed with "5: Input/output error"; it now waits for the old job to go and retries.
+- A test (`test_history_local_mode_...`) no longer fails on a Mac where a hub runs on port 8790: it used that hub instead of local mode.
 - **A hub with no reviewer passcode updates without asking for one.** Update, Roll back and a channel change used to refuse until a passcode was set; with no passcode (and so no passkey) there is no one to confirm, so the hub no longer asks. Once a passcode or passkey exists, every one of them asks again, as before. Security-sensitive: `hub/handler.py`'s update check, with its own test.
 
 ## 0.22.0

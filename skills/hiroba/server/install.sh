@@ -161,7 +161,21 @@ install_macos() {
 PLIST
 
   launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
-  launchctl bootstrap "gui/$(id -u)" "$plist"
+  # bootout returns before launchd has removed the old job, and a bootstrap before that fails with
+  # "Bootstrap failed: 5: Input/output error": wait until the job is gone (up to 10 s), then retry a few times.
+  for _ in $(seq 1 50); do
+    launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break
+    sleep 0.2
+  done
+  tries=0
+  until launchctl bootstrap "gui/$(id -u)" "$plist"; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 5 ]; then
+      echo "hiroba: launchctl bootstrap kept failing; the hub isn't running. See $app/serve.log" >&2
+      exit 1
+    fi
+    sleep 1
+  done
   ip=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo 127.0.0.1)
   echo "hiroba: http://$ip:$port  (root $root, log $app/serve.log)"
   echo "First request from another device: allow the macOS prompts (Documents folder, Local Network) for python."
