@@ -11,6 +11,23 @@ from pathlib import Path
 from hub import config
 from hub.config import _set, _setting
 
+def own_names() -> set:
+    """This machine's own host name as a browser on it reaches the hub, on macOS ("Studio.local"), Linux
+    ("jerry", or a full name like "jerry.lan") and Windows ("DESKTOP-4F2K9QZ"): the name, its first label,
+    and that label + ".local" (Bonjour, Avahi). Read each call: a rename applies at once."""
+    try:
+        full = socket.gethostname().strip().lower().rstrip(".")
+    except OSError:
+        return set()
+    short = full.split(".")[0]
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,62})", short) or short == "localhost":
+        return set()
+    names = {short, short + ".local"}
+    if re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,62})(\.[a-z0-9]([a-z0-9-]{0,62}))*", full) and len(full) <= 253:
+        names.add(full)
+    return names
+
+
 def local_host(host: str) -> bool:
     """Whether a Host header names this inbox the way a LAN device does: an IP address, localhost,
     a *.local name, or one listed in `hostnames`. A DNS-rebinding page uses its own domain instead."""
@@ -20,7 +37,8 @@ def local_host(host: str) -> bool:
         ipaddress.ip_address(name)
         return True
     except ValueError:
-        return bool(name) and (name == "localhost" or name.endswith((".local", ".localhost")) or name in config.HOST_NAMES)
+        return bool(name) and (name == "localhost" or name.endswith((".local", ".localhost")) or name in config.HOST_NAMES
+                               or name in own_names())
 
 
 _own = (0.0, set())

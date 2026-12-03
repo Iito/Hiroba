@@ -23,7 +23,7 @@ import sessionlog  # sessionlog.py next to serve.py: per-session details and his
 from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
 from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
-from hub.net import (local_host, mac_of, own_addresses)
+from hub.net import (local_host, mac_of, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
@@ -224,7 +224,16 @@ class Handler(BaseHTTPRequestHandler):
             ipaddress.ip_address(name)
             return True
         except ValueError:
-            return name == "localhost" or name.endswith(".localhost")
+            pass
+        if name == "localhost" or name.endswith(".localhost"):
+            return True
+        # This machine's own name ("studio", "studio.local"), from one of its LAN addresses: a browser here
+        # reaching the hub by name. Not from loopback, where a proxy on this host would pass on that name.
+        try:
+            loop = ipaddress.ip_address(self.client_ip()).is_loopback
+        except ValueError:
+            return False
+        return not loop and name in own_names()
 
     def allowed(self) -> bool:
         ip = self.client_ip()

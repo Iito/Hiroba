@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -4502,6 +4503,40 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn("Serving", r.stdout)
         self.assertFalse((home / "root").exists())
 
+    def test_install_sh_on_macos_waits_for_the_old_job_to_go_before_bootstrapping(self):
+        # launchctl bootout returns before launchd removes the job; bootstrapping then fails with error 5.
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        fakes, log = home / "bin", home / "calls.log"
+        fakes.mkdir()
+        (home / "Library" / "LaunchAgents").mkdir(parents=True)
+        (home / "job-left").write_text("2")  # the old job still shows in two prints after bootout
+        (home / "boot-fails").write_text("1")  # and the first bootstrap after it is gone still fails once
+        lc = (f"#!/bin/sh\necho \"launchctl $*\" >> {log}\n"
+              f"case \"$1\" in\n"
+              f"print) n=$(cat {home}/job-left); [ \"$n\" -gt 0 ] || exit 113; echo $((n-1)) > {home}/job-left; exit 0;;\n"
+              f"bootstrap) n=$(cat {home}/boot-fails); [ \"$n\" -gt 0 ] || exit 0; echo $((n-1)) > {home}/boot-fails;"
+              f" echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5;;\n"
+              f"esac\nexit 0\n")
+        for name, body in (("uname", "#!/bin/sh\necho Darwin\n"), ("launchctl", lc), ("ipconfig", "#!/bin/sh\necho 192.0.2.30\n")):
+            (fakes / name).write_text(body)
+            (fakes / name).chmod(0o755)
+        env = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}"}
+        r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
+                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("hiroba: http://192.0.2.30:8790", r.stdout)
+        calls = [c.split()[1] for c in log.read_text().splitlines()]
+        self.assertEqual(calls[0], "bootout")
+        self.assertEqual(calls[1:4], ["print", "print", "print"])  # until print fails: the old job is gone
+        self.assertEqual(calls[4:], ["bootstrap", "bootstrap"])  # one failure, retried
+        # A bootstrap that never succeeds fails the install, saying so.
+        (home / "boot-fails").write_text("99")
+        r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
+                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("launchctl bootstrap kept failing", r.stderr)
+
     def test_install_sh_sets_up_a_systemd_user_service_on_linux(self):
         home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, home, ignore_errors=True)
@@ -4996,6 +5031,30 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/", headers={"Host": "inbox.example.com", "X-Forwarded-For": "203.0.113.7"})[0], 403)
         for host in ("127.0.0.1:8790", "localhost:8790", "[::1]:8790", "hiroba.localhost"):
             self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 200, host)
+
+    def test_this_machine_reaches_its_hub_by_its_own_host_name_on_every_os(self):
+        net = importlib.import_module("hub.net")
+        net._own = (time.time(), {"127.0.0.1", "::1", "192.0.2.10"})  # this machine's LAN address
+        self.s.config.TOKEN = ""
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        for given, names in (("Studio.local", ("studio", "studio.local")),            # macOS
+                             ("jerry", ("jerry", "jerry.local")),                      # Linux, Avahi
+                             ("jerry.lan", ("jerry", "jerry.lan", "jerry.local")),     # Linux, a full name
+                             ("DESKTOP-4F2K9QZ", ("desktop-4f2k9qz", "desktop-4f2k9qz.local"))):  # Windows
+            with mock.patch("socket.gethostname", return_value=given):
+                for name in names:
+                    host = {"Host": f"{name}:8790"}
+                    self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers=host)[0], 200, (given, name))
+                    self.assertEqual(self.jcall("POST", "/api/message", body, ip="192.0.2.10", headers=host)[0], 201, (given, name))
+                    # From loopback the name may come from a proxy on this host; from elsewhere it's another device.
+                    self.assertEqual(self.call("GET", "/", headers=host)[0], 403, (given, name))
+                    self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers=host)[0], 403, (given, name))
+                # Another machine's name, or an attacker's domain re-pointed here, is not this machine.
+                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "other.local:8790"})[0], 403)
+                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "evil.example:8790"})[0], 403)
+                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "studio.local.evil.example"})[0], 403)
+        with mock.patch("socket.gethostname", return_value="localhost"):
+            self.assertEqual(net.own_names(), set())
 
     def test_a_forwarded_request_is_never_a_local_caller(self):
         self.s.config.TOKEN = ""
@@ -6189,6 +6248,10 @@ class HirobaTest(unittest.TestCase):
         cli = [sys.executable, str(SERVER / "board.py")]
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
         env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(self.tmp / "none.json"), XDG_STATE_HOME=str(self.tmp / "st"))
+        # Local mode means no hub answers: a hub running on this machine's default port would take the join.
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            env["HIROBA_PORT"] = str(s.getsockname()[1])  # closed again once the block ends
         run = lambda *a: subprocess.run(cli + list(a), env=env, capture_output=True, text=True, timeout=30)
         out = run("join", "--name", "loc", "--json")
         self.assertEqual(out.returncode, 0, out.stderr)
