@@ -1542,6 +1542,40 @@ class HubModeTest(UpdaterTest):
         st = self.ask_hub("apply", branch="dev/ok", sha=ok)
         self.assertEqual((st["state"], st["branch"]), ("done", "dev/ok"), st.get("log"))
 
+    def test_a_dev_hub_deploys_without_the_tests_unless_its_config_asks_for_them(self):
+        self.release("v2", "v0.2.0")
+        self.write_cfg(dev=True)
+        self.go_to("branch")
+        self.g("checkout", "-q", "-B", "dev/broken")
+        broken = self.commit("broken")
+        self.g("push", "-q", "origin", "dev/broken:refs/heads/dev/broken")
+        self.g("checkout", "-q", "main")
+        (self.fake / "fail-tests").write_text("")  # the suite would fail: a dev hub deploys it anyway
+        st = self.ask_hub("apply", branch="dev/broken", sha=broken)
+        self.assertEqual((st["state"], st["branch"]), ("done", "dev/broken"), st.get("log"))
+        self.assertNotIn("unittest", self.docker_log())
+        self.assertTrue(any("not running the tests" in l for l in st["log"]), st["log"])
+        # run_tests in the host config brings them back, and a failure then stops the deploy as before.
+        self.write_cfg(dev=True, run_tests=True)
+        self.g("checkout", "-q", "dev/broken")
+        again = self.commit("again")
+        self.g("push", "-q", "origin", "dev/broken:refs/heads/dev/broken")
+        self.g("checkout", "-q", "main")
+        st = self.ask_hub("apply", branch="dev/broken", sha=again)
+        self.assertEqual(st["state"], "failed", st.get("log"))
+        self.assertIn("unittest", self.docker_log())
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), broken)
+
+    def test_a_real_hub_always_tests_and_run_tests_must_be_a_boolean(self):
+        two = self.release("v2", "v0.2.0")
+        (self.fake / "fail-tests").write_text("")
+        st = self.ask_hub("apply", sha=two)
+        self.assertEqual(st["state"], "failed")  # dev false: run_tests defaults to on
+        self.write_cfg(run_tests="no")
+        r = self.run_hub()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("run_tests must be true or false", r.stderr + r.stdout)
+
     def push_compose_branch(self, branch, text):
         self.commit(branch)
         (self.work / SUB / "container" / "compose.yml").write_text(text)

@@ -196,7 +196,12 @@ def config_text(cfg: dict) -> str:
     keys = ("name", "dev", "port", "src", "deploy", "data", "config_dir", "project", "container", "image", "test_image",
             "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command", "state", "allow_compose_changes",
             "branch_prefix")
-    return json.dumps({k: cfg[k] for k in keys}, indent=2) + "\n"
+    out = {k: cfg[k] for k in keys}
+    # run_tests only when it isn't the default for this kind of hub: an older updater (after --updater-rollback)
+    # refuses a key it doesn't know, and would stop on every hub config this installer wrote.
+    if cfg.get("run_tests", not cfg["dev"]) != (not cfg["dev"]):
+        out["run_tests"] = cfg["run_tests"]
+    return json.dumps(out, indent=2) + "\n"
 
 
 def env_text(cfg: dict) -> str:

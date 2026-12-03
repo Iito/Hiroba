@@ -451,7 +451,7 @@ IMAGE_RE = re.compile(r"[a-z0-9][a-z0-9_./-]{0,60}(?::[A-Za-z0-9_.-]{1,40})?")
 MIN_BASE_RE = re.compile(r"v[0-9][0-9A-Za-z.-]{0,30}")
 CONFIG_KEYS = frozenset(("name", "dev", "port", "src", "deploy", "data", "config_dir", "project", "container", "image",
                          "test_image", "allow_channels", "min_base", "copy_from", "supplies_updater", "git_ssh_command",
-                         "state", "allow_compose_changes", "branch_prefix"))
+                         "state", "allow_compose_changes", "branch_prefix", "run_tests"))
 
 
 def valid_hub_name(name, allow_default: bool = False) -> bool:
@@ -513,10 +513,10 @@ def validate_config(raw, name: str, home: Path = HOME) -> dict:
     home_real = Path(os.path.realpath(home))
     d = derived_names(name, home_real)
     out: dict = {"name": name}
-    for key, default in (("dev", False), ("supplies_updater", None), ("allow_compose_changes", False)):
+    for key, default in (("dev", False), ("supplies_updater", None), ("allow_compose_changes", False), ("run_tests", None)):
         v = raw.get(key, default)
-        if key == "supplies_updater" and v is None:
-            v = not out["dev"]
+        if key in ("supplies_updater", "run_tests") and v is None:
+            v = not out["dev"]  # a real hub supplies the updater and tests every deploy; a dev hub does neither
         if not isinstance(v, bool):
             raise ConfigError(f"{key} must be true or false")
         out[key] = v
@@ -1033,8 +1033,13 @@ def apply(want: str, allow_non_ff: bool = False) -> None:
 
 
 def deploy(tip: str) -> None:
-    """Tests, a kept copy of what runs, the switch, the health check and the rollback. Shared by both channels."""
-    test(tip)
+    """Tests, a kept copy of what runs, the switch, the health check and the rollback. Shared by both channels.
+    A dev hub skips the tests unless its host config sets run_tests: it exists to try code that may be broken,
+    holds only a copy of the cards, and still gets the health check and the rollback below."""
+    if HUB is None or HUB["run_tests"]:
+        test(tip)
+    else:
+        log(f"not running the tests for {tip[:7]}: a dev hub (set run_tests in its host config to run them)")
     step("switching", f"switching the hub to {tip[:7]}")
     # Only snapshot a deploy that actually answers as the rollback target: a broken running version
     # must not overwrite a known-good .prev. If it isn't healthy, keep the existing .prev instead.
