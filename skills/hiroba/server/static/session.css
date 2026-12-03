@@ -1,7 +1,7 @@
 .sp{max-width:760px;margin:0 auto;min-width:0;overflow-wrap:anywhere}.sp *{min-width:0}.sp.ended{opacity:.72}
 .sp section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0;box-shadow:var(--shadow)}
 .sp h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);margin:0 0 8px}
-.sh{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}.sh h1{margin:0;font-size:22px;word-break:break-word}
+.sh{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}.sp .sh h2{margin:0;font-size:22px;word-break:break-word;text-transform:none;letter-spacing:0;color:var(--fg)}
 .sh .sid{font-size:13px;font-weight:400;color:var(--muted);margin-left:8px}
 .sh .st{font-size:13px;font-weight:600;border:1px solid currentColor;border-radius:999px;padding:0 10px}
 .sh .meta{flex-basis:100%}

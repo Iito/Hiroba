@@ -180,6 +180,8 @@ def keys_hint(active: str, items: list) -> str:
     no whole-card accept, reject or update, a report only the picks of its questions (see the keydown handler in app.js)."""
     me = next((d for d in items if d["rel"] == active), {})
     nav = "<kbd>j</kbd>/<kbd>k</kbd> next/prev"
+    if active == "board":   # the Sessions list: j and k step through it (see session.js)
+        return "<div class='keys'><kbd>j</kbd>/<kbd>k</kbd> next/prev in the list</div>"
     if me.get("ctype") == "findings" and me.get("findings"):
         return f"<div class='keys'><kbd>e</kbd> edit<br>{nav}<br><kbd>⌘</kbd><kbd>↵</kbd> save <kbd>esc</kbd> close</div>"
     if me.get("ctype") == "reports":

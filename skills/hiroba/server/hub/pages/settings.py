@@ -666,7 +666,7 @@ def settings_page(slug: str = "") -> bytes:
     savebar = ("<div class='savebar'><button class='ok' id='save'>Save</button><span id='saved' class='meta'>"
                "Changes in this section save together.</span></div>") if here in SET_SAVES else ""
     body = (
-        f"{_css('settings.css')}{_js('passkey.js')}<div class='set {'sec' if slug else 'home'}' data-sec='{slug}'>"
+        f"{_css('layout.css', 'settings.css')}{_js('passkey.js')}<div class='set lay {'sec' if slug else 'home'}' data-sec='{slug}'>"
         # An alert that needs acting on stays above the list.
         f"<div class='sattn'>{login_tries_html()}</div><div class='slay'>"
         + settings_list(here, section_summaries(st))
