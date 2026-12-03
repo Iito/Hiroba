@@ -98,15 +98,13 @@ def _channel_row(st: dict, busy: bool) -> str:
     ctl = ""
     if len(allowed) > 1:
         opts = "".join(f"<option value='{c}'{' selected' if c == cur else ''}>{CHANNEL_NAMES[c]}</option>" for c in allowed)
-        names = offered_branches(st)
-        bopts = "".join(f"<option value='{esc(b['name'])}'{' selected' if b['name'] == br else ''}>{esc(b['name'])} ({esc(b['sha'][:7])})</option>"
-                        for b in names)
-        brsel = (f"<select id='upchbr' aria-label='Branch' hidden>{bopts}</select>" if names else
-                 f"<span id='upchnb' class='meta' hidden>No branch list yet: change channel, then List branches. "
+        # No branch picker here: a channel change deploys nothing, and the host ignores a branch sent with it.
+        # Which dev/... branch runs is picked in one place, the Deploy row that the Branch channel shows.
+        brsel = (f"<span id='upchnb' class='meta' hidden>After the switch, pick a branch to deploy. "
                  f"Only branches named {esc(branch_prefix(st))}… are offered.</span>")
         warn = "" if config.DEV else esc(CHANNEL_WARN)
         hide = ' style="display:none"' if busy else ""
-        ctl = (f"<div class='inl' id='upchctl' data-cur='{cur}' data-curbr='{esc(br)}' data-warn='{warn}'{hide}>"
+        ctl = (f"<div class='inl' id='upchctl' data-cur='{cur}' data-warn='{warn}'{hide}>"
                f"<select id='upch' aria-label='Channel'>{opts}</select>{brsel}"
                "<button class='sm' id='upchgo' type='button'>Change channel</button></div>"
                "<div id='upchw' class='meta' hidden></div>")
