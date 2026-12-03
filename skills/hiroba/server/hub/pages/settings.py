@@ -210,9 +210,11 @@ def update_html() -> str:
     overlay = ("<div class='ovl' id='upov'><div class='ovl-box'>"
                "<h3 id='uptitle'>Confirm</h3>"
                "<div class='meta' id='upwarn' hidden></div>"
-               f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
-               "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>"
-               f"{pk_opt}<div id='upovm' class='meta'></div>"
+               + (f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
+                  "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>" + pk_opt
+                  if reviewer_required() else
+                  "<div class='meta'>No reviewer passcode is set on this hub, so nothing more is asked.</div>")
+               + "<div id='upovm' class='meta'></div>"
                "<div class='ovl-row'><button class='sm' onclick='updHide()'>Cancel</button>"
                "<button class='sm ok' onclick='updConfirm()'>Confirm</button></div></div></div>")
     js = _js("update.js") + ("<script>upT0=Date.now();upPoll();</script>" if busy else "")

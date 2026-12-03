@@ -390,7 +390,7 @@ def device_label(ua: str) -> str:
 def reauth(body: dict, host: str, ip: str) -> tuple:
     """The passcode again, or a fresh passkey assertion, for actions that run new code."""
     if not reviewer_required():
-        return "unset", "Set a reviewer passcode first: updates need it."
+        return "unset", "Set a reviewer passcode first."
     if not isinstance(body.get("assertion"), dict) and not passcode_login_allowed():
         return "disabled", "Passcode sign-in is off: confirm with a passkey. " + PASSCODE_BACK
     if isinstance(body.get("assertion"), dict):
