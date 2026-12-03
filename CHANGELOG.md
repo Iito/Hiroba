@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **A hub with no reviewer passcode updates without asking for one.** Update, Roll back and a channel change used to refuse until a passcode was set; with no passcode (and so no passkey) there is no one to confirm, so the hub no longer asks. Once a passcode or passkey exists, every one of them asks again, as before. Security-sensitive: `hub/handler.py`'s update check, with its own test.
+
 ## 0.22.0
 
 ### Pages

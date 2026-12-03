@@ -3017,9 +3017,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_update_asks_the_host_updater_and_needs_the_passcode_again(self):
         d = self.updater_ready()
-        # With no passcode, checking works (it only fetches) but nothing can be installed.
         self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
-        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "x"})[0], 409)
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5")[0], 401)  # not signed in
@@ -3042,6 +3040,27 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/update/rollback", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
         self.assertIn("running the tests", self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1])
         self.assertEqual(self.api("/api/update")["state"], "testing")
+
+    def test_a_hub_with_no_passcode_updates_without_asking_for_one(self):
+        # No passcode means no passkey either (adding one needs the passcode), so there is no one to confirm.
+        d = self.updater_ready()
+        page = self.call("GET", "/settings/version")[1]
+        self.assertNotIn("id='upp'", page)
+        self.assertIn("No reviewer passcode is set on this hub", page)
+        code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40})
+        self.assertEqual(code, 202, out)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "apply")
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "; rm -rf"})[0], 409)  # busy now
+        d = self.updater_ready()
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "; rm -rf"})[0], 400)  # still validated
+        self.assertEqual(self.call("POST", "/api/update/rollback", {})[0], 202)
+        # A passcode set, or kept as the gate in passkey-only mode, brings the confirmation back.
+        d = self.updater_ready()
+        self.s.set_passcode("correct horse")
+        cookie = self.cookie_for("correct horse")
+        self.assertIn("id='upp'", self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1])
+        self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40}, ip="10.0.0.5", headers=cookie)[0], 401)
+        self.assertEqual(self.call("POST", "/api/update/rollback", {}, ip="10.0.0.5", headers=cookie)[0], 401)
 
     def test_update_routes_match_exactly(self):
         d = self.updater_ready()
@@ -3259,7 +3278,8 @@ class HirobaTest(unittest.TestCase):
 
     def test_hub_version_hides_the_passcode_field_until_the_overlay_opens(self):
         self.updater_ready()
-        page = self.call("GET", "/settings/version")[1]
+        self.s.set_passcode("correct horse")  # with no passcode there is no field at all
+        page = self.call("GET", "/settings/version", ip="10.0.0.5", headers=self.cookie_for("correct horse"))[1]
         # The passcode input exists only inside the confirm overlay, not in the always-visible action row.
         self.assertIn("id='upp'", page)
         ov = page[page.index("id='upov'"):]

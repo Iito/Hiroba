@@ -110,7 +110,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, b"bad request: channel", "text/plain")
             if want not in allowed_channels(ust):
                 return self.send(409, b"This server doesn't allow that channel.", "text/plain")
-        if action != "check" and action != "branches":  # listing, like checking, only reads the repo: the session is enough
+        # Listing, like checking, only reads the repo: the session is enough. A hub with no passcode (and so no
+        # passkey: one needs a passcode first) has no reviewer to confirm, so its updates aren't gated either.
+        if action != "check" and action != "branches" and reviewer_required():
             st, why = reauth(body, self.headers.get("Host", ""), ip)
             if st == "wait":
                 return self.send(429, f"Too many failed tries. Try again in {why} s.".encode(), "text/plain",
