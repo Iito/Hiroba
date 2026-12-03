@@ -3790,17 +3790,16 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Tagged versions only. Fixed on this server.", page)
         for gone in ("id='upch'", "id='upchgo'", "Change channel"):
             self.assertNotIn(gone, page)
-        # On Main, with Branch allowed, the picker lists branches but never credits or a flagged one.
-        self.channel_ready("main", branches=[{"name": "dev/0.22", "sha": "c" * 40}, {"name": "credits", "sha": "e" * 40},
-                                             {"name": "dev/wip", "sha": "f" * 40, "hidden": True}, {"name": "dev/okay", "sha": "1" * 40}])
+        # On Main, with Branch allowed, the Channel row picks only the channel: no second branch picker (the host
+        # ignores a branch sent with a channel change), and a note says where a branch is picked after the switch.
+        self.channel_ready("main", branches=[{"name": "dev/0.22", "sha": "c" * 40}, {"name": "dev/okay", "sha": "1" * 40}])
         page = self.call("GET", "/settings/version")[1]
         self.assertIn("Channel <b class='uv'>Main</b>", page)
         self.assertIn("<option value='main' selected>Main</option>", page)
-        picker = page[page.index("id='upchbr'"):page.index("</select>", page.index("id='upchbr'"))]
-        self.assertIn("dev/0.22", picker)
-        self.assertIn("dev/okay", picker)
-        for hidden in ("credits", "dev/wip"):
-            self.assertNotIn(hidden, picker)
+        row = page[page.index("id='upchan'"):page.index("id='upacts'")]
+        self.assertNotIn("id='upchbr'", row)
+        self.assertNotIn("<option value='dev/", row)
+        self.assertIn("After the switch, pick a branch to deploy. Only branches named dev/… are offered.", row)
         self.assertNotIn("Deploy ", page)
         self.assertIn("Check for updates", page)
 
@@ -3946,6 +3945,8 @@ class HirobaTest(unittest.TestCase):
     def test_the_settings_script_sends_the_channel_and_binds_its_controls_without_inline_handlers(self):
         js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
         self.assertIn("if(upChannel)b.channel=upChannel;", js)
+        self.assertNotIn("upchbr", js)  # a channel change sends no branch
+        self.assertIn("updShow('channel','','Change channel to '+name,'',", js)
         self.assertIn("b.allow_non_ff=true", js)
         self.channel_ready()
         page = self.call("GET", "/settings/version")[1]
