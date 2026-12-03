@@ -163,6 +163,21 @@ class InstallContainerTest(unittest.TestCase):
         self.assertEqual((st["hub"], st["channel"], st["running"]["sha"]), ("default", "releases", self.sha))
         self.assertIn("done: hub default", r.stdout)
 
+    def test_run_tests_follows_the_dev_flag_and_is_written_only_when_it_differs(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hubctl_under_test", ROOT / "skills/hiroba/server/updater/hubctl.py")
+        H = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(H)
+        h = self.home
+        for dev in (False, True):
+            raw = json.loads(H.config_text({**H.U.validate_config({"name": "x", "port": 4000, "dev": dev}, "x", h)}))
+            self.assertNotIn("run_tests", raw)  # an older updater refuses unknown keys: the default isn't written
+            self.assertEqual(H.U.validate_config(raw, "x", h)["run_tests"], not dev)
+            raw = json.loads(H.config_text(H.U.validate_config({"name": "x", "port": 4000, "dev": dev, "run_tests": dev}, "x", h)))
+            self.assertIs(raw["run_tests"], dev)  # a choice that differs is kept
+        with self.assertRaises(H.U.ConfigError):
+            H.U.validate_config({"name": "x", "port": 4000, "run_tests": "yes"}, "x", h)
+
     def test_a_named_dev_hub_is_derived_from_its_name(self):
         self.create_default()
         prod = self.home / "drafts"
@@ -174,6 +189,9 @@ class InstallContainerTest(unittest.TestCase):
         self.assertEqual((cfg["src"], cfg["deploy"], cfg["data"], cfg["config_dir"]), (f"{h}/hiroba-dev-src", f"{h}/hiroba-dev-server",
                                                                                       f"{h}/drafts-dev", f"{h}/.config/hiroba-dev"))
         self.assertEqual((cfg["dev"], cfg["supplies_updater"], cfg["copy_from"], cfg["port"]), (True, False, str(prod), other))
+        # run_tests follows the dev flag and is only written when it differs, so an older updater still reads the file.
+        self.assertNotIn("run_tests", cfg)
+        self.assertNotIn("run_tests", self.cfg())
         # The dev flag is the only difference: the same channels, and the same start on Releases.
         self.assertEqual(json.loads((h / ".local/state/hiroba-updater/dev/channel.json").read_text())["channel"], "releases")
         self.assertEqual(cfg["allow_channels"], self.cfg()["allow_channels"])
