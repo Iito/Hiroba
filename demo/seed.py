@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Populate a hiroba root with representative sample drafts and decision cards.
 
-Spin up a throwaway demo instance (for screenshots or a look around):
+Spin up a throwaway demo instance (for screenshots or a look around). Always use a temp root,
+a temp config file and a free port, so the demo can't touch your real hub or its config:
 
-    python3 demo/seed.py /tmp/inbox-demo
-    HIROBA_ROOT=/tmp/inbox-demo HIROBA_HOST=127.0.0.1 HIROBA_PORT=8793 \
-        python3 skills/hiroba/server/serve.py
-    open http://127.0.0.1:8793
+    ROOT=$(mktemp -d); CFG=$(mktemp); PORT=8793      # any free port
+    HIROBA_ROOT=$ROOT HIROBA_CONFIG=$CFG HIROBA_HOST=127.0.0.1 HIROBA_PORT=$PORT \
+        python3 skills/hiroba/server/serve.py &
+    python3 demo/seed.py $ROOT --hub http://127.0.0.1:$PORT
+    open http://127.0.0.1:$PORT
 
-It only writes the sample files; nothing here is secret or machine-specific.
+The cards are plain files under ROOT. With --hub, the sessions, their tasks, the messages between
+them and one claim go through the running hub's own agent API (so start the hub first, on the same
+machine). Without --hub only the cards are written. The "No agent is listening" banner goes away
+when something waits on the hub, for example `board.py wait --as <id>` with HIROBA_URL set to it.
+
+Everything is made up: example.com URLs, invented machines and sessions. No token is used.
 """
+import hashlib
 import json
 import sys
-import time
+import urllib.request
 from pathlib import Path
 
 SAMPLES = {
@@ -58,7 +66,7 @@ Same text as above.
     "decisions/[decision] Roll back the payments canary.md": """\
 Destination: https://github.com/example/acme-api/pull/408 (canary)
 
-**Go = I do exactly the picked option now. I do NOT touch the prod deploy or the freeze; that stays as-is.**
+Go = I do exactly the picked option now. I do NOT touch the prod deploy or the freeze; that stays as-is.
 
 ## Decision
 
@@ -77,7 +85,7 @@ Related: the deploy freeze reply in #eng-oncall. Rolling back the canary does no
     "decisions/[decision] Postmortem follow-ups.md": """\
 Destination: https://linear.app/example/project/incident-2026-11-24
 
-**Go = I file exactly the follow-ups you pick, assigned to me, linked to the incident.**
+Go = I file exactly the follow-ups you pick, assigned to me, linked to the incident.
 
 ## Decision
 
@@ -99,66 +107,165 @@ Destination: https://linear.app/example/project/incident-2026-11-24
 }
 
 
-# Sessions on three machines for the board: (sid, name, host or "" for the server's own, state,
-# minutes ago, cwd, branch, task, points, blocker). Hosts set = reported over HTTP from elsewhere.
+# More cards: a findings card, a report with a question, and a backlog item.
+SAMPLES.update({
+    "findings/Review of the retry budget change.md": """\
+Destination: https://github.com/example/acme-api/pull/412
+
+Found while reviewing the retry budget rollout (ENG-204).
+
+### F1. Retry budget is shared across tenants
+Severity: high
+Where: `limits/retry.py`, `RetryBudget.take()`. Check: replay two tenants against one worker and watch the counter.
+Proposed: key the budget by tenant id, as the rollout plan says.
+
+### F2. The 50/min cap is not documented
+Severity: low
+Where: `docs/limits.md`. Proposed: add one paragraph with the default and the flag name.
+
+### F3. Retry test sleeps for real
+Where: `tests/test_retry_budget.py`. Check: run it with `--durations=5`.
+Proposed: inject a fake clock.
+**Fixed:** https://github.com/example/acme-api/pull/415
+""",
+    "reports/Canary gate history.md": """\
+Destination: https://example.com/wiki/canary-gate
+
+**TL;DR:** The 0.5% gate fired 3 times in 30 days and rolled back 2 real regressions. One question below.
+
+## Analysis
+
+| Window | Gate fired | Real regression |
+| --- | --- | --- |
+| Last 7 days | 2 | 1 |
+| Last 30 days | 3 | 2 |
+
+The one false alarm was a cold cache after a node restart; it cleared in 9 minutes. A 15 minute hold before rolling back would have avoided it, and would have cost 15 more minutes of errors on 5% of traffic for the two real ones.
+
+## Questions
+
+**1. Add a 15 minute hold before an automatic rollback?**
+
+- **(a) No hold.** Keep rolling back as soon as the gate fires.
+- **(b) Hold 15 min.** Roll back only if the gate is still over after 15 minutes.
+
+**Recommendation: (a).** Two real regressions against one false alarm; the hold costs more than it saves.
+""",
+    "backlog/Add a retry-budget dashboard panel.md": "Per-tenant retry budget usage, from the postmortem follow-ups.\n",
+})
+
+# Sessions: (id label, name, machine or "" for the hub's own, state, cwd, branch, task, points, blocker).
+# state is the heartbeat: working, waiting (needs me) or idle. A blocker makes a session BLOCKED.
 SESSIONS = [
-    ("a1", "payments-canary", "", "working", 1, "~/work/acme-api", "canary-408", "Watch the payments canary and roll back if asked",
+    ("canary", "payments-canary", "", "working", "~/work/acme-api", "canary-408",
+     "Watch the payments canary and roll back if asked",
      ["Error rate 1.8% vs the 0.5% gate", "Rollback card is in the inbox"], ""),
-    ("b2", "auth-refactor", "laptop", "working", 3, "~/src/acme-api", "auth-split", "Split auth into token and session modules",
+    ("auth", "auth-refactor", "laptop", "working", "~/src/acme-api", "auth-split",
+     "Split auth into token and session modules",
      ["Token module done", "Tests half handed to pi-agent"], ""),
-    ("c3", "pi-agent", "pi", "waiting", 6, "~/acme-api", "auth-split", "Write tests for the session module",
-     [], "Needs the fixture DB from auth-refactor"),
+    ("tests", "pi-agent", "pi", "waiting", "~/acme-api", "auth-split",
+     "Write tests for the session module", [], "Needs the fixture DB from auth-refactor"),
+    ("docs", "docs-writer", "laptop", "waiting", "~/src/acme-docs", "retry-limits",
+     "Document the retry budget cap", ["Draft is in the inbox for review"], ""),
+    ("perf", "perf-bench", "pi", "idle", "~/acme-api", "main",
+     "Benchmark the new cache layer", ["Staging p99: 210 ms vs 480 ms"], ""),
+]
+# What each machine's sessions report about themselves (shown on a session's page).
+DETAILS = {
+    "hub": {"agent": "claude-code", "agent_version": "2.1.333", "model": "claude-sonnet-5-5", "effort": "high", "mode": "auto"},
+    "laptop": {"agent": "claude-code", "agent_version": "2.1.333", "model": "claude-opus-5-5", "effort": "medium", "mode": "plan"},
+    "pi": {"agent": "pi", "agent_version": "0.9.1", "model": "claude-sonnet-5-5", "effort": "medium", "mode": "auto"},
+}
+# Session ids as Claude Code makes them (made up).
+SIDS = {
+    "canary": "5f0c2a7e-83d1-4b6a-9a52-1c7e4d09b3f1",
+    "auth": "b81e6d34-2f97-4c05-8e1a-6a3d5c20f7b9",
+    "tests": "0d93c4a8-61be-4f72-b5d0-9e8a17c3d246",
+    "docs": "c47a1f95-d2e8-4308-a6b1-3f5e90d82c7a",
+    "perf": "7e2b58d0-94c3-4a1f-8d67-b0a4e1593c82",
+}
+# (from, to, body, re = index of an earlier message here, 1-based)
+TALK = [
+    ("pi-agent", "auth-refactor", "Can I take the tests half of the auth split? I'm idle on the Pi.", None),
+    ("auth-refactor", "pi-agent", "Yes, take tests/session/. Token module is done; session module lands in 10 min.", 1),
+    ("pi-agent", "auth-refactor", "Blocked on the fixture DB. Can you push it to the auth-split branch?", None),
+    ("payments-canary", "*", "Heads up: payments canary is over its error gate. Rollback card is in the "
+                              "inbox, please don't deploy until it's decided.", None),
+    ("docs-writer", "auth-refactor", "Which name should the docs use for the session module?", None),
 ]
 
 
-def seed_board(base: Path) -> None:
-    now = int(time.time())
-    sess = base / ".sessions"
-    (sess / "by-name").mkdir(parents=True, exist_ok=True)
-    for sid, name, host, state, ago, cwd, branch, task, points, blocker in SESSIONS:
-        ts = now - ago * 60
-        beat = {"sid": sid, "name": name, "state": state, "ts": ts, "cwd": cwd, "branch": branch, "detail": ""}
+def api(hub: str, path: str, body: dict) -> dict:
+    req = urllib.request.Request(hub.rstrip("/") + path, json.dumps(body).encode(),
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        raw = r.read()
+    try:
+        return json.loads(raw or b"{}")
+    except ValueError:  # a plain-text answer such as "ok"
+        return {}
+
+
+def seed_board(hub: str) -> dict:
+    """Register the sessions, their tasks and messages, and one claim, through the hub's agent API.
+    Returns {name: id}."""
+    ids = {}
+    for label, name, host, state, cwd, branch, task, points, blocker in SESSIONS:
+        beat = {"sid": SIDS[label], "state": state, "name": name, "cwd": cwd, "branch": branch,
+                **DETAILS[host or "hub"]}
         if host:
             beat["host"] = host
-        (sess / f"{sid}.json").write_text(json.dumps(beat))
-        stat = {"name": name, "ts": ts, "task": task, "task_since": ts - 1800, "points": [{"ts": ts, "text": p} for p in points]}
+        ids[name] = api(hub, "/api/beat", beat)["id"]
+        status = {"as": ids[name], "task": task, "points": points}
         if blocker:
-            stat["blocker"] = blocker
-        (sess / "by-name" / f"{name}.json").write_text(json.dumps(stat))
-    (base / ".claims").mkdir(exist_ok=True)
-    claim = {"card": "decisions/[decision] Roll back the payments canary.md", "owner": "payments-canary",
-             "since": now - 600, "expires": now + 3600, "note": "watching it"}
-    (base / ".claims" / "demo.json").write_text(json.dumps(claim))
-    # A short conversation for the Agent messages panel: (minutes ago, from, to, body, re).
-    talk = [
-        (14, "pi-agent", "auth-refactor", "Can I take the tests half of the auth split? I'm idle on the Pi.", None),
-        (12, "auth-refactor", "pi-agent", "Yes, take tests/session/. Token module is done; session module lands in 10 min.", 1),
-        (6, "pi-agent", "auth-refactor", "Blocked on the fixture DB. Can you push it to the auth-split branch?", None),
-        (2, "payments-canary", "*", "Heads up: payments canary is over its error gate. Rollback card is in the inbox, "
-                                     "please don't deploy until it's decided.", None),
-    ]
-    (base / ".messages").mkdir(exist_ok=True)
-    with (base / ".messages" / "log.jsonl").open("w") as f:
-        for i, (ago, frm, to, body, re_) in enumerate(talk, 1):
-            m = {"id": i, "ts": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now - ago * 60)), "from": frm, "to": to, "body": body}
-            if re_:
-                m["re"] = re_
-            f.write(json.dumps(m) + "\n")
-    (base / "backlog").mkdir(exist_ok=True)
-    (base / "backlog" / "Add a retry-budget dashboard panel.md").write_text(
-        "Per-tenant retry budget usage, from the postmortem follow-ups.\n")
+            status["blocker"] = blocker
+        api(hub, "/api/status", status)
+    sent = []
+    for frm, to, body, re_ in TALK:
+        msg = {"from": ids[frm], "to": "*" if to == "*" else ids[to], "body": body}
+        if re_:
+            msg["re"] = sent[re_ - 1]
+        sent.append(api(hub, "/api/message", msg)["id"])
+    api(hub, "/api/claim", {"as": ids["payments-canary"], "card": "decisions/[decision] Roll back the payments canary.md",
+                            "ttl": "1h", "note": "watching it"})
+    return ids
 
 
-def main(root: str) -> None:
+# Cards the reviewer already answered, so "Your recent clicks" has something in it: (card, action).
+CLICKS = [
+    ("github/[comment] PR #412 flaky retry test.md", "accepted"),
+    ("linear/[reply] ENG-204 retry budget rollout.md", "accepted"),
+]
+
+
+def seed_clicks(hub: str, base: Path) -> None:
+    """Click Accept on a couple of drafts through the hub, as the reviewer would."""
+    for rel, action in CLICKS:
+        data = (base / rel).read_bytes()
+        api(hub, "/api/decision", {"path": rel, "action": action, "sha": hashlib.sha256(data).hexdigest()})
+
+
+def main(root: str, hub: str = "") -> None:
     base = Path(root).expanduser()
     for rel, text in SAMPLES.items():
         p = base / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text)
         print(f"wrote {p}")
-    seed_board(base)
-    print(f"\n{len(SAMPLES)} sample files, {len(SESSIONS)} sessions on the board, under {base}")
+    print(f"\n{len(SAMPLES)} sample files under {base}")
+    if hub:
+        ids = seed_board(hub)
+        seed_clicks(hub, base)
+        print(f"{len(ids)} sessions, {len(TALK)} messages, 1 claim and {len(CLICKS)} clicks on {hub}")
+    else:
+        print("no --hub: sessions, messages and the claim were not created")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "/tmp/inbox-demo")
+    args = sys.argv[1:]
+    hub_url = ""
+    if "--hub" in args:
+        i = args.index("--hub")
+        hub_url = args[i + 1]
+        del args[i:i + 2]
+    main(args[0] if args else "/tmp/inbox-demo", hub_url)

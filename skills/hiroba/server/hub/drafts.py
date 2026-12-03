@@ -441,6 +441,15 @@ def unanswered(dec: dict, note: str) -> list:
     return left
 
 
+def preview_of(info: dict) -> str:
+    """One line for a list row: the draft, else the card's lead without its Destination line and without
+    Markdown bold marks (a decision card's lead is its "**Go = ...**" line)."""
+    if info["draft"]:
+        return re.sub(r"\s+", " ", info["draft"])[:220]
+    lead = "\n".join(l for l in info["header"].splitlines() if not l.lower().startswith("destination:"))
+    return re.sub(r"\s+", " ", lead.replace("**", "")).strip()[:220]
+
+
 def drafts() -> list:
     state = load_state()
     items = []
@@ -476,7 +485,7 @@ def drafts() -> list:
                 "status": status,
                 "revised": bool(state.get(rel)) and state[rel].get("sha") != sha(data),
                 "dest": info["dest_line"] or info["dest_label"] or info["dest_url"],
-                "preview": re.sub(r"\s+", " ", info["draft"] or info["header"])[:220],
+                "preview": preview_of(info),
             }
         )
     items.sort(key=lambda d: -d["mtime"])
