@@ -46,11 +46,11 @@ ALLOWED_IPS = _set(_setting("allowed_ips", []))
 # Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
 # so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
 TOKEN = _setting("token", "")
-# The address to listen on. Unset, a fresh install listens on 127.0.0.1 only; once anything lets
-# other machines in (an allowlist, a token, a paired device, a proxy) it listens on every address.
-# Set "host": "0.0.0.0" to pair a first device.
-HOST = _setting("host", "0.0.0.0" if (ALLOWED_MACS or ALLOWED_IPS or TOKEN or _setting("trusted_proxies", [])
-                                      or (ROOT / ".review" / "devices.json").exists()) else "127.0.0.1")
+# The address to listen on: every address, so this machine reaches the hub by its LAN address and its
+# own name too. Whether other machines get in is the "Other machines" setting (hub/settings.py, lan_open),
+# checked on every request, not the listen address. An explicit "host" (or HIROBA_HOST) wins.
+HOST_EXPLICIT = str(_setting("host", "") or "").strip()
+HOST = HOST_EXPLICIT or "0.0.0.0"
 
 # A dev hub (a branch under test, beside the real one). Read as config.DEV. It is quiet by construction:
 # no agent API (no token, paired key or same-machine rule opens it), no pairing, no push, and its pages

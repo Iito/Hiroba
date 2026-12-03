@@ -277,7 +277,7 @@ One inbox server is the hub for agent sessions on every machine: they share the 
 
 ### Setup
 
-A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Connecting agent machines"). **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks. With a `url` in `~/.config/hiroba/config.json` (or `HIROBA_URL`), every `board.py` command goes to that hub.
+A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Connecting agent machines"). **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks. The hub refuses every other machine (403, even with a key) until the user turns on Settings → Machines → Other machines; that is the user's switch, never yours. With a `url` in `~/.config/hiroba/config.json` (or `HIROBA_URL`), every `board.py` command goes to that hub.
 
 ### Presence and claims
 

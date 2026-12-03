@@ -13,7 +13,7 @@ from hub.drafts import drafts
 from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
-from hub.settings import FEATURES, FORGET_RANGE, TONES, load_settings
+from hub.settings import FEATURES, FORGET_RANGE, TONES, lan_open, load_settings
 from hub.update import (CHANNEL_NAMES, allowed_channels, branch_prefix, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
                         update_channel, update_status, valid_branch)
 from hub import logo
@@ -372,6 +372,40 @@ def notify_html() -> str:
     return head + f"<div class='card'>{rows}{add}</div>" + js
 
 
+def lan_html() -> str:
+    """The Other machines switch on Settings -> Machines: whether any machine but this one may reach the hub.
+    The script (static/lan.js) posts the change; data-here says whether this page came from the hub's own machine."""
+    on, here = lan_open(), bool(getattr(_req, "here", False))
+    unset = not reviewer_required()
+    notes = []
+    if in_container():
+        notes.append("This hub runs in a container: its own machine's browser and agents reach it from Docker's gateway, "
+                     "which counts as another machine, so leave this on.")
+    if on:
+        notes.append("Machines get in through the allowlist, a paired key, the shared token or a trusted proxy, and the "
+                     "reviewer's passcode still guards approvals.")
+        if unset:
+            notes.append("<strong>Set a reviewer passcode</strong> before leaving this on: with none, any machine that gets in can "
+                         "approve and change anything. See Settings, Reviewer.")
+        if not here:
+            notes.append("You are on another machine: turning this off cuts this browser off too, and only the hub's own "
+                         "machine can turn it back on.")
+    else:
+        notes.append("Off: only this machine reaches the hub, by localhost, its own addresses and its own name. Every other "
+                     "request gets 403, even from an allowed address, a paired key or the shared token.")
+    locked = not here and unset
+    if locked:
+        notes.append("Change this from the hub's own machine, or set a reviewer passcode and sign in.")
+    return (
+        "<div id='lan'><div class='card'><div class='sub'>Other machines</div>"
+        "<div class='row2'><div class='t'><b>Let other machines in</b>"
+        "<span>Your phone, a second computer, another agent machine. This machine always reaches its own hub.</span>"
+        f"<span class='meta'>{' '.join(notes)}</span><span id='lan-msg' class='meta' role='status'></span></div>"
+        f"<label class='sw2'><input type='checkbox' id='lan-sw' data-here='{1 if here else 0}'{' checked' if on else ''}"
+        f"{' disabled' if locked else ''} aria-label='Let other machines in'><span></span></label></div></div></div>"
+    )
+
+
 def machines_html() -> str:
     """The Machines block on /settings: pending pairing requests, the PIN box, paired machines."""
     if config.DEV:
@@ -404,7 +438,7 @@ def machines_html() -> str:
     shared = "is set" if config.TOKEN else "isn't set"
     # Pending requests and the PIN box come first on the page: they are the one thing here with a clock on it.
     return (
-        "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, run "
+        "<div id='machines'><h2>Machines</h2><p class='meta'>To add an agent machine, turn on Other machines above, run "
         f"<code>board.py pair --url http://&lt;this inbox&gt;:{PORT}</code> on it, then type the PIN it shows here.</p>"
         f"<div class='card{' attn' if reqs else ''}'>{waiting}{approve}</div>"
         f"<div class='card'><div class='sub'>Paired machines</div>{devs}</div>"
@@ -531,10 +565,11 @@ def section_summaries(st: dict) -> dict:
     out = {}
     # Machines
     if config.DEV:
-        out["machines"] = ("None pair on a dev hub", False)
+        out["machines"] = (("Others in" if lan_open() else "Others out") + " · none pair on a dev hub", False)
     else:
         wait = len(pending_pairs())
-        out["machines"] = (_n(len(load_devices()), "machine") + (f" · {wait} waiting for a PIN" if wait else ""), bool(wait))
+        out["machines"] = (("Others in · " if lan_open() else "Others out · ") + _n(len(load_devices()), "machine")
+                           + (f" · {wait} waiting for a PIN" if wait else ""), bool(wait))
     # Hub version
     us = status_view(update_status())
     if not us:
@@ -599,7 +634,7 @@ def settings_list(current: str, sums: dict) -> str:
 
 def _section_html(slug: str, st: dict) -> str:
     return {
-        "machines": machines_html, "version": update_html, "reviewer": lambda: reviewer_html() + REV_JS,
+        "machines": lambda: lan_html() + machines_html(), "version": update_html, "reviewer": lambda: reviewer_html() + REV_JS,
         "passkeys": lambda: passkeys_html() + REV_JS, "notifications": notify_html,
         "features": lambda: features_html(st), "voice": lambda: voice_html(st),
         "platforms": lambda: platforms_html(st), "appearance": lambda: appearance_html(st),
@@ -675,6 +710,6 @@ def settings_page(slug: str = "") -> bytes:
         + f"<section class='spane' aria-labelledby='stitle'><div class='spt'><a class='back' href='/settings' aria-label='Back to Settings'>Settings</a>"
         f"<h2 id='stitle' tabindex='-1'>{esc(SET_NAMES[here])}</h2></div>"
         f"<div class='tp' data-t='{here}'>{_section_html(here, st)}</div>{savebar}</section></div></div>"
-        + SET_JS + (SAVE_JS if savebar else "") + (MACHINES_JS if here == "machines" else "")
+        + SET_JS + (SAVE_JS if savebar else "") + (MACHINES_JS + _js("lan.js") if here == "machines" else "")
     )
     return page("Settings", body, "settings", "", drafts())

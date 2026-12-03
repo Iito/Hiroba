@@ -41,7 +41,7 @@ from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
-from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, load_settings, pinfo, platform_table, save_settings,
+from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, lan_open, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
@@ -235,12 +235,23 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return not loop and name in own_names()
 
+    def other_machines_blocked(self) -> bool:
+        """Answer 403 and return True when this request isn't from this machine and the "Other machines"
+        setting is off. Then nothing admits it: not an allowlisted MAC or IP, a paired key, the shared token, a
+        trusted proxy or a signed-in reviewer. Read from settings.json per request, so no restart is needed."""
+        if self.direct_from_here() or lan_open():
+            return False
+        self.send(403, b"forbidden", "text/plain")
+        return True
+
     def allowed(self) -> bool:
         ip = self.client_ip()
         # The "this machine" shortcut is only for a genuine direct connection from a loopback/own
         # address: a proxied request claiming X-Real-IP: 127.0.0.1 gets the normal allowlist/auth.
         if self.direct_from_here():
             return True
+        if self.other_machines_blocked():
+            return False
         mac = mac_of(ip)
         self.mac = mac
         if mac in ALLOWED_MACS or ip in ALLOWED_IPS or (ip in device_ips() and not config.DEV):
@@ -288,6 +299,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
         if url.path == "/api/pair/poll":  # the asking machine isn't allowlisted yet; see pairing above
+            if self.other_machines_blocked():
+                return
             return self.pair_poll_req(url.query)
         if not self.allowed():
             return
@@ -297,6 +310,7 @@ class Handler(BaseHTTPRequestHandler):
         _req.sess_id = (_sess or {}).get("id", "")  # this browser's own session, left out of Settings' list
         # Re-issue a valid cookie on pages, so ones set before 0.14.5 (SameSite=Strict) turn Lax.
         _req.refresh = _cookie_token(self.headers.get("Cookie", "")) if _req.required and _req.signed_in else ""
+        _req.here = self.direct_from_here()  # Settings words the Other machines switch differently for another machine
         _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
         if url.path in ("/login", "/login/"):
             return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
@@ -448,6 +462,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
         if path == "/api/pair/start":  # the asking machine isn't allowlisted yet; see pairing above
+            if self.other_machines_blocked():
+                return
             return self.pair_start_req()
         if not self.allowed():
             return
@@ -546,6 +562,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/pair/revoke":
             return self.send_json(200 if revoke_device(str(body.get("id") or "")) else 404, {})
         if path == "/api/settings":
+            # Other machines: from another machine only a signed-in reviewer may change it (a hub with no
+            # passcode has none, so only this machine can). From this machine it follows the rest of Settings:
+            # the reviewer gate above when a passcode is set, nothing more when none is.
+            if "other_machines" in body and body["other_machines"] != lan_open() and not self.direct_from_here() \
+                    and (not reviewer_required() or reviewer_session(self.headers.get("Cookie", ""), ip) is None):
+                return self.send(403, b"Only this machine, or a signed-in reviewer, can change Other machines.", "text/plain")
             try:
                 save_settings(clean_settings(body))
             except ValueError as e:

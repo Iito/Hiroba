@@ -6,8 +6,9 @@ one set per question. The home page (the Inbox) lists every pending card with in
 Every action is appended to <root>/.review/decisions.jsonl with the sha256 of the
 exact text decided on, so an agent can watch the log, or long-poll /api/wait, and act on it.
 
-Access: this machine always; other LAN devices only if their MAC (looked up in the
-ARP table) or IP is listed in the config. Nothing is allowed by default.
+Access: this machine always; other machines only when Settings -> Machines -> Other machines is on
+(off on a fresh hub), and then only if their MAC (looked up in the ARP table) or IP is listed in the
+config, or they pair, or hold the token. Nothing else is allowed by default.
 Config: env vars, or ~/.config/hiroba/config.json (see ADMIN.md).
 Dotfiles (.review, .obsidian, .DS_Store) are never served.
 """
@@ -76,8 +77,8 @@ from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, 
         finding_states, fmt_choice, mention_map, parse, parse_choice, parse_decision, parse_findings, parse_report, rebuild,
         resolved_line, unanswered)
 from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platform, _forget_days_of,  # noqa: F401
-        auto_color, clean_settings, default_settings, feature, forget_days, load_settings, pinfo, platform_table,
-        save_settings, settings_api)
+        auto_color, clean_settings, default_settings, feature, forget_days, lan_default, lan_open, load_settings,  # noqa: F401
+        migrate_lan, pinfo, platform_table, save_settings, settings_api)
 from hub.sessions import (BEAT_STATES, CLAIMS, RESERVED_NAMES, SESSIONS, SID_RE, _read_json, _status_file,  # noqa: F401
         _status_owner, _SWEEP_AT, agent_name, board_api, board_data, migrate_ids, purge_sessions, sender_name,
         start_migration, sync_sessions)
@@ -139,6 +140,7 @@ def handed_socket():
 def main() -> None:
     _load_versions()
     start_migration()
+    migrate_lan()  # write down whether other machines are let in, once, before the first request
     seed_dev_samples()  # a dev hub only: its sample cards are back to their shipped text
     sock = handed_socket()
     if sock and wider_than_host(sock.getsockname()[0], HOST):

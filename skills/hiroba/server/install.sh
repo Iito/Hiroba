@@ -37,13 +37,13 @@ if [ -z "$python" ]; then
 fi
 [ -n "$python" ] || { echo "no python3 found; pass --python" >&2; exit 1; }
 # The address to listen on: --host, else HIROBA_HOST, else "host" in the config file (as serve.py
-# reads it), else 127.0.0.1 until something lets other machines in (serve.py's HOST). The Linux
-# socket unit must use it, or a server limited to 127.0.0.1 would end up exposed on the LAN.
-[ -n "$host" ] || host=$("$python" -c 'import json,os,sys
+# reads it), else every address (0.0.0.0, serve.py's HOST), so this machine reaches the hub by its LAN
+# address too. Whether other machines get in is the "Other machines" setting, checked per request.
+# The Linux socket unit must use the same address as serve.py or the hub refuses to start.
+[ -n "$host" ] || host=$("$python" -c 'import json,os
 try: c=json.load(open(os.path.expanduser(os.environ.get("HIROBA_CONFIG","~/.config/hiroba/config.json"))))
 except Exception: c={}
-open_=c.get("allowed_macs") or c.get("allowed_ips") or c.get("token") or c.get("trusted_proxies") or os.path.exists(os.path.join(sys.argv[1],".review","devices.json"))
-print(c.get("host") or ("0.0.0.0" if open_ else "127.0.0.1"))' "$root")
+print(str(c.get("host") or "").strip() or "0.0.0.0")')
 
 app="$HOME/.local/share/hiroba"
 mkdir -p "$app" "$root/.review"
