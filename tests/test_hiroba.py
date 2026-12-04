@@ -1679,6 +1679,36 @@ class HirobaTest(unittest.TestCase):
         (d / f"{name}.json").write_text(json.dumps({"sid": name, "name": name, "state": "working", "ts": now, "cwd": "/w", "branch": "b1", "last_prompt": "secret prompt", **kw}))
         (d / "by-name" / f"{name}.json").write_text(json.dumps({"name": name, "ts": now, "task": "fix the thing", "points": [{"ts": now, "text": "half done"}]}))
 
+    def test_the_menu_bar_summary_counts_what_the_inbox_counts_and_shows_no_card_text(self):
+        self.s.config.TOKEN = "secret-abc"
+        self.go_card()
+        old = self.tmp / "decisions" / "[decision] last week.md"
+        old.write_text("## Decision\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+        os.utime(old, (time.time() - 7 * 86400,) * 2)
+        self.beat("alpha")
+        self.assertEqual(self.agent("GET", "/api/summary", token="wrong")[0], 401)
+        code, d = self.agent("GET", "/api/summary")
+        self.assertEqual(code, 200, d)
+        need = int(re.search(r"<b>(\d+)</b> <span>need you", self.call("GET", "/")[1]).group(1))
+        self.assertEqual(d["inbox"]["need_you"], need)
+        self.assertEqual({k: d["inbox"][k] for k in ("go", "decisions", "drafts", "older")},
+                         {"go": 1, "decisions": 2, "drafts": 1, "older": 1})
+        self.assertEqual((d["sessions"]["live"], d["sessions"]["working"]), (1, 1))
+        self.assertEqual(d["hub"]["version"], json.loads((SERVER / "version.json").read_text())["version"])
+        self.assertIs(d["listening"], False)
+        # The menu bar app decodes this shape (apps/menubar's summary.json sample): same keys, same types.
+        sample = json.loads((ROOT / "apps" / "menubar" / "Tests" / "HirobaMenuCoreTests" / "summary.json").read_text())
+        shape = lambda v: {k: shape(x) for k, x in v.items()} if isinstance(v, dict) else type(v).__name__
+        self.assertIsNone(d["hub"]["update"])  # this test hub has no self-update set up
+        self.channel_ready("releases", latest={"sha": "b" * 40, "subject": "chore(release): hiroba 0.23.1: x", "tag": "v0.23.1",
+                                               "checked": time.time(), "fast_forward": True, "commits": []})
+        d = self.agent("GET", "/api/summary")[1]
+        self.assertEqual(d["hub"]["update"], {"channel": "releases", "available": True, "to": "v0.23.1"})
+        self.assertEqual(shape(d), shape(sample))
+        text = json.dumps(d)
+        for secret in ("pr 7", "pr 8", "restart api-server", "fix the thing", "last week", "alpha"):
+            self.assertNotIn(secret, text)  # counts only: no titles, no card text, no session names
+
     def test_today_and_the_board_show_each_cards_owner(self):
         rel = "decisions/[decision] pr 7.md"
         self.assertNotIn("class='own'", self.call("GET", "/")[1])

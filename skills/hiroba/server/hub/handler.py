@@ -48,7 +48,7 @@ from hub.settings import (logo_colour, card_type, clean_settings, feature, forge
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
-from hub.pages.today import (go_line, today_page, urgency_context, _kind as card_kind)
+from hub.pages.today import (go_line, summary, today_page, urgency_context, _kind as card_kind)
 from hub.pages import search as card_search
 from hub.pages.ref import (ref_entry_page, ref_page)
 from hub.pages.board import (board_page)
@@ -457,6 +457,10 @@ class Handler(BaseHTTPRequestHandler):
             if code == 302:
                 return self.send(302, b"", "text/plain", {"Location": where})
             return self.send(code, body)
+        if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
+            if not self.token_ok():
+                return
+            return self.send_json(200, summary())
         if url.path == "/api/board":
             if not feature("board"):
                 return self.send(404, b"board is off", "text/plain")

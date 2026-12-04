@@ -485,3 +485,49 @@ def today_page(qs: dict | None = None) -> bytes:
         f"<title>{esc(site_title(f'Inbox ({need})'))}</title>{_css('app.css', 'today.css')}</head>"
         f"<body>{dev_strip()}{sidebar('inbox', items)}{body}<div id='toast2'></div>{_js('finding.js')}{_js('today.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
     ).encode()
+
+
+def summary() -> dict:
+    """What the macOS menu bar app shows, in one call (GET /api/summary): the hub's version and whether a newer one
+    waits, what needs you, counted as the Inbox counts it, the sessions, and whether any agent listens. Counts only,
+    never a card's text or title."""
+    from hub import config
+    from hub.pages.base import HUB_VERSION
+    from hub.pages.settings import _ver_label
+    from hub.pairing import listening
+    from hub.update import status_view, update_channel, update_status
+    items = drafts()
+    pending = [d for d in items if d["status"] == "pending"]
+    fcards = [d for d in pending if _kind(d) == "findings"]
+    reps = [d for d in pending if _kind(d) == "report"]
+    pend = [d for d in pending if _kind(d) not in ("findings", "report", "resolved")]
+    midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    today = [d for d in pend if d["mtime"] >= midnight]
+    asks = sum(1 for d in reps if d["report"]["questions"])
+    bd = board_data()
+    now = bd["now"]
+    live = []
+    for id_, sx in bd["sessions"].items():
+        st = session_state(sx["beat"], sx["stat"], now)
+        if st != "ended" and not is_quiet(st, sx["beat"], sx["stat"], now):
+            live.append((id_, sx["name"], sx["stat"], st))
+    blocked = stuck([(i, n, s) for i, n, s, _ in live], now)
+    update = None
+    us = status_view(update_status())
+    if us:
+        run, lat = us["running"], us["latest"]
+        newer = bool(lat.get("sha")) and lat.get("sha") != run.get("sha") \
+            and not (update_channel(us) == "releases" and lat.get("fast_forward") is False)
+        update = {"channel": update_channel(us), "available": newer, "to": _ver_label(lat) if newer else ""}
+    return {
+        "hub": {"version": HUB_VERSION, "dev": bool(config.DEV), "update": update},
+        "inbox": {"need_you": len(today) + len(fcards) + asks, "go": sum(1 for d in today if _kind(d) == "go"),
+                  "decisions": sum(1 for d in today if _kind(d) == "decision"),
+                  "drafts": sum(1 for d in today if _kind(d) == "draft"),
+                  "records": sum(1 for d in today if _kind(d) == "rec"),
+                  "findings": len(fcards), "reports": asks, "older": len(pend) - len(today)},
+        "sessions": {"live": len(live), "working": sum(1 for x in live if x[3] == "working"),
+                     "idle": sum(1 for x in live if x[3] == "idle"), "waiting": sum(1 for x in live if x[3] == "waiting"),
+                     "blocked": len(blocked)},
+        "listening": listening(),
+    }
