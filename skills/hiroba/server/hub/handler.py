@@ -10,6 +10,7 @@ import ipaddress
 import json
 import os
 import re
+import stat
 import sys
 import threading
 import time
@@ -111,14 +112,19 @@ def read_image(name: str) -> bytes | None:
         dfd = _images_dir()
     except OSError:
         return None
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    try:  # O_NONBLOCK: a named pipe planted under the name would otherwise hang this request until a writer came
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
     except OSError:
         return None
     finally:
         os.close(dfd)
     with os.fdopen(fd, "rb") as f:
-        data = f.read(IMAGE_MAX + 1)
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            return None
+        try:
+            data = f.read(IMAGE_MAX + 1)
+        except OSError:
+            return None
     stem, ext = name.split(".")
     if hashlib.sha256(data).hexdigest()[:32] != stem or image_ext(data) != "." + ext:
         return None
