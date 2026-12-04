@@ -327,6 +327,18 @@ class HirobaTest(unittest.TestCase):
         planted.symlink_to(secret)
         self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
         planted.unlink()
+        # Nor is a file that doesn't hash to its name: a hard link to the secret, or any file put there by hand.
+        os.link(secret, planted)
+        self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
+        planted.unlink()
+        gif = b"GIF89a" + b"\x02" * 8
+        gname = hashlib.sha256(gif).hexdigest()[:32] + ".gif"
+        (self.tmp / ".review" / "images" / gname).symlink_to(secret)  # planted under the name an upload will get
+        self.assertEqual(self.call("GET", "/images/" + gname)[0], 404)
+        self.assertEqual(send(gif)[0], 201)  # the upload replaces the link, never writes through it
+        self.assertEqual(secret.read_text(), "token=secret-abc")
+        self.assertFalse((self.tmp / ".review" / "images" / gname).is_symlink())
+        self.assertEqual(self.call("GET", "/images/" + gname)[0], 200)
         images = self.tmp / ".review" / "images"
         images.rename(self.tmp / "moved")
         outside = Path(tempfile.mkdtemp())
