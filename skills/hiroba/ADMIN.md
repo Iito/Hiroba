@@ -85,7 +85,7 @@ The hub can tell the reviewer's phone or computer that a new card is waiting, wi
 
 ### Self-update and channels
 
-A hub that runs in the container updates itself from Settings → **Hub version**, on a **channel** you choose. **Check for updates** shows what is newer, **Update to …** (or **Deploy**) installs it, **Roll back to …** goes back one version. Updating, rolling back and changing channel ask for the passcode (or a passkey) again; checking doesn't. Needs a reviewer passcode set. An update builds and runs what the clone's remote holds, after its tests pass (a dev hub skips them, see below): point the clone only at a repo you trust.
+A hub that runs in the container updates itself from Settings → **Hub version**, on a **channel** you choose. **Check for updates** shows what is newer, **Update to …** (or **Deploy**) installs it, **Roll back to …** goes back one version. Updating, rolling back and changing channel ask for the passcode (or a passkey) again when one is set; with no passcode and no passkey there is no one to ask, and they go through. Checking never asks. An update builds and runs what the clone's remote holds, after its tests pass (a dev hub skips them, see below): point the clone only at a repo you trust.
 
 | Channel | What the hub runs | Moves when |
 |---|---|---|

@@ -25,10 +25,10 @@ Hiroba doesn't need a hub, a second machine or any configuration. On one compute
 
 ```bash
 bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
-open http://127.0.0.1:8790
+open http://127.0.0.1:8790    # xdg-open on Linux
 ```
 
-That's it. The server runs as a user service (a LaunchAgent on macOS, a systemd user unit on Linux) and lets in only this machine: no allowlist to fill in, no token, no pairing, no hub URL. With the plugin installed, each agent session reports itself, gets a short id (`k7q2`) it is addressed by, and drops its drafts and decisions into the folder. Sessions on the machine can message each other without a key. I open the page and click.
+That's it. The server runs as a user service (a LaunchAgent on macOS, systemd user units on Linux) and lets in only this machine: no allowlist to fill in, no token, no pairing, no hub URL. With the plugin installed, each agent session reports itself, gets a short id (`k7q2`) it is addressed by, and drops its drafts and decisions into the folder. Sessions on the machine can message each other without a key. I open the page and click.
 
 If something doesn't work, `python3 skills/hiroba/server/board.py doctor` says what's wrong and how to fix it.
 
@@ -36,7 +36,7 @@ Everything further down about several machines, pairing and the proxy is optiona
 
 ## What's in the queue
 
-Two kinds of cards.
+Two kinds of cards matter most: drafts and decisions. Agents can also post findings (a review's issues, each with its own Fix / Later / Won't fix), reports (something to read, perhaps with questions), backlog items, `[go]` cards for production changes and `[done]` records. SKILL.md has the formats.
 
 **Drafts** are messages going out under my name (a Slack reply, a GitHub comment, a Linear update). I see the rendered version and the exact text that will be sent, and I Accept, Reject, Edit, or ask for an Update.
 
@@ -69,6 +69,8 @@ The server doubles as a hub for agent sessions across machines. My laptop, deskt
 Sessions is a list of every session (name and id, state, task, machine) with the chosen one's page beside it. It opens on the first session that needs me. Messages, Inbox, Backlog and Claims sit under the list, in a "More" group.
 
 I can follow the conversation too: Messages lists the latest agent messages, newest first, with replies linked to the message they answer. It's a Settings toggle, on by default; switching it off hides the panel without affecting delivery.
+
+**0. On the hub, let other machines in:** Settings → Machines → **Other machines**. Until it is on, every other machine gets 403, pairing and the token included; the hub's own machine always gets in.
 
 **1. On each other machine**, install the plugin and pair it with the server:
 
@@ -140,6 +142,8 @@ bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 
 On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.9+. See [ADMIN.md](skills/hiroba/ADMIN.md) for the macOS firewall / TCC / Local-Network permission gotchas.
 
+A hub that updates itself from Settings, on Linux with Docker, is installed with `install.sh --container` instead: it runs in a container, with a small updater on the host that tests, deploys and rolls back. See [ADMIN.md](skills/hiroba/ADMIN.md), "Self-update and channels".
+
 ## Try the demo
 
 Spin up a throwaway instance with the sample drafts, decision cards and sessions from the screenshots above. It uses a temporary root and config file, so it can't touch a real hub:
@@ -163,12 +167,12 @@ Nothing in the seed data is real or machine-specific.
 - Drafts quote outside text, so the pages show raw HTML as text, keep only Markdown's own tags and attributes, and show web images as links: opening a draft runs nothing and loads nothing from the internet.
 - Behind an HTTPS proxy, the review pages also take passkeys: Face ID or a fingerprint instead of typing the passcode.
 - On that HTTPS name, my phone can get a notification when an agent puts a new card in the inbox (Web Push, encrypted for the device; ADMIN.md, "Notifications").
-- The hub can update itself from Settings: check for a newer release (a `vX.Y.Z` tag, never an untagged push), update (tests run first, and it rolls back if the new version doesn't come up), or roll back. A small updater on the host does the work; the hub never gets Docker access.
+- A hub installed in a container (`install.sh --container`, ADMIN.md, "Self-update and channels") can update itself from Settings: check, update (tests run first, except on a dev hub, and it rolls back if the new version doesn't come up), or roll back. It follows one channel: **Releases** (a `vX.Y.Z` tag, the default), **Main** (the tip of `main`, untagged) or **Branch** (a `dev/…` branch), with a warning when a real hub leaves Releases. A small updater on the host does the work; the hub never gets Docker access. A hub installed as a service updates by running `install.sh` again.
 - A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change; the server refuses a go that skipped it, and only a confirmed go authorizes it.
 
 ## Releases
 
-What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y.Z` tag on `main`, pushed only on a commit the [tests](.github/workflows/test.yml) passed on; self-updating hubs install releases only.
+What changed in each version: [CHANGELOG.md](CHANGELOG.md). A release is a `vX.Y.Z` tag on `main`, pushed only on a commit the [tests](.github/workflows/test.yml) passed on. A self-updating hub on the Releases channel installs releases only; Main and Branch are for trying what isn't released yet.
 
 ## Built with
 
