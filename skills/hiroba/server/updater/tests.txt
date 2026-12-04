@@ -1,4 +1,6 @@
 # The tests the updater runs against this tree before switching to it, one per line.
+# Not tests/test_updater.py: it drives real git, which the test image doesn't have. CI runs it on every
+# push, and a release tag (the only code a host updater is ever promoted from) is pushed only after CI passed.
 tests/test_hiroba.py
 tests/test_hiroba_ids.py
 tests/test_reference_store.py

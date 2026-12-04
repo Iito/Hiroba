@@ -176,7 +176,9 @@ sys.exit(EXIT)
         self.assertEqual(st["running"]["sha"], self.first)
         self.assertTrue(any("exited 3" in l for l in st["log"]))
 
-    def test_a_failed_update_and_a_failed_health_check_ask_nobody(self):
+    def test_a_failed_update_asks_nobody(self):
+        # Tests that fail stop the update before anything is deployed, so no updater is asked to refresh. (A failed
+        # health check is different: the update rolls back and the restored copy is asked, as the next test shows.)
         (self.fake / "fail-tests").write_text("")
         two = self.push("v2", self.stub("v2"))
         self.assertEqual(self.ask("apply", two)["state"], "failed")
@@ -299,10 +301,6 @@ sys.exit(EXIT)
         st = self.ask("apply", other)
         self.assertEqual(st["state"], "failed")
         self.assertIn("fast-forward", st["message"])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ReleaseTrackTest(UpdaterTest):
@@ -694,11 +692,15 @@ class BranchTrackTest(UpdaterTest):
         self.assertNotIn("compose", self.docker_log())
 
     def test_a_pull_request_ref_or_an_unknown_branch_is_not_deployable(self):
+        # With the default dev/ prefix every name below fails the prefix check first: "*" lets them reach the check
+        # this test is about, that a name must be a branch head of the repo (a pull request ref isn't one).
+        self.env["HIROBA_BRANCH_PREFIX"] = "*"
         fx = self.branch("dev/x")
         self.g("push", "-q", "origin", f"{fx}:refs/pull/1/head")
         for name in ("pull/1/head", "refs/pull/1/head", "no-such-branch", "DEV/x"):
             st = self.ask_b("apply", name, fx)
             self.assertEqual(st["state"], "failed", (name, st.get("log")))
+            self.assertIn("isn't a branch of the repo", st["message"], name)
         self.assertFalse([l for l in self.git_log() if " fetch " in l])
         self.assertNotIn("compose", self.docker_log())
 
@@ -1427,7 +1429,25 @@ class HubModeTest(UpdaterTest):
         # Nothing the hub can write holds it: the data folder has no channel file.
         self.assertEqual([p.name for p in (self.t / "drafts").rglob("channel*")], [])
 
-    def test_main_follows_the_tip_and_a_release_is_ff_only(self):
+    def test_a_release_that_does_not_descend_from_what_runs_is_refused(self):
+        # A rewritten history: main and its tags move to new commits that don't descend from what the hub runs. The
+        # hub refuses the release and changes nothing, until someone points .deployed at the new commit by hand.
+        two = self.release("v2", "v0.2.0")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
+        self.g("checkout", "-q", "-B", "main", f"{two}~1")
+        other = self.commit("v3 on a rewritten history")
+        self.g("push", "-q", "-f", "origin", "main")
+        self.tag("v0.3.0", other)
+        st = self.ask_hub("check")
+        self.assertEqual((st["latest"]["sha"], st["latest"]["fast_forward"]), (other, False), st.get("log"))
+        deploys = self.docker_log().count("compose ")
+        st = self.ask_hub("apply", sha=other)
+        self.assertEqual(st["state"], "failed")
+        self.assertIn("isn't a fast-forward", st["message"])
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), two)
+        self.assertEqual(self.docker_log().count("compose "), deploys)  # nothing built or started
+
+    def test_main_follows_the_tip(self):
         two = self.release("v2", "v0.2.0")
         self.go_to("main")
         three = self.push("v3")
@@ -1802,3 +1822,7 @@ class HubModeTest(UpdaterTest):
 
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
         locals()[_n] = None
+
+
+if __name__ == "__main__":
+    unittest.main()
