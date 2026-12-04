@@ -62,13 +62,23 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - One topic per pull request. Don't change CI workflows, the updater or vendored files in a
   feature or fix PR.
 - Branches meant to be tried on a dev hub are named `dev/<topic>`: the Branch channel offers and deploys nothing else.
-- A commit's subject says what changes for someone using Hiroba, and its body says why.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
+  `type(scope): description`, then a body that says why.
+  - **Types:** `feat` (something new for someone using Hiroba), `fix`, `perf`, `refactor`, `test`, `docs`,
+    `build`, `ci`, `chore`, `revert`. A change that breaks a wire format, a config file or a command
+    adds `!` after the scope (`feat(updater)!: ...`) and a `BREAKING CHANGE:` line in the body.
+  - **Scopes** (optional; leave it out for a change across several): `hub` (the server, its pages
+    and `static/`), `board` (`board.py`, the reference store), `updater` (self-update, `hubctl.py`,
+    `install.sh --container`), `install` (`install.sh` for a service install), `plugin` (`hooks/`,
+    `hosts/`), `skill` (`SKILL.md`, `ADMIN.md`), `release`.
+  - **The description** says what changes for someone using Hiroba, in plain English, starting in
+    lower case: `fix(hub): a blocker leaves the Inbox once its card is answered`.
 - The version lives in `.claude-plugin/plugin.json`, `hosts/pi/package.json` and
   `skills/hiroba/server/version.json` (what the hub shows in its menu; a test keeps it equal). Add a line to
   `CHANGELOG.md` under the coming release. Releases are `vX.Y.Z` tags on `main`, made by the
   maintainer. A hub's self-updater installs tags only.
-- Tag the release commit itself, the one whose subject is `hiroba X.Y.Z: ...` and that sets the
-  version. Land other changes before it, or in the next release.
+- Tag the release commit itself, the one whose subject is `chore(release): hiroba X.Y.Z: ...` and that sets the
+  version (a hub reads the version from `hiroba X.Y.Z` anywhere in the subject). Land other changes before it, or in the next release.
 
 ## Attribution: who built what
 
