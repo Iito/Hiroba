@@ -367,7 +367,8 @@ const recovered = async ($: EngineInterface, live: Live): Promise<void> => {
  * GET from the hub through the host, or through /usr/bin/curl when the host can't connect.
  *
  * macOS gives local network access by the app responsible for the process, not the process: a session
- * running inside a terminal that lost its Local Network permission (herdr, ad-hoc signed, for one)
+ * running inside a terminal that lost its Local Network permission (herdr, for one, once the terminal that
+ * started its server quits: herdrdev/herdr#808)
  * gets EHOSTUNREACH on every LAN request the host makes. Apple's own binaries get through anyway.
  * Once curl worked where the host didn't, later checks go straight to curl. The key reaches curl on
  * stdin, never in its argument list, so it doesn't show in the process table.
