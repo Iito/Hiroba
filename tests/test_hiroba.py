@@ -4504,6 +4504,33 @@ class HirobaTest(unittest.TestCase):
         self.assertIsNot(again, st)
         self.assertEqual((again.get("rule", "findings-go-on-a-card")["state"], again.get("rule", "findings-go-on-a-card")["version"]), ("retired", 2))
 
+    def test_a_long_decision_card_is_recorded_whole_so_its_sha_can_be_checked(self):
+        # A card over 8,000 chars was cut to MAX_BODY with no sign, while fields.sha stayed the whole card's:
+        # a publish hook that re-hashes the card text in the body refused a Go the user had given.
+        for db in ("memory:", "sqlite"):
+            with self.subTest(db=db):
+                self.ref_on()
+                self.s.config.DATABASE_URL = db
+                self.s._ref.update(store=None, err="", tried=0.0)
+                st = self.s.ref_store()
+                for size, cut in ((20_000, False), (70_000, True)):
+                    rel = f"decisions/[decision] long {size} {db.strip(':')}.md"
+                    text = "Destination: https://github.com/o/r/pull/9\n\n## Decision\n\n" + "x" * size + "\n"
+                    (self.tmp / rel).write_text(text)
+                    self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+                    d = st.get("decision", f"long-{size}-{db.strip(':')}")
+                    self.assertEqual(d["fields"]["sha"], self.sha(rel))
+                    if cut:
+                        self.assertIs(d["fields"].get("truncated"), True)
+                        self.assertEqual(len(d["body"]), importlib.import_module("ref").MAX_CARD_BODY)
+                    else:
+                        self.assertNotIn("truncated", d["fields"])
+                        card = d["body"].split("\n\n", 1)[1]
+                        self.assertEqual(hashlib.sha256(card.encode()).hexdigest(), d["fields"]["sha"])
+                # An agent's own entry keeps the 8,000-char limit.
+                code, _ = self.agent("POST", "/api/ref/fact/too-long", {"as": "a", "title": "t", "body": "y" * 8001})
+                self.assertEqual(code, 400)
+
     def test_an_accepted_decision_card_is_recorded_as_a_decision(self):
         st = self.ref_on()
         rel = "decisions/[decision] pr 8.md"

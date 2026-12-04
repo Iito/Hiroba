@@ -26,6 +26,9 @@ STATES = ("active", "retired")
 # What the hub writes as the source of a seeded default rule; SKILL.md says such a rule binds like the user's.
 DEFAULT_SOURCE = {"by": "hiroba", "default": True}
 MAX_BODY = 8000
+# A decision the hub records from a card the user approved keeps the whole card, so a reader can re-hash it
+# against fields.sha; only past this is it cut, with fields.truncated set (hub/refs.py).
+MAX_CARD_BODY = 65536
 MAX_TITLE = 200
 UNVERIFIED_DAYS = 30
 
@@ -71,13 +74,13 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def check_entry(kind: str, title: str, body: str, fields) -> None:
+def check_entry(kind: str, title: str, body: str, fields, max_body: int = MAX_BODY) -> None:
     if kind not in KINDS:
         raise RefError(400, f"kind must be one of {', '.join(KINDS)}")
     if not isinstance(title, str) or not title.strip() or len(title) > MAX_TITLE:
         raise RefError(400, f"title: 1-{MAX_TITLE} chars")
-    if not isinstance(body, str) or len(body) > MAX_BODY:
-        raise RefError(400, f"body: at most {MAX_BODY} chars")
+    if not isinstance(body, str) or len(body) > max_body:
+        raise RefError(400, f"body: at most {max_body} chars")
     if not isinstance(fields, dict) or len(json.dumps(fields)) > 4000:
         raise RefError(400, "fields: a JSON object under 4000 bytes")
     what = secret_in(title, body, fields)
@@ -118,11 +121,11 @@ class MemoryStore:
             return out
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
-            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+            version: int | None = None, state: str = "active", force: bool = False, max_body: int = MAX_BODY) -> dict:
         if self.read_only:
             raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
-        check_entry(kind, title, body, fields)
+        check_entry(kind, title, body, fields, max_body)
         if state not in STATES:
             raise RefError(400, "state must be active or retired")
         with self.lock:
@@ -299,11 +302,11 @@ class PgStore:
         return out
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
-            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+            version: int | None = None, state: str = "active", force: bool = False, max_body: int = MAX_BODY) -> dict:
         if self.read_only:
             raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
-        check_entry(kind, title, body, fields)
+        check_entry(kind, title, body, fields, max_body)
         if state not in STATES:
             raise RefError(400, "state must be active or retired")
         with self._conn() as c:
@@ -497,11 +500,11 @@ class SqliteStore:
         return out
 
     def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None,
-            version: int | None = None, state: str = "active", force: bool = False) -> dict:
+            version: int | None = None, state: str = "active", force: bool = False, max_body: int = MAX_BODY) -> dict:
         if self.read_only:
             raise RefError(403, READ_ONLY_MSG)
         fields = fields or {}
-        check_entry(kind, title, body, fields)
+        check_entry(kind, title, body, fields, max_body)
         if state not in STATES:
             raise RefError(400, "state must be active or retired")
         now = _now().isoformat()
