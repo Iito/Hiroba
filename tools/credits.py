@@ -83,10 +83,12 @@ def text(d):
 
 
 THEMES = {
-    # GitHub's own text colours. An image can't see GitHub's theme (prefers-color-scheme inside
-    # the SVG follows the operating system), so the README picks one of two images with <picture>.
-    "light": {"fg": "#1f2328", "mute": "#59636e", "rule": "#d1d9e0"},
-    "dark": {"fg": "#f0f6fc", "mute": "#9198a1", "rule": "#3d444d"},
+    # GitHub's own colours. An image can't see GitHub's theme (prefers-color-scheme inside the SVG follows
+    # the operating system), so the README picks one of two images with <picture>; but <picture> follows the
+    # operating system too, so with GitHub set to dark and the Mac to light the light image lands on a dark
+    # page. Each image therefore paints its own background ("bg"): either one is readable on any page.
+    "light": {"fg": "#1f2328", "mute": "#59636e", "rule": "#d1d9e0", "bg": "#ffffff"},
+    "dark": {"fg": "#f0f6fc", "mute": "#9198a1", "rule": "#3d444d", "bg": "#0d1117"},
 }
 
 
@@ -131,6 +133,7 @@ def svg(d, theme="light"):
              f"line{{stroke:{c['rule']}}}")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
             f'role="img" aria-label="Models and agents that built Hiroba"><style>{style}</style>'
+            f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="6" fill="{c['bg']}" stroke="{c['rule']}"/>'
             + "".join(out) + "</svg>\n")
 
 

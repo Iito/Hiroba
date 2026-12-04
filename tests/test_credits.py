@@ -59,6 +59,11 @@ class CreditsTest(unittest.TestCase):
         self.assertIn(credits.THEMES["dark"]["fg"], dark)
         # No media query: inside an <img> it would follow the OS, not GitHub's theme.
         self.assertNotIn("prefers-color-scheme", light + dark)
+        # Each paints its own background under the text, so the light one is still readable on a dark page
+        # (GitHub set to dark, the operating system to light: <picture> picks by the system).
+        for out, theme in ((light, "light"), (dark, "dark")):
+            bg = out.index(f'fill="{credits.THEMES[theme]["bg"]}"')
+            self.assertLess(bg, out.index("<text"), theme)
 
     def test_a_long_name_is_cut(self):
         self.commit("x\n\nModel: " + "M" * 300 + "\nAgent: Claude Code 2.1.332")
