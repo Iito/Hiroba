@@ -18,7 +18,7 @@ from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
 from hub.store import card_owners, jsonl_lines, load_state, sha, stats_of
-from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sess_href, sidebar,
+from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, esc_code, href, linkify, sess_href, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state
 from hub.pages import search
@@ -69,11 +69,11 @@ def _questions(dec: dict) -> tuple:
     for g in dec["groups"]:
         qs.append(g["q"] or "1")
         opts = "".join(
-            f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'><span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc(t)}</span></button>"
+            f"<button class='opt{' recd' if i in g['rec_ids'] else ''}' data-q='{esc(g['q'] or '1')}' data-combine='{'1' if g['combinable'] else '0'}' data-l='{esc(l)}'><span class='k'>{esc(l)}{' ★' if i in g['rec_ids'] else ''}</span><span>{esc_code(t)}</span></button>"
             for i, l, t in g["ids"]
         )
         hint = "<span class='qhint2'>choose any that apply</span>" if g["combinable"] else ""
-        qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
+        qt = f"<div class='qt'>{esc(g['q'] + '. ' if g['q'] else '')}{esc_code(g['title'])}{hint}</div>" if (g["title"] or hint) else ""
         html += f"<div class='q'>{qt}<div class='opts'>{opts}</div></div>"
     return html, qs
 

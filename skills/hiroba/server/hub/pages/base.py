@@ -161,6 +161,12 @@ def esc(s: str) -> str:
     return html.escape(s, quote=True)
 
 
+def esc_code(s: str) -> str:
+    """`s` escaped, with its `code spans` shown as code: for one-line text such as an option or question title,
+    which isn't rendered as Markdown."""
+    return re.sub(r"(`+)(.+?)\1", lambda m: f"<code>{m.group(2).strip()}</code>", esc(s))
+
+
 def sess_href(id_) -> str:
     """The session page of a hub id, or "" when `id_` is not shaped like one (a name, "user", "*")."""
     return f"/board/{id_}" if ids.is_id(id_) else ""

@@ -52,7 +52,7 @@ from hub.pages.board import (board_page)
 from hub.pages.session import route as session_route
 from hub.pages.settings import SET_NAMES, settings_page
 from hub.pages.login import (login_page)
-from hub.pages.base import (HERE, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, href, page,
+from hub.pages.base import (HERE, manifest, STATIC, STATIC_TYPES, ago, autolink, chip, dest_html, esc, esc_code, href, page,
                             row, short_url)
 
 
@@ -1447,10 +1447,10 @@ class Handler(BaseHTTPRequestHandler):
             chosen = parse_choice(st_note, dec["multi"], [i for i, _ in dec["options"]]) if locked else []
             def _btn(i, l, title, q, comb):
                 return (f"<button class='opt{' rec' if i in rec else ''}{' sel' if i in chosen else ''}' data-l='{i}'{' disabled' if locked else ''} data-q='{esc(q)}' data-combine='{'1' if comb else '0'}' onclick=\"toggleOpt('{i}')\" title='{esc(title)}'>"
-                        f"<b>({l})</b>{esc(title)}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
+                        f"<b>({l})</b>{esc_code(title)}{'<span class=rectag>recommended</span>' if i in rec else ''}</button>")
             if dec["multi"]:
                 optbtns = "".join(
-                    f"<div class='qgrp' data-q='{esc(g['q'])}'><div class='qt'>{esc(g['q'])}. {esc(g['title'])}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
+                    f"<div class='qgrp' data-q='{esc(g['q'])}'><div class='qt'>{esc(g['q'])}.{' ' + esc_code(g['title']) if g['title'] else ''}{' <span class=qhint>choose any</span>' if g['combinable'] else ''}</div><div class='opts'>"
                     + "".join(_btn(i, l, tt, g['q'], g['combinable']) for i, l, tt in g["ids"]) + "</div></div>"
                     for g in dec["groups"]
                 )

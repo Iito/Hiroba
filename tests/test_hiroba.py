@@ -863,6 +863,30 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", page)
         self.assertIn("1:b 2:a+b", page)
 
+    def test_options_before_the_first_numbered_question_are_question_1(self):
+        # A card that skips "**1. ...**" and numbers only its second question: the first options had no question
+        # number, so the page titled them "." and a pick on them dropped out of the answer ("Go 2:a").
+        body = ("Destination: x\n\n## Decision\n\nOptions:\n- **(a) Helper crate, named in `## This repository`.** A.\n"
+                "- **(b) Plus an RFC.** B.\n\n**Recommendation: (a).** Why.\n\n**2. One crate or two.**\n\n"
+                "- **(a) One crate, `crates/mobile-sys`.** A.\n- **(b) Two crates.** B.\n\n**Recommendation: (a).** Fewer.\n")
+        d = self.s.parse_decision(body)
+        self.assertEqual([(g["q"], g["title"]) for g in d["groups"]], [("1", ""), ("2", "One crate or two")])
+        self.assertEqual([o[0] for o in d["options"]], ["1a", "1b", "2a", "2b"])
+        self.assertEqual(self.s.fmt_choice(d["recommended"], True), "1:a 2:a")
+        # Unnumbered options after a "**1.**" question take the next free number, never one already used.
+        d = self.s.parse_decision("- **(a) A.** x\n- **(b) B.** y\n\n**1. First.**\n\n- **(a) C.** z\n- **(b) D.** w\n")
+        self.assertEqual([g["q"] for g in d["groups"]], ["2", "1"])
+        rel = "decisions/[decision] unnumbered.md"
+        (self.tmp / rel).write_text(body)
+        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", page)
+        self.assertEqual(len(re.findall(r"data-q='1'", page)), 3)  # the group and its two buttons
+        self.assertIn("<div class='qt'>1.</div>", page)  # no ". " for a question with no title
+        # Code in an option or question title shows as code, escaped, on the card and in the Inbox.
+        self.assertIn("Helper crate, named in <code>## This repository</code>", page)
+        self.assertIn("One crate, <code>crates/mobile-sys</code>", self.call("GET", "/")[1])
+        self.assertEqual(importlib.import_module("hub.pages.base").esc_code("a <b> `x<y` and ``co`de``"), "a &lt;b&gt; <code>x&lt;y</code> and <code>co`de</code>")
+
     LONG_OPT = "Keep the old cache layer for one more release and migrate the readers behind a flag first, then drop it once the dashboards stay green for a week without any manual restarts or hotfixes"
 
     def put_long_card(self):
