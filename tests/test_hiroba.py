@@ -3218,6 +3218,63 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("blocker_since", json.loads(st.read_text()))
         self.assertNotIn("Blocked or unanswered", self.call("GET", "/")[1])
 
+    def test_a_blocker_leaves_today_once_its_card_is_answered_or_its_session_goes_a_day_without_a_status(self):
+        self.beat("alpha")
+        self.s.sync_sessions()
+        a = self.id_of("alpha")
+        rel = "decisions/Pick a branch.md"
+        (self.tmp / "decisions").mkdir(exist_ok=True)
+        (self.tmp / rel).write_text("Destination: x\n\n## Decision\n\n- **(a) One.** x\n- **(b) Two.** y\n")
+        st = self.tmp / ".sessions" / "by-id" / f"{a}.json"
+        state = self.tmp / ".review" / "state.json"
+
+        def blocked(card=rel, status_age=0):
+            """A fresh blocker, reported 16 minutes ago, naming `card` (None: no card): is it on Today?"""
+            self.s.board.set_status(self.tmp, a, clear_blocker=True, label="alpha")
+            self.s.board.set_status(self.tmp, a, blocker="your pick on the branch card", from_cwd=False, label="alpha")
+            d = json.loads(st.read_text())
+            d.pop("card", None)
+            d.update(blocker_since=time.time() - 16 * 60, ts=time.time() - status_age, **({"card": card} if card is not None else {}))
+            st.write_text(json.dumps(d))
+            return "<span class='kind'>BLOCKED</span><span class='t'>alpha</span>" in self.call("GET", "/")[1]
+
+        def answered_ago(seconds):
+            d = json.loads(state.read_text())
+            d[rel]["ts"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - seconds))
+            state.write_text(json.dumps(d))
+
+        self.assertTrue(blocked())
+        # A question is not an answer: still blocked.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "why?", "sha": self.sha(rel)})[0], 200)
+        self.assertTrue(blocked())
+        # The pick takes it off Today; the status itself is untouched (the session page still has it).
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)})[0], 200)
+        self.assertFalse(blocked())
+        self.assertEqual(json.loads(st.read_text())["blocker"], "your pick on the branch card")
+        # A card path written in full, under the drafts folder, counts the same.
+        self.assertFalse(blocked(card=str(self.tmp / rel)))
+        # An answer from before the blocker was reported doesn't clear it.
+        answered_ago(3600)
+        self.assertTrue(blocked())
+        answered_ago(60)
+        self.assertFalse(blocked())
+        # The agent handled the card and removed it: still off Today.
+        moved = self.tmp / "moved.md"
+        (self.tmp / rel).rename(moved)
+        self.assertFalse(blocked())
+        moved.rename(self.tmp / rel)
+        # The card rewritten after the pick is pending again: on Today again.
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nMore context.\n")
+        self.assertTrue(blocked())
+        # Another card's answer, or a path outside the drafts folder, changes nothing.
+        self.assertTrue(blocked(card="decisions/Other.md"))
+        self.assertTrue(blocked(card="/etc/passwd"))
+        # No card: a blocker counts until its session goes a day without a status, then leaves Today.
+        self.assertTrue(blocked(card=None))
+        self.assertTrue(blocked(card=None, status_age=23 * 3600))
+        self.assertFalse(blocked(card=None, status_age=25 * 3600))
+        self.assertEqual(json.loads(st.read_text())["blocker"], "your pick on the branch card")
+
     def test_today_folds_cards_from_before_today(self):
         old = self.tmp / "decisions" / "[go] Deploy last week.md"
         old.write_text("Destination: prod\n\nGo line: \"deploy v1\"\n")

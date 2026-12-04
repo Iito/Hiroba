@@ -4,6 +4,7 @@ from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import ids
 import json
+import os
 import re
 import sys
 import time
@@ -16,7 +17,7 @@ from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
-from hub.store import card_owners, jsonl_lines, sha, stats_of
+from hub.store import card_owners, jsonl_lines, load_state, sha, stats_of
 from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, href, linkify, sess_href, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state
@@ -306,18 +307,67 @@ def _feed() -> str:
 
 
 STUCK_AFTER = 15 * 60  # blocked, or holding an unread message, for this long: Today says so
+BLOCKER_STALE = 24 * 3600  # a blocker whose session hasn't reported a status for this long leaves Today
+ANSWERED = frozenset(("decided", "accepted", "rejected", "dismissed", "closed", "read"))
+
+
+def _card_rel(card: str) -> str:
+    """A status's card as a path under the drafts folder ("" if it names something else)."""
+    c = str(card or "").strip()
+    if c.startswith("/"):
+        try:
+            c = Path(os.path.realpath(c)).relative_to(os.path.realpath(ROOT)).as_posix()
+        except ValueError:
+            return ""
+    return "" if ".." in c.split("/") else c
+
+
+def _answered_since(card: str, since: float, state: dict) -> bool:
+    """Whether the user answered the status's card after the blocker was reported: a click that counts
+    (not a question or a refresh) on the text that is there now, or on a card the agent has since removed."""
+    rel = _card_rel(card)
+    st = state.get(rel) if rel else None
+    if not isinstance(st, dict) or st.get("status") not in ANSWERED:
+        return False
+    try:
+        when = datetime.fromisoformat(str(st.get("ts") or "")).timestamp()
+    except ValueError:
+        return False
+    if when < since:
+        return False
+    f = ROOT / rel
+    if not f.is_file():
+        return True  # handled and removed after the click
+    try:
+        return sha(f.read_bytes()) == st.get("sha")  # edited since: pending again
+    except OSError:
+        return False
+
+
+def blocker_live(s: dict, now: float, state: dict) -> bool:
+    """A blocker that still needs the user: set, reported over 15 minutes ago, its session has reported a
+    status within a day, and the card the status names hasn't been answered since. The status itself is
+    left alone: the session page still shows the blocker, and a new one counts again."""
+    if not s.get("blocker"):
+        return False
+    since = s.get("blocker_since") or s.get("ts") or now
+    if now - since <= STUCK_AFTER or now - (s.get("ts") or since) > BLOCKER_STALE:
+        return False
+    return not (s.get("card") and _answered_since(s["card"], since, state))
 
 
 def stuck(sessions: list, now: float) -> list:
-    """(name, kind, text, since) for each session blocked for over 15 minutes ("BLOCKED"), or with a
-    message addressed to it that it hasn't read for that long ("UNREAD"). `sessions` are
-    (id, name, status) triples; a session with no name is shown by its id."""
+    """(name, kind, text, since) for each session blocked for over 15 minutes ("BLOCKED"; see
+    blocker_live for when a blocker no longer counts), or with a message addressed to it that it
+    hasn't read for that long ("UNREAD"). `sessions` are (id, name, status) triples; a session with
+    no name is shown by its id."""
     out = []
     msgs = feature("messages")
+    state = load_state() if any(s.get("blocker") and s.get("card") for _, _, s in sessions) else {}
     for id_, name, s in sessions:
         n = name or id_
         since = s.get("blocker_since") or s.get("ts") or now
-        if s.get("blocker") and now - since > STUCK_AFTER:
+        if blocker_live(s, now, state):
             out.append((n, "BLOCKED", s["blocker"], since))
         m = msg_state(ids.get(ROOT, id_) or id_) if msgs else {"waiting_since": 0}
         if m["waiting_since"] and now - m["waiting_since"] > STUCK_AFTER:

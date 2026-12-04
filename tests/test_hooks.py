@@ -118,6 +118,8 @@ class HeartbeatNoJqTest(unittest.TestCase):
         ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
                                          "cwd": "/tmp", "session_title": "My Task"}))
         self.assertRegex(ctx, r'status --as "[^"]+" --summary "<what is done, what is left>"')
+        # A blocker is cleared the moment the wait is over: the Inbox shows every blocker as waiting on the user.
+        self.assertRegex(ctx, r'once that wait is over, clear it at once: python3 "[^"]+board\.py" status --as "[^"]+" --clear-blocker')
 
     def test_session_start_tells_the_agent_its_id_and_uses_it_in_every_command(self):
         import re
