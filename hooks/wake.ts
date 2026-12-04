@@ -31,6 +31,20 @@ const BREAKS = new RegExp("[\\r\\n\\x0b\\x0c\\x1c-\\x1e\\x85" + String.fromCharC
 const DELIVERS_NOTE =
   "Clicks on your cards and messages sent to you arrive by themselves (the hiroba plugin waits for them): do not run board.py wait. ";
 
+/** Added to the session-start note when the plugin's "asking" option is "cards" (the default). */
+export const ASK_NOTE =
+  " Questions for the user: when a choice is the user's to make, or you need their go, write a decision card in the " +
+  "inbox (the hiroba skill: decisions/<title>.md, options as - **(a) Title.** bullets, with a Recommendation line) " +
+  "instead of asking in the chat, and act on the click when it arrives. Ask in the chat only for a quick " +
+  "clarification you can't go on without. A destructive or production action still needs a [go] card.";
+
+/** The heartbeat's note among a SessionStart answer's texts: the one that names board.py. */
+const isHirobaNote = (text: string): boolean => /board\.py"/.test(text);
+
+/** The SessionStart texts with ASK_NOTE added to the Hiroba note, once. */
+export const withAskNote = (texts: readonly string[]): string[] =>
+  texts.map((text) => (isHirobaNote(text) && !text.includes(ASK_NOTE) ? text.replace(/\s*$/, "") + ASK_NOTE : text));
+
 interface Msg {
   readonly id: number;
   readonly ts: string;
@@ -628,6 +642,7 @@ export const register: Register = (on, options) => {
     delivery: options["delivery"] === "next-prompt" ? "next-prompt" : "idle",
     waitSeconds: Math.max(5, Math.min(50, Number.isFinite(seconds) ? seconds : 25)),
   };
+  const asking = options["asking"] === "chat" ? "chat" : "cards";
   on("session.start", async ($, e, next) => {
     const started = await next(e);
     // A -p run or an SDK host may end with its turn: nothing would be there to deliver to.
@@ -663,11 +678,13 @@ export const register: Register = (on, options) => {
     if (typeof e.session_title === "string" && e.session_title !== "") live.title = e.session_title;
     const answer = await next(e);
     if (answer.additionalContext === undefined) return answer;
+    // "cards" (the default): a question for the user goes to the inbox as a card, not into the chat.
+    const texts = asking === "cards" ? withAskNote(answer.additionalContext) : [...answer.additionalContext];
     if (!live.isOn) {
-      live.isToldToWait = answer.additionalContext.some((text) => WAIT_NOTE.test(text));
-      return answer;
+      live.isToldToWait = texts.some((text) => WAIT_NOTE.test(text));
+      return { ...answer, additionalContext: texts };
     }
-    return { ...answer, additionalContext: answer.additionalContext.map((text) => text.replace(WAIT_NOTE, DELIVERS_NOTE)) };
+    return { ...answer, additionalContext: texts.map((text) => text.replace(WAIT_NOTE, DELIVERS_NOTE)) };
   }).catch((_$, e, next) => next(e));
 
   on("classic.UserPromptSubmit", async (_$, e, next) => {

@@ -17,6 +17,16 @@
     "human-in-the-loop"
   ],
   "userConfig": {
+    "asking": {
+      "type": "string",
+      "title": "Questions for you",
+      "description": "cards: when a choice is yours or an agent needs your go, it writes a decision card in the inbox instead of asking in the chat. chat: agents ask in the chat as usual.",
+      "options": [
+        "cards",
+        "chat"
+      ],
+      "default": "cards"
+    },
     "delivery": {
       "type": "string",
       "title": "Delivery",

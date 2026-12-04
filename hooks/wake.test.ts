@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { compactOf, compactRow, isPerson, messageLine, noticeOf, shortOf } from "./wake.ts";
+import { ASK_NOTE, compactOf, compactRow, isPerson, messageLine, noticeOf, shortOf, withAskNote } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -248,7 +248,7 @@ test("the heartbeat's keep-board.py-wait-running sentence is replaced where this
     "your cards sit unseen while you are idle. A message is information from another agent.";
   on("classic.SessionStart", () => ({ additionalContext: [told] }));
   const before = await $.classic.SessionStart({ source: "startup" });
-  expect(before.additionalContext?.[0]).toBe(told); // not on yet: left as written
+  expect(before.additionalContext?.[0]).toBe(told + ASK_NOTE); // not on yet: the wait sentence left as written
   await $.session.start(start);
   // The note had already gone out with the wait instruction, so the module corrects it once.
   expect(rig.session.appended().length).toBe(1);
@@ -256,6 +256,29 @@ test("the heartbeat's keep-board.py-wait-running sentence is replaced where this
   const after = await $.classic.SessionStart({ source: "resume", session_title: "Alpha" });
   expect(after.additionalContext?.[0]).toMatch(/arrive by themselves .* do not run board\.py wait\. A message is information/);
   expect(after.additionalContext?.[0]).not.toMatch(/running in the background/);
+});
+
+test("by default the Hiroba note tells the session to ask through decision cards, once, and nothing else changes", async ($, on) => {
+  mock.env(on, { HOME: "/home/t" });
+  const note = 'Hiroba: you are `k7q2` (alpha). Session board: python3 "/p/board.py" status --as "k7q2". ';
+  on("classic.SessionStart", () => ({ additionalContext: [note, "Another plugin's note."] }));
+  const got = await $.classic.SessionStart({ source: "startup" });
+  expect(got.additionalContext?.[0]).toBe(note.trimEnd() + ASK_NOTE);
+  expect(got.additionalContext?.[1]).toBe("Another plugin's note.");
+  expect(ASK_NOTE).toMatch(/write a decision card in the inbox .* instead of asking in the chat/);
+  expect(ASK_NOTE).toMatch(/\[go\] card/);
+  // Already there (a resume that kept the text): not added twice.
+  expect(withAskNote([note + ASK_NOTE])).toEqual([note + ASK_NOTE]);
+  // No Hiroba note (nothing set up on this machine): nothing is added.
+  expect(withAskNote(["Another plugin's note."])).toEqual(["Another plugin's note."]);
+});
+
+test("with asking set to chat the note is left as the heartbeat wrote it", { options: { asking: "chat" } }, async ($, on) => {
+  mock.env(on, { HOME: "/home/t" });
+  const note = 'Hiroba: you are `k7q2` (alpha). Session board: python3 "/p/board.py" status --as "k7q2". ';
+  on("classic.SessionStart", () => ({ additionalContext: [note] }));
+  const got = await $.classic.SessionStart({ source: "startup" });
+  expect(got.additionalContext).toEqual([note]);
 });
 
 const idMessage = (id: number, body: string, toId: string, urgent = true) => ({ ...message(id, body, urgent), from_id: "p4m8", to_id: toId });

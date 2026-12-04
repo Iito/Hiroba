@@ -130,6 +130,8 @@ The plugin, from the marketplace in this repo:
 /plugin install hiroba@hiroba
 ```
 
+Installing asks a few options (change them later in `/plugin`). **Questions for you**: `cards` (the default) tells every session to put a choice that is yours, or a go it needs, in the inbox as a decision card instead of asking in the chat; `chat` leaves sessions asking in the chat. **Delivery**, **Urgent messages** and **Wait on the inbox** set how clicks and messages reach a session.
+
 The server (the plugin works against it, on this machine or another):
 
 ```bash
