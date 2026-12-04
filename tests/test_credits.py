@@ -43,33 +43,25 @@ class CreditsTest(unittest.TestCase):
         # Two Claude Code versions are one agent.
         self.assertEqual([(a["name"], a["commits"]) for a in d["agents"]], [("Claude Code", 2), ("Codex", 1)])
         self.assertEqual((d["commits"], d["tracked"]), (4, 3))
+        # A long name is cut to NAME_MAX, ending in an ellipsis.
+        self.commit("four\n\nModel: " + "M" * 300 + "\nAgent: Claude Code 2.1.332")
+        name, = [m["name"] for m in credits.data()["models"] if m["name"].startswith("M")]
+        self.assertEqual(len(name), credits.NAME_MAX)
+        self.assertTrue(name.endswith("…"))
 
     def test_the_svg_escapes_whatever_a_trailer_says(self):
         self.commit('x\n\nModel: <script>alert(1)</script> & "q" (id)\nAgent: Evil <a href="x">1.0')
-        out = credits.svg(credits.data())
-        xml.dom.minidom.parseString(out)  # well-formed
-        self.assertNotIn("<script", out)
-        self.assertNotIn("<a ", out)
-        self.assertIn("&lt;script&gt;", out)
-
-    def test_each_theme_has_its_own_colours(self):
-        self.commit("x\n\nModel: Claude Opus 5.5 (claude-opus-5-5)\nAgent: Claude Code 2.1.332")
-        light, dark = credits.svg(credits.data()), credits.svg(credits.data(), "dark")
-        self.assertIn(credits.THEMES["light"]["fg"], light)
-        self.assertIn(credits.THEMES["dark"]["fg"], dark)
-        # No media query: inside an <img> it would follow the OS, not GitHub's theme.
-        self.assertNotIn("prefers-color-scheme", light + dark)
-        # Each paints its own background under the text, so the light one is still readable on a dark page
-        # (GitHub set to dark, the operating system to light: <picture> picks by the system).
-        for out, theme in ((light, "light"), (dark, "dark")):
-            bg = out.index(f'fill="{credits.THEMES[theme]["bg"]}"')
-            self.assertLess(bg, out.index("<text"), theme)
-
-    def test_a_long_name_is_cut(self):
-        self.commit("x\n\nModel: " + "M" * 300 + "\nAgent: Claude Code 2.1.332")
-        name = credits.data()["models"][0]["name"]
-        self.assertEqual(len(name), credits.NAME_MAX)
-        self.assertTrue(name.endswith("…"))
+        for theme, out in (("light", credits.svg(credits.data())), ("dark", credits.svg(credits.data(), "dark"))):
+            xml.dom.minidom.parseString(out)  # well-formed
+            self.assertNotIn("<script", out)
+            self.assertNotIn("<a ", out)
+            self.assertIn("&lt;script&gt;", out)
+            self.assertIn(credits.THEMES[theme]["fg"], out)  # each theme has its own colours
+            # No media query: inside an <img> it would follow the OS, not GitHub's theme.
+            self.assertNotIn("prefers-color-scheme", out)
+            # Each paints its own background under the text, so the light one is still readable on a dark page
+            # (GitHub set to dark, the operating system to light: <picture> picks by the system).
+            self.assertLess(out.index(f'fill="{credits.THEMES[theme]["bg"]}"'), out.index("<text"), theme)
 
 
 if __name__ == "__main__":

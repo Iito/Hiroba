@@ -41,8 +41,8 @@ class WebPushTest(unittest.TestCase):
                         _salt=w.unb64u("DGv6ra1nlYgDCS1FRnbzlw"))
         self.assertEqual(w.b64u(out), "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzA"
                                       "C8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN")
-
-    def test_a_browser_reads_what_the_hub_sends(self):
+        # The hub itself sends with a fresh key and salt each time, which no fixed vector can pin: a browser must
+        # still read what it sends.
         msg = json.dumps({"title": "Hiroba · Slack", "body": "reply to Ana"}).encode()
         self.assertEqual(browser_decrypt(w.encrypt(msg, UA_PUBLIC, AUTH), UA_PRIVATE, UA_PUBLIC, AUTH), msg)
 

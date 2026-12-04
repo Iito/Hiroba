@@ -513,17 +513,6 @@ class InstallContainerTest(unittest.TestCase):
         self.assertIn("[dry-run] run systemctl --user restart hiroba-updater.path", out)
         self.assertNotIn("docker", out)
 
-    def test_adopt_refuses_while_an_update_runs_and_changes_nothing(self):
-        self.hand_made()
-        fd = os.open(self.home / ".cache" / "hiroba-updater" / "lock", os.O_RDWR)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        self.addCleanup(os.close, fd)
-        before = self.tree()
-        r = self.container("--adopt", expect=1)
-        self.assertIn("update is running", r.stderr)
-        self.assertEqual(self.tree(), before)
-        self.assertEqual(self.calls(), [])
-
     def test_adopt_refuses_what_it_cannot_make_sense_of(self):
         self.hand_made()
         svc = self.units / "hiroba-dev-updater.service"
@@ -566,8 +555,19 @@ class InstallContainerTest(unittest.TestCase):
 
     def test_unadopt_waits_for_a_running_update_and_create_refuses_existing_units(self):
         self.hand_made()
+        lock = self.home / ".cache" / "hiroba-updater" / "lock"
+        # While an update holds the lock, --adopt refuses and changes nothing, not even by calling systemctl.
+        fd = os.open(lock, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        before = self.tree()
+        r = self.container("--adopt", expect=1)
+        os.close(fd)
+        self.assertIn("update is running", r.stderr)
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.calls(), [])
+        # Once adopted, --unadopt waits for a running update the same way.
         self.container("--adopt")
-        fd = os.open(self.home / ".cache" / "hiroba-updater" / "lock", os.O_RDWR)
+        fd = os.open(lock, os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.addCleanup(os.close, fd)
         before = self.tree()
