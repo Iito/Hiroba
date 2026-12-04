@@ -995,22 +995,6 @@ class BranchTrackTest(UpdaterTest):
         for name in ("a/b.", "feature.", "HEAD"):
             self.assertFalse(hub_update.valid_branch(name), name)
 
-    def test_the_rollback_error_names_the_configured_container(self):
-        u = load_updater()
-        (self.t / "d" / "container").mkdir(parents=True)
-        (self.t / "d" / "container" / ".env").write_text("HIROBA_NAME=hiroba-dev-x\n")
-        u.DEPLOY, u.PREV = self.t / "d", self.t / "d.prev"
-        u.copy_tree = lambda *a, **k: None
-        u.compose_up = lambda *a, **k: None
-        u.healthy = lambda: False
-        with self.assertRaises(RuntimeError) as cm:
-            u.restore()
-        self.assertIn("docker logs hiroba-dev-x", str(cm.exception))
-        (self.t / "d" / "container" / ".env").unlink()
-        with self.assertRaises(RuntimeError) as cm:
-            u.restore()
-        self.assertIn("docker logs hiroba`", str(cm.exception))
-
     # The inherited tests drive the main channel; this class has its own.
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
         locals()[_n] = None

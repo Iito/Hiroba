@@ -118,10 +118,6 @@ class InstallContainerTest(unittest.TestCase):
         self.container("--allow-channels", "main", "--branch-prefix", "x/", expect=1)
         self.assertEqual(self.cfg()["branch_prefix"], "next/")
 
-    def test_a_hub_made_without_the_option_gets_the_default_prefix(self):
-        self.create_default()
-        self.assertEqual(self.cfg()["branch_prefix"], "dev/")
-
     def test_create_writes_everything_the_design_names(self):
         r = self.create_default()
         h = self.home

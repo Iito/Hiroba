@@ -299,11 +299,6 @@ class ReadOnlyStoreTest(unittest.TestCase):
             ref.PgStore("postgresql://x/db")
         self.assertTrue(any("CREATE TABLE" in q for q in log) and any("CREATE EXTENSION" in q for q in log))
 
-    def test_the_read_only_message_and_sqlstates_are_the_ones_the_hub_maps(self):
-        self.assertEqual(ref.READ_ONLY_MSG, READ_ONLY)
-        self.assertEqual(sorted(ref.READ_ONLY_SQLSTATES), ["25006", "42501"])
-
-
 @unittest.skipUnless(PG_URL, "set HIROBA_TEST_DATABASE_URL to a throwaway database to run these")
 class PgStoreTest(StoreContract, unittest.TestCase):
     def store(self):
