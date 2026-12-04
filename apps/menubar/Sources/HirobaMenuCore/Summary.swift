@@ -39,7 +39,7 @@ public struct Summary: Codable, Equatable {
     public var listening: Bool
 }
 
-/// What the menu shows for one state of the hub: the icon's badge and the lines under it. Kept apart from the
+/// What the menu shows for one state of the hub: the counts in the menu bar and the lines under it. Kept apart from the
 /// SwiftUI menu so it can be tested.
 public enum HubState: Equatable {
     case loading
@@ -62,21 +62,34 @@ public struct MenuLine: Equatable {
 }
 
 public enum MenuText {
-    /// The number beside the icon: what needs you, sessions blocked on you included. Nil hides it.
-    public static func badge(_ state: HubState) -> String? {
-        guard case .ok(let s) = state else { return nil }
-        let n = s.inbox.needYou + s.sessions.blocked + s.sessions.waiting
-        return n > 0 ? (n > 99 ? "99+" : String(n)) : nil
+    /// One count in the menu bar itself: an SF Symbol and its number, with what it means for the tooltip.
+    public struct Glance: Equatable {
+        public var symbol: String
+        public var count: Int
+        public var meaning: String
     }
 
-    /// The icon's SF Symbol: a full tray when something waits, an empty one when nothing does, a warning when the
-    /// hub can't be read.
+    /// What the menu bar shows at a glance, left to right: sessions working, sessions blocked on you (a blocker, or
+    /// waiting in a tab), and cards waiting for you. A zero is left out, so a quiet hub is the bare icon.
+    public static func glance(_ state: HubState) -> [Glance] {
+        guard case .ok(let s) = state else { return [] }
+        let all = [
+            Glance(symbol: "bolt.fill", count: s.sessions.working, meaning: "sessions working"),
+            Glance(symbol: "hand.raised.fill", count: s.sessions.blocked + s.sessions.waiting, meaning: "sessions blocked on you"),
+            Glance(symbol: "tray.full.fill", count: s.inbox.needYou, meaning: "cards waiting for you"),
+        ]
+        return all.filter { $0.count > 0 }
+    }
+
+    /// The icon before the counts: Hiroba's tray, or a warning when the hub can't be read.
     public static func symbol(_ state: HubState) -> String {
-        switch state {
-        case .loading: return "tray"
-        case .failed: return "exclamationmark.triangle"
-        case .ok: return badge(state) == nil ? "tray" : "tray.full"
-        }
+        if case .failed = state { return "exclamationmark.triangle" }
+        return "tray"
+    }
+
+    /// The counts as one line, for the tooltip and for tests: "2 sessions working, 3 sessions blocked on you".
+    public static func glanceText(_ state: HubState) -> String {
+        glance(state).map { "\($0.count) \($0.meaning)" }.joined(separator: ", ")
     }
 
     public static func lines(_ state: HubState, host: String) -> [MenuLine] {
