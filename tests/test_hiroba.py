@@ -4022,12 +4022,13 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_real_hub_off_releases_carries_a_strip_naming_the_channel(self):
         run = {"sha": "abc1234" + "0" * 33, "subject": "x"}
+        v = json.loads((SERVER / "version.json").read_text())["version"]  # the footer names the version this code is
         self.channel_ready("main", running=run)
         for path in ("/", "/settings", "/board", "/login"):
             out = self.call("GET", path)[1]
             self.assertIn("<div id='chanstrip' role='note'>MAIN · abc1234</div>", out, path)
             self.assertNotIn("devstrip", out, path)
-        self.assertIn("Hiroba v0.22.0 · MAIN · abc1234</div>", self.call("GET", "/")[1])
+        self.assertIn(f"Hiroba v{v} · MAIN · abc1234</div>", self.call("GET", "/")[1])
         self.channel_ready("branch", branch="feat/<b>x", running=run)
         out = self.call("GET", "/settings")[1]
         self.assertNotIn("feat/<b>x", out)
@@ -4035,12 +4036,12 @@ class HirobaTest(unittest.TestCase):
         self.channel_ready("branch", branch="next-0.22", running=run)
         out = self.call("GET", "/")[1]
         self.assertIn("<div id='chanstrip' role='note'>BRANCH next-0.22 · abc1234</div>", out)
-        self.assertIn("Hiroba v0.22.0 · BRANCH next-0.22 · abc1234</div>", out)
+        self.assertIn(f"Hiroba v{v} · BRANCH next-0.22 · abc1234</div>", out)
         # Releases: no strip, the usual linked footer.
         self.channel_ready("releases", running=run)
         out = self.call("GET", "/")[1]
         self.assertNotIn("chanstrip", out)
-        self.assertIn("releases/tag/v0.22.0", out)
+        self.assertIn(f"releases/tag/v{v}", out)
         # A dev hub keeps its orange strip alone, even off Releases.
         self.s.config.DEV = True
         self.channel_ready("branch", branch="next-0.22", running=run)
