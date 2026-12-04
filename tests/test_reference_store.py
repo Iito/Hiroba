@@ -17,6 +17,7 @@ from unittest import mock
 SERVER = Path(__file__).resolve().parents[1] / "skills" / "hiroba" / "server"
 sys.path.insert(0, str(SERVER))
 import ref  # noqa: E402
+import time  # noqa: E402
 
 DEFAULTS = SERVER / "default_rules.json"
 PG_URL = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
@@ -63,6 +64,19 @@ class StoreContract:
         self.assertEqual([h["version"] for h in self.st.versions("fact", "m4-pro-claims")], [2, 1])
         self.assertEqual(self.st.versions("fact", "m4-pro-claims")[1]["title"], "Claim it first")
         self.assertIsNone(self.st.get("fact", "nope"))
+
+    def test_the_secret_scan_takes_no_time_on_a_long_unbroken_run(self):
+        # A card's base64 image is one run of 50,000+ characters with no space. The URL-with-a-password pattern read
+        # to the run's end from every position: 14 s for 70,000 characters, minutes on a Pi, on a Go's background
+        # thread. Bounded, it is linear.
+        for body in ("x" * 200_000, "http://" + "x" * 200_000, "http://u:" + "x" * 200_000, "QUJD" * 50_000):
+            t = time.monotonic()
+            self.assertIsNone(ref.secret_in("t", body, {}))
+            self.assertLess(time.monotonic() - t, 1.0, body[:12])
+        for leak in ("postgres://user:hunter2@db:5432/x", "x=HTTPS://A:B@C", "git+ssh://a:b@h/x"):
+            self.assertEqual(ref.secret_in("t", leak, {}), "a URL with a password", leak)
+        for fine in ("https://example.com/a:b@c", "mailto:a@b.com", "http://host:8790/path"):
+            self.assertIsNone(ref.secret_in("t", fine, {}), fine)
 
     def test_bad_entries_and_secrets_are_refused(self):
         for args in (("bogus", "x", "t"), ("fact", "x", ""), ("fact", "x", "t" * 300), ("fact", "x", "t", "b" * 9000)):
