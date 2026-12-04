@@ -205,10 +205,20 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/")[0], 200)
         self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)
         self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
+        # Static files follow the same list: the bundled Markdown renderer included.
+        code, body = self.call("GET", "/_static/marked.min.js")
+        self.assertEqual(code, 200)
+        self.assertIn("marked v15.0.12", body)
+        self.assertEqual(self.call("GET", "/_static/marked.min.js", ip="10.0.0.6")[0], 403)
 
     def test_dotfiles_and_traversal_are_refused(self):
         self.assertEqual(self.call("GET", "/.review/decisions.jsonl")[0], 404)
         self.assertEqual(self.call("POST", "/api/save", {"path": "../x.md", "sha": "", "content": ""})[0], 404)
+        # /_static serves its own files and nothing above them.
+        code, out = self.call("GET", "/_static/preview.js")
+        self.assertEqual(code, 200)
+        self.assertIn("slackRender", out)
+        self.assertEqual(self.call("GET", "/_static/../serve.py")[0], 404)
 
     def test_accept_records_exact_sha_and_stale_is_refused(self):
         rel = "slack/[reply] fix.md"
@@ -402,21 +412,6 @@ class HirobaTest(unittest.TestCase):
         info = self.s.parse(DRAFT)
         self.assertEqual(self.s.rebuild(DRAFT, info["draft"], info["platform"]), DRAFT)
 
-    def test_decision_card_options_and_recommendation(self):
-        d = self.s.parse_decision(CARD)
-        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
-        self.assertEqual(d["recommended"], ["a"])
-        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
-        self.assertIn("id='decide'", page)
-        self.assertIn("id='dnote'", page)
-
-    def test_choose_with_conditions(self):
-        rel = "decisions/[decision] pr 7.md"
-        body = {"path": rel, "action": "chose", "note": "a | after 18:00", "sha": self.sha(rel)}
-        self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
-        self.assertEqual(self.log()[-1]["note"], "a | after 18:00")
-        self.assertIn("status decided", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-
     def test_markdown_goes_to_the_browser_escaped(self):
         page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
         self.assertIn("<pre class='md-src'>Destination:", page)
@@ -425,30 +420,13 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / "slack" / "x.md").write_text("<script>alert(1)</script>")
         self.assertNotIn("<script>alert", self.call("GET", "/slack/x.md")[1])
 
-    def test_bundled_marked_is_served_to_allowed_devices_only(self):
-        code, body = self.call("GET", "/_static/marked.min.js")
-        self.assertEqual(code, 200)
-        self.assertIn("marked v15.0.12", body)
-        self.assertEqual(self.call("GET", "/_static/marked.min.js", ip="10.0.0.6")[0], 403)
-
     def test_links_show_pr_number_only(self):
         self.assertEqual(self.s.short_url("https://github.com/o/r/pull/42"), "#42")
         self.assertIn(">#42<", self.s.dest_html("see https://github.com/o/r/pull/42"))
         self.assertNotIn("github.com", self.s.dest_html("see https://github.com/o/r/pull/42", links=False))
-
-    def test_markdown_links_open_in_a_new_tab(self):
-        self.assertIn("a.target='_blank';a.rel='noopener'", self.s.JS)
+        # Links open in a new tab, the destination line's and the rendered Markdown's alike.
         self.assertIn("target='_blank'", self.s.dest_html("see https://github.com/o/r/pull/42"))
-
-    def test_wait_returns_clicks_past_the_cursor_and_skips_edits(self):
-        rel = "slack/[reply] fix.md"
-        self.s.record(rel, "edited", "", (self.tmp / rel).read_bytes())
-        self.assertEqual(self.api("/api/wait?who=t&after=0&timeout=0"), {"lines": 1, "clicks": []})
-        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
-        d = self.api("/api/wait?who=t&after=1&timeout=0")
-        self.assertEqual(d["lines"], 2)
-        self.assertEqual([json.loads(c)["action"] for c in d["clicks"]], ["accepted"])
-        self.assertEqual(self.call("GET", "/api/wait?after=x")[0], 400)
+        self.assertIn("a.target='_blank';a.rel='noopener'", self.s.JS)
 
     def test_wait_wakes_on_a_click(self):
         got = {}
@@ -479,6 +457,11 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((self.s._from_end(-1), self.s._from_end(99), self.s._from_end(2)), (4, 4, 2))
         self.assertEqual(self.api("/api/wait?who=t&after=-1&timeout=0"), {"lines": 4, "clicks": []})  # a first run starts from now
         self.assertEqual(len(self.api("/api/wait?who=t&after=0&timeout=0")["clicks"]), 3)  # no name: every click, as before
+        # Over HTTP too, after=N skips the first N lines and the edit is counted but never returned.
+        d = self.api("/api/wait?who=t&after=1&timeout=0")
+        self.assertEqual(d["lines"], 4)
+        self.assertEqual([json.loads(c)["path"] for c in d["clicks"]], [mine, free])
+        self.assertEqual(self.call("GET", "/api/wait?after=x")[0], 400)
 
     def test_wait_as_gets_your_cards_clicks_and_unowned_ones_only(self):
         mine, theirs, free = "decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md", "slack/[reply] fix.md"
@@ -628,7 +611,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_board_py_sends_urgent_and_reads_its_signal(self):
         self.s.config.TOKEN = "secret-abc"
-        self.named("alpha", "beta")
+        _, b = self.named("alpha", "beta")
         url = self.live()
         state = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, state, ignore_errors=True)
@@ -647,6 +630,13 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("[urgent]", out.splitlines()[1])
         self.assertEqual(json.loads(cli("signal", "--as", "beta").stdout)["pending"], 0)  # its own cursor moved
         self.assertNotIn("secret-abc", cli("signal", "--as", "beta").stdout + cli("signal", "--as", "beta").stderr)
+        # The cursors are kept by id: what wait hands over as "beta" is read for its id too.
+        cli("send", "--as", "alpha", "--to", b, "ping")
+        self.assertEqual(json.loads(cli("signal", "--as", "beta").stdout)["pending"], 1)
+        self.assertIn("ping", cli("wait", "--as", "beta", "--timeout", "0").stdout)
+        self.assertEqual(json.loads(cli("signal", "--as", b).stdout)["pending"], 0)
+        self.assertTrue((state / "hiroba" / f"clicks-{b}.cursor").exists())
+        self.assertTrue((state / "hiroba" / f"inbox-{b}.cursor").exists())
 
     def wake_hook(self, *argv, inp=None, env=None):
         hook = ROOT / "hooks" / "wake-hook.py"
@@ -796,18 +786,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("id", st)
         self.assertGreater(st["reg_after"], time.time())
 
-    def test_wake_hook_watch_takes_an_id(self):
-        self.s.config.TOKEN = "secret-abc"
-        env = self.wake_env(self.live())
-        self.wake_hook("codex", "session-start", inp={"session_id": "w-1"}, env=env)
-        hid = self.wake_id("w-1")
-        self.s.post_message("alpha", hid, "wake up")
-        out = Path(env["XDG_STATE_HOME"]) / "told.txt"
-        self.wake_hook("watch", "--as", hid, "--once", "--", "sh", "-c", 'printf %s "$0" > "$1"', "{text}", str(out), env=env)
-        self.assertIn(hid, out.read_text())
-        self.assertIn("wait --as %s --timeout 0" % hid, out.read_text())
-        self.assertNotIn("secret-abc", out.read_text())
-
     def codex_home(self, sid, rows):
         """A Codex home with one rollout file, laid out as Codex 0.169.0 writes it (the rows are cut down
         from a real one: session_meta first, a turn_context for each turn; every personal value replaced)."""
@@ -952,6 +930,15 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r'(?m)^hiroba watch: NOT delivering to "[Bb]eta": ', stderr)), 1, stderr)
         self.assertNotIn("secret-abc", stderr)
         self.assertNotIn("private words", stderr)
+        # --as takes a hub id as well as a name, and the command it runs is told to wait as that id.
+        self.wake_hook("codex", "session-start", inp={"session_id": "w-1"}, env=env)
+        hid = self.wake_id("w-1")
+        self.s.post_message("alpha", hid, "wake up")
+        told = Path(env["XDG_STATE_HOME"]) / "told.txt"
+        self.wake_hook("watch", "--as", hid, "--once", "--", "sh", "-c", 'printf %s "$0" > "$1"', "{text}", str(told), env=env)
+        self.assertIn(hid, told.read_text())
+        self.assertIn("wait --as %s --timeout 0" % hid, told.read_text())
+        self.assertNotIn("secret-abc", told.read_text())
 
     def test_banner_shows_while_nobody_listens(self):
         self.assertIn("id='deaf'", self.call("GET", "/slack")[1])
@@ -977,6 +964,13 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-multi='1'", page)
         self.assertIn("data-qs='[&quot;1&quot;, &quot;2&quot;]'", page)
         self.assertIn("1:b 2:a+b", page)
+        # A one-question card keeps plain letters and still gets the choice and note controls.
+        d = self.s.parse_decision(CARD)
+        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
+        self.assertEqual(d["recommended"], ["a"])
+        page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
+        self.assertIn("id='decide'", page)
+        self.assertIn("id='dnote'", page)
 
     def test_options_before_the_first_numbered_question_are_question_1(self):
         # A card that skips "**1. ...**" and numbers only its second question: the first options had no question
@@ -1055,6 +1049,15 @@ class HirobaTest(unittest.TestCase):
         multi = [["1a", "a", "1", 0], ["1b", "b", "1", 0], ["2a", "a", "2", 1], ["2b", "b", "2", 1]]
         self.assertEqual(pair([b("a"), b("b"), b("a"), b("b")], multi), ["1a", "1b", "2a", "2b"])
         self.assertIsNone(pair([b("a"), b("b"), b("b"), b("a")], multi))
+        # A report pairs only the bullets after its "## Questions" heading: an example bullet above it is no option.
+        items = [{"l": "a", "before": True}, {"l": "a"}, {"l": "b"}]
+        self.assertEqual(pair(items, one), ["a", "b"])
+        self.assertIsNone(pair([{"l": "a"}, {"l": "a"}, {"l": "b"}], one))  # without the scoping the counts differ: no picks at all
+        self.assertEqual(pair([{"l": "a", "before": True}, {"l": "x", "before": True}, {"l": "a"}, {"l": "b", "code": True}, {"l": "b"}], one), ["a", "b"])
+        js = (SERVER / "static" / "app.js").read_text()
+        self.assertIn("B.ctype==='reports'", js.split("function enhanceOptions", 1)[1].split("function ", 1)[0])
+        self.assertIn("/^questions$/i", js)
+        self.assertIn("before:", js)
 
     def test_a_decision_note_gives_back_the_chosen_ids(self):
         d = self.s.parse_decision(MULTI)
@@ -1085,7 +1088,9 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-chosen='[]'", pg)
         self.assertIn("id='gosel'", pg)
         url = self.decide_on("[decision] long.md", "1:a 2:b | skip the docs")
+        self.assertEqual(self.log()[-1]["note"], "1:a 2:b | skip the docs")  # the condition after | is kept verbatim
         pg = self.call("GET", url)[1]
+        self.assertIn("status decided", pg)
         self.assertIn("data-locked='1'", pg)
         self.assertEqual(json.loads(html.unescape(re.search(r"data-chosen='([^']*)'", pg).group(1))), ["1a", "2b"])
         self.assertIn("data-optmap='[[", pg)  # the bullets are still marked up, read-only
@@ -1109,22 +1114,11 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-locked='0'", pg)
         self.assertIn("id='gosel'", pg)
         self.assertNotRegex(pg, r"<button class='opt[^']*' data-l='1a'[^>]* disabled")
-
-    def test_a_set_aside_card_has_no_pickable_bullets(self):
-        url = self.put_long_card()
-        rel = "decisions/[decision] long.md"
+        # Set aside: not locked, but no bullet can be picked either.
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "later", "sha": self.sha(rel)})[0], 200)
         pg = self.call("GET", url)[1]
         self.assertIn("data-optmap='[]'", pg)
         self.assertIn("data-locked='0'", pg)
-
-    def test_the_mobile_bar_wraps_instead_of_scrolling_sideways(self):
-        css = (SERVER / "static" / "app.css").read_text()
-        mobile = css[css.index("@media (max-width:900px){"):]
-        mobile = mobile[:mobile.index("\n}")]
-        self.assertIn(".bar .in{flex-wrap:wrap", mobile)
-        self.assertNotIn("overflow-x:auto;gap:6px", mobile)
-        self.assertNotIn(".bar .in{flex-wrap:nowrap", mobile)
 
     SAMPLES = SERVER / "dev_samples"
 
@@ -1193,22 +1187,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/")[0], 200)
         self.assertIn("SAMPLE - Decision pick one", today)
         self.assertIn("SAMPLE - Findings review", today)
-
-    @unittest.skipUnless(shutil.which("node"), "needs node to run the page script's helper")
-    def test_a_report_pairs_only_the_bullets_after_its_questions_heading(self):
-        pair = lambda items, m: json.loads(subprocess.run(
-            ["node", "-e", f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
-                           f"process.stdout.write(JSON.stringify(m.pairOptionBullets({json.dumps(items)},{json.dumps(m)})))"],
-            capture_output=True, text=True, check=True).stdout)
-        qs = [["a", "a", "", 0], ["b", "b", "", 0]]
-        items = [{"l": "a", "before": True}, {"l": "a"}, {"l": "b"}]  # an example bullet ahead of "## Questions", then the two options
-        self.assertEqual(pair(items, qs), ["a", "b"])
-        self.assertIsNone(pair([{"l": "a"}, {"l": "a"}, {"l": "b"}], qs))  # without the scoping the counts differ: no picks at all
-        self.assertEqual(pair([{"l": "a", "before": True}, {"l": "x", "before": True}, {"l": "a"}, {"l": "b", "code": True}, {"l": "b"}], qs), ["a", "b"])
-        js = (SERVER / "static" / "app.js").read_text()
-        self.assertIn("B.ctype==='reports'", js.split("function enhanceOptions", 1)[1].split("function ", 1)[0])
-        self.assertIn("/^questions$/i", js)
-        self.assertIn("before:", js)
 
     def test_choose_any_makes_options_combinable(self):
         d = self.s.parse_decision(MULTI)
@@ -1293,10 +1271,17 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;@U9&gt; the fix is in", page)  # the platform text, escaped
         self.assertIn("<div id='lane' class='lane'>", page)
         self.assertIn("<div id='rail' class='lane rail'>", page)
-        # /?show=pending is the same view as the default: "Needs you" and the old Pending tab are one set.
+        self.assertIn("GitHub r#7</span>", page)  # each decision card says what it is about
+        self.assertIn("GitHub r#8</span>", page)
+        self.assertIn("today.js?v=", page)
+        self.assertIn("<div class='tabs'><a class='on' href='/'>Needs you 3</a><a class='' href='/?show=all'>All 3</a></div>", page)
+        self.assertNotIn("Sessions · <a", page)  # the sessions strip moved to the Sessions page
+        self.assertNotIn("Pending ", page)  # "Needs you" is the pending view: no second chip for the same cards
+        # /?show=pending and /?show=needs are the same view as the default: "Needs you" and the old Pending tab are one set.
         # Ages ("0m ago") are compared out: on a loaded machine the two renders can fall on either side of a boundary.
         strip = lambda html: re.sub(r"<span class='age'>[^<]*</span>", "", html)
         self.assertEqual(strip(self.call("GET", "/?show=pending")[1]), strip(page))
+        self.assertEqual(strip(self.call("GET", "/?show=needs")[1]), strip(page))
         self.assertIn("<h1>Inbox</h1>", page)
 
     def test_today_redirects_to_the_inbox_and_keeps_its_query(self):
@@ -1305,17 +1290,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Location: /?q=fix&sort=urgency\r\n", out)
         self.assertIn("Location: /\r\n", self.call("GET", "/today")[1])
         self.assertIn("Location: /\r\n", self.call("GET", "/today/")[1])
-
-    def test_the_inbox_opens_on_the_needs_you_lane_with_a_status_row(self):
-        page = self.call("GET", "/")[1]
-        self.assertIn("<h1>Inbox</h1>", page)
-        self.assertIn("<div id='lane' class='lane'>", page)
-        self.assertIn("Decisions (2)", page)
-        self.assertIn("data-act='accepted'", page)
-        self.assertIn("today.js?v=", page)
-        self.assertIn("<div class='tabs'><a class='on' href='/'>Needs you 3</a><a class='' href='/?show=all'>All 3</a></div>", page)
-        self.assertNotIn("Sessions · <a", page)  # the sessions strip moved to the Sessions page
-        self.assertNotIn("Pending ", page)  # "Needs you" is the pending view: no second chip for the same cards
 
     def test_each_status_chip_lists_what_the_old_tab_listed(self):
         a, b = "slack/[reply] fix.md", "decisions/[decision] pr 7.md"
@@ -1336,11 +1310,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("data-act=", page)  # rows, not action cards
         self.assertNotIn("today.js", page)
         self.assertIn("<a class='' href='/'>Needs you 1</a>", page)
-
-    def test_show_pending_is_the_needs_you_view(self):
-        strip = lambda html: re.sub(r"<span class='age'>[^<]*</span>", "", html)
-        self.assertEqual(strip(self.call("GET", "/?show=pending")[1]), strip(self.call("GET", "/")[1]))
-        self.assertEqual(strip(self.call("GET", "/?show=needs")[1]), strip(self.call("GET", "/")[1]))
 
     def test_the_menu_has_one_inbox_entry_with_the_pending_count(self):
         for url in ("/", "/?show=all", "/slack", "/board", "/settings"):
@@ -1447,16 +1416,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": upper, "action": "accepted", "note": "",
                                                              "sha": self.sha(upper)})[0], 409)
 
-    def test_an_agent_can_post_a_tagged_card_over_http(self):
-        self.s.config.TOKEN = "secret-abc"
-        auth = {"Authorization": "Bearer secret-abc"}
-        for title in ("[go] restart api", "[done] cleanup", "[decision] pick a db"):
-            code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
-            self.assertEqual(code, 201, title)
-        for title in ("[evil] x", "[go]", "[go] ../up"):
-            code, _ = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
-            self.assertEqual(code, 400, title)
-
     def test_a_card_title_may_use_the_reply_prefixes_commas_and_apostrophes(self):
         self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
@@ -1472,19 +1431,13 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Dana's note", page)
         code, body = self.call("GET", "/slack/Dana%27s%20note%2C%20v2.md")
         self.assertEqual(code, 200)
-
-    def test_a_refused_title_names_the_characters_and_the_allowed_set(self):
-        self.s.config.TOKEN = "secret-abc"
-        auth = {"Authorization": "Bearer secret-abc"}
-        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "Hi <b>\"x\"; rm", "content": "x"}, headers=auth)
-        self.assertEqual(code, 400)
-        msg = out.split("\r\n\r\n", 1)[1]
-        for needle in ("'<'", "'>'", "'\"'", "';'", "Allowed:", "[reply]", "[requests]"):
-            self.assertIn(needle, msg)
-        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "[evil] x", "content": "x"}, headers=auth)
-        self.assertEqual(code, 400)
-        self.assertIn("'['", out)
-        self.assertFalse((self.tmp / "slack" / "[evil] x.md").exists())
+        # Cards take their own tags; an unknown tag, a bare tag or a path in the title is refused.
+        for title in ("[go] restart api", "[done] cleanup", "[decision] pick a db"):
+            code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
+            self.assertEqual(code, 201, title)
+        for title in ("[evil] x", "[go]", "[go] ../up"):
+            code, _ = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
+            self.assertEqual(code, 400, title)
 
     def test_a_japanese_card_title_round_trips(self):
         st = self.ref_on()
@@ -1511,14 +1464,6 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(self.log()[-1]["path"], rel)
         ids_ = [e["ref"] for e in st.index()["entries"] if e["ref"].startswith("decision/")]
         self.assertEqual(len(set(ids_)), 2, ids_)
-
-    def test_two_japanese_titles_with_the_same_text_get_two_reference_entries(self):
-        st = self.ref_on()
-        for t in ("[decision] 一つ目 deploy", "[decision] 二つ目 deploy", "[decision] 三つ目 deploy"):
-            (self.tmp / "decisions" / (t + ".md")).write_text(CARD)
-            rel = "decisions/" + t + ".md"
-            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-        self.assertEqual(len([e for e in st.index()["entries"] if e["ref"].startswith("decision/")]), 3)
 
     def test_a_decomposed_japanese_title_is_stored_composed(self):
         self.s.config.TOKEN = "secret-abc"
@@ -1557,6 +1502,15 @@ class HirobaTest(unittest.TestCase):
         code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "日本\u202e語", "content": "x"}, headers=auth)
         self.assertIn("U+202E", out)       # the message names the refused character
         self.assertIn("Allowed:", out)
+        # ASCII characters are named as themselves, and the allowed set lists the tags.
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "Hi <b>\"x\"; rm", "content": "x"}, headers=auth)
+        self.assertEqual(code, 400)
+        msg = out.split("\r\n\r\n", 1)[1]
+        for needle in ("'<'", "'>'", "'\"'", "';'", "Allowed:", "[reply]", "[requests]"):
+            self.assertIn(needle, msg)
+        code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "[evil] x", "content": "x"}, headers=auth)
+        self.assertEqual(code, 400)
+        self.assertIn("'['", out)
         self.assertEqual(self.call("POST", "/api/draft", {"platform": "slack", "title": "日本" * 40, "content": "x"}, headers=auth)[0], 400)
         self.assertEqual(self.call("POST", "/api/draft", {"platform": "日本", "title": "x", "content": "x"}, headers=auth)[0], 400)  # platforms stay ASCII
         self.assertEqual(sorted(p.name for p in (self.tmp / "slack").iterdir()), ["[reply] fix.md"])
@@ -1582,15 +1536,7 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(d["multi"])
         self.assertFalse(d["groups"][0]["combinable"])  # the quoted "(choose any)" is not this card's
         self.assertEqual(d["rec_text"], "(a)")
-
-    def test_a_card_with_options_only_in_code_has_no_buttons(self):
-        d = self.s.parse_decision("Intro\n\n```\n- **(a) x.** y\n```\n\n    - **(b) z.** w\n")
-        self.assertEqual((d["options"], d["groups"]), ([], []))
-        # A normal nested list (an option's continuation) still reads.
-        d = self.s.parse_decision("- **(a) One.** text\n\n    more text of one\n- **(b) Two.** text\n")
-        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
-
-    def test_a_quoting_card_page_has_only_its_own_options(self):
+        # The rendered page has buttons for its own options only.
         rel = "decisions/[decision] quoting.md"
         (self.tmp / rel).write_text(self.QUOTING)
         page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
@@ -1598,6 +1544,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(page.count("title='Real "), 2)
         self.assertNotIn("title='Quoted", page)
         self.assertNotIn("title='Tilde", page)
+        # Options only in a fence or an indented code block: no options at all.
+        d = self.s.parse_decision("Intro\n\n```\n- **(a) x.** y\n```\n\n    - **(b) z.** w\n")
+        self.assertEqual((d["options"], d["groups"]), ([], []))
+        # A normal nested list (an option's continuation) still reads.
+        d = self.s.parse_decision("- **(a) One.** text\n\n    more text of one\n- **(b) Two.** text\n")
+        self.assertEqual([o[0] for o in d["options"]], ["a", "b"])
 
     def test_a_quoted_outcome_line_in_code_does_not_resolve_a_card(self):
         self.assertIsNone(self.s.resolved_line(self.QUOTING))
@@ -1609,27 +1561,12 @@ class HirobaTest(unittest.TestCase):
         text = "```\nGo line: \"type the quoted line\"\n```\n\nGo line: `type the real line`\n"
         self.assertEqual(go_line(text, "[go] x"), "type the real line")
         self.assertEqual(go_line("```\nGo line: \"type the quoted line\"\n```\n", "[go] restart api"), "restart api")
-
-    def test_every_page_loads_the_home_screen_gestures(self):
-        self.put("slack/Some card.md", "Destination: x\n\n## Draft\n\nhi")
-        for path in ("/", "/settings", "/board", "/slack/Some%20card.md"):
-            code, html = self.call("GET", path)
-            self.assertEqual(code, 200, path)
-            self.assertRegex(html, r"<script src='/_static/standalone\.js\?v=[0-9a-f]{10}'></script>", path)
-        self.assertEqual(self.call("GET", "/_static/standalone.js")[0], 200)
-
-    def test_go_line_ignores_kubectl_type_flags(self):
+        # A kubectl "--type merge" flag is not a go line either (a past bug): with none, the title is used.
         rel = "decisions/[go] mesh mode.md"
         (self.tmp / rel).write_text("Destination: prd\n\n## Commands\n\n```\nkubectl patch cm config-network --type merge -p '{\"mesh-compatibility-mode\":\"disabled\"}'\n```\n")
-        page = self.call("GET", "/")[1]
-        self.assertIn("data-goline='mesh mode'", page)  # no go line: the title, not a kubectl fragment
+        self.assertIn("data-goline='mesh mode'", self.call("GET", "/")[1])
         (self.tmp / rel).write_text("Go line to type in my tab: `go for the mesh mode on prd`\n\nkubectl --type merge -p '{\"x\":1}'\n")
         self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/")[1])
-
-    def test_decision_card_shows_what_it_is_about(self):
-        page = self.call("GET", "/")[1]
-        self.assertIn("GitHub r#7</span>", page)
-        self.assertIn("GitHub r#8</span>", page)
 
     def beat(self, name, **kw):
         d = self.tmp / ".sessions"
@@ -1722,29 +1659,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("slack/gone.md", self.s.load_owners())
         self.assertEqual(self.call("GET", "/.review/owners.json")[0], 404)  # dot folders are never served
 
-    def test_a_repost_cannot_steal_another_sessions_card(self):
-        self.s.config.TOKEN = "secret-abc"
-        auth = {"Authorization": "Bearer secret-abc"}
-        post = lambda b: self.call("POST", "/api/draft", b, headers=auth)
-        code, out = post({"platform": "github", "title": "Zeta", "content": "hi", "as": "alpha"})
-        self.assertEqual(code, 201)
-        rel = json.loads(out.split("\r\n\r\n", 1)[1])["path"]
-        self.assertEqual(self.s.card_owners()[rel][:2], ("alpha", "posted"))
-        # beta re-posts the same card: ownership stays alpha, so clicks keep routing to alpha.
-        code, out = post({"platform": "github", "title": "Zeta", "content": "evil", "as": "beta", "overwrite": True})
-        self.assertEqual((code, json.loads(out.split("\r\n\r\n", 1)[1])["owner"]), (201, "alpha"))
-        self.assertEqual(self.s.card_owners()[rel][:2], ("alpha", "posted"))
-        # alpha re-posting its own card is fine.
-        _, out = post({"platform": "github", "title": "Zeta", "content": "ok", "as": "alpha", "overwrite": True})
-        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["owner"], "alpha")
-        # A card held only by another session's live claim can't be taken by a different poster.
-        (self.tmp / ".claims").mkdir(exist_ok=True)
-        (self.tmp / ".claims" / "g.json").write_text(json.dumps({"card": "github/Other.md", "owner": "gamma",
-                                                                 "expires": time.time() + 600}))
-        _, out = post({"platform": "github", "title": "Other", "content": "x", "as": "delta"})
-        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["owner"], "gamma")
-        self.assertEqual(self.s.card_owners()["github/Other.md"][:2], ("gamma", "claimed"))
-
     def test_board_cli_claims_are_exclusive(self):
         cli = [sys.executable, str(SERVER / "board.py")]
         env = {**os.environ, "HIROBA_ROOT": str(self.tmp)}
@@ -1790,6 +1704,10 @@ class HirobaTest(unittest.TestCase):
         for s_ in ("Sessions board", "Prod go confirmation", "Tone", "Microsoft Teams", "WhatsApp", "Jira", "Email"):
             self.assertIn(s_, page)
         self.assertIn("data-k='locked' checked disabled", page)  # the confirm step can't be switched off
+        # Each platform's look is editable, and new platforms can be added.
+        self.assertIn("data-k='platforms.slack.color' value='#611f69'", page)
+        self.assertIn("data-k='platforms.slack.label' value='Slack'", page)
+        self.assertIn("Add a platform", page)
 
     def test_settings_save_validates_and_applies(self):
         body = {"features": {"board": False, "history": False}, "voice": {"sender": "Sam", "tone": "formal"},
@@ -1869,12 +1787,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("removePlat('slack')", page)
         self.assertNotIn("removePlat('others')", page)
 
-    def test_settings_page_edits_platform_look(self):
-        page = self.call("GET", "/settings/platforms")[1]
-        self.assertIn("data-k='platforms.slack.color' value='#611f69'", page)
-        self.assertIn("data-k='platforms.slack.label' value='Slack'", page)
-        self.assertIn("Add a platform", page)
-
     def test_settings_never_touch_network_access(self):
         self.call("POST", "/api/settings", {"features": {"board": True}, "allowed_ips": ["10.0.0.6"]})
         self.assertNotIn("allowed_ips", (self.tmp / ".review" / "settings.json").read_text())
@@ -1893,12 +1805,6 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/save", {"path": rel, "sha": self.sha(rel), "draft": "yo", "platform": "yo *you*"})
         self.assertIn("~~~\nyo *you*\n~~~", (self.tmp / rel).read_text())
 
-    def test_static_preview_script_is_served(self):
-        code, out = self.call("GET", "/_static/preview.js")
-        self.assertEqual(code, 200)
-        self.assertIn("slackRender", out)
-        self.assertEqual(self.call("GET", "/_static/../serve.py")[0], 404)
-
     def test_versioned_static_urls_are_cached_for_good_and_nothing_else_is(self):
         url = self.s._asset_url("app.js")
         ver = url.split("?v=")[1]
@@ -1911,20 +1817,32 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("200", raw.split("\r\n", 1)[0], path)
             self.assertIn("Cache-Control: no-store", raw, path)
             self.assertNotIn("immutable", raw, path)
-
-    def test_css_is_served_as_css(self):
+        # The stylesheet goes out as CSS.
         raw = self.call("GET", self.s._asset_url("app.css"))[1]
         self.assertIn("Content-Type: text/css", raw)
         self.assertIn(":root", raw)
+        # A generated logo is kept for good only under its own hash too.
+        src = self.manifest_of()["icons"][1]["src"]
+        self.assertIn("immutable", self.call("GET", src)[1])
+        self.assertNotIn("immutable", self.call("GET", src.split("?")[0] + "?v=0000000000")[1])
 
     def test_every_asset_a_page_links_resolves(self):
-        for path in ("/", "/settings", "/board", "/ref", "/login", "/ref?kind=x"):
-            page = self.call("GET", path)[1]
+        self.put("slack/Some card.md", "Destination: x\n\n## Draft\n\nhi")
+        rel = self.put("findings/Review.md", self.FINDINGS)
+        rep = self.put("reports/Why not teams.md", self.REPORT)
+        cards = ("/slack/Some%20card.md", "/" + urllib.parse.quote(rel), "/" + urllib.parse.quote(rep))
+        for path in ("/", "/settings", "/board", "/ref", "/login", "/ref?kind=x", "/findings", "/reports") + cards:
+            code, page = self.call("GET", path)
+            self.assertEqual(code, 200, path)
             urls = re.findall(r"(?:href|src)='(/_static/[^']+)'", page)
             self.assertTrue(urls, path)
             for u in urls:
                 raw = self.call("GET", u)[1]
                 self.assertIn("200", raw.split("\r\n", 1)[0], (path, u))
+        # Every page, a card's included, loads the home-screen gestures.
+        for path in ("/", "/settings", "/board", "/slack/Some%20card.md"):
+            self.assertRegex(self.call("GET", path)[1], r"<script src='/_static/standalone\.js\?v=[0-9a-f]{10}'></script>", path)
+        self.assertEqual(self.call("GET", "/_static/standalone.js")[0], 200)
         # The pages carry the code in files now, not inline.
         self.assertIn("today.js?v=", self.call("GET", "/")[1])
         self.assertIn("app.js?v=", self.call("GET", "/board")[1])
@@ -2042,6 +1960,12 @@ class HirobaTest(unittest.TestCase):
         # The owner itself can re-post; a bad sid is dropped.
         self.assertEqual(post(title="Mine", overwrite=True, **{"as": "Laptop 1", "sid": "not a sid!"})[1]["owner"], "laptop-1")
         self.assertEqual(self.s.load_owners()["github/Mine.md"]["sid"], "")
+        # A card held only by another session's live claim can't be taken by a different poster.
+        (self.tmp / ".claims").mkdir(exist_ok=True)
+        (self.tmp / ".claims" / "g.json").write_text(json.dumps({"card": "github/Other.md", "owner": "gamma",
+                                                                 "expires": time.time() + 600}))
+        self.assertEqual(post(title="Other", **{"as": "delta"})[1]["owner"], "gamma")
+        self.assertEqual(self.s.card_owners()["github/Other.md"][:2], ("gamma", "claimed"))
 
     def test_presence_api_is_token_gated(self):
         for path in ("/api/status", "/api/claim", "/api/release", "/api/beat"):
@@ -2199,6 +2123,9 @@ class HirobaTest(unittest.TestCase):
         self.named("alpha", "beta")
         send = lambda **b: self.agent("POST", "/api/message", {"to": "beta", "body": "do it", **b})
         self.assertEqual(send(**{"from": "user"})[0], 400)
+        self.assertEqual(send(**{"from": "hub"})[0], 400)  # nor as the hub
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "hub", "to": "*", "body": "x"})[0], 400)
+        self.assertEqual(self.agent("POST", "/api/message", {"from": "user", "to": "*", "body": "x"})[0], 400)
         self.assertEqual(send(**{"from": " User! "})[0], 400)  # it normalizes to the same name
         self.assertEqual(send(**{"from": "alpha", "verified": True})[0], 201)
         self.assertNotIn("verified", self.agent("GET", "/api/inbox?as=beta")[1]["messages"][0])  # an agent can't stamp it
@@ -2307,12 +2234,8 @@ class HirobaTest(unittest.TestCase):
         self.s.post_message("alpha", "beta", "again")
         t.join(5)
         self.assertEqual(self.s.MSG_LISTENERS[b]["active"], 0)
-
-    def test_wait_as_counts_as_listening_for_messages(self):
-        self.s.config.TOKEN = "secret-abc"
-        b, = self.named("beta")
-        self.s.post_message("alpha", "beta", "ping")
-        self.agent("GET", "/api/wait?as=beta&after=0&mafter=1&timeout=0")
+        # /api/wait with a key and a message cursor counts as listening too, and confirms what it was handed.
+        self.agent("GET", "/api/wait?as=beta&after=0&mafter=3&timeout=0")
         st = self.s.msg_state(b)
         self.assertEqual((st["listening"], st["unread"]), (True, 0))
         self.api("/api/wait?as=gamma&after=0&timeout=0")  # no key: clicks only, so not listening for messages
@@ -2329,6 +2252,8 @@ class HirobaTest(unittest.TestCase):
         pane = lambda i: self.call("GET", f"/board/{i}")[1].split("<section class='spane'")[1]
         self.assertIn("never listened", pane(b))
         page = self.call("GET", "/board/messages")[1]
+        self.assertIn(f"<b>alpha</b><code class='sid'>{a}</code>", page)  # each side shown by name and id
+        self.assertIn(f"<b>beta</b><code class='sid'>{b}</code>", page)
         self.assertIn("<span class='tk' title='not read by beta yet'>…</span>#1", page)
         self.assertEqual(page.count("class='tk"), 1)  # a broadcast has no single reader to tick
         self.agent("GET", f"/api/inbox?as={b}&after=2")
@@ -2339,6 +2264,18 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
         self.assertNotIn("listening", pane(b))
         self.assertEqual(self.call("GET", "/board/messages")[0], 404)  # the Messages part is off with the feature
+
+    def test_agent_messages_panel_follows_its_setting(self):
+        self.assertIn("Agent messages", self.call("GET", "/settings/features")[1])
+        self.named("beta")
+        self.s.post_message("alpha", "beta", "hello")
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
+        page = self.call("GET", "/board")[1]
+        self.assertNotIn("Agent messages", page)
+        self.assertNotIn("hello", page)
+        # The panel is display only: agents still get their messages with it off.
+        self.s.config.TOKEN = "secret-abc"
+        self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta")[1]["messages"]], ["hello"])
 
     def test_board_shows_agent_messages_newest_first_and_escaped(self):
         self.assertIn("href='/board/messages' data-k='messages'", self.call("GET", "/board")[1])  # its row in the list
@@ -2431,52 +2368,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 201, d)
         return d
 
-    def test_settings_puts_a_pending_pairing_request_first_in_machines_and_flags_its_row(self):
-        self.pair(ip="10.0.0.9")
-        page = self.call("GET", "/settings/machines")[1]
-        self.assertLess(page.index("wants to pair"), page.index("id='pair-pin'"))
-        # The request and the PIN box sit in the block the page re-fetches, in a card flagged for attention.
-        machines = page[page.index("<div id='machines'>"):]
-        self.assertIn("class='card attn'", machines)
-        self.assertIn("wants to pair", machines)
-        self.assertIn("id='pair-msg'", machines)
-        self.assertIn("1 waiting for a PIN", page)
-        self.assertRegex(page, r"<a class='srow attn' href='/settings/machines'")  # and the row says so
-
-    def test_settings_passkeys_have_their_own_section_next_to_reviewer(self):
-        cookie = self.signed_in()
-        home = self.call("GET", "/settings", headers=cookie)[1]
-        self.assertLess(home.index("href='/settings/reviewer'"), home.index("href='/settings/passkeys'"))
-        self.assertLess(home.index("href='/settings/passkeys'"), home.index("href='/settings/notifications'"))
-        reviewer = self.call("GET", "/settings/reviewer", headers=cookie)[1]
-        panel = self.call("GET", "/settings/passkeys", headers=cookie)[1]
-        self.assertIn("id='sec-reviewer'", reviewer)
-        self.assertNotIn("id='sec-passkeys'", reviewer)  # not buried under Sign out here
-        self.assertEqual(panel.count("id='sec-passkeys'"), 1)
-        self.assertIn("function revAct", panel)  # Remove on a passkey still has its handler
-        self.assertIn("function revAct", reviewer)  # and so does Sign out
-
-    def test_settings_passkeys_tab_says_why_when_they_cannot_be_added(self):
-        # Plain http. Each reason is checked inside the passkeys section only: without the cryptography
-        # package another settings row (Notifications) says "cryptography" too.
-        cookie = self.signed_in()
-
-        def panel():
-            page = self.call("GET", "/settings/passkeys", headers=cookie)[1]
-            start = page.index("<h2 id='sec-passkeys'>")
-            return page[start:page.index("</section>", start)]  # up to the end of this tab's section
-        with mock.patch.object(self.s.config, "HOST_NAMES", set()):
-            with mock.patch("passkey.available", return_value=False):
-                self.assertIn("Passkeys need the cryptography package on the server", panel())
-            with mock.patch("passkey.available", return_value=True):
-                got = panel()
-                self.assertIn("Passkeys need this inbox on an HTTPS name", got)
-                self.assertNotIn("cryptography", got)
-        with mock.patch.object(self.s.config, "HOST_NAMES", {"inbox.example.com"}), mock.patch("passkey.available", return_value=True):
-            got = panel()
-            self.assertIn("To add a passkey, open Settings at <a href='https://inbox.example.com/settings'>", got)
-            self.assertNotIn("cryptography", got)
-
     def test_settings_logo_swatches_are_labelled_radios_that_stay_keyboard_reachable(self):
         css = (SERVER / "static" / "settings.css").read_text()
         page = self.call("GET", "/settings/appearance")[1]
@@ -2526,8 +2417,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(f"id='{anchor}'", sec, anchor)  # the old anchor's element is in its page
         self.assertEqual(self.call("GET", "/settings/nope")[0], 404)
         self.assertEqual(self.call("GET", "/settings/features/")[0], 200)
-
-    def test_a_settings_section_has_a_back_link_a_focus_target_and_marks_itself_current(self):
+        # A section page links back, moves focus to its title and marks its own row current.
         page = self.call("GET", "/settings/voice")[1]
         self.assertIn("<a class='back' href='/settings' aria-label='Back to Settings'>Settings</a>", page)
         self.assertIn("<h2 id='stitle' tabindex='-1'>Voice</h2>", page)
@@ -2582,6 +2472,15 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
         self.pair(name="desk", ip="10.0.0.8")
         self.assertEqual(row("machines"), ("Others in · 1 machine · 1 waiting for a PIN", True))
+        # Hub version off releases: the row names the channel, and the branch on Branch.
+        run = {"sha": "abc1234" + "0" * 33, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0"}
+        lat = {**run, "checked": time.time(), "fast_forward": True, "commits": []}
+        self.channel_ready("releases", running=run, latest=lat)
+        self.assertEqual(row("version")[0], "v0.22.0 · up to date")
+        self.channel_ready("main", running=run, latest=lat)
+        self.assertEqual(row("version")[0], "main @ abc1234")
+        self.channel_ready("branch", branch="next-0.22", running=run, latest=None)
+        self.assertEqual(row("version")[0], "branch next-0.22 @ abc1234")
 
     def test_settings_rows_for_the_reviewer_passkeys_and_notifications(self):
         def row(slug, **kw):
@@ -2611,6 +2510,16 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("No paired machines yet.", page)
         self.assertNotIn("class='card attn'", page[page.index("<div id='machines'>"):])
         dev = self.pair(ip="10.0.0.9")
+        # A pending request comes first, ahead of the PIN box.
+        page = self.call("GET", "/settings/machines")[1]
+        self.assertLess(page.index("wants to pair"), page.index("id='pair-pin'"))
+        # The request and the PIN box sit in the block the page re-fetches, in a card flagged for attention.
+        machines = page[page.index("<div id='machines'>"):]
+        self.assertIn("class='card attn'", machines)
+        self.assertIn("wants to pair", machines)
+        self.assertIn("id='pair-msg'", machines)
+        self.assertIn("1 waiting for a PIN", page)
+        self.assertRegex(page, r"<a class='srow attn' href='/settings/machines'")  # and the row says so
         self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": dev["pin"]})[0], 200)
         page = self.call("GET", "/settings/machines")[1]
         self.assertIn("<button class='sm danger' onclick=\"pairAct('revoke',", page)
@@ -2655,6 +2564,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/settings", ip=moved, headers=auth)[0], 403)
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "123-456"}, ip=moved, headers=auth)[0], 403)
         self.assertEqual(self.jcall("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")}, ip=moved, headers=auth)[0], 403)
+        # The shared token from the config file keeps working next to the paired key.
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "mac"})[0], 200)
+        self.assertIn("config file is set", self.call("GET", "/settings")[1])
         # Listed with Revoke; revoking cuts the key and the address.
         dev = json.loads(stored)["devices"][0]
         self.assertIn(f"pairAct('revoke','{dev['id']}','laptop')", self.call("GET", "/settings")[1])
@@ -2949,13 +2861,6 @@ class HirobaTest(unittest.TestCase):
         os.utime(devices, ns=(before, before))
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 200)
 
-    def test_the_shared_token_keeps_working_next_to_paired_keys(self):
-        self.s.config.TOKEN = "secret-abc"
-        d = self.pair()
-        self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
-        self.assertEqual(self.agent("POST", "/api/status", {"as": "mac"})[0], 200)
-        self.assertIn("config file is set", self.call("GET", "/settings")[1])
-
     def test_pairing_requests_are_capped_expire_and_can_be_denied(self):
         for body in ({"name": "../"}, {"name": ""}, ["laptop"], {"name": "?!"}):
             self.assertEqual(self.jcall("POST", "/api/pair/start", body, ip="10.0.0.9")[0], 400, body)
@@ -3120,6 +3025,11 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(self.s.reviewer_required())          # missing file: first run, no passcode
         rv.write_text("{ not json")
         self.assertTrue(self.s.reviewer_required())           # corrupt/truncated: fail closed
+        # ...everywhere: no passcode signs in, approvals need a session, and the sign-in mode can't change.
+        self.assertNotEqual(self.s.reviewer_login("anything", "10.0.0.5", "x")[0], "ok")
+        self.assertEqual(self.call("POST", "/api/decision", {})[0], 401)
+        with self.assertRaises(Exception):
+            self.s.set_passcode_login(False)
         rv.write_text("[]")
         self.assertTrue(self.s.reviewer_required())           # valid JSON but not an object: fail closed
         if os.geteuid() != 0:                                 # root ignores the mode, so only assert as a normal user
@@ -3202,15 +3112,6 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(mine & shared, set(), page)
         self.assertIn("saveOut(", self.call("GET", "/settings/features")[1])
 
-    def test_a_dev_hubs_footer_names_the_branch_and_commit_and_links_nowhere(self):
-        version = json.loads((SERVER / "version.json").read_text())["version"]
-        self.s.config.DEV = True
-        self.updater_ready(track="branch", branch="next-0.22", repo="https://github.com/Iito/Hiroba",
-                           running={"sha": "abc1234" + "0" * 33, "subject": "x"})
-        page = self.call("GET", "/settings")[1]
-        self.assertIn(f"<div class='sfoot'>Hiroba v{version} · DEV · next-0.22 @ abc1234</div>", page)
-        self.assertNotIn(f"/releases/tag/v{version}", page)
-
     def test_the_menu_ends_with_the_hub_version(self):
         version = json.loads((SERVER / "version.json").read_text())["version"]
         plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text())["version"]
@@ -3219,6 +3120,13 @@ class HirobaTest(unittest.TestCase):
             self.assertIn(f"<div class='sfoot'>Hiroba v{version}</div>", self.call("GET", page)[1], page)
         self.updater_ready(repo="https://github.com/Iito/Hiroba")
         self.assertIn(f"href='https://github.com/Iito/Hiroba/releases/tag/v{version}'", self.call("GET", "/settings")[1])
+        # A dev hub on a branch names the branch and commit instead, and links to no release.
+        self.s.config.DEV = True
+        self.updater_ready(track="branch", branch="next-0.22", repo="https://github.com/Iito/Hiroba",
+                           running={"sha": "abc1234" + "0" * 33, "subject": "x"})
+        page = self.call("GET", "/settings")[1]
+        self.assertIn(f"<div class='sfoot'>Hiroba v{version} · DEV · next-0.22 @ abc1234</div>", page)
+        self.assertNotIn(f"/releases/tag/v{version}", page)
 
     def test_every_test_that_runs_node_skips_without_it(self):
         # A hub's self-update runs these tests in a container with no node. A node test that lost its
@@ -3245,9 +3153,16 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(f">{label}</a>", today)
             self.assertIn(f">{label}</a>", inbox)
         self.assertIn(">Urgent</a>", today)
-        rule = re.search(r"\.fchips\{[^}]*\}", (SERVER / "static" / "app.css").read_text()).group(0)
+        css = (SERVER / "static" / "app.css").read_text()
+        rule = re.search(r"\.fchips\{[^}]*\}", css).group(0)
         self.assertIn("flex-wrap:wrap", rule)
         self.assertNotIn("overflow-x", rule)
+        # The top bar on a phone wraps too, rather than scrolling sideways.
+        mobile = css[css.index("@media (max-width:900px){"):]
+        mobile = mobile[:mobile.index("\n}")]
+        self.assertIn(".bar .in{flex-wrap:wrap", mobile)
+        self.assertNotIn("overflow-x:auto;gap:6px", mobile)
+        self.assertNotIn(".bar .in{flex-wrap:nowrap", mobile)
 
     def test_passkeys_only_signs_out_the_browsers_that_used_the_passcode(self):
         rv = importlib.import_module("hub.reviewer")
@@ -3486,6 +3401,18 @@ class HirobaTest(unittest.TestCase):
 
     def test_settings_explains_when_the_updater_isnt_installed(self):
         self.assertIn("Self-update isn't set up here", self.call("GET", "/settings/version")[1])
+        # A service install is told that channels need the container; a container install points at ADMIN.md.
+        with mock.patch("hub.pages.settings.in_container", return_value=False):
+            page = self.call("GET", "/settings/version")[1]
+        self.assertIn("Self-update isn't set up here", page)
+        self.assertIn("This hub runs as a service. Channels and self-update need the container install", page)
+        self.assertIn("<code>git pull</code> and <code>install.sh</code>", page)
+        self.assertNotIn("id='upch'", page)
+        with mock.patch("hub.pages.settings.in_container", return_value=True):
+            page = self.call("GET", "/settings/version")[1]
+        self.assertIn("ADMIN.md", page)
+        self.assertNotIn("runs as a service", page)
+        self.assertNotIn("chanstrip", self.call("GET", "/")[1])
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 409)
@@ -3493,6 +3420,7 @@ class HirobaTest(unittest.TestCase):
     def test_update_asks_the_host_updater_and_needs_the_passcode_again(self):
         d = self.updater_ready()
         self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")  # a check queues nothing
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5")[0], 401)  # not signed in
@@ -3510,6 +3438,10 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(code, 202, out)
         req = json.loads((d / "request.json").read_text())
         self.assertEqual((req["action"], req["sha"]), ("apply", "b" * 40))
+        st = json.loads((d / "status.json").read_text())
+        self.assertEqual(st["state"], "queued")  # busy at once, before the host updater wakes
+        self.assertEqual(self.api("/api/update")["state"], "queued")
+        self.assertEqual(st["running"]["sha"], "a" * 40)  # existing fields preserved
         # While the updater works, nothing else is queued and the page shows progress.
         self.updater_ready(state="testing", message="running the tests")
         self.assertEqual(self.call("POST", "/api/update/rollback", {"passcode": "correct horse"}, ip="10.0.0.5", headers=cookie)[0], 409)
@@ -3533,7 +3465,12 @@ class HirobaTest(unittest.TestCase):
         d = self.updater_ready()
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
-        self.assertIn("id='upp'", self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1])
+        page = self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1]
+        self.assertIn("id='upp'", page)
+        # The passcode input exists only inside the confirm overlay, not in the always-visible action row.
+        self.assertIn("id='upp'", page[page.index("id='upov'"):])
+        self.assertNotIn("id='upp'", page[:page.index("id='upov'")])
+        self.assertNotIn("id='uppk'", page[:page.index("id='upov'")])  # passkey checkbox isn't inline either
         self.assertEqual(self.call("POST", "/api/update/apply", {"sha": "b" * 40}, ip="10.0.0.5", headers=cookie)[0], 401)
         self.assertEqual(self.call("POST", "/api/update/rollback", {}, ip="10.0.0.5", headers=cookie)[0], 401)
 
@@ -3621,15 +3558,6 @@ class HirobaTest(unittest.TestCase):
         self.s.set_passcode_login(True)
         self.assertTrue(self.s.passkey_remove("k1"))
 
-    @needs_crypto
-    def test_removing_the_last_passkey_over_http_says_why_while_the_passcode_is_off(self):
-        dev, cookie = self.add_passkey()
-        self.s.set_passcode_login(False, importlib.import_module("hub.reviewer")._rev_load()["sessions"][-1]["id"])
-        code, out = self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)
-        self.assertEqual(code, 409)
-        self.assertIn("last passkey", out)
-        self.assertEqual(len(self.s.passkeys()), 1)
-
     def test_set_passcode_turns_passcode_sign_in_back_on_and_keeps_passkeys(self):
         self.passkey_only()
         self.s.set_passcode("battery staple")
@@ -3645,14 +3573,11 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(self.s.reviewer_required())  # the failed switch didn't create or change a file
         self.assertFalse((self.tmp / ".review" / "reviewer.json").exists())
         self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
-
-    def test_a_damaged_reviewer_file_still_fails_closed_in_the_mode_code(self):
-        (self.tmp / ".review" / "reviewer.json").write_text("{not json")
-        self.assertTrue(self.s.reviewer_required())
-        self.assertNotEqual(self.s.reviewer_login("anything", "10.0.0.5", "x")[0], "ok")
-        self.assertEqual(self.call("POST", "/api/decision", {})[0], 401)
-        with self.assertRaises(Exception):
-            self.s.set_passcode_login(False)
+        # Approvals work as before, and the reviewer page says they aren't protected.
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertIn("Approvals aren't protected", self.call("GET", "/settings/reviewer")[1])
+        self.assertNotIn("id='signin'", self.call("GET", "/")[1])
 
     def test_settings_lists_other_browsers_and_this_one_only_once(self):
         cookie = self.signed_in()
@@ -3672,6 +3597,37 @@ class HirobaTest(unittest.TestCase):
 
     def test_settings_passkeys_tab_offers_the_mode_switch_only_with_a_passkey(self):
         cookie = self.signed_in()
+        # Passkeys have their own section, between Reviewer and Notifications, not buried under Sign out.
+        home = self.call("GET", "/settings", headers=cookie)[1]
+        self.assertLess(home.index("href='/settings/reviewer'"), home.index("href='/settings/passkeys'"))
+        self.assertLess(home.index("href='/settings/passkeys'"), home.index("href='/settings/notifications'"))
+        reviewer = self.call("GET", "/settings/reviewer", headers=cookie)[1]
+        panel = self.call("GET", "/settings/passkeys", headers=cookie)[1]
+        self.assertIn("id='sec-reviewer'", reviewer)
+        self.assertNotIn("id='sec-passkeys'", reviewer)
+        self.assertEqual(panel.count("id='sec-passkeys'"), 1)
+        self.assertIn("function revAct", panel)  # Remove on a passkey still has its handler
+        self.assertIn("function revAct", reviewer)  # and so does Sign out
+
+        # When one can't be added, the tab says why. Plain http. Each reason is checked inside the passkeys
+        # section only: without the cryptography package another settings row (Notifications) says "cryptography" too.
+        def section():
+            page = self.call("GET", "/settings/passkeys", headers=cookie)[1]
+            start = page.index("<h2 id='sec-passkeys'>")
+            return page[start:page.index("</section>", start)]  # up to the end of this tab's section
+        with mock.patch.object(self.s.config, "HOST_NAMES", set()):
+            with mock.patch("passkey.available", return_value=False):
+                self.assertIn("Passkeys need the cryptography package on the server", section())
+            with mock.patch("passkey.available", return_value=True):
+                got = section()
+                self.assertIn("Passkeys need this inbox on an HTTPS name", got)
+                self.assertNotIn("cryptography", got)
+        with mock.patch.object(self.s.config, "HOST_NAMES", {"inbox.example.com"}), mock.patch("passkey.available", return_value=True):
+            got = section()
+            self.assertIn("To add a passkey, open Settings at <a href='https://inbox.example.com/settings'>", got)
+            self.assertNotIn("cryptography", got)
+
+        # The switch to passkeys only appears once there is a passkey to sign in with.
         self.assertNotIn("passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
         self.plant_passkey()
         self.assertIn("Switch to passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
@@ -3698,22 +3654,23 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "correct horse"}, **cookie)[0], 403)
         self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"assertion": assertion()}, **cookie)[0], 200)
         # The last passkey can't be removed, and the passcode comes back by a passkey's say-so.
-        self.assertEqual(self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)[0], 409)
+        code, out = self.via_proxy("POST", "/api/passkey/remove", {"id": self.s.passkeys()[0]["id"]}, **cookie)
+        self.assertEqual(code, 409)
+        self.assertIn("last passkey", out)  # the refusal says why
+        self.assertEqual(len(self.s.passkeys()), 1)
         self.assertEqual(sw(True, passcode="correct horse")[0], 401)
         self.assertEqual(sw(True, assertion=assertion())[0], 200)
         self.assertTrue(self.s.passcode_login_allowed())
         self.assertEqual(self.via_proxy("POST", "/api/login", {"passcode": "correct horse"})[0], 200)
 
-    def test_ver_of_parses_the_plugin_version_from_a_commit_subject(self):
-        self.assertEqual(self.s._ver_of("hiroba 0.11.1: x"), "0.11.1")
+    def test_a_release_is_named_by_its_tag_when_its_subject_has_no_version(self):
+        # v0.18.0 was tagged on "README: count the commit that added the table": the panel showed
+        # a bare sha, and the release looked like an untagged commit.
+        self.assertEqual(self.s._ver_of("hiroba 0.11.1: x"), "0.11.1")  # without a tag, the subject's version
         self.assertEqual(self.s._ver_of("hiroba 10.2.30: big"), "10.2.30")
         self.assertEqual(self.s._ver_of("some other commit"), "")
         self.assertEqual(self.s._ver_of(""), "")
         self.assertEqual(self.s._ver_of(None), "")
-
-    def test_a_release_is_named_by_its_tag_when_its_subject_has_no_version(self):
-        # v0.18.0 was tagged on "README: count the commit that added the table": the panel showed
-        # a bare sha, and the release looked like an untagged commit.
         self.assertEqual(self.s._ver_of("README: x", "v0.18.0"), "0.18.0")
         self.assertEqual(self.s._ver_of("hiroba 0.17.2: x", "v0.18.0"), "0.18.0")
         self.assertEqual(self.s._ver_of("hiroba 0.17.2: x", "nightly"), "0.17.2")
@@ -3723,6 +3680,11 @@ class HirobaTest(unittest.TestCase):
         page = self.call("GET", "/settings/version")[1]
         self.assertIn("Newer release: <b class='uv'>v0.18.0</b>", page)
         self.assertIn("Update to v0.18.0", page)
+        # The running hub is labelled by its version first, its short sha second.
+        self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("v0.11.1", page)
+        self.assertIn("af129a2", page)
 
     def test_a_tagged_version_links_to_its_release(self):
         repo = "https://github.com/Iito/Hiroba"
@@ -3737,42 +3699,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": ""}, repo), "")
         self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": "v1.2.3"}, "javascript:alert(1)//a/b"), "")
         self.assertEqual(importlib.import_module("hub.pages.settings")._release_url({"tag": "v1.2.3'><x"}, repo), "")
-
-    def test_hub_version_leads_with_the_version_and_keeps_the_short_sha(self):
-        self.updater_ready(running={"sha": "af129a2" + "0" * 33, "subject": "hiroba 0.11.1: a fix"})
-        page = self.call("GET", "/settings/version")[1]
-        self.assertIn("v0.11.1", page)  # version is the primary label
-        self.assertIn("af129a2", page)  # short sha kept as the secondary
-
-    def test_hub_version_hides_the_passcode_field_until_the_overlay_opens(self):
-        self.updater_ready()
-        self.s.set_passcode("correct horse")  # with no passcode there is no field at all
-        page = self.call("GET", "/settings/version", ip="10.0.0.5", headers=self.cookie_for("correct horse"))[1]
-        # The passcode input exists only inside the confirm overlay, not in the always-visible action row.
-        self.assertIn("id='upp'", page)
-        ov = page[page.index("id='upov'"):]
-        self.assertIn("id='upp'", ov)  # inside the overlay container
-        self.assertNotIn("id='upp'", page[:page.index("id='upov'")])  # not before it (not in the action row)
-        self.assertNotIn("id='uppk'", page[:page.index("id='upov'")])  # passkey checkbox isn't inline either
-
-    def test_update_apply_writes_a_queued_status_immediately(self):
-        d = self.updater_ready()
-        self.s.set_passcode("correct horse")
-        cookie = self.cookie_for("correct horse")
-        code, out = self.call("POST", "/api/update/apply", {"sha": "b" * 40, "passcode": "correct horse"},
-                              ip="10.0.0.5", headers=cookie)
-        self.assertEqual(code, 202, out)
-        st = json.loads((d / "status.json").read_text())
-        self.assertEqual(st["state"], "queued")  # busy at once, before the host updater wakes
-        self.assertEqual(self.api("/api/update")["state"], "queued")
-        self.assertEqual(st["running"]["sha"], "a" * 40)  # existing fields preserved
-
-    def test_update_check_does_not_write_a_queued_status(self):
-        d = self.updater_ready()
-        self.assertEqual(self.call("POST", "/api/update/check", {})[0], 202)
-        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "idle")  # unchanged
-
-    # ---------- the dev channel: pick a branch on Settings ----------
 
     def branch_ready(self, **st):
         shas = {"dev/x": "c" * 40, "dev/y": "d" * 40, "main": "9" * 40, "dev/<b>": "e" * 40, "dev/evil'><script>": "f" * 40, "dev/badsha": "short"}
@@ -3809,6 +3735,12 @@ class HirobaTest(unittest.TestCase):
         for gone in ("List branches", "id='upbr'", "Copy prod's cards again"):
             self.assertNotIn(gone, page)
         self.assertIn("Check for updates", page)
+        # A branch hub that hasn't listed its branches yet offers to list them, and nothing to deploy.
+        self.branch_ready(branches=[])
+        page = self.call("GET", "/settings/version")[1]
+        self.assertIn("List branches", page)
+        self.assertNotIn("id='upbr'", page)
+        self.assertNotIn("Deploy ", page)
 
     def test_a_branch_name_that_is_not_valid_is_not_shown_and_does_not_break_the_page(self):
         for bad in (5, ["x"], {"a": 1}, True, "a<b>", "x.lock", "a/b.", ""):
@@ -3817,13 +3749,6 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(code, 200, bad)
             self.assertIn("Running <b class='uv'>a branch</b>", page, bad)
             self.assertNotIn("a&lt;b&gt;", page)
-
-    def test_a_branch_hub_with_no_list_yet_offers_to_list(self):
-        self.branch_ready(branches=[])
-        page = self.call("GET", "/settings/version")[1]
-        self.assertIn("List branches", page)
-        self.assertNotIn("id='upbr'", page)
-        self.assertNotIn("Deploy ", page)
 
     def test_listing_branches_needs_the_session_only(self):
         d = self.branch_ready()
@@ -3948,6 +3873,12 @@ class HirobaTest(unittest.TestCase):
             code = self.agent("POST", "/api/update/" + path, {"branch": "main", "sha": "d" * 40})[0]
             self.assertIn(code, (401, 403, 404), path)
         self.assertFalse((d / "request.json").exists())
+        # Nor the channel path, even with the passcode in the body.
+        self.assertIn("/api/update/channel", importlib.import_module("hub.reviewer").REVIEWER_PATHS)
+        d = self.channel_ready()
+        code = self.agent("POST", "/api/update/channel", {"channel": "main", "passcode": "correct horse"})[0]
+        self.assertIn(code, (401, 403, 404))
+        self.assertFalse((d / "request.json").exists())
 
     # ---------- channels: Releases, Main or a branch, chosen on Settings ----------
 
@@ -3997,15 +3928,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(post({}), 202)  # no list yet: switch first, then List branches
         self.assertNotIn("branch", json.loads((d / "request.json").read_text()))
 
-    def test_the_channel_path_is_reviewer_only_and_an_agent_cannot_use_it(self):
-        self.assertIn("/api/update/channel", importlib.import_module("hub.reviewer").REVIEWER_PATHS)
-        d = self.channel_ready()
-        self.s.config.TOKEN = "secret-abc"
-        self.reviewer()
-        code = self.agent("POST", "/api/update/channel", {"channel": "main", "passcode": "correct horse"})[0]
-        self.assertIn(code, (401, 403, 404))
-        self.assertFalse((d / "request.json").exists())
-
     def test_a_channel_change_is_refused_when_the_host_listed_no_channels(self):
         d = self.updater_ready(track="releases")  # an older updater: no allow_channels
         cookie = self.reviewer()
@@ -4047,6 +3969,17 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("After the switch, pick a branch to deploy. Only branches named dev/… are offered.", row)
         self.assertNotIn("Deploy ", page)
         self.assertIn("Check for updates", page)
+        for gone in ("List branches", "id='upbr'"):  # and no branch controls on Main
+            self.assertNotIn(gone, page)
+        cookie = self.reviewer()
+        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 409)
+        # On Branch, the row names the branch under test and the branch controls are there.
+        self.channel_ready("branch", branch="dev/0.22")
+        page = self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1]
+        self.assertIn("Channel <b class='uv'>Branch</b>", page)
+        self.assertIn("Branch dev/0.22: code under test.", page)
+        self.assertIn("List branches", page)
+        self.assertIn(">Deploy dev/0.22</button>", page)
 
     def test_the_branch_picker_drops_credits_even_when_an_old_updater_lists_it(self):
         self.branch_ready(branches=[{"name": "credits", "sha": "e" * 40}, {"name": "dev/x", "sha": "c" * 40}])
@@ -4062,19 +3995,6 @@ class HirobaTest(unittest.TestCase):
         src = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "updater" / "updater.py").read_text()
         m = re.search(r'HIROBA_SKIP_BRANCHES", "([^"]*)"', src)
         self.assertEqual(set(m.group(1).split(",")), set(upd.HIDDEN_BRANCHES))
-
-    def test_a_branch_channel_hub_shows_branch_controls_and_a_main_hub_does_not(self):
-        self.channel_ready("branch", branch="dev/0.22")
-        page = self.call("GET", "/settings/version")[1]
-        self.assertIn("Channel <b class='uv'>Branch</b>", page)
-        self.assertIn("Branch dev/0.22: code under test.", page)
-        self.assertIn("List branches", page)
-        self.assertIn(">Deploy dev/0.22</button>", page)
-        self.channel_ready("main")
-        for gone in ("List branches", "id='upbr'"):
-            self.assertNotIn(gone, self.call("GET", "/settings/version")[1])
-        cookie = self.reviewer()
-        self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 409)
 
     def test_a_dev_hub_on_releases_can_still_copy_when_the_host_has_a_source(self):
         self.s.config.DEV = True
@@ -4139,19 +4059,16 @@ class HirobaTest(unittest.TestCase):
         out = self.call("GET", "/")[1]
         self.assertIn("<div id='devstrip' role='note'>DEV · next-0.22 @ abc1234</div>", out)
         self.assertNotIn("chanstrip", out)
-
-    def test_the_hub_version_row_names_the_channel(self):
-        def row():
-            page = self.call("GET", "/settings")[1]
-            return html.unescape(re.search(r"href='/settings/version'[^>]*><span class='sx'><b class='sn'>[^<]+</b><span class='ss'>([^<]*)<", page).group(1))
-        run = {"sha": "abc1234" + "0" * 33, "subject": "hiroba 0.22.0: x", "tag": "v0.22.0"}
-        lat = {**run, "checked": time.time(), "fast_forward": True, "commits": []}
-        self.channel_ready("releases", running=run, latest=lat)
-        self.assertEqual(row(), "v0.22.0 · up to date")
-        self.channel_ready("main", running=run, latest=lat)
-        self.assertEqual(row(), "main @ abc1234")
-        self.channel_ready("branch", branch="next-0.22", running=run, latest=None)
-        self.assertEqual(row(), "branch next-0.22 @ abc1234")
+        # The dev strip escapes the branch, drops it when missing, and falls back to plain DEV on a damaged status file.
+        upd = self.tmp / ".review" / "update"
+        (upd / "status.json").write_text(json.dumps({"branch": "feat/<b>x", "running": {"sha": "abcdef1234567890"}}))
+        out = self.call("GET", "/settings")[1]
+        self.assertIn("<div id='devstrip' role='note'>DEV · feat/&lt;b&gt;x @ abcdef1</div>", out)
+        self.assertNotIn("feat/<b>x", out)
+        (upd / "status.json").write_text(json.dumps({"running": {"sha": "abcdef1234567890"}}))
+        self.assertIn("role='note'>DEV · abcdef1</div>", self.call("GET", "/")[1])
+        (upd / "status.json").write_text("not json")
+        self.assertIn("role='note'>DEV</div>", self.call("GET", "/")[1])
 
     def test_a_hostile_status_never_breaks_or_injects_into_the_settings_page(self):
         boom = "<img src=x onerror=alert(1)>"
@@ -4174,19 +4091,6 @@ class HirobaTest(unittest.TestCase):
                 self.assertNotIn(boom, out, path)
         (d / "status.json").write_text("[1, 2]")
         self.assertEqual(self.call("GET", "/settings/version")[0], 200)
-
-    def test_a_service_install_explains_that_channels_need_the_container(self):
-        with mock.patch("hub.pages.settings.in_container", return_value=False):
-            page = self.call("GET", "/settings/version")[1]
-        self.assertIn("Self-update isn't set up here", page)
-        self.assertIn("This hub runs as a service. Channels and self-update need the container install", page)
-        self.assertIn("<code>git pull</code> and <code>install.sh</code>", page)
-        self.assertNotIn("id='upch'", page)
-        with mock.patch("hub.pages.settings.in_container", return_value=True):
-            page = self.call("GET", "/settings/version")[1]
-        self.assertIn("ADMIN.md", page)
-        self.assertNotIn("runs as a service", page)
-        self.assertNotIn("chanstrip", self.call("GET", "/")[1])
 
     def test_the_hub_refuses_to_write_a_branch_name_the_updater_would_refuse(self):
         upd = importlib.import_module("hub.update")
@@ -4371,13 +4275,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn('"display": "standalone"', out)
         self.assertIn("rel='manifest'", self.call("GET", "/")[1])
 
-    def test_without_a_passcode_approvals_work_as_before(self):
-        rel = "decisions/[decision] pr 7.md"
-        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-        self.assertIn("Approvals aren't protected", self.call("GET", "/settings/reviewer")[1])
-        self.assertNotIn("id='signin'", self.call("GET", "/")[1])
-        self.assertEqual(self.call("POST", "/api/login", {"passcode": "x"})[0], 409)
-
     def test_only_the_signed_in_reviewer_can_message_sessions_as_the_user(self):
         self.s.config.TOKEN = "secret-abc"
         self.beat("beta")
@@ -4406,6 +4303,13 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<b>user</b><span class='vf'", page)
         self.assertIn("/api/say", self.s.REVIEWER_PATHS)
         self.assertNotIn("/api/say", self.s.AGENT_PATHS)
+        # By id: the message carries both ids; once the session has ended, it bounces.
+        c = self.hub_id("s-c", "gamma")
+        self.assertEqual(say({"to": c, "body": "stop"}, headers=cookie), 201)
+        m, = self.agent("GET", f"/api/inbox?as={c}")[1]["messages"]
+        self.assertEqual((m["from"], m["from_id"], m["verified"], m["to_id"]), ("user", "user", True, c))
+        self.agent("POST", "/api/beat", {"sid": "s-c", "state": "ended", "name": "gamma"})
+        self.assertEqual(say({"to": c, "body": "stop"}, headers=cookie), 410)
 
     def test_the_compose_box_and_message_list_escape_what_the_reviewer_sends(self):
         self.beat("beta")
@@ -4665,6 +4569,12 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(all(r != "decision/" for r in refs), refs)  # never an empty id
         titles = sorted(st.get("decision", r.split("/", 1)[1])["title"] for r in refs)
         self.assertEqual(titles, sorted(["本番デプロイ", "設定変更"]))
+        # Titles that differ only in their non-ASCII part share the ASCII rest: still one entry each.
+        for t in ("[decision] 一つ目 deploy", "[decision] 二つ目 deploy", "[decision] 三つ目 deploy"):
+            (self.tmp / "decisions" / (t + ".md")).write_text(CARD)
+            rel = "decisions/" + t + ".md"
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(len([e for e in st.index()["entries"] if e["ref"].startswith("decision/")]), 5)
 
     def test_acknowledging_a_heads_up_or_done_card_records_no_decision(self):
         st = self.ref_on()
@@ -4757,6 +4667,15 @@ class HirobaTest(unittest.TestCase):
         r = cli("propose", "rule/title-format", "--as", "coordinator", "--title", "Start titles with a letter", "--body", "GO - <title>.")
         self.assertIn("decisions/GO - rule title-format.md", r.stdout)
         self.assertEqual(cli("search", "zqxjv").stdout.strip(), "nothing found")
+        # --as takes a hub id, and inside Claude Code it can be left out: the source is the session's name either way.
+        env, _ = self.cli_env(url)
+        i = self.hub_id("s-r", "alpha")
+        r = self.board_cli(env, "ref", "set", "fact/x", "--as", i, "--title", "t", "--body", "b")
+        self.assertEqual(r.stdout.strip(), "saved fact/x (v1)")
+        self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/x").stdout)
+        r = self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "s-r"}, "ref", "set", "fact/y", "--title", "t", "--body", "b")
+        self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
+        self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
 
     def test_claude_memory_import_sends_work_facts_only(self):
         st = self.ref_on()
@@ -4934,33 +4853,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("refusing to start", r.stderr)
         self.assertIn("Re-run install.sh", r.stderr)
 
-    def test_install_sh_listens_on_the_configured_host(self):
-        home = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
-        fakes = home / "bin"
-        fakes.mkdir()
-        for name, out in (("uname", "Linux"), ("systemctl", ""), ("loginctl", ""), ("hostname", "192.0.2.20")):
-            (fakes / name).write_text("#!/bin/sh\n" + (f"echo '{out}'\n" if out else ""))
-            (fakes / name).chmod(0o755)
-        cfg = home / "config.json"
-        base = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}", "USER": "pi", "HIROBA_CONFIG": str(cfg)}
-        for k in ("XDG_CONFIG_HOME", "HIROBA_HOST"):
-            base.pop(k, None)
-        sock = home / ".config" / "systemd" / "user" / "hiroba.socket"
-
-        def install(*extra, **env):
-            r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "d"), "--port", "8790",
-                                "--python", sys.executable, *extra], env={**base, **env}, capture_output=True, text=True, timeout=30)
-            self.assertEqual(r.returncode, 0, r.stderr)
-            return [l for l in sock.read_text().splitlines() if l.startswith("ListenStream=")][0]
-        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # a fresh install listens on every address; Other machines (off) is the gate
-        cfg.write_text(json.dumps({"allowed_ips": ["192.0.2.9"]}))
-        self.assertEqual(install(), "ListenStream=0.0.0.0:8790")  # an allowlist changes nothing here
-        cfg.write_text(json.dumps({"host": "127.0.0.1", "token": "t"}))
-        self.assertEqual(install(), "ListenStream=127.0.0.1:8790")  # from the config file
-        self.assertEqual(install(HIROBA_HOST="192.0.2.20"), "ListenStream=192.0.2.20:8790")
-        self.assertEqual(install("--host", "198.51.100.1"), "ListenStream=198.51.100.1:8790")
-
     def test_board_py_rides_out_a_server_restart(self):
         import socket
         self.s.config.TOKEN = "secret-abc"
@@ -5095,8 +4987,10 @@ class HirobaTest(unittest.TestCase):
             f = fakes / name
             f.write_text(f"#!/bin/sh\necho \"{name} $*\" >> {log}\n" + (f"echo '{out}'\n" if out else ""))
             f.chmod(0o755)
-        env = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}", "USER": "pi"}
-        env.pop("XDG_CONFIG_HOME", None)
+        cfg = home / "config.json"
+        env = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}", "USER": "pi", "HIROBA_CONFIG": str(cfg)}
+        for k in ("XDG_CONFIG_HOME", "HIROBA_HOST"):
+            env.pop(k, None)
         r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
                             "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -5141,6 +5035,20 @@ class HirobaTest(unittest.TestCase):
                         "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
         self.assertIn("systemctl --user restart hiroba.socket", log.read_text())
 
+        # The address the socket listens on: an allowlist changes nothing, a host comes from the config file,
+        # then HIROBA_HOST, then --host.
+        def listen(*extra, **more):
+            r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
+                                "--python", "/usr/bin/python3", *extra], env={**env, **more}, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return [l for l in (units / "hiroba.socket").read_text().splitlines() if l.startswith("ListenStream=")][0]
+        cfg.write_text(json.dumps({"allowed_ips": ["192.0.2.9"]}))
+        self.assertEqual(listen(), "ListenStream=0.0.0.0:8790")
+        cfg.write_text(json.dumps({"host": "127.0.0.1", "token": "t"}))
+        self.assertEqual(listen(), "ListenStream=127.0.0.1:8790")
+        self.assertEqual(listen(HIROBA_HOST="192.0.2.20"), "ListenStream=192.0.2.20:8790")
+        self.assertEqual(listen("--host", "198.51.100.1"), "ListenStream=198.51.100.1:8790")
+
     def test_dockerfile_copies_folders_not_a_list_of_py_files(self):
         # A per-file list goes stale the moment serve.py is split: the image would build and then fail to start.
         lines = [l.split() for l in (SERVER / "container" / "Dockerfile").read_text().splitlines() if l.startswith("COPY ")]
@@ -5163,18 +5071,6 @@ class HirobaTest(unittest.TestCase):
         # Nothing per-hub stays hard-coded.
         for fixed in ("container_name: hiroba", "image: hiroba:latest", "- ${HOME}/.config/hiroba:/config:ro"):
             self.assertNotIn(fixed, lines)
-
-    def test_agent_messages_panel_follows_its_setting(self):
-        self.assertIn("Agent messages", self.call("GET", "/settings/features")[1])
-        self.named("beta")
-        self.s.post_message("alpha", "beta", "hello")
-        self.assertEqual(self.call("POST", "/api/settings", {"features": {"messages": False}})[0], 200)
-        page = self.call("GET", "/board")[1]
-        self.assertNotIn("Agent messages", page)
-        self.assertNotIn("hello", page)
-        # The panel is display only: agents still get their messages with it off.
-        self.s.config.TOKEN = "secret-abc"
-        self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta")[1]["messages"]], ["hello"])
 
     def test_two_agents_message_each_other_through_the_cli(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5379,25 +5275,13 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "abc-123"}, "whoami").stdout.strip(), want)
         self.assertEqual(self.board_cli({**env, "HIROBA_SESSION": i}, "whoami").stdout.strip(), want)
         self.assertEqual(json.loads(self.board_cli(env, "whoami", "--as", i, "--json").stdout)["id"], i)
+        # Other commands find it the same way: inside Claude Code, status needs no --as.
+        self.assertEqual(self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "abc-123"}, "status", "--task", "t3").stdout.strip(),
+                         f"status saved for hiroba-dev ({i})")
         r = self.board_cli(env, "whoami", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("pass --as", r.stderr)
         self.assertNotIn("secret-abc", r.stdout + r.stderr)
-
-    def test_board_py_join_registers_a_session_by_hand_and_leave_ends_it(self):
-        self.s.config.TOKEN = "secret-abc"
-        env, _ = self.cli_env(self.live())
-        other = self.hub_id("s-o", "other")
-        out = self.board_cli(env, "join", "--name", "scratch").stdout.strip()
-        m = re.fullmatch(r"You are ([a-z2-9]{4,6}) \(scratch\)\. Use --as \1\.", out)
-        self.assertIsNotNone(m, out)
-        i = m[1]
-        self.assertTrue(self.s.ids.is_id(i))
-        self.assertRegex(self.board_cli(env, "send", "--as", other, "--to", i, "x").stdout, rf"^sent #1 to scratch \({i}\)")
-        self.assertEqual(self.board_cli(env, "leave", "--as", i).stdout.strip(), f"left {i}")
-        r = self.board_cli(env, "send", "--as", other, "--to", i, "again", check=False)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("ended", r.stderr)
 
     def test_board_py_against_a_hub_without_session_ids_works_by_name(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5426,25 +5310,12 @@ class HirobaTest(unittest.TestCase):
         self.assertRegex(self.board_cli(env, "claim", "backlog/x.md", "--as", i).stdout, r"^claimed backlog/x\.md until ")
         self.assertEqual(self.hub_id("abc-123", "beta"), i)  # renamed
         self.assertEqual(self.board_cli(env, "status", "--as", "alpha", "--task", "t2").stdout.strip(), f"status saved for beta ({i})")
+        self.assertRegex(self.board_cli(env, "list").stdout, rf"(?m)^{i} beta: idle \d+m \| t2 \| was alpha$")  # list shows the rename
         j = self.hub_id("abc-999", "gamma")
         r = self.board_cli(env, "claim", "backlog/x.md", "--as", j, check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"held by alpha ({i}) until", r.stdout)  # the label it was claimed under
         self.assertEqual(self.board_cli(env, "release", "backlog/x.md", "--as", "beta").stdout.strip(), "released backlog/x.md")
-
-    def test_board_py_status_needs_no_as_inside_claude_code(self):
-        self.s.config.TOKEN = "secret-abc"
-        env, _ = self.cli_env(self.live(), CLAUDE_CODE_SESSION_ID="abc-123")
-        i = self.hub_id("abc-123", "alpha")
-        self.assertEqual(self.board_cli(env, "status", "--task", "t3").stdout.strip(), f"status saved for alpha ({i})")
-
-    def test_board_py_list_shows_ids_names_and_renames(self):
-        self.s.config.TOKEN = "secret-abc"
-        env, _ = self.cli_env(self.live())
-        i = self.hub_id("abc-123", "alpha")
-        self.board_cli(env, "status", "--as", i, "--task", "t2")
-        self.hub_id("abc-123", "beta")
-        self.assertRegex(self.board_cli(env, "list").stdout, rf"(?m)^{i} beta: idle \d+m \| t2 \| was alpha$")
 
     def test_board_py_status_on_files_alone_mints_and_reuses_an_id(self):
         env, _ = self.cli_env("", HIROBA_ROOT=str(self.tmp), HIROBA_PORT="9")
@@ -5464,8 +5335,20 @@ class HirobaTest(unittest.TestCase):
 
     def test_board_py_send_explains_a_bounce_and_exits_1(self):
         env, _, a, b = self.two_sessions()
-        gone = re.search(r"You are (\w+)", self.board_cli(env, "join", "--name", "gone").stdout)[1]
-        self.board_cli(env, "leave", "--as", gone)
+        # --re answers the sender without --to; with neither, it says what is missing.
+        self.board_cli(env, "send", "--as", a, "--to", b, "question")
+        self.assertRegex(self.board_cli(env, "send", "--as", b, "--re", "1", "ok").stdout, rf"^sent #2 to alpha \({a}\)")
+        r = self.board_cli(env, "send", "--as", b, "x", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--to or --re", r.stderr)
+        # A session registered by hand with join takes mail until it leaves; after that a send bounces.
+        out = self.board_cli(env, "join", "--name", "gone").stdout.strip()
+        m = re.fullmatch(r"You are ([a-z2-9]{4,6}) \(gone\)\. Use --as \1\.", out)
+        self.assertIsNotNone(m, out)
+        gone = m[1]
+        self.assertTrue(self.s.ids.is_id(gone))
+        self.assertRegex(self.board_cli(env, "send", "--as", a, "--to", gone, "x").stdout, rf"^sent #3 to gone \({gone}\)")
+        self.assertEqual(self.board_cli(env, "leave", "--as", gone).stdout.strip(), f"left {gone}")
         r = self.board_cli(env, "send", "--as", a, "--to", gone, "x", check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("ended", r.stderr)
@@ -5480,14 +5363,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertTrue(d1 in r.stderr and d2 in r.stderr, r.stderr)
         self.assertNotIn("inbox error", r.stderr)
-
-    def test_board_py_send_re_without_to_answers_the_sender(self):
-        env, _, a, b = self.two_sessions()
-        self.board_cli(env, "send", "--as", a, "--to", b, "question")
-        self.assertRegex(self.board_cli(env, "send", "--as", b, "--re", "1", "ok").stdout, rf"^sent #2 to alpha \({a}\)")
-        r = self.board_cli(env, "send", "--as", b, "x", check=False)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--to or --re", r.stderr)
 
     def test_board_py_inbox_prints_the_senders_id_and_keeps_its_place_by_id(self):
         env, state, a, b = self.two_sessions()
@@ -5514,28 +5389,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("#1 ", out)
         self.assertEqual((state / "hiroba" / f"inbox-{b}.cursor").read_text(), "2")
         self.assertTrue((state / "hiroba" / f"clicks-{b}.cursor").exists())
-
-    def test_board_py_wait_and_signal_use_the_id_cursors(self):
-        env, state, a, b = self.two_sessions()
-        self.board_cli(env, "send", "--as", a, "--to", b, "ping")
-        self.assertEqual(json.loads(self.board_cli(env, "signal", "--as", "beta").stdout)["pending"], 1)
-        self.assertIn("ping", self.board_cli(env, "wait", "--as", "beta", "--timeout", "0").stdout)
-        self.assertEqual(json.loads(self.board_cli(env, "signal", "--as", b).stdout)["pending"], 0)
-        self.assertTrue((state / "hiroba" / f"clicks-{b}.cursor").exists())
-        self.assertTrue((state / "hiroba" / f"inbox-{b}.cursor").exists())
-
-    def test_board_py_ref_commands_take_an_id_or_nothing_for_as(self):
-        self.ref_on()
-        env, _ = self.cli_env(self.live())
-        i = self.hub_id("s-r", "alpha")
-        r = self.board_cli(env, "ref", "set", "fact/x", "--as", i, "--title", "t", "--body", "b")
-        self.assertEqual(r.stdout.strip(), "saved fact/x (v1)")
-        self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/x").stdout)
-        r = self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "s-r"}, "ref", "set", "fact/y", "--title", "t", "--body", "b")
-        self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
-        self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
-
-    # ---------- session ids: who is asking, and the single-machine rule ----------
 
     def paired_key(self, name, ip):
         d = self.pair(name=name, ip=ip)
@@ -5601,20 +5454,6 @@ class HirobaTest(unittest.TestCase):
         code, _ = self.via_proxy("POST", "/api/message", body, real="127.0.0.1")
         self.assertNotEqual(code, 201)
 
-    def test_every_page_links_the_icons_and_they_are_served_with_their_types(self):
-        for path in ("/", "/settings", "/board", "/login"):
-            page = self.call("GET", path)[1]
-            self.assertRegex(page, r"<link rel='icon' type='image/svg\+xml' href='/_static/favicon-cream\.svg\?v=\w+'>", path)
-            self.assertRegex(page, r"<link rel='apple-touch-icon' href='/_static/apple-touch-icon-cream\.png\?v=\w+'>", path)
-        self.assertRegex(self.call("GET", "/")[1], r"<img class='logo' src='/_static/logo-cream\.svg\?v=\w+' alt=''>")
-        for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"), ("logo-blue.svg", "image/svg+xml"),
-                            ("apple-touch-icon.png", "image/png"), ("apple-touch-icon-pink.png", "image/png"),
-                            ("preview.js", "text/javascript")):
-            raw = self.call("GET", "/_static/" + name)[1]
-            self.assertIn("200", raw.split("\r\n", 1)[0], name)
-            self.assertIn("Content-Type: " + ctype, raw, name)
-        self.assertIn("Content-Type: image/svg+xml", self.call("GET", "/favicon.ico")[1])
-
     def test_a_browser_on_this_machine_is_never_a_local_caller(self):
         # Any page the browser visits can fire requests at 127.0.0.1; browsers always mark them.
         self.s.config.TOKEN = ""
@@ -5631,25 +5470,13 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- session ids: the heartbeat and /api/session ----------
 
-    def test_the_first_heartbeat_gets_an_id_and_later_ones_keep_it(self):
-        self.s.config.TOKEN = "secret-abc"
-        code, d = self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "Hiroba Dev"})
-        self.assertEqual((code, d["ok"], d["name"]), (200, True, "hiroba-dev"))
-        self.assertRegex(d["id"], r"^[a-hjkmnp-z][a-hjkmnp-z2-9]{3}$")
-        self.assertEqual(self.hub_id("abc-123", "Hiroba Dev"), d["id"])
-        self.assertNotEqual(self.hub_id("xyz-789", "other"), d["id"])
-
-    def test_a_renamed_session_keeps_its_id(self):
-        self.s.config.TOKEN = "secret-abc"
-        i = self.hub_id("abc-123", "alpha")
-        self.assertEqual(self.hub_id("abc-123", "beta"), i)
-        code, d = self.agent("GET", f"/api/session?as={i}")
-        self.assertEqual((code, d["name"], d["was"]), (200, "beta", "alpha"))
-        self.assertIn("alpha", d["names"])
-
     def test_session_lookup_by_host_session_id_by_id_and_by_name(self):
         self.s.config.TOKEN = "secret-abc"
-        i = self.hub_id("abc-123", "Alpha")
+        code, d = self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "Alpha"})
+        self.assertEqual((code, d["ok"], d["name"]), (200, True, "alpha"))  # the first heartbeat gets an id
+        self.assertRegex(d["id"], r"^[a-hjkmnp-z][a-hjkmnp-z2-9]{3}$")
+        i = d["id"]
+        self.assertEqual(self.hub_id("abc-123", "Alpha"), i)  # and later ones keep it
         for q in ("sid=abc-123", f"as={i}", "as=Alpha"):
             code, d = self.agent("GET", "/api/session?" + q)
             self.assertEqual((code, d["id"]), (200, i), q)
@@ -5658,6 +5485,12 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual((code, d["error"]), (404, "unknown"), q)
         self.assertEqual(self.call("GET", "/api/session?sid=abc-123", ip="10.0.0.5")[0], 401)
         self.assertEqual(len(self.s.ids.load(self.tmp)["sessions"]), 1)  # looking never registers anyone
+        # A rename keeps the id, and the lookup says what it was called before.
+        self.assertEqual(self.hub_id("abc-123", "beta"), i)
+        code, d = self.agent("GET", f"/api/session?as={i}")
+        self.assertEqual((code, d["name"], d["was"]), (200, "beta", "alpha"))
+        self.assertIn("alpha", d["names"])
+        self.assertNotEqual(self.hub_id("xyz-789", "other"), i)  # another host session gets its own
 
     def test_a_host_without_heartbeats_registers_and_ends_by_hand(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5671,9 +5504,7 @@ class HirobaTest(unittest.TestCase):
         claude = self.hub_id("abc-123", "alpha")
         code, d = self.agent("POST", "/api/session", {"as": claude, "end": True})
         self.assertEqual((code, d["error"]), (400, "bad"))  # a host session ends by its heartbeat
-
-    def test_resolving_an_actor_mints_a_named_session_for_an_unknown_name(self):
-        self.s.config.TOKEN = "secret-abc"
+        # A name nobody answers to yet becomes a named session, once.
         code, d = self.agent("POST", "/api/session", {"as": "codex-fix"})
         self.assertEqual((code, d["kind"], d["name"]), (200, "name", "codex-fix"))
         self.assertEqual(self.agent("POST", "/api/session", {"as": "codex-fix"})[1]["id"], d["id"])
@@ -5690,13 +5521,13 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("POST", "/api/status", {"as": i, "task": "x"}, token=k2)[0], 403)
         self.assertEqual(self.agent("POST", "/api/status", {"as": i, "task": "x"}, token=k1)[0], 200)
         self.assertEqual(self.agent("GET", f"/api/session?as={i}", token=k2)[0], 200)  # who someone is stays readable
-
-    def test_agents_cannot_take_the_name_hub(self):
-        self.s.config.TOKEN = "secret-abc"
-        self.assertEqual(self.agent("POST", "/api/message", {"from": "hub", "to": "*", "body": "x"})[0], 400)
-        self.assertEqual(self.agent("POST", "/api/message", {"from": "user", "to": "*", "body": "x"})[0], 400)
-
-    # ---------- session ids: status, claims, drafts ----------
+        # Nor read its mail or send as it.
+        other = self.hub_id("s-o", "other")
+        for token, want in ((k2, 403), (k1, 200)):
+            self.assertEqual(self.agent("GET", f"/api/inbox?as={i}", token=token)[0], want)
+            self.assertEqual(self.agent("GET", f"/api/wait?as={i}&timeout=0", token=token)[0], want)
+        self.assertEqual(self.agent("POST", "/api/message", {"from": i, "to": other, "body": "x"}, token=k2)[0], 403)
+        self.assertEqual(self.agent("POST", "/api/message", {"from": i, "to": other, "body": "x"}, token=k1)[0], 201)
 
     def test_a_status_is_stored_under_the_id_whatever_name_it_was_sent_as(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5720,13 +5551,6 @@ class HirobaTest(unittest.TestCase):
         code, d = self.agent("POST", "/api/claim", {"as": j, "card": card})
         self.assertEqual((code, d["claimed"], d["claim"]["owner_id"]), (409, False, i))
         self.assertEqual(self.agent("POST", "/api/release", {"as": "alpha", "card": card})[1]["result"], "released")
-
-    def test_a_posted_card_remembers_its_owners_id(self):
-        self.s.config.TOKEN = "secret-abc"
-        i = self.hub_id("abc-123", "Hiroba")
-        code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": "Mine", "content": "x", "as": i})
-        self.assertEqual((code, d), (201, {"path": "github/Mine.md", "owner": "hiroba", "owner_id": i}))
-        self.assertEqual(self.s.load_owners()["github/Mine.md"]["owner_id"], i)
 
     def test_an_unknown_or_foreign_as_gets_a_json_error_not_a_guess(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5775,19 +5599,17 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(b, d["message"])
         self.assertFalse(self.s.MSGLOG.exists() and self.s.MSGLOG.read_text())
 
-    def test_an_ambiguous_name_is_refused_with_the_candidate_ids(self):
-        a, _ = self.pair_of()
-        x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
-        code, d = self.agent("POST", "/api/message", {"from": a, "to": "atlas", "body": "hi"})
-        self.assertEqual((code, d["error"], {c["id"] for c in d["candidates"]}), (409, "ambiguous", {x, y}))
-        self.assertEqual(self.agent("POST", "/api/message", {"from": a, "to": x, "body": "hi"})[0], 201)
-
     def test_an_unknown_recipient_is_refused_with_close_matches(self):
         a, b = self.pair_of()
         code, d = self.agent("POST", "/api/message", {"from": a, "to": "bta", "body": "hi"})
         self.assertEqual((code, d["error"], d["candidates"][0]["id"]), (404, "unknown", b))
         code, d = self.agent("POST", "/api/message", {"from": a, "to": "zzzz", "body": "hi"})
         self.assertEqual((code, d["candidates"]), (404, []))
+        # A name two sessions share is refused with both ids; either id gets through.
+        x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
+        code, d = self.agent("POST", "/api/message", {"from": a, "to": "atlas", "body": "hi"})
+        self.assertEqual((code, d["error"], {c["id"] for c in d["candidates"]}), (409, "ambiguous", {x, y}))
+        self.assertEqual(self.agent("POST", "/api/message", {"from": a, "to": x, "body": "hi"})[0], 201)
 
     def test_a_reply_without_to_goes_to_the_sender_of_the_message_it_answers(self):
         a, b = self.pair_of()
@@ -5810,6 +5632,11 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", f"/api/inbox?as={c}&after=0")[1]["messages"], [])
         self.agent("POST", "/api/message", {"from": a, "to": "*", "body": "fresh"})
         self.assertEqual([m["body"] for m in self.agent("GET", f"/api/inbox?as={c}&after=0")[1]["messages"]], ["fresh"])
+        # The same for a heartbeat file from an old local hook: it gets its id on the next board read,
+        # starting after what is already in the log.
+        self.beat("delta")
+        self.s.board_data()
+        self.assertEqual(self.s.ids.by_sid(self.tmp, "delta")["m0"], 2)
 
     def test_mail_sent_to_a_name_before_ids_reaches_the_session_that_had_it(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5864,27 +5691,6 @@ class HirobaTest(unittest.TestCase):
                          [("fyi again", False, False), ("everyone stop", True, True)])
         self.assertEqual(got["waking"], 1)
 
-    def test_one_machine_cannot_read_or_send_as_another_machines_id(self):
-        self.s.config.TOKEN = "secret-abc"
-        k1, k2 = self.paired_key("laptop", "10.0.0.9"), self.paired_key("pi", "10.0.0.8")
-        b = self.agent("POST", "/api/beat", {"sid": "s-b", "state": "idle", "name": "beta"}, token=k1)[1]["id"]
-        a = self.hub_id("s-a", "alpha")
-        for token, want in ((k2, 403), (k1, 200)):
-            self.assertEqual(self.agent("GET", f"/api/inbox?as={b}", token=token)[0], want)
-            self.assertEqual(self.agent("GET", f"/api/wait?as={b}&timeout=0", token=token)[0], want)
-        self.assertEqual(self.agent("POST", "/api/message", {"from": b, "to": a, "body": "x"}, token=k2)[0], 403)
-        self.assertEqual(self.agent("POST", "/api/message", {"from": b, "to": a, "body": "x"}, token=k1)[0], 201)
-
-    def test_the_reviewer_messages_a_session_by_id_and_a_dead_one_bounces(self):
-        a, b = self.pair_of()
-        cookie = self.signed_in()
-        self.assertEqual(self.call("POST", "/api/say", {"to": b, "body": "stop"}, headers=cookie)[0], 201)
-        m, = self.agent("GET", f"/api/inbox?as={b}")[1]["messages"]
-        self.assertEqual((m["from"], m["from_id"], m["verified"], m["to_id"]), ("user", "user", True, b))
-        self.agent("POST", "/api/beat", {"sid": "s-b", "state": "ended", "name": "beta"})
-        code, out = self.call("POST", "/api/say", {"to": b, "body": "stop"}, headers=cookie)
-        self.assertEqual(code, 410)
-
     def test_a_named_session_folded_into_a_host_session_keeps_its_mail_and_cursor(self):
         a, _ = self.pair_of()
         n = self.agent("GET", "/api/inbox?as=coordinator")[1]["me"]["id"]
@@ -5901,6 +5707,8 @@ class HirobaTest(unittest.TestCase):
         a, b = self.pair_of()
         text = "Destination: PR #5\n\n## Draft\n\nhi"
         code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": "Mine", "content": text, "as": a})
+        self.assertEqual((code, d), (201, {"path": "github/Mine.md", "owner": "alpha", "owner_id": a}))
+        self.assertEqual(self.s.load_owners()["github/Mine.md"]["owner_id"], a)
         rel = d["path"]
         self.hub_id("s-a", "alpha-renamed")
         sha = hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()
@@ -6004,17 +5812,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads((self.tmp / ".sessions" / "by-id" / f"{a}.json").read_text())["task"], "from the old board.py")
         self.assertFalse((self.tmp / ".sessions" / "by-name" / "alpha.json").exists())
 
-    def test_a_heartbeat_file_written_by_an_old_local_hook_gets_an_id_on_the_next_board_read(self):
-        log = self.tmp / ".messages" / "log.jsonl"
-        log.parent.mkdir()
-        log.write_text('{"id": 1, "from": "x", "to": "*", "body": "a"}\n{"id": 2, "from": "x", "to": "*", "body": "b"}\n')
-        self.beat("alpha")
-        self.s.board_data()
-        rec = self.s.ids.by_sid(self.tmp, "alpha")
-        self.assertEqual(rec["m0"], 2)  # it starts after what is already in the log
-
-    # ---------- session ids: the pages ----------
-
     def test_two_sessions_with_one_name_are_two_cards(self):
         self.s.config.TOKEN = "secret-abc"
         x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
@@ -6035,17 +5832,6 @@ class HirobaTest(unittest.TestCase):
         for key in ("task", "state", "listening", "was", "aka", "names", "host", "kind", "card", "blocker", "ts"):
             self.assertIn(key, s)
         self.assertEqual((s["task"], d["claims"][0]["owner_id"]), ("t", a))
-
-    def test_the_messages_tab_shows_ids_and_ticks_by_the_readers_id(self):
-        a, b = self.pair_of()
-        self.agent("POST", "/api/message", {"from": a, "to": b, "body": "hi"})
-        page = self.call("GET", "/board/messages")[1]
-        self.assertIn(f"<b>alpha</b><code class='sid'>{a}</code>", page)
-        self.assertIn(f"<b>beta</b><code class='sid'>{b}</code>", page)
-        self.assertIn("<span class='tk' title='not read by beta yet'>…</span>#1", page)
-        self.agent("GET", f"/api/inbox?as={b}&after=0")
-        self.agent("GET", f"/api/inbox?as={b}&after=1")
-        self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", self.call("GET", "/board/messages")[1])
 
     def test_board_list_prints_ids_and_still_reads_a_hub_without_them(self):
         a, b = self.pair_of()
@@ -6083,14 +5869,13 @@ class HirobaTest(unittest.TestCase):
         meta = json.loads((self.tmp / ".sessions" / "meta" / f"{a}.json").read_text())
         self.assertEqual((meta["os"], meta["via_os"]), ("Darwin arm64", "hook"))
         self.assertNotIn("os", got)   # kept in the meta file for the page, not in the public record
-
-    def test_a_beat_without_details_changes_nothing_and_a_session_without_any_reads_blank(self):
-        self.s.config.TOKEN = "secret-abc"
-        a = self.hub_id("s-a", "alpha", model="claude-a", effort="low")
-        self.hub_id("s-a", "alpha")
-        self.hub_id("s-a", "alpha", model="", effort=None)   # empty is "no change", never "clear"
-        got = self.agent("GET", f"/api/session?as={a}")[1]
+        # A beat without details changes nothing: empty is "no change", never "clear".
+        c = self.hub_id("s-c", "gamma", model="claude-a", effort="low")
+        self.hub_id("s-c", "gamma")
+        self.hub_id("s-c", "gamma", model="", effort=None)
+        got = self.agent("GET", f"/api/session?as={c}")[1]
         self.assertEqual((got["model"], got["effort"]), ("claude-a", "low"))
+        # A session that never sent any reads blank.
         b = self.hub_id("s-b", "beta")
         got = self.agent("GET", f"/api/session?as={b}")[1]
         self.assertEqual((got["model"], got["effort"], got["mode"], got["agent_version"], got["client"]), ("",) * 5)
@@ -6149,9 +5934,7 @@ class HirobaTest(unittest.TestCase):
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha"})
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "idle", "name": "alpha"})
         self.assertEqual([e["t"] for e in self.evs(a)], ["start", "end", "resume"])
-
-    def test_history_the_session_call_starts_ends_and_resumes_a_hand_registered_session(self):
-        self.s.config.TOKEN = "secret-abc"
+        # The same through /api/session, for a session registered by hand.
         code, d = self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "hand"})
         i = d["id"]
         self.agent("POST", "/api/session", {"sid": "cli-1", "kind": "cli", "name": "hand"})
@@ -6211,6 +5994,11 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.evs(b, "click", "post"), [])
         raw = (self.tmp / ".sessions" / "log" / f"{a}.jsonl").read_text() + (self.tmp / ".sessions" / "meta" / f"{a}.json").read_text()
         self.assertNotIn("SECRET-NOTE", raw)
+        # A click on a card nobody owns lands in no session's history.
+        other = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": other, "action": "accepted", "sha": self.sha(other)})[0], 200)
+        self.assertEqual([e for p in (self.tmp / ".sessions" / "log").glob("*.jsonl")
+                          for e in p.read_text().splitlines() if '"click"' in e and "pr 7.md" in e], [])
 
     def test_history_a_click_on_a_finding_names_the_finding_and_a_refused_click_logs_nothing(self):
         a, _b = self.pair_of()
@@ -6222,14 +6010,6 @@ class HirobaTest(unittest.TestCase):
         ev, = self.evs(a, "click")
         self.assertEqual((ev["rel"], ev["item"], ev["action"]), (rel, "F2", "verdict"))
         self.assertNotIn("SECRET", json.dumps(ev))
-
-    def test_history_a_click_on_a_card_nobody_owns_logs_nothing(self):
-        a, _b = self.pair_of()
-        rel = "decisions/[decision] pr 7.md"
-        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-        self.assertFalse((self.tmp / ".sessions" / "log").exists() and
-                         [e for p in (self.tmp / ".sessions" / "log").glob("*.jsonl")
-                          for e in p.read_text().splitlines() if '"click"' in e])
 
     def test_history_a_direct_message_is_logged_at_both_ends_with_its_offset_and_no_body(self):
         a, b = self.pair_of()
@@ -6285,7 +6065,7 @@ class HirobaTest(unittest.TestCase):
         return code, out.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in out else out
 
     def test_status_summary_sets_the_session_summary_once_for_the_hub_path(self):
-        a, _ = self.pair_of()
+        a, b = self.pair_of()
         code, _ = self.agent("POST", "/api/status", {"as": a, "summary": "Moved the checks.\x01 Left: CI."})
         self.assertEqual(code, 200)
         self.assertEqual(self.sl_meta(a)["summary"], "Moved the checks. Left: CI.")
@@ -6296,12 +6076,10 @@ class HirobaTest(unittest.TestCase):
         code, html = self.sp(a)
         self.assertIn("Moved the checks. Left: CI.", html)
         self.assertNotIn("<span class='meta'>auto</span>", html)
-
-    def test_the_local_board_status_summary_writes_the_same_meta_and_event(self):
-        a, _ = self.pair_of()
-        self.s.board.set_status(self.tmp, a, summary="Done: the page. Left: tests.", from_cwd=False, label="alpha")
-        self.assertEqual(self.sl_meta(a)["summary"], "Done: the page. Left: tests.")
-        self.assertEqual(len([e for e in self.s.sessions.sessionlog.tail(self.tmp, a) if e["t"] == "summary"]), 1)
+        # The local board.py path writes the same meta and one event.
+        self.s.board.set_status(self.tmp, b, summary="Done: the page. Left: tests.", from_cwd=False, label="beta")
+        self.assertEqual(self.sl_meta(b)["summary"], "Done: the page. Left: tests.")
+        self.assertEqual(len([e for e in self.s.sessions.sessionlog.tail(self.tmp, b) if e["t"] == "summary"]), 1)
 
     def test_a_session_without_a_summary_shows_an_auto_line_from_its_counters_and_status(self):
         import hub.pages.session as ps
@@ -6310,10 +6088,19 @@ class HirobaTest(unittest.TestCase):
                                          {"task": "fix <b>x</b>", "blocker": "the key", "blocker_since": time.time() - 2400}),
                          "3 cards posted (2 accepted), 5 messages, blocked 40 min on the key, last task fix <b>x</b>")
         self.assertEqual(ps.auto_summary({"counts": {"posted": 1}}, {}), "1 card posted")
-        a, _ = self.pair_of()
+        a, b = self.pair_of()
         self.s.board.set_status(self.tmp, a, task="build <i>it</i>", from_cwd=False, label="alpha")
         code, html = self.sp(a)
         self.assertIn("last task build &lt;i&gt;it&lt;/i&gt;</p><span class='meta'>auto</span>", html)
+        # When ids are folded into one session, their counters add up in the survivor's line.
+        sl = self.s.sessions.sessionlog
+        sl.bump(self.tmp, a, "posted", 2)
+        sl.bump(self.tmp, b, "posted", 3)
+        sl.bump(self.tmp, b, "msg_in", 4)
+        with mock.patch.object(self.s.ids, "ids_of", return_value={a, b}):
+            html = self.sp(a)[1]
+        self.assertIn("5 cards posted", html)
+        self.assertIn("4 messages", html)
 
     def test_session_page_renders_a_live_session_with_its_details_state_and_timeline(self):
         a, b = self.pair_of()
@@ -6613,17 +6400,6 @@ class HirobaTest(unittest.TestCase):
                         str(self.tmp / "decisions" / "x.md"), "/etc/hosts", "", None):
                 self.assertNotIn("<a ", sp.card_link(bad), bad)
 
-    def test_a_folded_ids_counters_add_to_the_survivors_summary_line(self):
-        a, b = self.pair_of()
-        sl = self.s.sessions.sessionlog
-        sl.bump(self.tmp, a, "posted", 2)
-        sl.bump(self.tmp, b, "posted", 3)
-        sl.bump(self.tmp, b, "msg_in", 4)
-        with mock.patch.object(self.s.ids, "ids_of", return_value={a, b}):
-            html = self.sp(a)[1]
-        self.assertIn("5 cards posted", html)
-        self.assertIn("4 messages", html)
-
     def test_a_status_or_claim_for_a_forgotten_or_unknown_id_recreates_no_log(self):
         a, _b = self.pair_of()
         gone = self.named("gone")[0]
@@ -6733,14 +6509,12 @@ class HirobaTest(unittest.TestCase):
         a = self.hub_id("s-a", "alpha", last_prompt="secret prompt", prompt="secret prompt", model="m")
         self.assertEqual(self.sl_meta(a), {"model": "m"})
         self.assertNotIn("secret prompt", json.dumps(self.agent("GET", f"/api/session?as={a}")[1]))
-
-    def test_a_changed_model_is_logged_and_a_self_report_does_not_beat_a_hook(self):
-        self.s.config.TOKEN = "secret-abc"
-        a = self.hub_id("s-a", "alpha", model="claude-a", via="hook")
-        self.hub_id("s-a", "alpha", model="claude-b", via="hook")
-        self.hub_id("s-a", "alpha", model="guess", via="self")
-        self.assertEqual(self.agent("GET", f"/api/session?as={a}")[1]["model"], "claude-b")
-        ev, = [e for e in self.s.sessions.sessionlog.tail(self.tmp, a) if e["t"] == "model"]
+        # What does land: a model change from a hook is logged, and a self-report does not beat a hook.
+        b = self.hub_id("s-b", "beta", model="claude-a", via="hook")
+        self.hub_id("s-b", "beta", model="claude-b", via="hook")
+        self.hub_id("s-b", "beta", model="guess", via="self")
+        self.assertEqual(self.agent("GET", f"/api/session?as={b}")[1]["model"], "claude-b")
+        ev, = [e for e in self.s.sessions.sessionlog.tail(self.tmp, b) if e["t"] == "model"]
         self.assertEqual((ev["t"], ev["from"], ev["to"]), ("model", "claude-a", "claude-b"))
 
     def test_a_refused_beat_leaves_no_details_behind(self):
@@ -6758,29 +6532,13 @@ class HirobaTest(unittest.TestCase):
         self.s.sync_sessions()
         self.assertEqual(self.sl_meta(i)["model"], "claude-b")
 
-    def test_forgetting_a_session_deletes_its_event_log_and_details_but_not_anyone_elses(self):
+    def test_a_session_silent_past_the_window_is_forgotten_and_its_id_never_comes_back(self):
         self.s.config.TOKEN = "secret-abc"
         c, keep = self.hub_id("s-c", "gamma"), self.hub_id("s-keep", "kept")
         sl = self.s.sessions.sessionlog
         for i in (c, keep):
             sl.append(self.tmp, i, "task", text="x")
             sl.update_meta(self.tmp, i, {"model": "claude-a"})
-        self.backdate(c, 5)
-        f = self.tmp / ".sessions" / "s-c.json"
-        beat = json.loads(f.read_text())
-        beat["ts"] -= 5 * 86400
-        f.write_text(json.dumps(beat))
-        self.assertEqual(self.s.purge_sessions(), 1)
-        self.assertEqual((sl.tail(self.tmp, c), sl.get_meta(self.tmp, c)), ([], {}))
-        self.assertFalse((self.tmp / ".sessions" / "log" / f"{c}.jsonl").exists())
-        self.assertFalse((self.tmp / ".sessions" / "meta" / f"{c}.json").exists())
-        self.assertEqual(len([e for e in sl.tail(self.tmp, keep) if e["t"] == "task"]), 1)
-        self.assertEqual(sl.get_meta(self.tmp, keep)["model"], "claude-a")
-
-    def test_a_session_silent_past_the_window_is_forgotten_and_its_id_never_comes_back(self):
-        self.s.config.TOKEN = "secret-abc"
-        c = self.hub_id("s-c", "gamma")
-        self.hub_id("s-keep", "kept")
         self.backdate(c, 5)
         f = self.tmp / ".sessions" / "s-c.json"
         beat = json.loads(f.read_text())
@@ -6795,6 +6553,12 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("gamma", retired)  # only the id is kept
         taken = {r["id"] for r in self.s.ids._retired_rows(self.tmp)}
         self.assertIn(c, taken)
+        # Its event log and details go too, and nobody else's.
+        self.assertEqual((sl.tail(self.tmp, c), sl.get_meta(self.tmp, c)), ([], {}))
+        self.assertFalse((self.tmp / ".sessions" / "log" / f"{c}.jsonl").exists())
+        self.assertFalse((self.tmp / ".sessions" / "meta" / f"{c}.json").exists())
+        self.assertEqual(len([e for e in sl.tail(self.tmp, keep) if e["t"] == "task"]), 1)
+        self.assertEqual(sl.get_meta(self.tmp, keep)["model"], "claude-a")
 
     def test_the_forget_setting_validates_its_range_and_shows_on_settings(self):
         page = self.call("GET", "/settings/features")[1]
@@ -7230,12 +6994,9 @@ class HirobaTest(unittest.TestCase):
         return self.call("POST", "/api/decision", {"path": rel, "item": item, "action": action, "note": word,
                                                    "sha": fin["sha"] if sha is None else sha}, **kw)
 
-    def test_findings_and_reports_are_system_folders(self):
+    def test_a_user_platform_named_like_a_new_system_folder_keeps_its_look(self):
         for k in ("findings", "reports"):
             self.assertIn(k, self.s.SYSTEM_FOLDERS)
-        self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"reports": {"label": "x"}}})[0], 400)
-
-    def test_a_user_platform_named_like_a_new_system_folder_keeps_its_look(self):
         (self.tmp / ".review" / "settings.json").write_text(json.dumps(
             {"platforms": {"findings": {"label": "Bugs", "color": "#112233"}}}))
         self.assertEqual(self.s.pinfo("findings"), ("Bugs", "#112233"))
@@ -7428,6 +7189,20 @@ class HirobaTest(unittest.TestCase):
         plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\nbody\n")
         asks = self.put("reports/Why not teams.md", self.REPORT)
         post = lambda rel, action, note="": self.call("POST", "/api/decision", {"path": rel, "action": action, "note": note, "sha": self.sha(rel)})
+        # Every choice is checked against the card: none on a report with no questions, none that names
+        # a question or letter the report lacks.
+        for note in ("a", "1:a", ""):
+            code, out = post(plain, "chose", note)
+            self.assertEqual(code, 400, note)
+        self.assertIn("no questions", out)
+        for note in ("1:z 2:a", "1:a 2:z", "1:a+z 2:a", "1:a 3:a", "1:c 2:a", "2:a", "z"):
+            self.assertEqual(post(asks, "chose", note)[0], 400, note)
+        one = self.put("reports/One.md", "**TL;DR:** x\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+        for note in ("z", "c | because", ""):
+            self.assertEqual(post(one, "chose", note)[0], 400, note)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        self.assertEqual(post(one, "chose", "b | later")[0], 200)
+        self.assertEqual(self.s.unanswered(self.s.parse_report(self.REPORT)["questions"], "1:z 2:a"), ["1"])
         self.assertEqual(post(asks, "read")[0], 400)  # it has questions: answer them
         self.assertEqual(post(asks, "chose", "1:a | x")[0], 400)  # question 2 has no pick
         self.assertEqual(post(asks, "chose", "| 1:a 2:b")[0], 400)  # picks are only what comes before the bar
@@ -7441,6 +7216,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((info["questions"], info["tldr"]), (2, "Teams doubles the auth surface."))
         self.assertIn("Read 1", self.call("GET", "/reports?show=read")[1])
         self.assertEqual(self.call("GET", "/" + urllib.parse.quote(asks))[0], 200)
+        # A question that takes several picks accepts them in any order.
+        self.assertEqual(post(asks, "reopened")[0], 200)
+        self.assertEqual(post(asks, "chose", "1:a 2:b+a | x")[0], 200)
 
     # ---------- findings and report cards: Today ----------
 
@@ -7478,7 +7256,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("href='/findings'><b>2</b> <span>findings open</span>", page)
         self.assertIn("<title>Inbox (4) · Hiroba</title>", page)  # the three cards from setUp, and one findings card: "need you" counts cards, not findings
         # a verdict takes F2 off the rows and into the one-line summary
-        self.assertEqual(self.verdict(rel, "F2")[0], 200)
+        self.assertEqual(self.verdict(rel, "F2", "fix | now")[0], 200)
         lane = self.lane()
         self.assertEqual(re.findall(r"class='fr' data-item='(F\d)'", lane), ["F3"])
         self.assertIn("1 being fixed", lane)
@@ -7486,6 +7264,14 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Findings (", self.lane())  # nothing undecided: the card leaves Today
         self.assertIn("<title>Inbox (3) · Hiroba</title>", self.call("GET", "/")[1])  # only setUp's cards still need you
         self.assertIn("<b>2</b> <span>findings open</span>", self.call("GET", "/")[1])  # decided but not closed: still open
+        # Recent clicks name the finding with its verdict word (the condition after | left out), a question, a reopen.
+        self.verdict(rel, "F3", "x", action="asked")
+        self.verdict(rel, "F3", "", action="reopened")
+        feed = self.call("GET", "/")[1]
+        feed = feed[feed.index("class='box feed'"):]
+        self.assertIn("<b>F2: fix</b>", feed)
+        self.assertIn("<b>F3: asked</b>", feed)
+        self.assertIn("<b>F3: reopened</b>", feed)
 
     @unittest.skipUnless(shutil.which("node"), "needs node to run finding.js")
     def test_today_finding_buttons_carry_what_the_click_posts(self):
@@ -7568,19 +7354,6 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/decision", {"path": plain, "action": "read", "sha": self.sha(plain)})
         self.assertIn("To read (1)", self.lane())
 
-    def test_today_recent_clicks_name_the_finding_with_its_verdict(self):
-        rel = self.put("findings/Review.md", self.FINDINGS)
-        self.verdict(rel, "F2", "fix | now")
-        self.verdict(rel, "F3", "x", action="asked")
-        self.verdict(rel, "F3", "", action="reopened")
-        feed = self.call("GET", "/")[1]
-        feed = feed[feed.index("class='box feed'"):]
-        self.assertIn("<b>F2: fix</b>", feed)
-        self.assertIn("<b>F3: asked</b>", feed)
-        self.assertIn("<b>F3: reopened</b>", feed)
-
-    # ---------- findings and report cards: the card pages and the tabs ----------
-
     def page_of(self, rel):
         code, html = self.call("GET", "/" + urllib.parse.quote(rel))
         self.assertEqual(code, 200)
@@ -7629,12 +7402,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("per alpha", page)
         self.assertIn("Tracked: <a href='/backlog/slow%20query.md'>backlog/slow query.md</a>", page)
 
-    def test_a_findings_file_without_finding_sections_stays_a_plain_card(self):
-        rel = self.put("findings/Notes.md", "Destination: x\n\nJust prose, no sections.\n")
-        page = self.page_of(rel)
-        self.assertIn("decide('accepted')", page)
-        self.assertNotIn("data-fact=", page)
-
     def test_a_report_page_shows_tldr_and_buttons_only_for_its_questions(self):
         asks = self.put("reports/Why not teams.md", self.REPORT)
         plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\n- **(a) Prose.** not a choice\n")
@@ -7682,18 +7449,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<span class='dot tracking'>", side)  # the sidebar lists the cards with their status
         self.assertIn("<span class='dot closed'>", side)
 
-    def test_every_static_file_the_card_pages_link_is_served(self):
-        rel = self.put("findings/Review.md", self.FINDINGS)
-        rep = self.put("reports/Why not teams.md", self.REPORT)
-        for path in ("/", "/" + urllib.parse.quote(rel), "/" + urllib.parse.quote(rep), "/findings", "/reports"):
-            html = self.call("GET", path)[1]
-            urls = set(re.findall(r"(?:src|href)='(/_static/[^']+)'", html))
-            self.assertTrue(urls, path)
-            for u in urls:
-                self.assertEqual(self.call("GET", u)[0], 200, f"{path}: {u}")
-
-    # ---------- findings and reports: resolution lines, report answers, push labels, key hints ----------
-
     def resolve_finding(self, rel, item="F2", kind="fixed", ref="commit abc123", **body):
         self.s.config.TOKEN = "secret-abc"
         if "as" not in body:
@@ -7725,16 +7480,16 @@ class HirobaTest(unittest.TestCase):
         bare = self.put("findings/Bare.md", "### F1. only\nWhere: x.")
         self.assertEqual(self.resolve_finding(bare, "F1", "fixed", "pr 4")[0], 200)
         self.assertEqual((self.tmp / bare).read_text(), "### F1. only\nWhere: x.\n**Fixed:** pr 4")
-
-    def test_api_finding_moves_the_card_to_tracking_and_closed(self):
-        rel = self.put("findings/Two.md", "### F1. a\n\n### F2. b\n")
-        self.verdict(rel, "F1")
-        self.verdict(rel, "F2", "later")
-        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "tracking")
-        self.resolve_finding(rel, "F1", "fixed", "c1")
-        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "tracking")  # F2 is tracked, not closed
-        self.resolve_finding(rel, "F2", "withdrawn", "not real")
-        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "closed")
+        # The card moves to tracking while a finding is only tracked, and to closed once every one is resolved.
+        two = self.put("findings/Two.md", "### F1. a\n\n### F2. b\n")
+        self.verdict(two, "F1")
+        self.verdict(two, "F2", "later")
+        status = lambda: next(d for d in self.s.drafts() if d["rel"] == two)["status"]
+        self.assertEqual(status(), "tracking")
+        self.resolve_finding(two, "F1", "fixed", "c1")
+        self.assertEqual(status(), "tracking")  # F2 is tracked, not closed
+        self.resolve_finding(two, "F2", "withdrawn", "not real")
+        self.assertEqual(status(), "closed")
 
     def test_api_finding_needs_an_agent_key_not_a_reviewer_cookie(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
@@ -7769,40 +7524,6 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual((self.tmp / rel).read_text(), want, patch)  # nothing written
         self.assertEqual(self.resolve_finding(rel, "F2", "fixed", "x" * 300)[0], 200)  # the cap is inclusive
         self.assertEqual(self.agent("POST", "/api/finding", {"item": "F2", "kind": "fixed", "ref": "x"})[0], 400)  # no path
-
-    def test_api_finding_shows_the_ref_escaped_and_never_as_the_reviewers_click(self):
-        rel = self.put("findings/Review.md", self.FINDINGS)
-        self.resolve_finding(rel, "F3", "fixed", "<img src=x onerror=alert(1)> **bold**")
-        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
-        self.assertNotIn("<img src=x", page)
-        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
-        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())  # the agent's word is not a reviewer click
-
-    def test_api_finding_writes_under_the_hubs_lock(self):
-        rel = self.put("findings/Review.md", self.FINDINGS)
-        handler = importlib.import_module("hub.handler")
-        self.assertIs(handler.LOCK, self.s.config.LOCK)
-        done = []
-        with self.s.config.LOCK:  # a writer holding the lock keeps the endpoint waiting
-            t = threading.Thread(target=lambda: done.append(self.resolve_finding(rel, "F2", "fixed", "x")[0]))
-            t.start()
-            t.join(0.3)
-            self.assertTrue(t.is_alive())
-            self.assertNotIn("**Fixed:** x", (self.tmp / rel).read_text())
-        t.join(5)
-        self.assertEqual(done, [200])
-
-    def test_a_whole_card_accept_or_reject_on_a_findings_card_with_findings_is_refused(self):
-        rel = self.put("findings/Review.md", self.FINDINGS)
-        for act in ("accepted", "rejected"):
-            code, out = self.call("POST", "/api/decision", {"path": rel, "action": act, "sha": self.sha(rel)})
-            self.assertEqual(code, 400, act)
-            self.assertIn("no whole-card Accept or Reject", out)
-        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
-        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "why?", "sha": self.sha(rel)})[0], 200)
-        # A findings file with no "### F<n>." section is a plain card, and keeps Accept.
-        plain = self.put("findings/Notes.md", "Destination: x\n\nJust notes.\n")
-        self.assertEqual(self.call("POST", "/api/decision", {"path": plain, "action": "accepted", "sha": self.sha(plain)})[0], 200)
 
     def test_a_reports_answers_are_recorded_as_a_decision_without_the_whole_report(self):
         st = self.ref_on()
@@ -8048,6 +7769,17 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(done, [200 if name == "save" else 201], name)
             self.assertEqual((self.tmp / rel).read_text(), text, name)
             (self.tmp / rel).write_text(self.FINDINGS)
+        # /api/finding too, on the same lock the handler uses.
+        self.assertIs(importlib.import_module("hub.handler").LOCK, self.s.config.LOCK)
+        done = []
+        with self.s.config.LOCK:
+            t = threading.Thread(target=lambda: done.append(self.resolve_finding(rel, "F2", "fixed", "x")[0]))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            self.assertNotIn("**Fixed:** x", (self.tmp / rel).read_text())
+        t.join(5)
+        self.assertEqual(done, [200])
 
     def test_save_does_not_overwrite_a_line_written_after_it_read_the_card(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
@@ -8091,30 +7823,22 @@ class HirobaTest(unittest.TestCase):
         lf = self.put("findings/Lf.md", self.FINDINGS)
         self.assertEqual(page.count("Not part of F3"), self.page_of(lf).count("Not part of F3"))  # the closing section shows as it does for LF
 
-    def test_card_wide_choices_are_checked_against_the_card(self):
-        plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
-        for note in ("a", "1:a", ""):
-            code, out = self.call("POST", "/api/decision", {"path": plain, "action": "chose", "note": note, "sha": self.sha(plain)})
-            self.assertEqual(code, 400, note)
-        self.assertIn("no questions", out)
-        rep = self.put("reports/Why not teams.md", self.REPORT)
-        for note in ("1:z 2:a", "1:a 2:z", "1:a+z 2:a", "1:a 3:a", "1:c 2:a", "2:a", "z"):
-            self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "chose", "note": note, "sha": self.sha(rep)})[0], 400, note)
-        one = self.put("reports/One.md", "**TL;DR:** x\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
-        for note in ("z", "c | because", ""):
-            self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": note, "sha": self.sha(one)})[0], 400, note)
-        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
-        self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": "b | later", "sha": self.sha(one)})[0], 200)
-        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "chose", "note": "1:a 2:b+a | x", "sha": self.sha(rep)})[0], 200)
-        self.assertEqual(self.s.unanswered(self.s.parse_report(self.REPORT)["questions"], "1:z 2:a"), ["1"])
-
     def test_a_findings_card_with_findings_takes_only_not_now_and_ask_card_wide(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
         for act in ("chose", "refresh", "accepted", "rejected", "verdict", "read"):
-            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "a", "sha": self.sha(rel)})[0], 400, act)
+            code, out = self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "a", "sha": self.sha(rel)})
+            self.assertEqual(code, 400, act)
+            if act in ("accepted", "rejected"):
+                self.assertIn("no whole-card Accept or Reject", out)  # the refusal says why
         self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
         for act in ("dismissed", "asked"):
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "why?", "sha": self.sha(rel)})[0], 200, act)
+        # A findings file with no "### F<n>." section is a plain card: its page offers Accept, and Accept goes through.
+        plain = self.put("findings/Notes.md", "Destination: x\n\nJust prose, no sections.\n")
+        page = self.page_of(plain)
+        self.assertIn("decide('accepted')", page)
+        self.assertNotIn("data-fact=", page)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": plain, "action": "accepted", "sha": self.sha(plain)})[0], 200)
 
     def test_user_text_is_escaped_in_findings_and_reports_everywhere(self):
         evil = "<img src=x onerror=1>"
@@ -8137,6 +7861,13 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<p>&lt;img src=x onerror=1&gt; &lt;/script&gt;&lt;b id=pwn&gt;</p>", pages["report"])  # the TL;DR heading card
         self.assertIn("<div class='tldr'>&lt;img src=x onerror=1&gt; &lt;/script&gt;", pages["today"])  # the TL;DR on Today
         self.assertIn("&lt;img src=x onerror=1&gt;", pages["reports tab"])
+        # A ref sent through /api/finding is escaped the same way, and is never recorded as the reviewer's click.
+        rev = self.put("findings/Review.md", self.FINDINGS)
+        self.resolve_finding(rev, "F3", "fixed", "<img src=x onerror=alert(1)> **bold**")
+        page = self.call("GET", "/" + urllib.parse.quote(rev))[1]
+        self.assertNotIn("<img src=x", page)
+        self.assertIn("&lt;img src=x onerror=alert(1)&gt;", page)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
 
 
     # ----- dev hub (config "dev": true / HIROBA_DEV=1): security-sensitive, see the design in docs -----
@@ -8164,19 +7895,19 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(self.s.config._flag(True))
         self.assertFalse(self.s.config._flag(False))
 
-        def fresh(env=None, cfg=None):
+        def fresh(env=None, cfg=None, var="HIROBA_DEV", read=lambda c: c.DEV):
             conf = self.tmp / "dev-config.json"
             conf.write_text(json.dumps(cfg or {}))
-            old = {k: os.environ.get(k) for k in ("HIROBA_DEV", "HIROBA_CONFIG")}
+            old = {k: os.environ.get(k) for k in (var, "HIROBA_CONFIG")}
             os.environ["HIROBA_CONFIG"] = str(conf)
-            os.environ.pop("HIROBA_DEV", None)
+            os.environ.pop(var, None)
             if env is not None:
-                os.environ["HIROBA_DEV"] = env
+                os.environ[var] = env
             try:
                 for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
                     del sys.modules[m]
                 import serve
-                return serve.config.DEV
+                return read(serve.config)
             finally:
                 for k, v in old.items():
                     os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
@@ -8185,6 +7916,12 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(fresh(cfg={"dev": False}))
         self.assertTrue(fresh(env="1"))
         self.assertTrue(fresh(env="1", cfg={"dev": False}))  # the environment wins, as for every setting
+        # A read-only database is switched on the same two ways.
+        ro = lambda **kw: fresh(var="HIROBA_DATABASE_READ_ONLY", read=lambda c: c.read_only(), **kw)
+        self.assertFalse(ro())
+        self.assertTrue(ro(cfg={"database_read_only": True}))
+        self.assertTrue(ro(env="1"))
+        self.assertFalse(ro(cfg={"database_read_only": False}))
 
     def test_a_dev_hub_refuses_the_agent_api_even_with_the_token_a_paired_key_or_no_token_at_all(self):
         self.s.config.DEV = True
@@ -8211,8 +7948,17 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_dev_hub_still_serves_the_reviewer_pages(self):
         self.s.config.DEV = True
+        # Every page is served, with the orange strip, icons and colour and a DEV title, so it can't pass for the real hub.
         for path in ("/", "/settings", "/board", "/login", "/slack", "/decisions/%5Bdecision%5D%20pr%207.md"):
-            self.assertEqual(self.call("GET", path)[0], 200, path)
+            code, out = self.call("GET", path)
+            self.assertEqual(code, 200, path)
+            self.assertIn("<div id='devstrip' role='note'>DEV</div>", out, path)
+            self.assertRegex(out, r"<title>[^<]*· Hiroba DEV</title>", path)
+            self.assertNotRegex(out, r"· Hiroba</title>", path)
+            self.assertIn("/_static/favicon-orange.svg", out, path)
+            self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
+            self.assertIn("name='theme-color' content='#f97316'", out, path)
+        self.assertIn("Inbox (", self.call("GET", "/")[1])
         self.assertEqual(self.call("GET", "/api/board")[0], 200)  # the board page's own poll: no key needed
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
@@ -8287,47 +8033,6 @@ class HirobaTest(unittest.TestCase):
                 self.s.main()
             self.assertEqual(started, want, dev)
 
-    def test_every_page_of_a_dev_hub_carries_the_orange_strip_and_the_dev_title(self):
-        self.s.config.DEV = True
-        for path in ("/", "/settings", "/board", "/login", "/slack", "/decisions/%5Bdecision%5D%20pr%207.md"):
-            code, out = self.call("GET", path)
-            self.assertEqual(code, 200, path)
-            self.assertIn("<div id='devstrip' role='note'>DEV</div>", out, path)
-            self.assertRegex(out, r"<title>[^<]*· Hiroba DEV</title>", path)
-            self.assertNotRegex(out, r"· Hiroba</title>", path)
-            self.assertIn("/_static/favicon-orange.svg", out, path)
-            self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
-            self.assertIn("name='theme-color' content='#f97316'", out, path)
-        self.assertIn("Inbox (", self.call("GET", "/")[1])
-
-    def test_the_dev_strip_names_the_branch_and_commit_from_the_updater_status(self):
-        self.s.config.DEV = True
-        upd = self.tmp / ".review" / "update"
-        upd.mkdir()
-        (upd / "status.json").write_text(json.dumps({"branch": "feat/<b>x", "running": {"sha": "abcdef1234567890"}}))
-        out = self.call("GET", "/settings")[1]
-        self.assertIn("<div id='devstrip' role='note'>DEV · feat/&lt;b&gt;x @ abcdef1</div>", out)
-        self.assertNotIn("feat/<b>x", out)  # escaped
-        (upd / "status.json").write_text(json.dumps({"running": {"sha": "abcdef1234567890"}}))
-        self.assertIn("role='note'>DEV · abcdef1</div>", self.call("GET", "/")[1])
-        (upd / "status.json").write_text("not json")
-        self.assertIn("role='note'>DEV</div>", self.call("GET", "/")[1])
-
-    def test_a_dev_hub_has_its_own_manifest_and_icons(self):
-        self.s.config.DEV = True
-        m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
-        self.assertEqual((m["name"], m["short_name"], m["theme_color"]), ("Hiroba DEV", "Hiroba DEV", "#f97316"))
-        self.assertEqual([i["src"].split("?")[0] for i in m["icons"]], ["/_static/apple-touch-icon-orange.png", "/_static/favicon-orange.svg"])
-        for src in [i["src"] for i in m["icons"]]:
-            self.assertEqual(self.call("GET", src)[0], 200, src)
-        self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
-        self.s.config.DEV = False
-        m = json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])
-        self.assertEqual((m["name"], m["theme_color"]), ("Hiroba", "#f6f7f9"))
-        self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
-
-    # ----- logo colour (appearance.logo) -----
-
     @property
     def lg(self):
         return sys.modules["hub.logo"]
@@ -8343,9 +8048,17 @@ class HirobaTest(unittest.TestCase):
     def test_the_logo_colour_defaults_to_cream_and_to_orange_on_a_dev_hub(self):
         self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "cream"})
         self.assertEqual(self.manifest_of()["theme_color"], "#f6f7f9")
+        self.assertEqual(self.manifest_of()["name"], "Hiroba")
+        self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
         self.s.config.DEV = True
         self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "orange"})
         self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
+        # A dev hub has its own manifest and icons, so it installs apart from the real one.
+        m = self.manifest_of()
+        self.assertEqual((m["name"], m["short_name"]), ("Hiroba DEV", "Hiroba DEV"))
+        self.assertEqual([i["src"].split("?")[0] for i in m["icons"]], ["/_static/apple-touch-icon-orange.png", "/_static/favicon-orange.svg"])
+        for src in [i["src"] for i in m["icons"]]:
+            self.assertEqual(self.call("GET", src)[0], 200, src)
         self.assertIn("favicon-orange.svg", self.call("GET", "/")[1])
         self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
         self.assertIn("DEV", self.call("GET", "/")[1])  # the strip stays
@@ -8359,6 +8072,20 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
 
     def test_every_colour_changes_the_icons_the_manifest_and_the_menu_logo(self):
+        # Out of the box: every page links the cream icons, and each icon goes out with its type.
+        for path in ("/", "/settings", "/board", "/login"):
+            page = self.call("GET", path)[1]
+            self.assertRegex(page, r"<link rel='icon' type='image/svg\+xml' href='/_static/favicon-cream\.svg\?v=\w+'>", path)
+            self.assertRegex(page, r"<link rel='apple-touch-icon' href='/_static/apple-touch-icon-cream\.png\?v=\w+'>", path)
+        self.assertRegex(self.call("GET", "/")[1], r"<img class='logo' src='/_static/logo-cream\.svg\?v=\w+' alt=''>")
+        for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"), ("logo-blue.svg", "image/svg+xml"),
+                            ("apple-touch-icon.png", "image/png"), ("apple-touch-icon-pink.png", "image/png"),
+                            ("preview.js", "text/javascript")):
+            raw = self.call("GET", "/_static/" + name)[1]
+            self.assertIn("200", raw.split("\r\n", 1)[0], name)
+            self.assertIn("Content-Type: " + ctype, raw, name)
+        self.assertIn("Content-Type: image/svg+xml", self.call("GET", "/favicon.ico")[1])
+        # Then each colour in turn.
         seen = {"icon": set(), "touch": set(), "theme": set(), "logo": set()}
         for colour in self.lg.PALETTE:
             self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": colour}})[0], 200, colour)
@@ -8462,13 +8189,6 @@ class HirobaTest(unittest.TestCase):
         self.s.config.DEV = True
         self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "orange")
 
-    def test_generated_logo_urls_are_kept_for_good_only_under_their_own_hash(self):
-        src = self.manifest_of()["icons"][1]["src"]
-        self.assertIn("immutable", self.call("GET", src)[1])
-        self.assertNotIn("immutable", self.call("GET", src.split("?")[0] + "?v=0000000000")[1])
-
-    # ----- read-only reference ("database_read_only": true, implied by dev) -----
-
     RO_MSG = "The reference is read-only on this hub."
 
     def ro_hub(self, **flags):
@@ -8525,6 +8245,14 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(list((self.tmp / "decisions").glob("GO - *")), [])  # no proposal card was written
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(rw.get("fact", "build-box")["version"], 1)
+        # A hub that may write is unchanged: defaults seeded, writes go through.
+        self.s.config.DB_READ_ONLY = False
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.assertFalse(self.s.config.read_only())
+        self.assertFalse(self.s.ref_store().read_only)
+        self.assertEqual(rw.get("rule", "findings-go-on-a-card")["source"]["by"], "hiroba")
+        self.assertEqual(self.agent("POST", "/api/ref/fact/new", {"as": "a", "title": "t"})[0], 200)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t", "body": "b"})[0], 200)
 
     def test_a_read_only_hub_says_so_on_the_reference_pages_and_hides_the_save_buttons(self):
         self.ro_hub(DB_READ_ONLY=True)
@@ -8552,28 +8280,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("This hub's reference is read-only", self.call("GET", "/ref")[1])
         self.assertTrue(self.s.ref_store().read_only)
         self.assertIsNone(rw.get("rule", "findings-go-on-a-card"))
-
-    def test_database_read_only_comes_from_the_config_file_or_the_environment(self):
-        def fresh(env=None, cfg=None):
-            conf = self.tmp / "ro-config.json"
-            conf.write_text(json.dumps(cfg or {}))
-            old = {k: os.environ.get(k) for k in ("HIROBA_DATABASE_READ_ONLY", "HIROBA_CONFIG")}
-            os.environ["HIROBA_CONFIG"] = str(conf)
-            os.environ.pop("HIROBA_DATABASE_READ_ONLY", None)
-            if env is not None:
-                os.environ["HIROBA_DATABASE_READ_ONLY"] = env
-            try:
-                for m in [m for m in sys.modules if m == "serve" or m == "hub" or m.startswith("hub.")]:
-                    del sys.modules[m]
-                import serve
-                return serve.config.read_only()
-            finally:
-                for k, v in old.items():
-                    os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-        self.assertFalse(fresh())
-        self.assertTrue(fresh(cfg={"database_read_only": True}))
-        self.assertTrue(fresh(env="1"))
-        self.assertFalse(fresh(cfg={"database_read_only": False}))
 
     def test_accepting_a_card_on_a_read_only_hub_records_the_click_and_logs_that_the_reference_was_not_written(self):
         import contextlib
@@ -8609,15 +8315,6 @@ class HirobaTest(unittest.TestCase):
             self.s._ref.update(store=st)
             self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
 
-    def test_a_hub_that_may_write_is_unchanged(self):
-        rw, path = self.ro_hub()
-        self.assertFalse(self.s.config.read_only())
-        self.assertFalse(self.s.ref_store().read_only)
-        self.assertEqual(rw.get("rule", "findings-go-on-a-card")["source"]["by"], "hiroba")  # defaults seeded
-        self.assertEqual(self.agent("POST", "/api/ref/fact/new", {"as": "a", "title": "t"})[0], 200)
-        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t", "body": "b"})[0], 200)
-
-
 NODE = shutil.which("node")
 
 
@@ -8643,17 +8340,16 @@ class PreviewJsTest(unittest.TestCase):
         self.assertIn('<div class="sl-av">SL</div>', h)
         self.assertIn("<b>Sam Lee</b>", h)
 
-    def test_slack_styling_rules(self):
-        h = self.slack("*bold* _it_ ~gone~ snake_case_name 2*3*4 x*y* `a *b* <@U1>`")
-        self.assertIn("<b>bold</b> <i>it</i> <s>gone</s> snake_case_name 2*3*4 x*y*", h)
-        self.assertIn('<code class="sl-c">a *b* &lt;@U1&gt;</code>', h)
-
     def test_slack_code_blocks_quotes_and_emoji(self):
         h = self.slack("before\n```\n*raw* <@U1>\n```\nafter :eyes: :nope:\n> quoted\n&gt; also")
         self.assertIn('before<pre class="sl-pre">*raw* &lt;@U1&gt;</pre>after', h)
         self.assertIn('title=":eyes:">👀</span>', h)
         self.assertIn('<span class="sl-ec">:nope:</span>', h)
         self.assertIn('<blockquote class="sl-q">quoted<br>also</blockquote>', h)
+        # Inline styling: a marker inside a word or in code is literal text.
+        h = self.slack("*bold* _it_ ~gone~ snake_case_name 2*3*4 x*y* `a *b* <@U1>`")
+        self.assertIn("<b>bold</b> <i>it</i> <s>gone</s> snake_case_name 2*3*4 x*y*", h)
+        self.assertIn('<code class="sl-c">a *b* &lt;@U1&gt;</code>', h)
 
     def test_slack_thread_reply_is_its_own_message(self):
         h = self.slack(":thread: parent\n--- thread reply ---\nchild")

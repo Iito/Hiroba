@@ -176,17 +176,6 @@ sys.exit(EXIT)
         self.assertEqual(st["running"]["sha"], self.first)
         self.assertTrue(any("exited 3" in l for l in st["log"]))
 
-    def test_a_failed_update_asks_nobody(self):
-        # Tests that fail stop the update before anything is deployed, so no updater is asked to refresh. (A failed
-        # health check is different: the update rolls back and the restored copy is asked, as the next test shows.)
-        (self.fake / "fail-tests").write_text("")
-        two = self.push("v2", self.stub("v2"))
-        self.assertEqual(self.ask("apply", two)["state"], "failed")
-        self.assertEqual(self.refresh_log(), [])
-        (self.fake / "fail-tests").unlink()
-        self.assertEqual(self.ask("check")["state"], "idle")
-        self.assertEqual(self.refresh_log(), [])  # a plain check never refreshes
-
     def test_a_rolled_back_update_asks_the_restored_copy(self):
         (self.deploy / "updater").mkdir()
         (self.deploy / "updater" / "updater.py").write_text(self.stub("v1"))
@@ -229,12 +218,20 @@ sys.exit(EXIT)
         self.assertEqual(st["previous"]["sha"], self.first)
 
     def test_failing_tests_leave_the_running_hub_alone(self):
-        two = self.push("v2")
+        # The new tree carries a stand-in updater, so the refresh log shows whether anyone was asked to refresh.
+        two = self.push("v2", self.stub("v2"))
         (self.fake / "fail-tests").write_text("")
         st = self.ask("apply", two)
         self.assertEqual(st["state"], "failed")
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertNotIn("compose", (self.t / "docker.log").read_text())
+        # Tests that fail stop the update before anything is deployed, so no updater is asked to refresh. (A failed
+        # health check is different: the update rolls back and the restored copy is asked; see
+        # test_a_rolled_back_update_asks_the_restored_copy.)
+        self.assertEqual(self.refresh_log(), [])
+        (self.fake / "fail-tests").unlink()
+        self.assertEqual(self.ask("check")["state"], "idle")
+        self.assertEqual(self.refresh_log(), [])  # a plain check never refreshes
 
     def test_the_new_trees_own_test_list_is_the_one_that_runs(self):
         # The updater that runs is the deployed (old) copy, so the tree it tests says what to test.
@@ -576,38 +573,24 @@ class BranchTrackTest(UpdaterTest):
         st = self.ask_b("branches")
         self.assertEqual([b["name"] for b in st["branches"]], ["dev/x"])  # not main, not the release or feature branches
         self.assertEqual(st["branch_prefix"], "dev/")
+        before = len(self.git_log())  # listing the branches above ran ls-remote; refusing one must not
         for name, sha in {**others, "main": self.first}.items():
             st = self.ask_b("apply", name, sha)
             self.assertEqual(st["state"], "failed", name)
             self.assertIn("only branches named dev/", st["message"], name)
-        # Refused before any fetch, and before docker.
+        # Refused before any fetch or ls-remote, and before docker.
         self.assertFalse([l for l in self.git_log() if " fetch " in l])
+        self.assertEqual([l for l in self.git_log()[before:] if "ls-remote" in l], [])
         self.assertEqual(self.docker_log(), "")
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), self.first)
         self.assertEqual(self.ask_b("apply", "dev/x", fx)["state"], "done")  # the prefixed one still deploys
 
-    def test_a_refused_branch_makes_no_git_call_at_all(self):
-        fx = self.branch("feature/y")
-        before = len(self.git_log())
-        st = self.ask_b("apply", "feature/y", fx)
-        self.assertEqual(st["state"], "failed")
-        self.assertEqual([l for l in self.git_log()[before:] if "ls-remote" in l or " fetch " in l], [])
-        self.assertEqual(self.docker_log(), "")
-
-    def test_a_prefix_alone_or_a_look_alike_is_not_a_branch_to_deploy(self):
-        fx = self.branch("dev/x")
-        for name in ("dev/", "dev", "dev//x", "dev/../x", "devx", "DEV/x", "Dev/x", " dev/x", "dev/x\n", "xdev/x", "dev\\x", "/dev/x",
-                     "refs/heads/dev/x", "dev/.x"):
-            st = self.ask_b("apply", name, fx)
-            self.assertEqual(st["state"], "failed", (name, st.get("log")))
-        self.assertEqual([l for l in self.git_log() if " fetch " in l], [])
-        self.assertEqual(self.docker_log(), "")
-
     def test_the_status_carries_the_prefix_and_the_environment_sets_it(self):
-        self.assertEqual(self.ask_b("check")["branch_prefix"], "dev/")
-        self.env["HIROBA_BRANCH_PREFIX"] = "next/"
-        a = self.branch("next/a")
         self.branch("dev/x")
+        st = self.ask_b("check")  # a plain check lists the branches too, not only "branches"
+        self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("dev/", ["dev/x"]))  # not main
+        self.env["HIROBA_BRANCH_PREFIX"] = "next/"
+        a = self.branch("next/a", base="main")
         st = self.ask_b("branches")
         self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("next/", ["next/a"]))
         self.assertEqual(self.ask_b("apply", "dev/x", self.g("rev-parse", "dev/x"))["state"], "failed")
@@ -621,9 +604,13 @@ class BranchTrackTest(UpdaterTest):
             self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("dev/", ["dev/x"]), junk)
 
     def test_branch_offered_is_case_sensitive_and_needs_a_name_after_the_prefix(self):
-        u = load_updater()  # called directly: a remote that lists "DEV/x" would otherwise be the only thing in the way
+        # Called directly: a remote that lists "DEV/x" would otherwise be the only thing in the way. apply checks
+        # branch_offered before any git or docker call, and the default-prefix test shows a refusal there stops
+        # the deploy, so a prefix alone or a look-alike is refused here once rather than through 14 deploys.
+        u = load_updater()
         self.assertTrue(u.branch_offered("dev/x"))
-        for name in ("DEV/x", "Dev/x", "dev/", "dev", "devx", "dev//x", "dev/../x", "main", None, 5):
+        for name in ("DEV/x", "Dev/x", "dev/", "dev", "devx", "dev//x", "dev/../x", "main", None, 5, " dev/x", "dev/x\n",
+                     "xdev/x", "dev\\x", "/dev/x", "refs/heads/dev/x", "dev/.x"):
             self.assertFalse(u.branch_offered(name), name)
 
     def test_the_credits_branch_is_not_listed_and_cannot_be_deployed(self):
@@ -642,10 +629,6 @@ class BranchTrackTest(UpdaterTest):
         st = self.ask_b("branches")
         self.assertEqual(len(st["branches"]), 100)
         self.assertIn("103 in all", st["message"])
-
-    def test_a_check_lists_the_branches_too(self):
-        self.branch("dev/x")
-        self.assertEqual([b["name"] for b in self.ask_b("check")["branches"]], ["dev/x"])  # not main
 
     # -- deploying
     def test_apply_deploys_the_branch_after_the_tests_and_records_it(self):
@@ -771,6 +754,11 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual(st["state"], "failed")
         self.assertIn("v0.19.0", st["message"])
         self.assertNotIn("compose", self.docker_log())
+        # A minimum base tag that does not exist refuses every branch, even one the real tag would let through.
+        self.env["HIROBA_MIN_BASE"] = "v9.9.9"
+        self.assertEqual(self.ask_b("apply", "dev/new", new)["state"], "failed")
+        self.assertNotIn("compose", self.docker_log())
+        self.env["HIROBA_MIN_BASE"] = "v0.19.0"
         st = self.ask_b("apply", "dev/new", new)
         self.assertEqual(st["state"], "done", st.get("log"))
 
@@ -788,12 +776,6 @@ class BranchTrackTest(UpdaterTest):
         new = self.branch("dev/new", base="main")
         st = self.ask_b("apply", "dev/new", new)
         self.assertEqual(st["state"], "done", st.get("log"))
-
-    def test_a_min_base_tag_that_does_not_exist_refuses(self):
-        self.env["HIROBA_MIN_BASE"] = "v9.9.9"
-        fx = self.branch("dev/x")
-        self.assertEqual(self.ask_b("apply", "dev/x", fx)["state"], "failed")
-        self.assertNotIn("compose", self.docker_log())
 
     def test_failing_tests_leave_the_dev_hub_and_its_branch_alone(self):
         fx = self.branch("dev/x")
@@ -1257,11 +1239,10 @@ class HubModeTest(UpdaterTest):
         base.update(over)
         return base
 
-    def test_two_distinct_hubs_have_no_problems(self):
+    def test_every_collision_between_two_hubs_is_refused(self):
+        # The baseline first: two hubs distinct in everything have no problems, whichever is checked.
         self.assertEqual(self.problems("default", others=[("dev", self.dev_over())]), [])
         self.assertEqual(self.problems("dev", others=[("default", {})], **self.dev_over()), [])
-
-    def test_every_collision_between_two_hubs_is_refused(self):
         rt = self.rt
         cases = {
             "project": {"project": "container"}, "container": {"container": "hiroba"}, "port": {"port": self.port},
@@ -1363,17 +1344,17 @@ class HubModeTest(UpdaterTest):
             self.assertEqual(st["state"], "failed", line)
             self.assertIn("container/.env", st["message"], line)
         self.assertEqual(self.docker_log(), "")
-        env.write_text(f"HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=container\nHIROBA_NAME=hiroba\nHIROBA_DEV=\nHIROBA_DATA={self.rt}/drafts\n")
-        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
-
-    def test_dev_in_the_env_file_must_match_the_config_the_other_way_too(self):
-        two = self.release("v2", "v0.2.0")
+        # The other way too: a dev hub's config with HIROBA_DEV blank in the env file.
         self.write_cfg(dev=True)
+        env.write_text("HIROBA_GID=1003\n")  # no HIROBA_DEV line at all is fine, so the channel can be set
         self.go_to("releases")
-        (self.deploy / "container" / ".env").write_text("HIROBA_DEV=\n")
+        env.write_text("HIROBA_DEV=\n")
         st = self.ask_hub("apply", sha=two)
         self.assertEqual(st["state"], "failed")
         self.assertIn("HIROBA_DEV", st["message"])
+        self.write_cfg()
+        env.write_text(f"HIROBA_GID=1003\nCOMPOSE_PROJECT_NAME=container\nHIROBA_NAME=hiroba\nHIROBA_DEV=\nHIROBA_DATA={self.rt}/drafts\n")
+        self.assertEqual(self.ask_hub("apply", sha=two)["state"], "done")
 
     def test_copy_works_on_a_dev_hub_with_a_source_and_is_unknown_otherwise(self):
         prod = self.t / "drafts-prod"
@@ -1436,6 +1417,13 @@ class HubModeTest(UpdaterTest):
         self.assertEqual(self.ask_hub("check")["channel"], "releases")
         self.write_cfg(dev=True)
         self.assertEqual(self.ask_hub("check")["channel"], "releases")  # a dev hub has no default of its own
+        # With no channel file at all, a real and a dev hub both start on Releases, and each may choose any of the three.
+        for dev in (False, True):
+            (self.t / "state" / "channel.json").unlink(missing_ok=True)
+            self.write_cfg(dev=dev, allow_channels=["releases", "main", "branch"])
+            self.assertEqual(self.ask_hub("check")["channel"], "releases", dev)
+            for channel in ("branch", "main", "releases"):
+                self.go_to(channel)
         # Nothing the hub can write holds it: the data folder has no channel file.
         self.assertEqual([p.name for p in (self.t / "drafts").rglob("channel*")], [])
 
@@ -1686,15 +1674,6 @@ class HubModeTest(UpdaterTest):
         st = self.ask_hub("branches")
         self.assertEqual((st["branch_prefix"], [b["name"] for b in st["branches"]]), ("next/", ["next/a"]))
         self.assertEqual(self.ask_hub("check")["branch_prefix"], "next/")
-
-    def test_a_hub_without_a_channel_file_starts_on_releases_dev_or_not(self):
-        for dev in (False, True):
-            self.write_cfg(dev=dev, allow_channels=["releases", "main", "branch"])
-            self.assertEqual(self.ask_hub("check")["channel"], "releases", dev)
-            self.go_to("branch")  # and a dev and a real hub may each choose any of the three
-            self.go_to("main")
-            self.go_to("releases")
-            (self.t / "state" / "channel.json").unlink(missing_ok=True)
 
     def test_the_rate_limit_and_branch_state_live_in_the_state_folder(self):
         self.release("v2", "v0.2.0")

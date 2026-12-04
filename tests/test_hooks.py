@@ -64,16 +64,6 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertEqual(hooks["modules"], ["./wake.ts"])
         self.assertEqual(len(hooks["hooks"]), 7)                  # the command hooks stay beside the module
 
-    def test_session_start_without_jq(self):
-        p = self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
-                           "cwd": "/tmp", "session_title": "My Task"})
-        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
-        self.assertIn("Session board:", ctx)        # the board protocol instructions
-        self.assertIn("board.py", ctx)
-        self.assertIn("claim <card path>", ctx)
-        st = self.state("a1")
-        self.assertEqual((st["sid"], st["state"], st["name"]), ("a1", "idle", "My Task"))
-
     def test_pretooluse_throttle_without_jq(self):
         self.run_hook({"session_id": "a1", "hook_event_name": "PreToolUse", "tool_name": "Bash"})
         first = self.state("a1")
@@ -114,13 +104,6 @@ class HeartbeatNoJqTest(unittest.TestCase):
     def ctx_of(self, p):
         return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
 
-    def test_session_start_tells_the_agent_to_keep_a_summary(self):
-        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
-                                         "cwd": "/tmp", "session_title": "My Task"}))
-        self.assertRegex(ctx, r'status --as "[^"]+" --summary "<what is done, what is left>"')
-        # A blocker is cleared the moment the wait is over: the Inbox shows every blocker as waiting on the user.
-        self.assertRegex(ctx, r'once that wait is over, clear it at once: python3 "[^"]+board\.py" status --as "[^"]+" --clear-blocker')
-
     def test_session_start_tells_the_agent_its_id_and_uses_it_in_every_command(self):
         import re
         ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart",
@@ -135,7 +118,15 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertEqual(set(used), {hid})
         self.assertIn("--to <session id or name, or * for all>", ctx)
         self.assertIn("answer with --to <that id>", ctx)
-        self.assertEqual(self.state("a1")["hid"], hid)
+        # The board protocol itself, run without jq like the rest of this class.
+        self.assertIn("Session board:", ctx)
+        self.assertIn("board.py", ctx)
+        self.assertIn("claim <card path>", ctx)
+        self.assertRegex(ctx, r'status --as "[^"]+" --summary "<what is done, what is left>"')
+        # A blocker is cleared the moment the wait is over: the Inbox shows every blocker as waiting on the user.
+        self.assertRegex(ctx, r'once that wait is over, clear it at once: python3 "[^"]+board\.py" status --as "[^"]+" --clear-blocker')
+        st = self.state("a1")
+        self.assertEqual((st["sid"], st["state"], st["name"], st["hid"]), ("a1", "idle", "My Task", hid))
 
     def test_a_resumed_or_renamed_session_is_told_the_same_id(self):
         start = {"session_id": "a1", "hook_event_name": "SessionStart", "cwd": "/tmp", "session_title": "My Task"}
@@ -250,14 +241,15 @@ class WakeHookGuardsTest(unittest.TestCase):
         with patch:
             self.wh.run("codex", "prompt", {"session_id": self.SID}, 1000)
         self.assertIn("signal", calls)   # the wake check ran
-
-    def test_details_returns_the_bare_label_when_the_rollout_reader_raises(self):
-        with unittest.mock.patch.object(self.wh, "codex_details", side_effect=AttributeError("list")):
+        # Even a reader that raises outright costs only the details: the bare label comes back, and a stop still
+        # runs the wake check and saves the state.
+        raises = unittest.mock.patch.object(self.wh, "codex_details", side_effect=AttributeError("list"))
+        with raises:
             self.assertEqual(self.wh.details("codex", self.SID), {"via": "hook"})
         sf = self.wh._state_file("codex", self.SID)
         self.wh.save(sf, {"id": "k7q2", "name": "alpha"})
         calls, patch = self.calls_with_hub_down()
-        with patch, unittest.mock.patch.object(self.wh, "codex_details", side_effect=AttributeError("list")):
+        with patch, raises:
             self.wh.run("codex", "stop", {"session_id": self.SID}, 1000)
         self.assertIn("signal", calls)
         self.assertTrue(sf.exists())   # and the state was saved

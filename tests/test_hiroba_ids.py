@@ -128,11 +128,9 @@ class IdsTest(unittest.TestCase):
         self.assertEqual(ids.names_of(b), {"alpha", "beta"})
         self.assertEqual(ids.was(b, now + 10), "alpha")
         self.assertEqual(ids.was(b, now + 10 + 2 * 86400), "")
-
-    def test_the_first_name_of_an_unnamed_session_is_not_a_rename(self):
-        ids = self.ids
-        ids.ensure(self.tmp, "s1", name="")
-        rec, ev = ids.ensure(self.tmp, "s1", name="alpha")
+        # Naming a session that had no name is not a rename: no event, and no old name to show.
+        ids.ensure(self.tmp, "s2", name="")
+        rec, ev = ids.ensure(self.tmp, "s2", name="gamma")
         self.assertEqual(ev, [])
         self.assertEqual(ids.was(rec), "")
 
@@ -168,18 +166,6 @@ class IdsTest(unittest.TestCase):
         self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
         self.assertEqual(ids.by_sid(self.tmp, "s1")["id"], a["id"])
         self.assertEqual(ids.by_sid(self.tmp, "s1", "anything")["id"], a["id"])
-
-    def test_another_machine_cannot_take_a_sid_by_sending_a_different_host(self):
-        ids = self.ids
-        a, _ = ids.ensure(self.tmp, "s1", host="laptop", caller="dev:k1", devices={"k1", "k2"})
-        with self.assertRaises(ids.IdError) as cm:
-            ids.ensure(self.tmp, "s1", host="pi", caller="dev:k2", devices={"k1", "k2"})
-        self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
-        with self.assertRaises(ids.IdError) as cm:
-            ids.actor(self.tmp, "whatever", sid="s1", host="pi", caller="dev:k2", devices={"k1", "k2"})
-        self.assertEqual(cm.exception.code, 403)
-        self.assertEqual(ids.get(self.tmp, a["id"])["host"], "laptop")
-        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
 
     def test_a_host_label_is_stripped_of_control_characters_and_capped(self):
         rec, _ = self.ids.ensure(self.tmp, "s1", host="lap\x1b[31mtop\n" + "x" * 100)
@@ -225,7 +211,7 @@ class IdsTest(unittest.TestCase):
     def test_an_id_registered_with_a_machines_key_answers_only_to_that_machine(self):
         ids = self.ids
         dv = {"aa", "bb"}
-        rec, _ = ids.ensure(self.tmp, "s1", caller="dev:aa", devices=dv)
+        rec, _ = ids.ensure(self.tmp, "s1", host="laptop", caller="dev:aa", devices=dv)
         self.assertTrue(ids.may_act(rec, "dev:aa", dv))
         self.assertFalse(ids.may_act(rec, "dev:bb", dv))
         self.assertFalse(ids.may_act(rec, "shared", dv))
@@ -233,6 +219,16 @@ class IdsTest(unittest.TestCase):
         with self.assertRaises(ids.IdError) as cm:
             ids.ensure(self.tmp, "s1", caller="dev:bb", devices=dv)
         self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
+        # Sending a different host label does not help the other machine take the sid, by ensure or by actor,
+        # and the record keeps its host and stays the only one.
+        with self.assertRaises(ids.IdError) as cm:
+            ids.ensure(self.tmp, "s1", host="pi", caller="dev:bb", devices=dv)
+        self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, "whatever", sid="s1", host="pi", caller="dev:bb", devices=dv)
+        self.assertEqual(cm.exception.code, 403)
+        self.assertEqual(ids.get(self.tmp, rec["id"])["host"], "laptop")
+        self.assertEqual(len(ids.load(self.tmp)["sessions"]), 1)
 
     def test_a_shared_token_id_moves_to_the_first_machine_key_that_beats_for_it(self):
         ids = self.ids
@@ -299,14 +295,6 @@ class IdsTest(unittest.TestCase):
             ids.actor(self.tmp, a["id"], caller="dev:bb", devices=dv)
         self.assertEqual((cm.exception.code, cm.exception.error), (403, "not-yours"))
 
-    def test_an_old_name_still_finds_the_session_after_a_rename(self):
-        ids = self.ids
-        a = self.live("s1", "alpha")
-        ids.ensure(self.tmp, "s1", name="beta")
-        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], a["id"])
-        other = self.live("s2", "alpha")
-        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], other["id"])
-
     def test_a_named_session_is_folded_into_the_host_session_that_proves_the_name(self):
         ids = self.ids
         n = ids.actor(self.tmp, "coordinator")
@@ -360,7 +348,7 @@ class IdsTest(unittest.TestCase):
 
     def test_an_unknown_recipient_suggests_close_matches(self):
         ids = self.ids
-        self.live("s1", "atlas")
+        a = self.live("s1", "atlas")
         self.live("s2", "hiroba-dev")
         with self.assertRaises(ids.IdError) as cm:
             ids.recipient(self.tmp, "atla")
@@ -371,12 +359,11 @@ class IdsTest(unittest.TestCase):
         with self.assertRaises(ids.IdError) as cm:
             ids.recipient(self.tmp, "zzzz")
         self.assertEqual((cm.exception.code, cm.exception.candidates), (404, []))
-
-    def test_a_recipient_found_by_an_old_name_says_so(self):
-        ids = self.ids
-        self.live("s1", "alpha")
+        # Past names are searched too: renamed away from "atlas", the session is still a close match for "atla".
         ids.ensure(self.tmp, "s1", name="beta")
-        self.assertEqual(ids.recipient(self.tmp, "alpha")[1], "was")
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "atla")
+        self.assertEqual([c["id"] for c in cm.exception.candidates], [a["id"]])
 
     def test_a_recipient_is_never_minted(self):
         ids = self.ids
@@ -428,6 +415,16 @@ class IdsTest(unittest.TestCase):
         self.assertTrue(ids.is_live(self.tmp, rec, now, forget_days=7))
         self.assertEqual(ids.sweep(self.tmp, now, forget_days=7), 0)
         self.assertEqual(ids.sweep(self.tmp, now, forget_days=4), 1)
+        # With no window passed, the hub's setting on disk decides; a bad one falls back to the default.
+        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": 30}))
+        self.assertEqual(ids.window(None, self.tmp), 30 * 86400)
+        self.assertEqual(ids.window(7, self.tmp), 7 * 86400)
+        self.beat("s1", ts=now - 10 * 86400)
+        rec, _ = ids.ensure(self.tmp, "s1", now=now - 10 * 86400)
+        self.assertTrue(ids.is_live(self.tmp, rec, now))   # local callers pass no forget_days
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": "x"}))
+        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
 
     def test_an_old_name_still_resolves_days_later_while_the_session_is_active(self):
         ids = self.ids
@@ -446,8 +443,10 @@ class IdsTest(unittest.TestCase):
         ids = self.ids
         old = self.live("s1", "alpha")
         ids.ensure(self.tmp, "s1", name="beta")
+        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], old["id"])  # until then the old name still finds it
         new = self.live("s2", "alpha")
         self.assertEqual(ids.recipient(self.tmp, "alpha")[0]["id"], new["id"])
+        self.assertEqual(ids.actor(self.tmp, "alpha")["id"], new["id"])
         self.assertEqual(ids.recipient(self.tmp, old["id"])[0]["id"], old["id"])
 
     def test_two_sessions_with_the_same_past_name_are_ambiguous(self):
@@ -463,14 +462,6 @@ class IdsTest(unittest.TestCase):
             self.assertEqual({c["id"] for c in e.candidates}, {a["id"], b["id"]})
             self.assertTrue(all("alpha" in c["names"] for c in e.candidates))
             self.assertIn("beta", e.message)
-
-    def test_close_matches_search_past_names_too(self):
-        ids = self.ids
-        a = self.live("s1", "atlas")
-        ids.ensure(self.tmp, "s1", name="beta")
-        with self.assertRaises(ids.IdError) as cm:
-            ids.recipient(self.tmp, "atla")
-        self.assertEqual([c["id"] for c in cm.exception.candidates], [a["id"]])
 
     def test_name_history_is_kept_in_full(self):
         ids = self.ids
@@ -650,19 +641,6 @@ class IdsTest(unittest.TestCase):
         with unittest.mock.patch.object(ids.os, "stat", swap):
             self.assertFalse(ids._break_stale(lock))
         self.assertTrue(lock.exists())
-
-    def test_the_forget_window_falls_back_to_the_hubs_setting_on_disk(self):
-        ids = self.ids
-        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
-        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": 30}))
-        self.assertEqual(ids.window(None, self.tmp), 30 * 86400)
-        self.assertEqual(ids.window(7, self.tmp), 7 * 86400)
-        now = int(time.time())
-        self.beat("s1", ts=now - 10 * 86400)
-        rec, _ = ids.ensure(self.tmp, "s1", now=now - 10 * 86400)
-        self.assertTrue(ids.is_live(self.tmp, rec, now))   # local callers pass no forget_days
-        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"session_forget_days": "x"}))
-        self.assertEqual(ids.window(None, self.tmp), 3 * 86400)
 
     def test_public_carries_the_reported_details_and_defaults_the_agent_to_the_host_kind(self):
         import sessionlog
@@ -868,21 +846,18 @@ class SessionLogTest(unittest.TestCase):
     def test_a_self_report_fills_blanks_but_never_replaces_what_a_hook_reported(self):
         sl = self.sl
         sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
-        sl.update_meta(self.tmp, "k7q2", {"model": "guess", "effort": "low", "via": "self"})
-        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "low", "via_model": "hook", "via_effort": "self"})
-        sl.update_meta(self.tmp, "k7q2", {"model": "claude-b", "via": "hook"})
-        self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-b")
-        self.assertEqual(sl.tail(self.tmp, "k7q2")[-1]["to"], "claude-b")
-
-    def test_a_report_with_no_or_an_unknown_via_counts_as_self_and_never_beats_a_hook(self):
-        sl = self.sl
-        sl.update_meta(self.tmp, "k7q2", {"model": "claude-a", "via": "hook"})
+        # A report with no via, or one the hub doesn't know, counts as self too.
         for body in ({"model": "guess"}, {"model": "guess", "via": "root"}, {"model": "guess", "via": ""}):
             sl.update_meta(self.tmp, "k7q2", body)
             self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-a", body)
-        sl.update_meta(self.tmp, "k7q2", {"effort": "low"})            # a blank is filled, and tagged self
-        self.assertEqual((sl.field_via(sl.get_meta(self.tmp, "k7q2"), "effort"), sl.field_via(sl.get_meta(self.tmp, "k7q2"), "model")),
-                         ("self", "hook"))
+        sl.update_meta(self.tmp, "k7q2", {"mode": "plan"})  # a blank filled with no via is tagged self
+        self.assertEqual(sl.field_via(sl.get_meta(self.tmp, "k7q2"), "mode"), "self")
+        sl.update_meta(self.tmp, "k7q2", {"model": "guess", "effort": "low", "via": "self"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2"), {"model": "claude-a", "effort": "low", "mode": "plan",
+                                                         "via_model": "hook", "via_effort": "self", "via_mode": "self"})
+        sl.update_meta(self.tmp, "k7q2", {"model": "claude-b", "via": "hook"})
+        self.assertEqual(sl.get_meta(self.tmp, "k7q2")["model"], "claude-b")
+        self.assertEqual(sl.tail(self.tmp, "k7q2")[-1]["to"], "claude-b")
 
     def test_provenance_is_kept_per_field_and_the_old_single_via_is_still_read(self):
         sl = self.sl
