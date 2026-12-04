@@ -21,9 +21,12 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 
 ## Ground rules
 
-- **Standard library only** for the hub and `board.py`. They must run on Python 3.9, which is
-  macOS's own `/usr/bin/python3`. `cryptography` and `psycopg` stay optional: the hub runs
-  without them and turns those features off.
+- **Standard library only** for the hub, `board.py` and the hooks, on **Python 3.12 or newer**. macOS's own
+  `/usr/bin/python3` (3.9) is not supported: each entry point refuses an older Python with what to install
+  (`brew install python@3.13`, or the Docker install for the hub), and the hooks run themselves on a newer
+  Python when the machine has one. Keep the version checks at the top of those files parseable by an old
+  Python, so it gets the message and not a SyntaxError. `cryptography` and `psycopg` stay optional: the hub
+  runs without them and turns those features off.
 - **No build step and no front-end framework.** Pages are server-rendered HTML with small
   scripts in `static/`.
 - **The hub holds no credentials and never sends anything** to Slack, GitHub, email or
@@ -37,8 +40,9 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 
 ## Tests
 
-- `python3 -m unittest discover -s tests`, on Python 3.12 or later and on `/usr/bin/python3`.
-  CI runs both, plus the wake module under `claude plugin test .`.
+- `python3 tests/run.py` runs every test module, several at a time (`-j N`; one worker per CPU by default).
+  `python3 -m unittest tests.test_hiroba -k <name>` runs one test. CI runs them on Python 3.12 and 3.13 with the
+  optional packages, on macOS with none, plus the wake module under `claude plugin test .`.
 - A test that patches the hub must patch the module where the caller lives (for example
   `hub.handler`, not `serve`), or it silently stops testing anything. Prove a new patch reaches
   its target: break the patched code once and watch the test fail.

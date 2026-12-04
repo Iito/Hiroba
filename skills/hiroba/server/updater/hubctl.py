@@ -29,6 +29,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+
+if sys.version_info < (3, 12):  # before anything that needs a newer Python, so an old one gets this and not a traceback
+    sys.exit("install.sh --container needs Python 3.12 or newer; this is Python %d.%d. Install Python 3.12 or newer on this host (the distribution's python3 package, or python.org)." % sys.version_info[:2])
 import time
 from pathlib import Path
 
@@ -270,7 +273,20 @@ def reload_units(S: Steps, unit: str, enable: bool = False) -> None:
 
 # ---------- create ----------
 
+def check_host_python() -> None:
+    """The updater units run /usr/bin/python3, which can be another Python than the one running this: it must be
+    3.12 or newer too, or the updater would refuse every request. (A container hub is a Linux host's; on macOS this
+    only runs in tests.)"""
+    if sys.platform != "linux":
+        return
+    r = subprocess.run(["/usr/bin/python3", "-c", "import sys; sys.exit(sys.version_info < (3, 12))"], capture_output=True)
+    if r.returncode:
+        die("the updater runs /usr/bin/python3, which isn't Python 3.12 or newer: install your distribution's python3 "
+            "package (3.12 or newer) first")
+
+
 def create(a, S: Steps) -> None:
+    check_host_python()
     name = a.name or "default"
     if a.name is not None and not U.valid_hub_name(a.name):
         die(f"{a.name!r} isn't a hub name: lower-case letters, digits and -, up to 21 characters; "
@@ -471,6 +487,7 @@ def found_path(value: str, what: str) -> str:
 
 
 def adopt(a, S: Steps) -> None:
+    check_host_python()
     name = a.name or "default"
     if a.name is not None and not U.valid_hub_name(a.name):
         die(f"{a.name!r} isn't a hub name")

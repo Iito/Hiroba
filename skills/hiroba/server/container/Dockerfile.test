@@ -4,4 +4,4 @@
 FROM python:3.12-slim
 RUN apt-get update && apt-get install -y --no-install-recommends curl jq && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir "psycopg[binary]>=3.1,<4" "cryptography>=42,<47" \
- && ln -s /usr/local/bin/python3 /usr/bin/python3  # install.sh's systemd test expects the distro path
+ && ln -s /usr/local/bin/python3 /usr/bin/python3  # the distro path, which the updater's units run

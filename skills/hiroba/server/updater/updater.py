@@ -59,6 +59,9 @@ import shutil
 import stat
 import subprocess
 import sys
+
+if sys.version_info < (3, 12):  # before anything that needs a newer Python, so an old one gets this and not a traceback
+    sys.exit("Hiroba's updater needs Python 3.12 or newer; this is Python %d.%d. Install Python 3.12 or newer on this host (the distribution's python3 package, or python.org)." % sys.version_info[:2])
 import tempfile
 import time
 import urllib.request

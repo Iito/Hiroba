@@ -13,7 +13,7 @@ Config: env vars, or ~/.config/hiroba/config.json (see ADMIN.md).
 Dotfiles (.review, .obsidian, .DS_Store) are never served.
 """
 
-from __future__ import annotations  # "list | None" hints on Python 3.9, the oldest macOS ships
+from __future__ import annotations
 
 import difflib
 import hashlib
@@ -28,6 +28,9 @@ import signal
 import socket
 import subprocess
 import sys
+
+if sys.version_info < (3, 12):  # before anything that needs a newer Python, so an old one gets this and not a traceback
+    sys.exit("The Hiroba hub needs Python 3.12 or newer; this is Python %d.%d. On a Mac: brew install python@3.13 and run install.sh again; or run the hub in Docker: install.sh --container (ADMIN.md)." % sys.version_info[:2])
 import threading
 import time
 import urllib.parse

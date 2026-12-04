@@ -21,7 +21,7 @@ or "token"), every command goes to that inbox over HTTP instead, so agents on ot
 the same board. The core functions take the root explicitly so serve.py serves them too: one
 implementation for local agents (files) and remote ones (HTTP).
 """
-from __future__ import annotations  # "str | None" hints on Python 3.9, the oldest macOS ships
+from __future__ import annotations
 
 import argparse
 import hashlib
@@ -29,6 +29,9 @@ import json
 import os
 import re
 import sys
+
+if sys.version_info < (3, 12):  # before anything that needs a newer Python, so an old one gets this and not a traceback
+    sys.exit("board.py needs Python 3.12 or newer; this is Python %d.%d. On a Mac: brew install python@3.13, then make sure Homebrew's python3 comes first in PATH." % sys.version_info[:2])
 import threading
 import time
 from pathlib import Path
@@ -381,7 +384,7 @@ def cmd_doctor(a, root: Path) -> None:
         print(f"{level:4}  {what}" + (f"\n      -> {fix}" if fix else ""))
 
     v = sys.version_info
-    say("ok" if v >= (3, 9) else "fail", f"python {v.major}.{v.minor}", "" if v >= (3, 9) else "Hiroba needs Python 3.9 or newer")
+    say("ok", f"python {v.major}.{v.minor}")  # an older one never gets here: board.py refuses to start on it
     cfg_path = _config_path()
     bad = ""
     try:

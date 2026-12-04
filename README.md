@@ -140,7 +140,7 @@ The server (the plugin works against it, on this machine or another):
 bash skills/hiroba/server/install.sh --root ~/Documents/drafts --port 8790
 ```
 
-On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.9+. See [ADMIN.md](skills/hiroba/ADMIN.md) for the macOS firewall / TCC / Local-Network permission gotchas.
+On macOS this copies the server to `~/.local/share/hiroba/` and installs the LaunchAgent `dev.hiroba`; on Linux it installs two systemd user units, `hiroba.socket` and `hiroba.service`. Requires Python 3.12 or newer (on a Mac, `brew install python@3.13`; macOS's own 3.9 isn't enough). See [ADMIN.md](skills/hiroba/ADMIN.md) for the macOS firewall / TCC / Local-Network permission gotchas.
 
 A hub that updates itself from Settings, on Linux with Docker, is installed with `install.sh --container` instead: it runs in a container, with a small updater on the host that tests, deploys and rolls back. See [ADMIN.md](skills/hiroba/ADMIN.md), "Self-update and channels".
 

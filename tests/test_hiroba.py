@@ -4153,6 +4153,37 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("Set-Cookie: ", out)
         self.assertIn("id='signin'", out)
 
+    def test_an_older_python_gets_told_what_to_install(self):
+        # Hiroba needs Python 3.12 or newer. Each entry point says so on an older one, before anything a newer
+        # Python is needed for, instead of failing somewhere with a traceback.
+        import runpy
+        entry = {SERVER / "board.py": "brew install python@3.13", SERVER / "serve.py": "install.sh --container",
+                 SERVER / "updater" / "updater.py": "python3 package", SERVER / "updater" / "hubctl.py": "python3 package"}
+        for path, hint in entry.items():
+            with self.subTest(path=path.name), mock.patch.object(sys, "version_info", (3, 9, 6, "final", 0)), \
+                    mock.patch.object(sys, "argv", [str(path), "--help"]):
+                with self.assertRaises(SystemExit) as cm:
+                    runpy.run_path(str(path), run_name="__main__")
+                self.assertIn("needs Python 3.12 or newer; this is Python 3.9", str(cm.exception.code))
+                self.assertIn(hint, str(cm.exception.code))
+        # A hook never fails a turn: with no newer Python to run itself on, it says what to install at session start.
+        hook = ROOT / "hooks" / "session-heartbeat.py"
+        with mock.patch.object(sys, "version_info", (3, 9, 6, "final", 0)), mock.patch("shutil.which", return_value=None), \
+                mock.patch.object(sys, "stdin", io.StringIO('{"hook_event_name": "SessionStart"}')), \
+                mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr", new_callable=io.StringIO):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_path(str(hook), run_name="__main__")
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("brew install python@3.13", out.getvalue())
+        # install.sh refuses a --python that is too old, and says what to do.
+        old = self.tmp / "oldpython"
+        old.write_text("#!/bin/sh\nexit 1\n")  # answers the version check as an old Python would
+        old.chmod(0o755)
+        r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(self.tmp / "r"), "--python", str(old)],
+                           capture_output=True, text=True, timeout=30, env={**os.environ, "HOME": str(self.tmp)})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("isn't Python 3.12 or newer", r.stderr)
+
     def test_doctor_says_what_is_wrong_and_never_prints_the_key(self):
         self.s.config.TOKEN = "secret-abc"
         url = self.live()
@@ -4963,7 +4994,7 @@ class HirobaTest(unittest.TestCase):
             (fakes / name).chmod(0o755)
         env = {**os.environ, "HOME": str(home), "PATH": f"{fakes}:{os.environ['PATH']}"}
         r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
-                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=60)
+                            "--python", sys.executable], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("hiroba: http://192.0.2.30:8790", r.stdout)
         calls = [c.split()[1] for c in log.read_text().splitlines()]
@@ -4973,7 +5004,7 @@ class HirobaTest(unittest.TestCase):
         # A bootstrap that never succeeds fails the install, saying so.
         (home / "boot-fails").write_text("99")
         r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
-                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=60)
+                            "--python", sys.executable], env=env, capture_output=True, text=True, timeout=60)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("launchctl bootstrap kept failing", r.stderr)
 
@@ -4992,12 +5023,12 @@ class HirobaTest(unittest.TestCase):
         for k in ("XDG_CONFIG_HOME", "HIROBA_HOST"):
             env.pop(k, None)
         r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
-                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+                            "--python", sys.executable], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("hiroba: http://192.0.2.20:8790", r.stdout)
         unit = (home / ".config" / "systemd" / "user" / "hiroba.service").read_text()
         app = home / ".local" / "share" / "hiroba"
-        self.assertIn(f"ExecStart=/usr/bin/python3 {app}/serve.py", unit)
+        self.assertIn(f"ExecStart={sys.executable} {app}/serve.py", unit)
         self.assertIn(f'Environment="HIROBA_ROOT={home}/drafts"', unit)
         self.assertIn("Restart=always", unit)
         for f in ("serve.py", "board.py", "static/preview.js", "vendor/marked.min.js"):
@@ -5023,7 +5054,7 @@ class HirobaTest(unittest.TestCase):
         # Re-running it (an update): the socket is left alone, only the process behind it restarts.
         log.write_text("")
         r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
-                            "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+                            "--python", sys.executable], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = log.read_text()
         self.assertIn("systemctl --user restart hiroba.service", calls)
@@ -5032,14 +5063,14 @@ class HirobaTest(unittest.TestCase):
         # A new port does move the socket.
         log.write_text("")
         subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8791",
-                        "--python", "/usr/bin/python3"], env=env, capture_output=True, text=True, timeout=30)
+                        "--python", sys.executable], env=env, capture_output=True, text=True, timeout=30)
         self.assertIn("systemctl --user restart hiroba.socket", log.read_text())
 
         # The address the socket listens on: an allowlist changes nothing, a host comes from the config file,
         # then HIROBA_HOST, then --host.
         def listen(*extra, **more):
             r = subprocess.run(["bash", str(SERVER / "install.sh"), "--root", str(home / "drafts"), "--port", "8790",
-                                "--python", "/usr/bin/python3", *extra], env={**env, **more}, capture_output=True, text=True, timeout=30)
+                                "--python", sys.executable, *extra], env={**env, **more}, capture_output=True, text=True, timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)
             return [l for l in (units / "hiroba.socket").read_text().splitlines() if l.startswith("ListenStream=")][0]
         cfg.write_text(json.dumps({"allowed_ips": ["192.0.2.9"]}))
