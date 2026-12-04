@@ -1,0 +1,27 @@
+# The macOS menu bar app (apps/menubar): its tests, and a build of the app bundle as install.sh makes it. Only
+# when the app changes, and on release tags (GitHub doesn't filter tag pushes by path). The hub's side of the
+# app's contract, GET /api/summary, is tested with the hub, in test.yml.
+name: menubar
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "apps/menubar/**"
+      - ".github/workflows/menubar.yml"
+  pull_request:
+    paths:
+      - "apps/menubar/**"
+      - ".github/workflows/menubar.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  menubar:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: swift test --package-path apps/menubar
+      - run: apps/menubar/install.sh --build
