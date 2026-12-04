@@ -175,6 +175,15 @@ def parse_decision(text: str) -> dict:
     groups.append(cur)
     groups = [g for g in groups if g["options"]]
     multi = len(groups) > 1
+    if multi:  # options before the first numbered question are a question too: give them the first free number,
+        used = {g["q"] for g in groups if g["q"]}  # or their picks would carry none and drop out of the answer
+        n = 1
+        for g in groups:
+            if not g["q"]:
+                while str(n) in used:
+                    n += 1
+                g["q"] = str(n)
+                used.add(g["q"])
     first_opt = OPTION.search(text)
     lead = text[: first_opt.start()] if first_opt else text
     for g in groups:
