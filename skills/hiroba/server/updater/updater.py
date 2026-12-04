@@ -1003,8 +1003,13 @@ def test(tip: str) -> None:
         with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
             run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
                 timeout=1200)
+        mods = [t.replace("/", ".")[:-3] for t in tests_for(tree)]
+        # A tree with tests/run.py (0.23.0 on) runs them several at a time, one worker per CPU, from bytecode compiled
+        # once outside the tree; an older tree, one at a time. The runner is the tree's own, like its tests: it runs in
+        # the same throwaway container with no network.
+        runner = ["python3", "tests/run.py", *mods] if (tree / "tests" / "run.py").is_file() else ["python3", "-m", "unittest", *mods]
         cmd = ["docker", "run", "--rm", "--network", "none", "-e", "PYTHONDONTWRITEBYTECODE=1", "-v", f"{tree}:/src",
-               "-w", "/src", TEST_IMAGE, "python3", "-m", "unittest", *[t.replace("/", ".")[:-3] for t in tests_for(tree)]]
+               "-w", "/src", TEST_IMAGE, *runner]
         try:
             run(cmd, timeout=1800)
         except RuntimeError:
