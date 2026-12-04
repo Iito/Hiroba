@@ -144,6 +144,18 @@ On macOS this copies the server to `~/.local/share/hiroba/` and installs the Lau
 
 A hub that updates itself from Settings, on Linux with Docker, is installed with `install.sh --container` instead: it runs in a container, with a small updater on the host that tests, deploys and rolls back. See [ADMIN.md](skills/hiroba/ADMIN.md), "Self-update and channels".
 
+### The menu bar app (macOS)
+
+A tray icon in the menu bar shows what waits for you on the hub, with a number when something does: cards that need you (prod gos, decisions, messages to send, findings), sessions blocked on you, whether an agent is listening, and whether a newer release waits. A click on any count opens the Inbox. For a hub on the same Mac it can also start, stop and restart it, and open its log. It reads the hub's address and key from `~/.config/hiroba/config.json`, as `board.py` does, so it works with a hub on another machine too. It needs a hub of 0.23.0 or later.
+
+Build it from source and install it in `~/Applications` (macOS 13 or later, Swift from Xcode or the Command Line Tools):
+
+```bash
+apps/menubar/install.sh
+```
+
+It's signed ad hoc, not with a Developer ID, so macOS asks once for Local Network access, and again after each rebuild. "Launch at Login" in its menu is off until you turn it on.
+
 ## Try the demo
 
 Spin up a throwaway instance with the sample drafts, decision cards and sessions from the screenshots above. It uses a temporary root and config file, so it can't touch a real hub:

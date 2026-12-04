@@ -1,0 +1,4 @@
+{"hub": {"version": "0.23.0", "dev": false, "update": {"channel": "releases", "available": true, "to": "v0.23.1"}},
+ "inbox": {"need_you": 4, "go": 1, "decisions": 2, "drafts": 0, "records": 0, "findings": 1, "reports": 0, "older": 3},
+ "sessions": {"live": 5, "working": 2, "idle": 1, "waiting": 1, "blocked": 2},
+ "listening": true}
