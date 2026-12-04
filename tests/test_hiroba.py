@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import html
 import importlib
@@ -287,6 +288,73 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / rel).unlink()
         self.approve({k: v for k, v in go.items() if k != "confirmed"}, 409)
         self.assertEqual(self.approve(go)["replay"], True)
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+
+    def test_an_agent_sends_an_image_for_its_cards_and_the_hub_serves_it(self):
+        self.s.config.TOKEN = "secret-abc"
+        send = lambda data, **kw: self.agent("POST", "/api/image", {"data": base64.b64encode(data).decode(), **kw})
+        code, d = send(self.PNG, alt="login [screen] (v2)")
+        self.assertEqual(code, 201, d)
+        name = hashlib.sha256(self.PNG).hexdigest()[:32] + ".png"
+        self.assertEqual((d["path"], d["type"], d["bytes"]), (f"/images/{name}", "image/png", len(self.PNG)))
+        self.assertEqual(d["markdown"], f"![login screen v2](/images/{name})")  # nothing that could break the Markdown
+        self.assertEqual((self.tmp / ".review" / "images" / name).read_bytes(), self.PNG)
+        self.assertEqual(send(self.PNG)[1]["path"], d["path"])  # the same file again is the same image, kept once
+        self.assertEqual(len(list((self.tmp / ".review" / "images").iterdir())), 1)
+        code, out = self.call("GET", d["path"])
+        head = out.split("\r\n\r\n", 1)[0]
+        self.assertEqual(code, 200)
+        for h in ("Content-Type: image/png", "X-Content-Type-Options: nosniff", "sandbox", "immutable"):
+            self.assertIn(h, head)
+        for kind, data in (("jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 8), ("gif", b"GIF89a" + b"\x00" * 8),
+                           ("webp", b"RIFF\x00\x00\x00\x00WEBPVP8 " + b"\x00" * 8)):
+            with self.subTest(kind=kind):
+                code, d2 = send(data)
+                self.assertEqual((code, d2["path"].rsplit(".", 1)[1]), (201, kind))
+        # Refused: no key, not an image by its bytes (whatever it is called), SVG, bad base64, too big.
+        self.assertEqual(self.agent("POST", "/api/image", {"data": base64.b64encode(self.PNG).decode()}, token="wrong")[0], 401)
+        self.assertEqual(send(b"<html><script>alert(1)</script></html>", alt="x.png")[0], 415)
+        self.assertEqual(send(b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>')[0], 415)
+        self.assertEqual(self.agent("POST", "/api/image", {"data": "not base64!"})[0], 400)
+        self.assertEqual(self.agent("POST", "/api/image", {})[0], 400)
+        big = base64.b64encode(self.PNG + b"\x00" * (5 * 1024 * 1024)).decode()
+        self.assertEqual(self.agent("POST", "/api/image", {"data": big})[0], 413)
+        # Only a name the hub gave is served from .review: no other file there, no traversal.
+        (self.tmp / ".review" / "images" / "notes.txt").write_text("secret")
+        for path in ("/images/notes.txt", "/images/../state.json", "/images/" + "0" * 32 + ".png", "/.review/images/" + name):
+            with self.subTest(path=path):
+                self.assertEqual(self.call("GET", path)[0], 404)
+
+    def test_an_image_beside_a_card_is_served_as_an_image(self):
+        shots = self.tmp / "decisions" / "shots"
+        shots.mkdir()
+        for name, ctype in (("a.png", "image/png"), ("b.JPG", "image/jpeg"), ("c.gif", "image/gif"), ("d.webp", "image/webp")):
+            (shots / name).write_bytes(self.PNG)
+            with self.subTest(name=name):
+                code, out = self.call("GET", "/decisions/shots/" + name)
+                head = out.split("\r\n\r\n", 1)[0]
+                self.assertEqual(code, 200)
+                self.assertIn(f"Content-Type: {ctype}", head)
+                self.assertIn("X-Content-Type-Options: nosniff", head)
+        # The card page may load them: its policy allows images from the hub itself.
+        self.assertIn("img-src 'self' data:", self.s.config.HTML_CSP)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the page script's helper")
+    def test_a_card_shows_only_images_the_hub_serves(self):
+        cases = [("shots/a.png", "decisions/[decision] x.md", "/decisions/shots/a.png"),
+                 ("/images/" + "0" * 32 + ".png", "", "/images/" + "0" * 32 + ".png"),
+                 ("a b.JPG", "slack/[reply] fix.md", "/slack/a%20b.JPG"),
+                 ("x.png?x=1.html", "d/a.md", "/d/x.png"),
+                 ("x.png", "", ""),                     # relative, but no card to place it by
+                 ("x.svg", "d/a.md", ""), ("x.html", "d/a.md", ""),
+                 ("//evil.com/x.png", "d/a.md", ""), ("\\\\evil.com\\x.png", "d/a.md", ""), ("/\\evil.com/x.png", "d/a.md", ""),
+                 ("https://evil.com/x.png", "d/a.md", ""), ("http://hub:8790/x.png", "d/a.md", ""),
+                 ("javascript:alert(1)//x.png", "d/a.md", ""), ("data:text/html,x.png", "d/a.md", "")]
+        js = (f"const m=require({json.dumps(str(SERVER / 'static' / 'preview.js'))});"
+              f"process.stdout.write(JSON.stringify({json.dumps(cases)}.map(c=>m.ownImage(c[0],c[1],'http://hub:8790'))))")
+        got = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(got, [c[2] for c in cases])
 
     def test_structured_edit_keeps_header_and_fence(self):
         rel = "slack/[reply] fix.md"

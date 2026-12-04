@@ -252,9 +252,26 @@
     return out.filter((x) => x.text.trim());
   }
 
+  // An image the hub itself serves, as the path to load it from, or "": a PNG, JPEG, GIF or WebP given as a path,
+  // absolute (/images/<sha>.png, from board.py image) or relative to the card's folder (shots/a.png next to
+  // decisions/x.md is /decisions/shots/a.png). Anything that resolves off this origin (a scheme, //host, \\host)
+  // is not one. Without the card's path a relative image can't be placed, so it isn't one either.
+  function ownImage(src, cardPath, origin) {
+    src = String(src || "").trim();
+    if (!src || !origin || /^[a-z][a-z0-9+.-]*:/i.test(src)) return "";
+    const card = String(cardPath || "");
+    if (!/^[\/\\]/.test(src) && !card) return "";
+    const dir = card.split("/").slice(0, -1).map(encodeURIComponent).join("/");
+    let u;
+    try { u = new URL(src, origin + "/" + (dir ? dir + "/" : "")); } catch (e) { return ""; }
+    if (u.origin !== origin || !/\.(png|jpe?g|gif|webp)$/i.test(u.pathname)) return "";
+    return u.pathname;
+  }
+
   // Drafts quote outside text, so what marked emits is parsed into an inert <template> and only the
   // tags and attributes Markdown needs survive: no event handlers, no styles. A script run here could
-  // press Accept. Images from the internet become links, so opening a draft fetches nothing off the hub.
+  // press Accept. Images from the internet become links, so opening a draft fetches nothing off the hub;
+  // images the hub serves (ownImage) show.
   const TAGS = new Set(("a b blockquote br code del details div em h1 h2 h3 h4 h5 h6 hr i img input ins kbd li ol p " +
                         "pre s span strong sub summary sup table tbody td th thead tr ul").split(" "));
   const ATTRS = { a: ["href", "title"], img: ["src", "alt", "title"], code: ["class"], ol: ["start"], details: ["open"],
@@ -271,6 +288,8 @@
     frag.querySelectorAll("img").forEach((i) => {
       const src = i.getAttribute("src") || "";
       if (/^data:image\/(png|jpe?g|gif|webp);/i.test(src)) return;
+      const own = ownImage(src, document.body && document.body.dataset.path, location.origin);
+      if (own) { i.setAttribute("src", own); i.setAttribute("loading", "lazy"); return; }
       if (!/^https?:/i.test(src)) { i.remove(); return; }
       const a = document.createElement("a");
       a.href = src; a.textContent = "\u{1F5BC} " + (i.getAttribute("alt") || src);
@@ -437,7 +456,8 @@
   root.whatsappRender = whatsappRender;
   root.platformRender = platformRender;
   root.cleanMd = cleanMd;
+  root.ownImage = ownImage;
   root.renderGfm = renderGfm;
   root.splitMessages = splitMessages;
-  if (typeof module !== "undefined") module.exports = { pairOptionBullets, slackRender, whatsappRender, platformRender, splitMessages };
+  if (typeof module !== "undefined") module.exports = { pairOptionBullets, slackRender, whatsappRender, platformRender, splitMessages, ownImage };
 })(typeof window !== "undefined" ? window : globalThis);

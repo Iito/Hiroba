@@ -1,6 +1,8 @@
 """The request handler: routing, access checks and the API, over the hub modules."""
 from __future__ import annotations  # "list | None" hints on Python 3.9, the oldest macOS ships
 
+import base64
+import binascii
 import difflib
 import hashlib
 import hmac
@@ -60,6 +62,31 @@ def _has_link(rel: Path) -> bool:
     """Whether the card or any folder above it, under the root, is a symbolic link: a link could point a write at
     a file outside the card's folder."""
     return any((ROOT.joinpath(*rel.parts[:i])).is_symlink() for i in range(1, len(rel.parts) + 1))
+
+
+# Images a card can show: files in the drafts folder, and uploads (`board.py image`) kept in .review/images under
+# their sha, served at /images/<name>. Raster types only: an SVG can carry script.
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
+IMAGE_MAX = 5 * 1024 * 1024
+IMAGE_JSON_MAX = IMAGE_MAX * 4 // 3 + 4096  # the upload is base64 in JSON
+IMAGE_NAME = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
+# Anything under the drafts folder can be agent-written: sandboxed, with no scripts, a file can't act as this
+# origin (which carries the reviewer's sign-in cookie), and nosniff keeps a browser from reading it as HTML.
+FILE_HEADERS = {"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
+                "X-Content-Type-Options": "nosniff"}
+
+
+def image_ext(data: bytes) -> str:
+    """The extension an image's bytes say it is, or "" when they aren't a PNG, JPEG, GIF or WebP."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -419,6 +446,11 @@ class Handler(BaseHTTPRequestHandler):
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
+        if url.path.startswith("/images/") and IMAGE_NAME.fullmatch(url.path[len("/images/"):]):
+            f = ROOT / ".review" / "images" / url.path[len("/images/"):]
+            if f.is_file():  # named by its sha, so it never changes: the browser may keep it
+                return self.send(200, f.read_bytes(), IMAGE_TYPES[f.suffix],
+                                 headers={**FILE_HEADERS, "Cache-Control": "private, max-age=31536000, immutable"})
         rel, target = self.resolve(url.path)
         key = urllib.parse.unquote(url.path).strip("/")
         if target is None and key in platform_table():
@@ -431,12 +463,9 @@ class Handler(BaseHTTPRequestHandler):
         elif target.suffix.lower() == ".md":
             self.send(200, self.draft(target, rel))
         else:
-            ctype = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".png": "image/png", ".svg": "image/svg+xml"}.get(target.suffix.lower(), "application/octet-stream")
-            # Anything in the drafts folder can be agent-written. Sandboxed with no scripts, an .html or
-            # .svg can't act as this origin (which would carry the reviewer's sign-in cookie).
-            self.send(200, target.read_bytes(), ctype, headers={
-                "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
-                "X-Content-Type-Options": "nosniff"})
+            ctype = {".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript", ".svg": "image/svg+xml",
+                     **IMAGE_TYPES}.get(target.suffix.lower(), "application/octet-stream")
+            self.send(200, target.read_bytes(), ctype, headers=FILE_HEADERS)
 
     def same_site(self) -> bool:
         """Refuse cross-site request forgery. A page on another site, open in the browser of an
@@ -471,7 +500,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.pair_start_req()
         if not self.allowed():
             return
-        body = self.read_json()
+        if path == "/api/image" and self.body_size() > IMAGE_JSON_MAX:
+            return self.send(413, b"image too large: at most 5 MB", "text/plain")
+        body = self.read_json(limit=IMAGE_JSON_MAX if path == "/api/image" else 2 * 1024 * 1024)
         if not isinstance(body, dict):
             return self.send(400, b"bad request", "text/plain")
         ip = self.client_ip()
@@ -593,6 +624,8 @@ class Handler(BaseHTTPRequestHandler):
                                                            urgent=body.get("urgent") is True)})
         if path == "/api/draft":
             return self.create_draft(body)
+        if path == "/api/image":
+            return self.upload_image(body)
         if path == "/api/finding":
             return self.finding_resolution(body)
         if path.startswith("/api/ref/"):
@@ -795,6 +828,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         self.send(401, b"unauthorized", "text/plain")
         return False
+
+    def body_size(self) -> int:
+        try:
+            return int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return 0
 
     def read_json(self, limit: int = 2 * 1024 * 1024):
         # A negative Content-Length would make read() run until the sender hangs up, unbounded:
@@ -1233,6 +1272,36 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200 if ok else 409, {"claimed": ok, "claim": c})
             res, c = board.release(ROOT, card, rec["id"], from_cwd=False, aka=tuple(ids.names_of(rec)))
             return self.send_json(409 if res == "held" else 200, {"result": res, "claim": c})
+
+    def upload_image(self, body: dict) -> None:
+        """An agent's image for its cards (board.py image): `data`, the file base64-encoded, and an optional `alt`.
+        Kept once under its sha in .review/images, so an agent on another machine can show a screenshot without
+        writing into the drafts folder; the reply's `markdown` is the line to put in the card."""
+        if not self.token_ok():
+            return
+        raw = body.get("data")
+        try:
+            data = base64.b64decode(raw, validate=True) if isinstance(raw, str) else b""
+        except (binascii.Error, ValueError):
+            data = b""
+        if not data:
+            return self.send(400, b"bad request: data is the image file, base64-encoded", "text/plain")
+        if len(data) > IMAGE_MAX:
+            return self.send(413, b"image too large: at most 5 MB", "text/plain")
+        ext = image_ext(data)  # by the bytes, never by a name the caller gives
+        if not ext:
+            return self.send(415, b"not an image: PNG, JPEG, GIF or WebP only (an SVG can carry script)", "text/plain")
+        name = hashlib.sha256(data).hexdigest()[:32] + ext
+        folder = ROOT / ".review" / "images"
+        folder.mkdir(parents=True, exist_ok=True)
+        f = folder / name
+        if not f.exists():
+            tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp.write_bytes(data)
+            os.replace(tmp, f)
+        alt = re.sub(r"[\[\]()\\\x00-\x1f]", "", str(body.get("alt") or "")).strip()[:100] or "image"
+        self.send_json(201, {"path": f"/images/{name}", "markdown": f"![{alt}](/images/{name})", "bytes": len(data),
+                             "type": IMAGE_TYPES[ext]})
 
     def create_draft(self, body: dict) -> None:
         # Token-gated write path so agents on other machines can post a draft over HTTP.
