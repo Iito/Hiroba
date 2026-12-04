@@ -171,7 +171,12 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
             qs = questions_section(text).strip()
             keep = (f"**TL;DR:** {rep['tldr']}\n\n" if rep["tldr"] else "") + (f"## Questions\n\n{qs}" if qs else "")
             text = keep.strip() or text[:2000]
-        body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"[:refmod.MAX_BODY]
+        # The whole card, not the first MAX_BODY chars: fields.sha is the whole card's sha, and a reader (a publish
+        # hook, say) re-hashes the text after the first blank line to check the Go was for that card. A card past
+        # MAX_CARD_BODY is cut, and says so in fields.truncated.
+        body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"
+        cut = len(body) > refmod.MAX_CARD_BODY
+        body = body[:refmod.MAX_CARD_BODY]
         # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
         # and never force-overwrite a different card already parked at this id: append the sha instead.
         cid = agent_name(title) or ("decision-" + card_sha[:8])
@@ -179,8 +184,9 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
         if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
             cid = f"{cid}-{hashlib.sha256((rel + card_sha).encode()).hexdigest()[:8]}"  # rel too: same text, other title
         st.put("decision", cid, title[:refmod.MAX_TITLE], body,
-               {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300]},
-               source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True)
+               {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300],
+                **({"truncated": True} if cut else {})},
+               source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True, max_body=refmod.MAX_CARD_BODY)
     except Exception as e:
         print(f"reference store: couldn't record {rel}: {e}", flush=True)
 
