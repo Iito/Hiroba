@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **Cards show images.** A card showed an image only when it was embedded as base64; an image file beside it was dropped. Now an image the hub serves shows inline on the card page: a PNG, JPEG, GIF or WebP file in the drafts folder, by a path relative to the card (`![login](shots/login.png)`), or one sent with the new `board.py image <file>` (up to 5 MB, from any machine), which prints the Markdown line to paste (`![login](/images/<sha>.png)`). Uploads are checked by their bytes, kept once under their sha in `.review/images` and served at `/images/`. Web images still show as links, so opening a card loads nothing from outside the hub, and SVG stays out, since it can carry script. Security-sensitive: `hub/handler.py` (`/api/image`, the `/images/` route, the types served from the drafts folder), `hub/pairing.py` (paired machines may upload) and `static/preview.js` (`ownImage`), with their own tests.
+
 ## 0.22.2
 
 - **A hub that updates itself no longer fails the update in its own tests.** One test expected a fresh hub to start with "Other machines" off, but a hub in a container starts with it on, on purpose, and a hub's self-update runs the tests in a container: updating to 0.22.1 failed there every time and changed nothing. The test now expects what the machine it runs on should give. The hub itself is unchanged.

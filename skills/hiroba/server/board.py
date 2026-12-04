@@ -10,6 +10,7 @@
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
+  board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
@@ -644,6 +645,23 @@ def cmd_finding(a, root: Path) -> None:
     print(f"{d['item']} {d['resolution']} in {d['path']}")
 
 
+def cmd_image(a, root: Path) -> None:
+    """Send an image to the hub for a card and print the Markdown line that shows it (PNG, JPEG, GIF or WebP, up to 5 MB).
+    Through the hub on this machine too: it checks the file is an image and keeps it under its sha."""
+    import base64
+    f = Path(a.file).expanduser()
+    try:
+        data = f.read_bytes()
+    except OSError as e:
+        sys.exit(f"can't read {f}: {e.strerror or e}")
+    if len(data) > 5 * 1024 * 1024:
+        sys.exit(f"{f} is {len(data) / 1048576:.1f} MB: an image can be at most 5 MB")
+    code, d = http("POST", "/api/image", {"data": base64.b64encode(data).decode(), "alt": a.alt or f.stem}, timeout=60)
+    if code != 201:
+        sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
+    print(d["markdown"])
+
+
 def cmd_release(a, root: Path) -> None:
     who = me(a, root, files=not remote()[0])
     if remote()[0]:
@@ -1074,6 +1092,9 @@ def main() -> None:
     fz.add_argument("card", help="the card, e.g. findings/Review.md")
     fz.add_argument("item", help="the finding, e.g. F3")
     fz.add_argument("--ref", required=True, help="a commit, PR or card link (fixed), why it isn't real (withdrawn), backlog/<title>.md (tracked); one line, up to 300 characters")
+    im = sub.add_parser("image", help="send an image for a card to the hub and print the Markdown line that shows it")
+    im.add_argument("file", help="a PNG, JPEG, GIF or WebP file, up to 5 MB")
+    im.add_argument("--alt", help="the image's text for screen readers and broken loads (default: the file name)")
     sub.add_parser("list")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
@@ -1143,7 +1164,7 @@ def main() -> None:
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
-     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding,
+     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
      "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
 
 

@@ -225,6 +225,7 @@ mark{background:var(--warnbg);color:inherit;border-radius:3px;padding:0 1px}
 .clr{font-size:12px;text-transform:none;letter-spacing:0;margin-left:8px}
 
 /* Option bullets in the card text, pickable where they are explained (enhanceOptions in app.js) */
+.md img{max-width:100%;height:auto;border-radius:6px}
 .md .optlist{list-style:none;padding-left:0}
 .md li.optli{position:relative;margin:8px 0;padding:10px 12px 10px 42px;min-height:44px;border:1px solid var(--line);border-radius:10px;cursor:pointer;-webkit-tap-highlight-color:transparent}
 .md li.optli:hover{border-color:var(--muted)}
