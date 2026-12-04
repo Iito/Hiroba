@@ -934,10 +934,24 @@ class HirobaTest(unittest.TestCase):
         time.sleep(1)
         self.assertEqual(out.read_text().count("\n"), 1)  # unread still, but announced once
         w.kill()
-        # An unreachable hub: it says so on stderr at the third failed check and keeps trying.
+        # An unreachable hub: it says so on stderr at the third failed check, once, and keeps trying.
         dead = dict(env, HIROBA_URL="http://127.0.0.1:9")
         r = subprocess.run(cmd[:5] + ["--once", "--"] + cmd[6:], env=dead, capture_output=True, text=True, timeout=20)
-        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual((r.returncode, r.stdout), (0, ""))  # --once stops at the first failed check
+        # Left running (its back-off sleeps cut to 10 ms, so the third check comes at once):
+        quick = ("import runpy, sys, time; nap = time.sleep; time.sleep = lambda s: nap(0.01); "
+                 "sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        w2 = subprocess.Popen([sys.executable, "-c", quick] + cmd[1:], env=dead, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: w2.poll() is None and w2.kill())
+        time.sleep(1.5)
+        self.assertIsNone(w2.poll())  # still trying
+        w2.kill()
+        stdout, stderr = w2.communicate(timeout=10)
+        self.assertEqual(stdout, "")
+        self.assertEqual(len(re.findall(r'(?m)^hiroba watch: NOT delivering to "[Bb]eta": ', stderr)), 1, stderr)
+        self.assertNotIn("secret-abc", stderr)
+        self.assertNotIn("private words", stderr)
 
     def test_banner_shows_while_nobody_listens(self):
         self.assertIn("id='deaf'", self.call("GET", "/slack")[1])
@@ -1747,8 +1761,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("beta: ? | t1", run("list").stdout)
 
     def test_heartbeat_hook_keeps_prompts_only_when_enabled(self):
-        if not shutil.which("jq"):
-            self.skipTest("jq not installed")
         hook = ROOT / "hooks" / "session-heartbeat.sh"
         env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}
         ev = lambda: json.dumps({"session_id": "s1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret", "cwd": str(self.tmp)})
@@ -1792,11 +1804,15 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/board")[0], 404)
         self.assertNotIn("href='/board'", self.call("GET", "/")[1])
         # a switched-off platform with pending drafts stays in the menu; the sender shows in previews
+        self.assertFalse(st["platforms"]["slack"]["enabled"])
+        self.assertIn("href='/slack'><span class='sw' style='background:", self.call("GET", "/")[1])
         draft = self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1]
         self.assertIn("data-sender='Sam'", draft)
         self.assertNotIn("<h3>History", draft)
+        (self.tmp / "slack" / "[reply] fix.md").unlink()  # nothing pending any more: now it leaves the menu
+        self.assertNotIn("href='/slack'", self.call("GET", "/")[1])
         for bad in ({"features": {"nope": True}}, {"voice": {"tone": "shouty"}}, {"platforms": {"fax": {"bogus": 1}}},
-                    {"features": {"board": "yes"}}, {"allowed_ips": ["1.2.3.4"]} if False else {"platforms": {"slack": {"enabled": 1}}}):
+                    {"features": {"board": "yes"}}, {"platforms": {"slack": {"enabled": 1}}}):
             self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}}, ip="10.0.0.6")[0], 403)
 
@@ -2108,8 +2124,6 @@ class HirobaTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused the token", r.stderr)
         self.assertIn("can't reach the inbox", cli("list", HIROBA_URL="http://127.0.0.1:9").stderr)
-        if not shutil.which("jq"):
-            return
         hook = ROOT / "hooks" / "session-heartbeat.sh"
         ev = json.dumps({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret",
                          "session_title": "laptop-1", "cwd": str(elsewhere)})
@@ -2443,9 +2457,25 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("function revAct", reviewer)  # and so does Sign out
 
     def test_settings_passkeys_tab_says_why_when_they_cannot_be_added(self):
-        page = self.call("GET", "/settings/passkeys", headers=self.signed_in())[1]  # plain http, no hostnames
-        panel = page
-        self.assertTrue("HTTPS name" in panel or "cryptography" in panel, panel)
+        # Plain http. Each reason is checked inside the passkeys section only: without the cryptography
+        # package another settings row (Notifications) says "cryptography" too.
+        cookie = self.signed_in()
+
+        def panel():
+            page = self.call("GET", "/settings/passkeys", headers=cookie)[1]
+            start = page.index("<h2 id='sec-passkeys'>")
+            return page[start:page.index("</section>", start)]  # up to the end of this tab's section
+        with mock.patch.object(self.s.config, "HOST_NAMES", set()):
+            with mock.patch("passkey.available", return_value=False):
+                self.assertIn("Passkeys need the cryptography package on the server", panel())
+            with mock.patch("passkey.available", return_value=True):
+                got = panel()
+                self.assertIn("Passkeys need this inbox on an HTTPS name", got)
+                self.assertNotIn("cryptography", got)
+        with mock.patch.object(self.s.config, "HOST_NAMES", {"inbox.example.com"}), mock.patch("passkey.available", return_value=True):
+            got = panel()
+            self.assertIn("To add a passkey, open Settings at <a href='https://inbox.example.com/settings'>", got)
+            self.assertNotIn("cryptography", got)
 
     def test_settings_logo_swatches_are_labelled_radios_that_stay_keyboard_reachable(self):
         css = (SERVER / "static" / "settings.css").read_text()
@@ -2699,7 +2729,7 @@ class HirobaTest(unittest.TestCase):
         key = self.lan_off()
         paired = {"Authorization": f"Bearer {key}"}
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403 if not self.s.lan_open() else 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403)  # off: even an allowlisted IP is refused
         self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": True})[0], 200)  # this machine turns it on, no restart
         self.assertTrue(self.s.lan_open())
         self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowlisted
@@ -5818,6 +5848,21 @@ class HirobaTest(unittest.TestCase):
         self.s.post_message(a, b, "direct")
         t.join(5)
         self.assertEqual(([m["body"] for m in got["messages"]], got["waking"]), (["fyi all", "direct"], 1))
+        # The verified user's words wake it too, even sent to everyone: the reviewer's /api/say.
+        cookie, first = self.signed_in(), dict(got)
+        got.clear()
+        t = threading.Thread(target=lambda: got.update(self.s.wait_both(b, first["lines"], first["msg_lines"], 30, True, wake=True)))
+        t.start()
+        time.sleep(0.3)
+        self.s.post_message(a, "*", "fyi again")
+        time.sleep(0.4)
+        self.assertTrue(t.is_alive())  # still only an agent's broadcast
+        self.assertEqual(self.call("POST", "/api/say", {"to": "*", "body": "everyone stop"}, headers=cookie)[0], 201)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        self.assertEqual([(m["body"], m["from"] == "user", m.get("verified") is True) for m in got["messages"]],
+                         [("fyi again", False, False), ("everyone stop", True, True)])
+        self.assertEqual(got["waking"], 1)
 
     def test_one_machine_cannot_read_or_send_as_another_machines_id(self):
         self.s.config.TOKEN = "secret-abc"
@@ -8775,17 +8820,36 @@ class PublicReleaseFixesTest(unittest.TestCase):
                 self.assertEqual(won.count("True"), 1, won)
 
     def test_a_passcode_works_on_a_python_without_scrypt(self):
-        sys.path.insert(0, str(SERVER))
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"HIROBA_ROOT": d, "HIROBA_CONFIG": d + "/c.json"}):
-            s = importlib.import_module("serve")
-            no_scrypt = type("H", (), {"pbkdf2_hmac": staticmethod(hashlib.pbkdf2_hmac), "sha256": hashlib.sha256})
-            with mock.patch.object(importlib.import_module("hub.reviewer"), "hashlib", no_scrypt):  # _hash_pass lives in hub.reviewer
-                stored = s._hash_pass("open sesame")
-                self.assertTrue(stored.startswith("pbkdf2$"))
-                self.assertTrue(s._check_pass("open sesame", stored))
-                self.assertFalse(s._check_pass("wrong", stored))
-                self.assertFalse(s._check_pass("x", "scrypt$16384$8$1$00$00"))  # can't check scrypt: refuse, don't crash
-            self.assertTrue(s._check_pass("open sesame", stored))  # a later Python with scrypt still reads it
+        # A fresh interpreter each time: hub.config reads HIROBA_ROOT once at import, and the hash picks
+        # scrypt or PBKDF2 by looking at hashlib, so "no scrypt" is set up before serve is imported.
+        script = ("import hashlib, json, sys\n"
+                  "if sys.argv[2] == 'no-scrypt' and hasattr(hashlib, 'scrypt'):\n"
+                  "    del hashlib.scrypt\n"
+                  "sys.path.insert(0, sys.argv[1])\n"
+                  "import serve\n"
+                  "stored = sys.argv[3] or serve._hash_pass('open sesame')\n"
+                  "print(json.dumps({'scrypt': hasattr(hashlib, 'scrypt'), 'stored': stored,\n"
+                  "                  'right': serve._check_pass('open sesame', stored), 'wrong': serve._check_pass('wrong', stored),\n"
+                  "                  'scrypt_hash': serve._check_pass('x', 'scrypt$16384$8$1$00$00')}))\n")
+        with tempfile.TemporaryDirectory() as d:
+            env = {**os.environ, "HIROBA_ROOT": d, "HIROBA_CONFIG": d + "/c.json", "HIROBA_DATABASE_URL": "off"}
+
+            def run(mode, stored=""):
+                p = subprocess.run([sys.executable, "-B", "-c", script, str(SERVER), mode, stored], cwd=d, env=env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return json.loads(p.stdout.strip().splitlines()[-1])
+            got = run("no-scrypt")
+            self.assertFalse(got["scrypt"])
+            tag, it, salt, h = got["stored"].split("$")
+            self.assertEqual((tag, it), ("pbkdf2", "600000"))
+            self.assertEqual(hashlib.pbkdf2_hmac("sha256", b"open sesame", bytes.fromhex(salt), 600000, 32).hex(), h)
+            self.assertTrue(got["right"])
+            self.assertFalse(got["wrong"])
+            self.assertFalse(got["scrypt_hash"])  # can't check a scrypt hash here: refuse, don't crash
+            later = run("as-is", got["stored"])  # this Python as it is (with scrypt where it has it) still reads it
+            self.assertTrue(later["right"])
+            self.assertFalse(later["wrong"])
 
 
 if __name__ == "__main__":
