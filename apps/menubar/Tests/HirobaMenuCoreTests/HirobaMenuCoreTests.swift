@@ -91,8 +91,11 @@ final class HirobaMenuCoreTests: XCTestCase {
             "An agent is listening",
         ])
         XCTAssertEqual(lines.filter(\.opensInbox).count, 5)
-        XCTAssertEqual(MenuText.badge(.ok(s)), "7")  // 4 cards, 2 blocked, 1 waiting in a tab
-        XCTAssertEqual(MenuText.symbol(.ok(s)), "tray.full")
+        // The menu bar at a glance: 2 working, 2 blocked + 1 waiting in a tab, 4 cards.
+        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill", "hand.raised.fill", "tray.full.fill"])
+        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.count), [2, 3, 4])
+        XCTAssertEqual(MenuText.glanceText(.ok(s)), "2 sessions working, 3 sessions blocked on you, 4 cards waiting for you")
+        XCTAssertEqual(MenuText.symbol(.ok(s)), "tray")
     }
 
     func testAQuietHubShowsNoBadge() throws {
@@ -101,7 +104,9 @@ final class HirobaMenuCoreTests: XCTestCase {
         s.sessions = .init(live: 1, working: 1, idle: 0, waiting: 0, blocked: 0)
         s.listening = false
         s.hub.update = nil
-        XCTAssertNil(MenuText.badge(.ok(s)))
+        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill"])  // zeros left out: one session working
+        s.sessions.working = 0
+        XCTAssertEqual(MenuText.glance(.ok(s)), [])  // a quiet hub is the bare icon
         XCTAssertEqual(MenuText.symbol(.ok(s)), "tray")
         XCTAssertEqual(MenuText.lines(.ok(s), host: "h").map(\.text),
                        ["Hiroba v0.23.0 at h", "Nothing needs you", "1 live session", "No agent is listening"])
@@ -111,7 +116,7 @@ final class HirobaMenuCoreTests: XCTestCase {
     func testAHubThatCantBeReadSaysWhy() {
         let lines = MenuText.lines(.failed(.tooOld), host: "jerry:8790")
         XCTAssertEqual(lines.map(\.text), ["Hiroba at jerry:8790", FetchError.tooOld.description])
-        XCTAssertNil(MenuText.badge(.failed(.tooOld)))
+        XCTAssertEqual(MenuText.glance(.failed(.tooOld)), [])
         XCTAssertEqual(MenuText.symbol(.failed(.tooOld)), "exclamationmark.triangle")
     }
 

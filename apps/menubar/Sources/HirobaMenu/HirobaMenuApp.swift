@@ -12,12 +12,12 @@ struct HirobaMenuApp: App {
         MenuBarExtra {
             MenuContent(model: model)
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: MenuText.symbol(model.state))
-                if let badge = MenuText.badge(model.state) {
-                    Text(badge)
-                }
+            // One Text with the symbols inline: a menu bar label draws a single text run reliably, a stack of views
+            // not always.
+            MenuText.glance(model.state).reduce(Text(Image(systemName: MenuText.symbol(model.state)))) { line, g in
+                line + Text("  ") + Text(Image(systemName: g.symbol)) + Text(" \(g.count)")
             }
+            .help(MenuText.glanceText(model.state))
         }
         .menuBarExtraStyle(.menu)
     }
