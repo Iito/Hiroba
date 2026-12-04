@@ -1,13 +1,37 @@
-# Every push and pull request: the hub's Python tests (with a throwaway Postgres for the
-# reference store), the preview renderer under node, and the wake module under Claude Code's
-# own plugin test runner. A release tag is only pushed on a commit this passed on.
+# Every push and pull request that changes code: the hub's Python tests (with a throwaway Postgres for the
+# reference store), the preview renderer under node, and the wake module under Claude Code's own plugin test
+# runner. A change to the README, CHANGELOG, docs/ or AGENTS.md alone runs nothing (the docs the tests read live
+# under skills/). A release tag always runs, whatever it changed: GitHub doesn't filter tag pushes by path, and a
+# release tag is only pushed on a commit this passed on.
 name: tests
 
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths:
+      - "skills/**"
+      - "hooks/**"
+      - "hosts/**"
+      - "tests/**"
+      - "tools/**"
+      - "demo/**"
+      - "apps/**"
+      - ".claude-plugin/**"
+      - "tsconfig.json"
+      - ".github/workflows/test.yml"
   pull_request:
+    paths:
+      - "skills/**"
+      - "hooks/**"
+      - "hosts/**"
+      - "tests/**"
+      - "tools/**"
+      - "demo/**"
+      - "apps/**"
+      - ".claude-plugin/**"
+      - "tsconfig.json"
+      - ".github/workflows/test.yml"
 
 permissions:
   contents: read
