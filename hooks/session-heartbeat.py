@@ -289,7 +289,8 @@ def main():
                   + b + ' list.') if hid else ''
         ctx = (lead + 'Session board: when your task changes, report it in one call: ' + b + ' status --as "' + me
                + '" --task "<task>" [--card <inbox card path>] [--point "<key point>"] [--blocker "<what you '
-               'wait on>"]. When a task finishes, or before you stop, keep a one-line summary current for the session page: '
+               'wait on>"]; once that wait is over, clear it at once: ' + b + ' status --as "' + me + '" --clear-blocker '
+               '(the user sees every blocker as waiting on them). When a task finishes, or before you stop, keep a one-line summary current for the session page: '
                + b + ' status --as "' + me + '" --summary "<what is done, what is left>". Before taking on a card or task another session might own, run ' + b
                + ' claim <card path> --as "' + me + '" (it refuses if someone holds it), and release it when done. '
                + b + ' list shows who is doing what. Messages between sessions: ' + b + ' send --as "' + me
