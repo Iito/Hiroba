@@ -36,6 +36,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request makes its older runs pointless: cancel them. Never on main or a tag,
+# whose runs always finish (a release is tagged on a commit they passed on).
+concurrency:
+  group: tests-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   hub:
     runs-on: ubuntu-latest
@@ -55,24 +61,34 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: .github/workflows/test.yml
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
       # The same pins as the hub's container (container/Dockerfile).
       - run: pip install "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
+      # One database per test worker: the reference store's tests drop and recreate its tables.
+      - name: databases
+        env:
+          PGPASSWORD: ci
+        run: for w in $(seq 0 $(($(nproc) - 1))); do createdb -h localhost -U postgres "hiroba_$w"; done
       - name: tests
         env:
-          HIROBA_TEST_DATABASE_URL: postgresql://postgres:ci@localhost:5432/postgres
-        run: python -m unittest discover -s tests
+          HIROBA_TEST_DATABASE_URL: postgresql://postgres:ci@localhost:5432/hiroba_{worker}
+        run: python tests/run.py
 
   stdlib-only:
-    # The single-machine install runs on whatever python3 the machine has, with nothing from pip:
-    # on a Mac that's the system /usr/bin/python3 (3.9, LibreSSL without scrypt).
+    # The single-machine install with nothing from pip (no cryptography, no psycopg), on macOS, on the oldest
+    # Python Hiroba supports.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
       - name: tests
-        run: /usr/bin/python3 --version && /usr/bin/python3 -m unittest discover -s tests
+        run: python --version && python tests/run.py
 
   wake-module:
     runs-on: ubuntu-latest

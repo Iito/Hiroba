@@ -3,7 +3,9 @@
 
 The tests split into small chunks, interleaved so the slow ones spread out, and N workers (default: one per CPU)
 each take the next chunk as `python3 -m unittest <test ids>` in its own process. A chunk's output is printed only
-when it fails. Exit 0 when every chunk passed. With no module named, it runs every tests/test_*.py.
+when it fails. "{worker}" in an environment variable becomes the worker's number (0, 1, ...), so workers that
+need their own resource get one: HIROBA_TEST_DATABASE_URL=postgresql://.../hiroba_{worker} gives each worker
+its own database, since the reference store's tests drop and recreate its tables. Exit 0 when every chunk passed. With no module named, it runs every tests/test_*.py.
 
 The source is compiled to bytecode once first: many tests start a fresh board.py, serve.py or hook, and with no
 .pyc each of those starts recompiles the hub. The bytecode goes to a temporary folder (PYTHONPYCACHEPREFIX), never
@@ -15,6 +17,7 @@ from __future__ import annotations  # "list[str]" hints on Python 3.9
 import argparse
 import compileall
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -50,9 +53,14 @@ def chunks(ids: list[str], n: int) -> list[list[str]]:
     return [c for c in (ids[i::n] for i in range(n)) if c]
 
 
-def run_chunk(ids: list[str], env: dict) -> tuple[int, str]:
-    r = subprocess.run([sys.executable, "-m", "unittest", *ids], cwd=ROOT, env=env, capture_output=True, text=True)
-    return r.returncode, r.stdout + r.stderr
+def run_chunk(ids: list[str], env: dict, slots: queue.Queue) -> tuple[int, str]:
+    worker = slots.get()  # one per worker: no two running chunks share a number
+    try:
+        mine = {k: v.replace("{worker}", str(worker)) for k, v in env.items()}
+        r = subprocess.run([sys.executable, "-m", "unittest", *ids], cwd=ROOT, env=mine, capture_output=True, text=True)
+        return r.returncode, r.stdout + r.stderr
+    finally:
+        slots.put(worker)
 
 
 def main() -> int:
@@ -80,8 +88,11 @@ def run(modules: list[str], jobs: int, cache: str, start: float) -> int:
     env = {**os.environ, "PYTHONPYCACHEPREFIX": cache}
     print(f"{len(ids)} tests in {len(parts)} chunks on {jobs} workers", flush=True)
     failed, ran, skipped = 0, 0, 0
+    slots: queue.Queue = queue.Queue()
+    for w in range(jobs):
+        slots.put(w)
     with ThreadPoolExecutor(max_workers=jobs) as pool:
-        for code, out in pool.map(lambda c: run_chunk(c, env), parts):
+        for code, out in pool.map(lambda c: run_chunk(c, env, slots), parts):
             m = RAN.search(out)
             ran += int(m.group(1)) if m else 0
             skipped += sum(int(x) for x in SKIPPED.findall(out.splitlines()[-1] if out.strip() else ""))

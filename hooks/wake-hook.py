@@ -29,6 +29,21 @@ import platform
 import re
 import socket
 import sys
+
+if sys.version_info < (3, 12):
+    # The python3 first in PATH is too old (macOS's own is 3.9): run this hook again with a newer one if the machine
+    # has one (Homebrew's), else tell the session at its start what to install. A hook never fails a turn. This file
+    # stays parseable by an old Python for exactly this.
+    import os, shutil, subprocess  # noqa: E401
+    for _c in ("/opt/homebrew/bin/python3", "/usr/local/bin/python3", "python3.14", "python3.13", "python3.12"):
+        _p = shutil.which(_c)
+        if _p and subprocess.run([_p, "-c", "import sys; sys.exit(sys.version_info < (3, 12))"]).returncode == 0:
+            os.execv(_p, [_p, *sys.argv])
+    _msg = "Hiroba: the plugin needs Python 3.12 or newer and found %d.%d. Install it: brew install python@3.13 (on Linux, the python3 package)." % sys.version_info[:2]
+    sys.stderr.write(_msg + "\n")
+    if False:
+        print(_msg + " Until then this session isn't on the hub's board.")
+    sys.exit(0)
 import time
 import urllib.error
 import urllib.parse

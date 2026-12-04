@@ -28,14 +28,27 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# The macOS firewall silently drops LAN connections to unsigned or unknown interpreters,
-# so prefer a Python the firewall already allows (Homebrew's framework build or /usr/bin).
-if [ -z "$python" ]; then
-  for p in /opt/homebrew/opt/python@3.13/bin/python3.13 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
-    [ -x "$p" ] && { python=$p; break; }
+# Python 3.12 or newer. The macOS firewall silently drops LAN connections to unsigned or unknown interpreters,
+# so prefer a Python the firewall already allows (Homebrew's or python.org's framework build), then the system's.
+new_enough() { "$1" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; }
+if [ -n "$python" ]; then
+  new_enough "$python" || { echo "$python isn't Python 3.12 or newer, which the hub needs" >&2; exit 1; }
+else
+  for p in /opt/homebrew/opt/python@3.14/bin/python3.14 /opt/homebrew/opt/python@3.13/bin/python3.13 \
+           /opt/homebrew/opt/python@3.12/bin/python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3 /usr/bin/python3; do
+    [ -x "$p" ] && new_enough "$p" && { python=$p; break; }
   done
 fi
-[ -n "$python" ] || { echo "no python3 found; pass --python" >&2; exit 1; }
+if [ -z "$python" ]; then
+  echo "The hub needs Python 3.12 or newer, and this machine has none." >&2
+  if [ "$(uname)" = Darwin ]; then
+    echo "Install it with Homebrew (brew install python@3.13) and run this again, or pass --python <path>." >&2
+  else
+    echo "Install your distribution's python3 package (3.12 or newer) and run this again, or pass --python <path>." >&2
+  fi
+  echo "Or run the hub in Docker: install.sh --container (ADMIN.md, \"Self-update and channels\")." >&2
+  exit 1
+fi
 # The address to listen on: --host, else HIROBA_HOST, else "host" in the config file (as serve.py
 # reads it), else every address (0.0.0.0, serve.py's HOST), so this machine reaches the hub by its LAN
 # address too. Whether other machines get in is the "Other machines" setting, checked per request.
