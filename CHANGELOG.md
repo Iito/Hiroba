@@ -7,6 +7,7 @@ and `hosts/pi/package.json`.
 ## Unreleased
 
 - **A hub that updates itself no longer fails the update in its own tests.** One test expected a fresh hub to start with "Other machines" off, but a hub in a container starts with it on, on purpose, and a hub's self-update runs the tests in a container: updating to 0.22.1 failed there every time and changed nothing. The test now expects what the machine it runs on should give. The hub itself is unchanged.
+- **A hub on the Branch channel takes a branch again after a release tag moves.** The check that a branch contains the hub's oldest allowed release (`min_base`) fetched that tag only when it was missing, and a branch deploy fetches no tags, so after the history rewrite the dev hub kept the old v0.20.0 and refused every branch with "that branch doesn't contain v0.20.0". It now fetches the tag every time. It takes effect once the host runs this updater, that is, after this release reaches a real hub; until then, `git -C <the dev hub's src> fetch --force --tags origin` does it by hand. Security-sensitive: `updater/updater.py`'s `check_min_base`, with its own test.
 
 ## 0.22.1
 
