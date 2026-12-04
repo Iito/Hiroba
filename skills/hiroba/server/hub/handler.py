@@ -76,14 +76,53 @@ FILE_HEADERS = {"Content-Security-Policy": "sandbox; default-src 'none'; img-src
                 "X-Content-Type-Options": "nosniff"}
 
 
-def image_file(name: str) -> Path | None:
-    """An upload's path in .review/images, or None. Neither the file nor a folder on the way is a symbolic link: the
-    drafts folder is agent-written, and a link planted there would serve or overwrite a file outside it (the config
-    with the agent key, say) to anyone who may view pages."""
-    rel = Path(".review", "images", name)
-    if not IMAGE_NAME.fullmatch(name) or _has_link(rel):
+# Uploads need opens that don't follow links, relative to a folder: POSIX has them, Windows doesn't.
+IMAGES_OK = hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd \
+    and os.mkdir in os.supports_dir_fd and os.rename in os.supports_dir_fd
+
+
+def _images_dir(create: bool = False) -> int:
+    """A descriptor for .review/images, opened one folder at a time from the root without following a link, so a
+    link planted there or swapped in mid-request (the drafts folder is agent-written) can't send a read or a write
+    outside it. OSError when it is missing, or a link."""
+    fd = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in (".review", "images"):
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_image(name: str) -> bytes | None:
+    """An upload's bytes, or None. Its name is the sha256 of its bytes, so a file that doesn't hash to its name (a
+    hard link to the config, a file swapped in) isn't one, whatever it is: nothing but an upload is ever served."""
+    if not IMAGES_OK or not IMAGE_NAME.fullmatch(name):
         return None
-    return ROOT / rel
+    try:
+        dfd = _images_dir()
+    except OSError:
+        return None
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dfd)
+    except OSError:
+        return None
+    finally:
+        os.close(dfd)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read(IMAGE_MAX + 1)
+    stem, ext = name.split(".")
+    if hashlib.sha256(data).hexdigest()[:32] != stem or image_ext(data) != "." + ext:
+        return None
+    return data
 
 
 def image_ext(data: bytes) -> str:
@@ -457,9 +496,10 @@ class Handler(BaseHTTPRequestHandler):
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
         if url.path.startswith("/images/") and IMAGE_NAME.fullmatch(url.path[len("/images/"):]):
-            f = image_file(url.path[len("/images/"):])
-            if f is not None and f.is_file():  # named by its sha, so it never changes: the browser may keep it
-                return self.send(200, f.read_bytes(), IMAGE_TYPES[f.suffix],
+            name = url.path[len("/images/"):]
+            data = read_image(name)
+            if data is not None:  # named by its sha, so it never changes: the browser may keep it
+                return self.send(200, data, IMAGE_TYPES["." + name.split(".")[1]],
                                  headers={**FILE_HEADERS, "Cache-Control": "private, max-age=31536000, immutable"})
         rel, target = self.resolve(url.path)
         key = urllib.parse.unquote(url.path).strip("/")
@@ -1302,18 +1342,25 @@ class Handler(BaseHTTPRequestHandler):
         if not ext:
             return self.send(415, b"not an image: PNG, JPEG, GIF or WebP only (an SVG can carry script)", "text/plain")
         name = hashlib.sha256(data).hexdigest()[:32] + ext
-        (ROOT / ".review").mkdir(exist_ok=True)
-        if not (ROOT / ".review" / "images").is_symlink():
-            (ROOT / ".review" / "images").mkdir(exist_ok=True)
-        f = image_file(name)
-        if f is None:
-            return self.send(500, b"the images folder (.review/images) is a symbolic link: refusing to write through it", "text/plain")
-        if not f.exists():
-            tmp = f.with_name(f".{name}.{os.getpid()}.{threading.get_ident()}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        if not IMAGES_OK:
+            return self.send(501, b"image uploads need a hub on macOS or Linux", "text/plain")
+        if read_image(name) is not None:  # already here: the same bytes are the same image
+            return self.image_reply(name, ext, data, body)
+        try:
+            dfd = _images_dir(create=True)
+        except OSError:
+            return self.send(500, b"the images folder (.review/images) is a symbolic link or can't be made: refusing to write through it", "text/plain")
+        try:  # every name below is relative to that folder's descriptor, never a path resolved again
+            tmp = f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
             with os.fdopen(fd, "wb") as out:
                 out.write(data)
-            os.replace(tmp, f)  # replaces a name; a link at f itself was refused by image_file
+            os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)  # replaces whatever had the name, a planted link too
+        finally:
+            os.close(dfd)
+        self.image_reply(name, ext, data, body)
+
+    def image_reply(self, name: str, ext: str, data: bytes, body: dict) -> None:
         alt = re.sub(r"[\[\]()\\\x00-\x1f]", "", str(body.get("alt") or "")).strip()[:100] or "image"
         self.send_json(201, {"path": f"/images/{name}", "markdown": f"![{alt}](/images/{name})", "bytes": len(data),
                              "type": IMAGE_TYPES[ext]})
