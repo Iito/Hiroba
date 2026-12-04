@@ -762,6 +762,21 @@ class BranchTrackTest(UpdaterTest):
         st = self.ask_b("apply", "dev/new", new)
         self.assertEqual(st["state"], "done", st.get("log"))
 
+    def test_a_min_base_tag_that_moved_is_fetched_again(self):
+        # After a history rewrite the tag names a new commit; the hub's copy still had the old one, which no
+        # new branch contains, so every branch was refused with "doesn't contain v0.19.0".
+        self.env["HIROBA_MIN_BASE"] = "v0.19.0"
+        side = self.branch("dev/side")
+        self.tag("v0.19.0", side)
+        self.assertEqual(self.ask_b("apply", "dev/side", side)["state"], "done")  # the hub's copy now has the tag
+        self.g("checkout", "-q", "main")
+        released = self.push("release")  # main doesn't contain the old tag's commit
+        self.g("tag", "-f", "v0.19.0", released)
+        self.g("push", "-q", "-f", "origin", "v0.19.0")
+        new = self.branch("dev/new", base="main")
+        st = self.ask_b("apply", "dev/new", new)
+        self.assertEqual(st["state"], "done", st.get("log"))
+
     def test_a_min_base_tag_that_does_not_exist_refuses(self):
         self.env["HIROBA_MIN_BASE"] = "v9.9.9"
         fx = self.branch("dev/x")

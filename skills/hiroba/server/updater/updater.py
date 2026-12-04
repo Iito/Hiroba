@@ -873,8 +873,9 @@ def check_min_base(tip: str) -> None:
     if not re.fullmatch(r"v[0-9][0-9A-Za-z.-]{0,30}", MIN_BASE):
         raise RuntimeError("HIROBA_MIN_BASE isn't a version tag")
     ref = f"refs/tags/{MIN_BASE}^{{commit}}"
-    if subprocess.run(["git", "-C", str(SRC), "rev-parse", "--verify", "-q", ref], capture_output=True).returncode:
-        git("fetch", "--quiet", "origin", f"+refs/tags/{MIN_BASE}:refs/tags/{MIN_BASE}", timeout=120)
+    # Fetched every time, not only when missing: a branch deploy fetches no tags, so a tag that moved (a history
+    # rewrite) stayed at its old commit here and refused every branch. Offline, the copy here is used.
+    git("fetch", "--quiet", "origin", f"+refs/tags/{MIN_BASE}:refs/tags/{MIN_BASE}", timeout=120, check=False)
     if not ancestor(git("rev-parse", "--verify", ref), tip):
         raise RuntimeError(f"that branch doesn't contain {MIN_BASE}: merge main into it first")
 
