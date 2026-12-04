@@ -133,7 +133,7 @@ def svg(d, theme="light"):
              f"line{{stroke:{c['rule']}}}")
     return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" '
             f'role="img" aria-label="Models and agents that built Hiroba"><style>{style}</style>'
-            f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="6" fill="{c['bg']}" stroke="{c['rule']}"/>'
+            f'<rect x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="6" fill="{c["bg"]}" stroke="{c["rule"]}"/>'
             + "".join(out) + "</svg>\n")
 
 
