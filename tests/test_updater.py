@@ -247,6 +247,16 @@ sys.exit(EXIT)
         self.assertIn("unittest tests.test_a tests.test_b\n", log)
         self.assertNotIn("test_hiroba", log)
 
+    def test_a_tree_with_the_parallel_runner_runs_its_tests_through_it(self):
+        (self.work / "tests").mkdir(exist_ok=True)
+        (self.work / "tests" / "run.py").write_text("# the tree's own runner\n")
+        two = self.push("v2")
+        self.assertEqual(self.ask("apply", two)["state"], "done")
+        log = (self.t / "docker.log").read_text()
+        self.assertIn("hiroba-test python3 tests/run.py tests.test_hiroba tests.test_hiroba_ids", log)
+        self.assertIn("--network none", log)
+        self.assertNotIn("-m unittest", log)
+
     def test_without_a_test_list_the_built_in_one_runs(self):
         two = self.push("v2")
         st = self.ask("apply", two)
