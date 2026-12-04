@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **A hub that updates itself no longer fails the update in its own tests.** One test expected a fresh hub to start with "Other machines" off, but a hub in a container starts with it on, on purpose, and a hub's self-update runs the tests in a container: updating to 0.22.1 failed there every time and changed nothing. The test now expects what the machine it runs on should give. The hub itself is unchanged.
+
 ## 0.22.1
 
 - **Upgrading a hub that updates itself from Releases.** The history was rewritten for Conventional Commits before this release: every commit and tag has a new sha, with the same code, authors and dates. A hub that runs 0.22.0 or older therefore refuses 0.22.1 with "isn't a fast-forward of what runs (history was rewritten?): deploy by hand", and changes nothing. To let it update, point its deploy marker at the rewritten tag of the release it runs, which has the same code: `git -C <src> fetch --force --tags`, then `git -C <src> rev-parse 'v0.22.0^{commit}' > <server folder>/.deployed` (the folders named in the hub's host config, `src` and `deploy`; by default `~/hiroba-src` and `~/hiroba-server`), with the tag of the version it runs. A clone of the repository needs `git fetch --force` and a reset onto the new `main`.
