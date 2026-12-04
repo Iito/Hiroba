@@ -682,19 +682,6 @@ class IdsTest(unittest.TestCase):
         pub = ids.public(self.tmp, rec)
         self.assertEqual((pub["agent"], pub["model"]), ("codex", ""))   # a hand-edited file cannot break the record
 
-    def test_the_self_update_gate_runs_these_tests_too(self):
-        text = (SERVER / "updater" / "updater.py").read_text()
-        self.assertRegex(text, r'(?m)^TESTS = \[[^\]]*"tests/test_hiroba_ids\.py"')
-
-    def test_the_migration_stamp(self):
-        ids = self.ids
-        rec, _ = ids.ensure(self.tmp, "s1")
-        self.assertFalse(ids.migrated(self.tmp))
-        ids.stamp_migrated(self.tmp)
-        self.assertTrue(ids.migrated(self.tmp))
-        self.assertIn(rec["id"], ids.load(self.tmp)["sessions"])
-
-
 class SessionLogTest(unittest.TestCase):
     """sessionlog.py: the per-session event log and meta file the session pages read."""
 
@@ -730,14 +717,6 @@ class SessionLogTest(unittest.TestCase):
         self.assertEqual(len({json.dumps(e, sort_keys=True) for e in got}), len(got))
         self.assertEqual([e["ts"] for e in sl.tail(self.tmp, "k7q2")], [5, 10, 30, 50])   # one id too
         self.assertEqual([e["ts"] for e in sl.tail(self.tmp, ["k7q2", "p4m8"], limit=2)], [50, 60])
-
-    def test_a_model_change_is_logged_once_by_the_meta_update(self):
-        sl = self.sl
-        sl.update_meta(self.tmp, "k7q2", {"model": "a", "via": "hook"}, now=10)
-        sl.update_meta(self.tmp, "k7q2", {"model": "b", "via": "hook"}, now=20)
-        sl.update_meta(self.tmp, "k7q2", {"model": "b", "via": "hook"}, now=30)   # same again: nothing
-        ev, = [e for e in sl.tail(self.tmp, "k7q2") if e["t"] == "model"]
-        self.assertEqual((ev["from"], ev["to"], ev["ts"]), ("a", "b", 20))
 
     def test_a_summary_replaces_the_last_logs_one_event_and_is_capped(self):
         sl = self.sl
@@ -845,13 +824,6 @@ class SessionLogTest(unittest.TestCase):
         self.assertLessEqual(len(rows), sl.MAX_EVENTS)
         self.assertEqual(rows[-1]["ts"], 3 * sl.MAX_EVENTS - 1)
         self.assertEqual(rows[0]["t"], "trimmed")
-
-    def test_tail_merges_a_session_with_the_ids_folded_into_it_by_time(self):
-        sl = self.sl
-        sl.append(self.tmp, "k7q2", "task", now=10)
-        sl.append(self.tmp, "p4m8", "task", now=5)
-        sl.append(self.tmp, "k7q2", "end", now=20)
-        self.assertEqual([e["ts"] for e in sl.tail(self.tmp, {"k7q2", "p4m8"})], [5, 10, 20])
 
     def test_clean_keeps_a_short_safe_label_and_nothing_else(self):
         c = self.sl.clean

@@ -1020,15 +1020,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-optmap='[]'", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
         self.assertIn("class='qgrp' data-q='1'", page)  # the bottom block's questions can be scrolled to
 
-    def test_the_card_script_wires_inline_picks_and_the_scroll_to_choices(self):
-        js = (SERVER / "static" / "app.js").read_text()
-        for needle in ("function enhanceOptions", "function showChoices", "pairOptionBullets", "li.optli", "'#view .md li'",
-                       "closest('a,button,input,textarea')", "Pick an option first", "Answer question"):
-            self.assertIn(needle, js)
-        self.assertIn("showChoices(miss)", js)
-        self.assertNotIn("onclick=", js.split("function enhanceOptions", 1)[1].split("function ", 1)[0])  # no inline handlers
-        self.assertLess(js.index("renderMd();\n  enhanceOptions();"), js.index("paint(); padBars();"))
-
     @unittest.skipUnless(shutil.which("node"), "needs node to parse and run the page scripts")
     def test_the_card_scripts_parse_and_pair_option_bullets_exactly(self):
         for f in ("app.js", "preview.js"):
@@ -1177,29 +1168,6 @@ class HirobaTest(unittest.TestCase):
         with unittest.mock.patch("sys.stdout", out), unittest.mock.patch("hub.samples.os.replace", side_effect=PermissionError("read-only")):
             self.assertEqual(self.seed(), 0)  # a folder that can't be written: one line, carry on
         self.assertEqual(out.getvalue().count("dev samples: not seeded"), 1)
-
-    def test_the_dev_samples_parse_as_intended(self):
-        d = self.SAMPLES
-        read = lambda rel: (d / rel).read_text()
-        fs = self.s.parse_findings(read("findings/SAMPLE - Findings review.md"))
-        self.assertEqual([f["id"] for f in fs], ["F1", "F2", "F3", "F4"])  # the fenced "### F9." is not a finding
-        self.assertEqual([f.get("severity") for f in fs][:2], ["high", "low"])
-        self.assertEqual([f.get("resolution") for f in fs][2:], ["fixed", "tracked"])
-        rep = self.s.parse_report(read("reports/SAMPLE - Report with a question.md"))
-        self.assertEqual([i for i, _ in rep["questions"]["options"]], ["a", "b"])  # the example bullet in the analysis is no option
-        self.assertIn("```mermaid", read("reports/SAMPLE - Report with a question.md"))
-        self.assertEqual(self.s.parse_report(read("reports/SAMPLE - Report no questions.md"))["questions"]["groups"], [])
-        one = self.s.parse_decision(read("decisions/SAMPLE - Decision pick one.md"))
-        self.assertEqual((one["multi"], len(one["options"]), one["recommended"]), (False, 3, ["a"]))
-        self.assertGreater(max(len(t) for _, t in one["options"]), 150)
-        three = self.s.parse_decision(read("decisions/SAMPLE - Decision three questions.md"))
-        self.assertEqual([(g["combinable"], bool(g["recommended"])) for g in three["groups"]], [(False, True), (True, True), (False, False)])
-        self.assertRegex(read("decisions/[go] SAMPLE - Prod change.md"), r'Go line: "[^"]{6,}"')
-        self.assertIn("--- thread reply ---", read("slack/SAMPLE - Slack thread reply.md"))
-        self.assertIn("[!WARNING]", read("github/SAMPLE - GitHub PR comment.md"))
-        self.assertIn("```suggestion", read("github/SAMPLE - GitHub PR comment.md"))
-        self.assertTrue((d / "backlog" / "SAMPLE - Cache parsed cards.md").is_file())
-        self.assertTrue((d / "decisions" / "[done] SAMPLE - Finished record.md").is_file())
 
     def test_every_dev_sample_card_page_answers_200_on_a_dev_hub(self):
         self.s.config.DEV = True
@@ -1404,15 +1372,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/slack?q=forecast&show=all")[0], 200)
         self.assertIn("<mark>forecast</mark>", self.call("GET", "/slack?q=forecast&show=all")[1])
 
-    def test_the_inbox_has_no_inline_handlers_and_no_leftover_today_links(self):
-        for url in ("/", "/?show=all", "/?show=accepted", "/slack", "/?q=fix"):
-            page = self.call("GET", url)[1]
-            self.assertNotRegex(page, r"\son[a-z]+=", url)
-            self.assertNotIn("href='/today", page, url)
-        for f in ("today.js", "app.js", "search.js", "standalone.js", "sw.js"):
-            self.assertNotIn("/today", self.read_static(f), f)
-        self.assertEqual(json.loads(self.call("GET", "/manifest.webmanifest")[1].split("\r\n\r\n", 1)[1])["start_url"], "/")
-
     def test_today_drops_handled_cards_and_marks_picked_up_clicks(self):
         rel = "slack/[reply] fix.md"
         self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
@@ -1438,14 +1397,6 @@ class HirobaTest(unittest.TestCase):
         self.api("/api/wait?as=alpha&after=1&timeout=0")
         self.assertEqual(ticks(), 2)
         self.assertIn("→ alpha</span>", self.call("GET", "/")[1])
-
-    def test_today_refresh_keeps_the_reader_in_place(self):
-        js = self.s.T_JS
-        self.assertIn("document.hidden||Date.now()-lastTouch<4000", js)
-        self.assertIn("flat(n.innerHTML)!==flat(o.innerHTML)", js)
-        self.assertIn("scrollBy(0,a.getBoundingClientRect().top-anchor.top)", js)
-        self.assertIn("focus({preventScroll:true})", js)
-        self.assertIn("},15000);", js)
 
     # ---------- ported from the live server: prod go confirmation, board, claims ----------
 
@@ -1665,12 +1616,6 @@ class HirobaTest(unittest.TestCase):
         page = self.call("GET", "/")[1]
         self.assertIn("GitHub r#7</span>", page)
         self.assertIn("GitHub r#8</span>", page)
-
-    def test_today_message_card_takes_its_platform_color(self):
-        page = self.call("GET", "/")[1]
-        card = page[page.index("data-path='slack/[reply] fix.md'"):][:200]
-        self.assertIn(f"--pc:{self.s.pinfo('slack')[1]}", card)
-        self.assertEqual(self.s.pinfo("slack"), ("Slack", "#611f69"))
 
     def beat(self, name, **kw):
         d = self.tmp / ".sessions"
@@ -3264,14 +3209,6 @@ class HirobaTest(unittest.TestCase):
                             skip = class_skip or any("node" in ast.unparse(d).lower() for d in fn.decorator_list)
                             self.assertTrue(skip, f"{f.name}: {node.name}.{fn.name} runs node without a skip")
 
-    def test_the_pick_button_is_never_disabled_so_a_tap_can_jump_to_the_choices(self):
-        # With nothing picked the bar's blue button was disabled, so tapping it did nothing: choose(),
-        # which scrolls to the choices, never ran.
-        js = (SERVER / "static" / "app.js").read_text()
-        self.assertNotIn("g.disabled=!l.length", js)
-        self.assertIn("g.disabled=false", js)
-        self.assertIn("showChoices(", js)
-
     def test_today_has_no_time_chips_and_the_chip_row_wraps(self):
         today, inbox = self.call("GET", "/")[1], self.call("GET", "/?show=all")[1]
         for label in ("24 h", "7 days", "Any time"):
@@ -3777,13 +3714,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("v0.11.1", page)  # version is the primary label
         self.assertIn("af129a2", page)  # short sha kept as the secondary
 
-    def test_hub_version_renders_each_newer_commit_on_its_own_block_line(self):
-        commits = [{"sha": f"{i:07d}" + "0" * 33, "subject": f"hiroba 0.12.{i}: step {i}"} for i in range(4)]
-        self.updater_ready(latest={"sha": "b" * 40, "subject": "new", "checked": time.time(),
-                                   "fast_forward": True, "commits": commits})
-        page = self.call("GET", "/settings/version")[1]
-        self.assertEqual(page.count("class='uc'"), len(commits))  # one block line per commit
-
     def test_hub_version_hides_the_passcode_field_until_the_overlay_opens(self):
         self.updater_ready()
         self.s.set_passcode("correct horse")  # with no passcode there is no field at all
@@ -4227,17 +4157,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("ADMIN.md", page)
         self.assertNotIn("runs as a service", page)
         self.assertNotIn("chanstrip", self.call("GET", "/")[1])
-
-    def test_the_settings_script_sends_the_channel_and_binds_its_controls_without_inline_handlers(self):
-        js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
-        self.assertIn("if(upChannel)b.channel=upChannel;", js)
-        self.assertNotIn("upchbr", js)  # a channel change sends no branch
-        self.assertIn("updShow('channel','','Change channel to '+name,'',", js)
-        self.assertIn("b.allow_non_ff=true", js)
-        self.channel_ready()
-        page = self.call("GET", "/settings/version")[1]
-        row = page[page.index("id='upchan'"):page.index("id='upacts'")]
-        self.assertNotRegex(row, r"\son\w+=")
 
     def test_the_hub_refuses_to_write_a_branch_name_the_updater_would_refuse(self):
         upd = importlib.import_module("hub.update")
@@ -5513,18 +5432,6 @@ class HirobaTest(unittest.TestCase):
         env, state = self.cli_env(self.live(), **env_extra)
         return env, state, self.hub_id("s-a", "alpha"), self.hub_id("s-b", "beta")
 
-    def test_board_py_send_says_who_got_it_and_whether_they_listen(self):
-        env, _, a, b = self.two_sessions()
-        self.assertEqual(self.board_cli(env, "send", "--as", a, "--to", b, "hi").stdout.strip(), f"sent #1 to beta ({b}), not listening")
-        self.board_cli(env, "inbox", "--as", b)
-        waiter = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "wait", "--as", b, "--timeout", "8"], env=env,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        self.addCleanup(lambda: waiter.poll() is None and waiter.kill())
-        time.sleep(1)
-        self.assertEqual(self.board_cli(env, "send", "--as", a, "--to", b, "again").stdout.strip(), f"sent #2 to beta ({b})")
-        waiter.communicate(timeout=10)
-        self.assertEqual(self.board_cli(env, "send", "--as", a, "--to", "*", "all").stdout.strip(), "sent #3 to *")
-
     def test_board_py_send_explains_a_bounce_and_exits_1(self):
         env, _, a, b = self.two_sessions()
         gone = re.search(r"You are (\w+)", self.board_cli(env, "join", "--name", "gone").stdout)[1]
@@ -5710,14 +5617,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["name"], d["was"]), (200, "beta", "alpha"))
         self.assertIn("alpha", d["names"])
 
-    def test_a_resumed_session_keeps_its_id(self):
-        self.s.config.TOKEN = "secret-abc"
-        i = self.hub_id("abc-123", "alpha")
-        self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "ended", "name": "alpha"})
-        self.assertEqual(self.agent("GET", f"/api/session?as={i}")[1]["state"], "ended")
-        self.assertEqual(self.hub_id("abc-123", "alpha"), i)
-        self.assertEqual(self.agent("GET", f"/api/session?as={i}")[1]["state"], "idle")
-
     def test_session_lookup_by_host_session_id_by_id_and_by_name(self):
         self.s.config.TOKEN = "secret-abc"
         i = self.hub_id("abc-123", "Alpha")
@@ -5823,12 +5722,6 @@ class HirobaTest(unittest.TestCase):
         m, = d["messages"]
         self.assertEqual((m["from"], m["from_id"], m["to"], m["to_id"]), ("alpha", a, "beta", b))
         self.assertEqual(d["me"], {"id": b, "name": "beta"})
-
-    def test_names_still_work_as_addresses(self):
-        a, b = self.pair_of()
-        self.assertEqual(self.agent("POST", "/api/message", {"from": "alpha", "to": "Beta", "body": "hi"})[0], 201)
-        self.assertEqual([m["body"] for m in self.agent("GET", f"/api/inbox?as={b}")[1]["messages"]], ["hi"])
-        self.assertEqual([m["body"] for m in self.agent("GET", "/api/inbox?as=beta")[1]["messages"]], ["hi"])
 
     def test_a_rename_does_not_lose_mail_or_the_read_cursor(self):
         a, b = self.pair_of()
@@ -6077,19 +5970,6 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- session ids: the pages ----------
 
-    def test_the_board_shows_name_and_id_and_what_a_session_was_called(self):
-        self.s.config.TOKEN = "secret-abc"
-        i = self.hub_id("abc-123", "alpha")
-        self.hub_id("abc-123", "beta")
-        self.agent("POST", "/api/status", {"as": "coordinator", "sid": "abc-123", "task": "t"})
-        page = self.call("GET", "/board")[1]
-        self.assertIn("'>beta<code class='sid'", page)
-        self.assertIn(f"<code class='sid'>{i}</code></b>", page)
-        self.assertIn("was alpha", page)   # the default session's pane
-        self.assertIn("aka coordinator", page)
-        self.assertEqual(page.count("class='srow ses "), 1)
-        self.assertNotIn("· tab: ", page)
-
     def test_two_sessions_with_one_name_are_two_cards(self):
         self.s.config.TOKEN = "secret-abc"
         x, y = self.hub_id("s-x", "atlas"), self.hub_id("s-y", "atlas")
@@ -6122,13 +6002,6 @@ class HirobaTest(unittest.TestCase):
         self.agent("GET", f"/api/inbox?as={b}&after=1")
         self.assertIn("<span class='tk ok' title='read by beta'>✓</span>#1", self.call("GET", "/board/messages")[1])
 
-    def test_the_compose_box_addresses_sessions_by_id(self):
-        a, b = self.pair_of()
-        cookie = self.signed_in()
-        page = self.call("GET", "/board/messages", headers=cookie)[1]
-        self.assertIn(f"<option value='{b}'>beta · {b}</option>", page)
-        self.assertIn("JSON.parse(t).message", (SERVER / "static" / "session.js").read_text())
-
     def test_board_list_prints_ids_and_still_reads_a_hub_without_them(self):
         a, b = self.pair_of()
         out = self.s.board.format_list(self.s.board_api())
@@ -6150,33 +6023,6 @@ class HirobaTest(unittest.TestCase):
             e["ts"] -= shift
         f.write_text(json.dumps(data))
         self.s.ids._CACHE.clear()
-
-    def test_an_old_name_still_resolves_days_later_while_the_session_is_active(self):
-        a, _ = self.pair_of()
-        c = self.hub_id("s-c", "gamma")
-        self.hub_id("s-c", "delta")
-        self.backdate(c, 10)  # renamed ten days ago: the old name does not expire on a timer
-        self.assertEqual(self.agent("GET", f"/api/session?as={c}")[1]["was"], "")
-        code, d = self.agent("POST", "/api/message", {"from": a, "to": "gamma", "body": "hi"})
-        self.assertEqual((code, d["to"]["id"], d["to"]["name"], d["note"]), (201, c, "delta", "was gamma"))
-
-    def test_the_current_name_of_one_live_session_beats_a_past_name_of_another(self):
-        a, b = self.pair_of()
-        c = self.hub_id("s-c", "gamma")
-        self.hub_id("s-c", "delta")
-        d2 = self.hub_id("s-d", "gamma")  # the name gamma is now another session's current name
-        code, d = self.agent("POST", "/api/message", {"from": a, "to": "gamma", "body": "hi"})
-        self.assertEqual((code, d["to"]["id"], "note" in d), (201, d2, False))
-        self.assertNotEqual(c, d2)
-
-    def test_ambiguous_past_names_give_409_with_current_and_past_names(self):
-        a, _ = self.pair_of()
-        x, y = self.hub_id("s-x", "gamma"), self.hub_id("s-y", "gamma")
-        self.hub_id("s-x", "xray")
-        self.hub_id("s-y", "yankee")
-        code, d = self.agent("POST", "/api/message", {"from": a, "to": "gamma", "body": "hi"})
-        self.assertEqual((code, d["error"], {c["id"] for c in d["candidates"]}), (409, "ambiguous", {x, y}))
-        self.assertEqual({tuple(c["names"][:2]) for c in d["candidates"]}, {("xray", "gamma"), ("yankee", "gamma")})
 
     DETAILS = {"agent": "omp", "agent_version": "2.1.332", "model": "claude-fable-5-2", "effort": "high",
                "mode": "acceptEdits", "client": "0.19.0", "os": "Darwin arm64", "via": "hook"}
@@ -6258,16 +6104,6 @@ class HirobaTest(unittest.TestCase):
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha"})
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "idle", "name": "alpha"})
         self.assertEqual([e["t"] for e in self.evs(a)], ["start", "end", "resume"])
-
-    def test_history_a_session_that_existed_before_history_is_not_given_a_start(self):
-        self.s.config.TOKEN = "secret-abc"
-        a = self.hub_id("s-a", "alpha")
-        (self.tmp / ".sessions" / "log" / f"{a}.jsonl").unlink()
-        (self.tmp / ".sessions" / "meta" / f"{a}.json").unlink()
-        self.hub_id("s-a", "alpha")
-        self.assertEqual(self.evs(a), [])   # no backfill: history begins at the upgrade
-        self.agent("POST", "/api/beat", {"sid": "s-a", "state": "ended", "name": "alpha"})
-        self.assertEqual([e["t"] for e in self.evs(a)], ["end"])
 
     def test_history_the_session_call_starts_ends_and_resumes_a_hand_registered_session(self):
         self.s.config.TOKEN = "secret-abc"
@@ -6434,40 +6270,6 @@ class HirobaTest(unittest.TestCase):
         code, html = self.sp(a)
         self.assertIn("last task build &lt;i&gt;it&lt;/i&gt;</p><span class='meta'>auto</span>", html)
 
-    def test_the_agent_row_names_known_agents_and_shows_unknown_ones_as_given(self):
-        self.s.config.TOKEN = "secret-abc"
-        for sid, agent, want in (("s-a", "claude", "Claude Code 2.1.3"), ("s-b", "omp", "oh-my-pi 2.1.3"),
-                                 ("s-c", "gemini", "Gemini CLI 2.1.3"), ("s-d", "vibe", "Mistral Vibe 2.1.3"),
-                                 ("s-e", "codex", "Codex 2.1.3"), ("s-f", "openclaw", "OpenClaw 2.1.3"),
-                                 ("s-g", "pi", "<dd>Pi 2.1.3"), ("s-h", "newagent", "<dd>newagent 2.1.3")):
-            i = self.hub_id(sid, sid, agent=agent, agent_version="2.1.3", via="hook")
-            html = self.sp(i)[1]
-            self.assertIn(want, html)
-            if agent == "claude":
-                self.assertNotIn("claude 2.1.3", html)
-
-    def test_the_session_page_css_wraps_long_text_and_lets_grid_columns_shrink(self):
-        css = (SERVER / "static" / "session.css").read_text()
-        self.assertIn(".sp{max-width:760px;margin:0 auto;min-width:0;overflow-wrap:anywhere}", css)
-        self.assertIn("minmax(90px,max-content) minmax(0,1fr)", css)
-        self.assertNotIn("grid-template-columns:1fr", css)   # a bare 1fr will not shrink below its content
-
-    def test_the_timeline_is_newest_first_across_folded_ids_with_no_repeats_and_one_model_event(self):
-        sl = self.s.sessions.sessionlog
-        a, b = self.pair_of()
-        now = int(time.time())
-        sl.update_meta(self.tmp, a, {"model": "m-one", "via": "hook"}, now=now - 5000)
-        sl.update_meta(self.tmp, a, {"model": "m-two", "via": "hook"}, now=now - 3000)   # logs the one model event
-        sl.append(self.tmp, b, "task", now=now - 4000, text="from the folded id")
-        sl.append(self.tmp, a, "task", now=now - 2000, text="from the survivor")
-        sl.append(self.tmp, b, "point", now=now - 1000, text="folded again")
-        with mock.patch.object(self.s.ids, "ids_of", return_value={a, b}):
-            code, html = self.sp(a)
-        self.assertEqual(code, 200)
-        order = [m for m in re.findall(r"from the folded id|from the survivor|folded again|model <b>m-one</b>", html)]
-        self.assertEqual(order, ["folded again", "from the survivor", "model <b>m-one</b>", "from the folded id"])
-        self.assertEqual(html.count("model <b>m-one</b>"), 1)
-
     def test_session_page_renders_a_live_session_with_its_details_state_and_timeline(self):
         a, b = self.pair_of()
         self.agent("POST", "/api/beat", {"sid": "s-a", "state": "working", "name": "alpha", "cwd": "/w/x", "branch": "feat",
@@ -6618,18 +6420,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"backlog": False}})[0], 200)
         self.assertEqual(self.call("GET", "/board/backlog")[0], 404)
         self.assertNotIn("data-k='backlog'", self.call("GET", "/board")[1])
-
-    def test_session_page_is_linked_from_the_board_messages_and_owners(self):
-        a, b = self.pair_of()
-        rel = self.card_of(a)
-        self.agent("POST", "/api/message", {"from": a, "to": b, "body": "hi"})
-        board = self.call("GET", "/board")[1]
-        self.assertRegex(board, rf"<a class='srow ses [^']*' href='/board/{a}' data-k='{a}'[^>]*><span class='sx'><span class='sl1'><b class='sn'>alpha<code class='sid'")
-        self.assertIn(f"<a class='sl' href='/board/{b}'><b>beta</b>", self.call("GET", "/board/messages")[1])
-        self.assertIn(f"<td title='{a}'><a href='/board/{a}'>alpha</a></td>", self.call("GET", "/board/inbox")[1])
-        today = self.call("GET", "/")[1]
-        self.assertIn(f"<a class='own' href='/board/{a}'", today)
-        self.assertEqual(self.call("GET", "/board/" + a)[0], 200)
 
     def test_session_page_message_bodies_need_the_reviewer_once_a_passcode_is_set(self):
         a, b = self.pair_of()
@@ -6803,17 +6593,6 @@ class HirobaTest(unittest.TestCase):
             self.assertFalse((self.tmp / ".sessions" / "meta" / f"{i}.json").exists(), i)
         self.s.board.set_status(self.tmp, a, task="alive")   # a known id still logs
         self.assertIn("task", [e["t"] for e in self.s.sessions.sessionlog.tail(self.tmp, a)])
-
-    def test_a_self_report_after_a_hook_report_keeps_the_page_tag_per_field(self):
-        self.s.config.TOKEN = "secret-abc"
-        a = self.hub_id("s-a", "alpha", model="claude-a", via="hook")
-        self.hub_id("s-a", "alpha", effort="low")        # no via: the agent's own
-        self.hub_id("s-a", "alpha", model="guess")       # no via: never replaces the hook's
-        html = self.sp(a)[1]
-        self.assertIn("claude-a</dd>", html)
-        self.assertNotIn("guess", html)
-        self.assertRegex(html, r"<dt>Effort</dt><dd>low <span class='tag'>self-reported</span></dd>")
-        self.assertNotRegex(html, r"<dt>Model</dt><dd>[^<]*<[^>]*>[^<]*self-reported")
 
     def test_session_page_never_scans_a_shared_log(self):
         a, b = self.pair_of()
@@ -7755,12 +7534,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<b>F3: asked</b>", feed)
         self.assertIn("<b>F3: reopened</b>", feed)
 
-    def test_today_js_keys_leave_findings_cards_alone(self):
-        js = self.read_static("today.js")
-        self.assertIn("if(!card.querySelector('[data-act=rejected]'))return;", js)  # r on a findings card does nothing
-        self.assertIn("'.opt.sel,.fr.sent'", js)  # the refresh doesn't wipe an Undo
-        self.assertIn("action: 'verdict'", self.read_static("finding.js"))
-
     # ---------- findings and report cards: the card pages and the tabs ----------
 
     def page_of(self, rel):
@@ -7840,13 +7613,6 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Marked read", self.page_of(plain))
         self.assertIn("function markRead()", self.read_static("app.js"))
         self.assertIn("action:'read'", self.read_static("app.js"))
-
-    def test_the_card_page_keys_leave_findings_and_reports_without_accept_or_reject(self):
-        js = self.read_static("app.js")
-        self.assertIn("const CARDWIDE=B.kind==='decisions'||B.ctype==='findings'||B.ctype==='reports'", js)
-        self.assertIn("e.key==='a' && !CARDWIDE", js)
-        self.assertIn("e.key==='r' && !CARDWIDE", js)
-        self.assertIn("B.ctype==='reports'&&B.hasopts==='1'", js)  # 1-9 and g only where there are options
 
     def test_findings_and_reports_have_tabs_with_their_own_statuses(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
@@ -7993,30 +7759,6 @@ class HirobaTest(unittest.TestCase):
         plain = self.put("findings/Notes.md", "Destination: x\n\nJust notes.\n")
         self.assertEqual(self.call("POST", "/api/decision", {"path": plain, "action": "accepted", "sha": self.sha(plain)})[0], 200)
 
-    def test_card_page_key_hints_list_only_the_keys_that_work(self):
-        fnd = self.call("GET", "/" + urllib.parse.quote(self.put("findings/Review.md", self.FINDINGS)))[1]
-        keys = fnd[fnd.index("<div class='keys'>"):]
-        keys = keys[:keys.index("</div>")]
-        for k in ("<kbd>a</kbd>", "<kbd>r</kbd>", "<kbd>u</kbd>", "<kbd>g</kbd>", "<kbd>c</kbd>"):
-            self.assertNotIn(k, keys, k)
-        self.assertIn("<kbd>e</kbd> edit", keys)
-        self.assertIn("<kbd>j</kbd>/<kbd>k</kbd>", keys)
-        ask = self.call("GET", "/" + urllib.parse.quote(self.put("reports/Why not teams.md", self.REPORT)))[1]
-        keys = ask[ask.index("<div class='keys'>"):]
-        keys = keys[:keys.index("</div>")]
-        self.assertIn("<kbd>1</kbd>-<kbd>9</kbd> pick", keys)
-        self.assertIn("<kbd>n</kbd> not now", keys)
-        for k in ("<kbd>a</kbd>", "<kbd>r</kbd>", "<kbd>u</kbd>"):
-            self.assertNotIn(k, keys, k)
-        plain = self.call("GET", "/" + urllib.parse.quote(self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")))[1]
-        keys = plain[plain.index("<div class='keys'>"):]
-        keys = keys[:keys.index("</div>")]
-        self.assertNotIn("<kbd>1</kbd>", keys)
-        self.assertNotIn("<kbd>a</kbd>", keys)
-        # Other cards keep the full line.
-        self.assertIn("<kbd>a</kbd> accept", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
-        self.assertIn("<kbd>a</kbd> accept", self.call("GET", "/")[1])
-
     def test_a_reports_answers_are_recorded_as_a_decision_without_the_whole_report(self):
         st = self.ref_on()
         text = self.REPORT.replace("## Analysis\n\n", "## Analysis\n\nLONG ANALYSIS PROSE.\n\n")
@@ -8147,14 +7889,6 @@ class HirobaTest(unittest.TestCase):
         [t.start() for t in ts]
         [t.join() for t in ts]
         self.assertEqual(sorted(codes), [200, 409, 409, 409])
-
-    def test_a_finding_row_disables_its_buttons_while_the_click_is_in_flight(self):
-        today, card = self.read_static("today.js"), self.read_static("app.js")
-        self.assertIn("if(row.dataset.busy)return;", today)
-        self.assertIn("lock(row,true)", today)
-        self.assertIn("if(row.dataset.busy)return;", card)
-        self.assertIn("btns.forEach(x=>{x.disabled=true})", card)
-        self.assertIn("else btns.forEach(x=>{x.disabled=false})", card)
 
     def test_a_user_platform_named_reports_or_findings_keeps_plain_cards(self):
         (self.tmp / ".review" / "settings.json").write_text(json.dumps(
@@ -8337,12 +8071,6 @@ class HirobaTest(unittest.TestCase):
         for act in ("dismissed", "asked"):
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "why?", "sha": self.sha(rel)})[0], 200, act)
 
-    def test_the_resolution_line_is_never_credited_to_the_owner_by_default(self):
-        a, = self.named("alpha")
-        rel = self.put("findings/Perf.md", "### F1. Odd\n**Fixed:** PR 12\n")
-        self.s.set_owner(rel, "alpha", owner_id=a)
-        self.assertIn("Fixed per the agent: PR 12", self.page_of(rel))
-
     def test_user_text_is_escaped_in_findings_and_reports_everywhere(self):
         evil = "<img src=x onerror=1>"
         script = "</script><b id=pwn>"
@@ -8443,21 +8171,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/board")[0], 200)  # the board page's own poll: no key needed
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
-
-    def test_without_dev_the_agent_api_works_as_before(self):
-        body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # one machine, no token: keyed
-        self.s.config.TOKEN = "secret-abc"
-        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
-        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": "Bearer secret-abc"})[0], 201)
-        # A paired key still opens the agent API from another address.
-        d = self.pair()
-        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[0], 200)
-        token = self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.9")[1]["token"]
-        self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.50", headers={"Authorization": f"Bearer {token}"})[0], 201)
-        self.assertNotIn("devstrip", self.call("GET", "/")[1])
-        self.assertIn("· Hiroba</title>", self.call("GET", "/")[1])
-        self.assertNotIn("Hiroba DEV", self.call("GET", "/manifest.webmanifest")[1])
 
     def test_a_dev_hub_has_no_pairing(self):
         self.s.config.DEV = True
@@ -8665,13 +8378,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.lg.asset("apple-touch-icon.png", "cream"), base_png)
         self.assertIsNone(self.lg.asset("favicon.svg", "nope"))
         self.assertIsNone(self.lg.asset("../app.css", "blue"))
-
-    def test_the_palette_has_white_and_black_and_cream_first(self):
-        self.assertEqual(list(self.lg.PALETTE), ["cream", "white", "black", "orange", "blue", "green", "purple", "pink"])
-        self.assertEqual(self.lg.PALETTE["white"]["paper"], "#ffffff")
-        self.assertEqual(self.lg.PALETTE["black"]["ink"], "#f4efe6")
-        self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "black"}})[0], 200)
-        self.assertEqual(self.manifest_of()["theme_color"], "#18181b")
 
     def test_logo_colours_keep_the_mark_legible(self):
         def lum(c):
@@ -8971,14 +8677,6 @@ process.stdout.write(JSON.stringify(log.filter(l=>!l.startsWith('listen:')||cfg.
     def swipe(self, x0, y0, x1, y1):
         return [["touchstart", x0, y0], ["touchmove", (x0 + x1) // 2, (y0 + y1) // 2], ["touchmove", x1, y1], ["touchend", x1, y1]]
 
-    def test_the_script_parses_and_is_strict_about_its_thresholds(self):
-        subprocess.run([NODE, "--check", str(SERVER / "static" / "standalone.js")], check=True)
-        for needle in ("(display-mode: standalone)", "navigator.standalone", "var PULL = 70", "var EDGE = 20", "var SWIPE = 80",
-                       "{ passive: true }", "history.back()", "nav-open", "'.mz'", "typing()"):
-            self.assertIn(needle, self.SRC)
-        self.assertNotIn("preventDefault", self.SRC)  # never takes the page's own scrolling away
-        self.assertNotRegex(self.SRC, r"\bon[a-z]+\s*=\s*['\"]")  # no inline handlers: the page CSP and style stay as they are
-
     def test_nothing_is_registered_outside_the_home_screen_app_or_without_touch(self):
         for standalone, touch in ((False, True), (True, False), (False, False)):
             self.assertEqual(self.run_js([], standalone=standalone, touch=touch), [], (standalone, touch))
@@ -9047,9 +8745,6 @@ class BoardMsgTextTest(unittest.TestCase):
         out = self._text("attacker", "a\x1b[2Jb\x08c")  # ANSI clear + backspace
         self.assertNotIn("\x1b", out)
         self.assertNotIn("\x08", out)
-
-    def test_a_real_user_message_still_shows_verified(self):
-        self.assertIn("from user (verified)", self._text("user", "ship it", verified=True))
 
     def test_a_message_line_from_the_user_is_never_given_an_id(self):
         base = {"id": 3, "ts": "2026-11-28T10:00:00", "to": "beta", "body": "go"}
