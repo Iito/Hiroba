@@ -4823,7 +4823,10 @@ class HirobaTest(unittest.TestCase):
             except OSError:
                 time.sleep(0.1)
         self.assertIn(f"on http://0.0.0.0:{port}", (self.tmp / "fresh.log").read_text())
-        self.assertFalse(json.loads((self.tmp / ".review" / "settings.json").read_text())["other_machines"])  # written at start
+        # Written at start: off on a fresh hub, but on in a container (its own machine reaches it from the Docker gateway,
+        # which counts as another machine), and a hub's self-update runs these tests in one.
+        self.assertEqual(json.loads((self.tmp / ".review" / "settings.json").read_text())["other_machines"],
+                         importlib.import_module("hub.update").in_container())
         if lan and not lan.startswith("127."):
             self.assertEqual(urllib.request.urlopen(f"http://{lan}:{port}/login", timeout=5).status, 200)
 
