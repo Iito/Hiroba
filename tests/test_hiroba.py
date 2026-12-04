@@ -327,6 +327,10 @@ class HirobaTest(unittest.TestCase):
         planted.symlink_to(secret)
         self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
         planted.unlink()
+        # A named pipe under an upload's name is refused at once, not waited on.
+        os.mkfifo(planted)
+        self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
+        planted.unlink()
         # Nor is a file that doesn't hash to its name: a hard link to the secret, or any file put there by hand.
         os.link(secret, planted)
         self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
