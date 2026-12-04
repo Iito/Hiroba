@@ -76,6 +76,16 @@ FILE_HEADERS = {"Content-Security-Policy": "sandbox; default-src 'none'; img-src
                 "X-Content-Type-Options": "nosniff"}
 
 
+def image_file(name: str) -> Path | None:
+    """An upload's path in .review/images, or None. Neither the file nor a folder on the way is a symbolic link: the
+    drafts folder is agent-written, and a link planted there would serve or overwrite a file outside it (the config
+    with the agent key, say) to anyone who may view pages."""
+    rel = Path(".review", "images", name)
+    if not IMAGE_NAME.fullmatch(name) or _has_link(rel):
+        return None
+    return ROOT / rel
+
+
 def image_ext(data: bytes) -> str:
     """The extension an image's bytes say it is, or "" when they aren't a PNG, JPEG, GIF or WebP."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -447,8 +457,8 @@ class Handler(BaseHTTPRequestHandler):
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
         if url.path.startswith("/images/") and IMAGE_NAME.fullmatch(url.path[len("/images/"):]):
-            f = ROOT / ".review" / "images" / url.path[len("/images/"):]
-            if f.is_file():  # named by its sha, so it never changes: the browser may keep it
+            f = image_file(url.path[len("/images/"):])
+            if f is not None and f.is_file():  # named by its sha, so it never changes: the browser may keep it
                 return self.send(200, f.read_bytes(), IMAGE_TYPES[f.suffix],
                                  headers={**FILE_HEADERS, "Cache-Control": "private, max-age=31536000, immutable"})
         rel, target = self.resolve(url.path)
@@ -1292,13 +1302,18 @@ class Handler(BaseHTTPRequestHandler):
         if not ext:
             return self.send(415, b"not an image: PNG, JPEG, GIF or WebP only (an SVG can carry script)", "text/plain")
         name = hashlib.sha256(data).hexdigest()[:32] + ext
-        folder = ROOT / ".review" / "images"
-        folder.mkdir(parents=True, exist_ok=True)
-        f = folder / name
+        (ROOT / ".review").mkdir(exist_ok=True)
+        if not (ROOT / ".review" / "images").is_symlink():
+            (ROOT / ".review" / "images").mkdir(exist_ok=True)
+        f = image_file(name)
+        if f is None:
+            return self.send(500, b"the images folder (.review/images) is a symbolic link: refusing to write through it", "text/plain")
         if not f.exists():
-            tmp = folder / f".{name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            tmp.write_bytes(data)
-            os.replace(tmp, f)
+            tmp = f.with_name(f".{name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+            os.replace(tmp, f)  # replaces a name; a link at f itself was refused by image_file
         alt = re.sub(r"[\[\]()\\\x00-\x1f]", "", str(body.get("alt") or "")).strip()[:100] or "image"
         self.send_json(201, {"path": f"/images/{name}", "markdown": f"![{alt}](/images/{name})", "bytes": len(data),
                              "type": IMAGE_TYPES[ext]})

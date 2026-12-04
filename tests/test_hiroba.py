@@ -320,6 +320,23 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("POST", "/api/image", {})[0], 400)
         big = base64.b64encode(self.PNG + b"\x00" * (5 * 1024 * 1024)).decode()
         self.assertEqual(self.agent("POST", "/api/image", {"data": big})[0], 413)
+        # A link planted in .review/images is never followed: not served, not written through.
+        secret = self.tmp / "secret.txt"
+        secret.write_text("token=secret-abc")
+        planted = (self.tmp / ".review" / "images" / ("f" * 32 + ".png"))
+        planted.symlink_to(secret)
+        self.assertEqual(self.call("GET", "/images/" + planted.name)[0], 404)
+        planted.unlink()
+        images = self.tmp / ".review" / "images"
+        images.rename(self.tmp / "moved")
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, True)
+        images.symlink_to(outside)
+        self.assertEqual(self.call("GET", d["path"])[0], 404)
+        self.assertEqual(send(b"GIF87a" + b"\x01" * 8)[0], 500)
+        self.assertEqual(list(outside.iterdir()), [])
+        images.unlink()
+        (self.tmp / "moved").rename(images)
         # Only a name the hub gave is served from .review: no other file there, no traversal.
         (self.tmp / ".review" / "images" / "notes.txt").write_text("secret")
         for path in ("/images/notes.txt", "/images/../state.json", "/images/" + "0" * 32 + ".png", "/.review/images/" + name):
