@@ -1705,7 +1705,7 @@ class HirobaTest(unittest.TestCase):
         ("**Publish:**\n- push 1a2b3c4 to fix/x\nthen fast-forward main", True),
         ("**Publish:**\n\n| step |\n|---|\n| push 1a2b3c4 to fix/x |", True),
         # Go lines and Go = lines are read as broadly as Publish lines.
-        ("**Go = I land fix/x on main.**", True),
+        ("**Go = I land fix/x on main.**", False),  # prose: "land" is no publishing verb there (a go line counts it)
         ("**Go = restart the api.** Then I merge fix/x into main.", True),  # the text after the bold marks counts
         ("Go line:\n- push 1a2b3c4 to main", True),
         ("Go:\n- merge PR #3 into main", True),
@@ -1728,17 +1728,43 @@ class HirobaTest(unittest.TestCase):
         ("｀Publish: push 1a2b3c4 to main｀", True),
         ("**Publish:**\n- push 1a2b3c4 to fix/x\n＃ then fast-forward main", True),
         # The step past STEP_CAP names nothing, in a go list as in a Publish list.
-        ("Go:\n" + "- step\n" * 51, True),
-        ("Go:\n" + "- step\n" * 50, False),
+        ("Go line:\n" + "- step\n" * 51, True),
+        ("Go line:\n" + "- step\n" * 50, False),
+        ("Go:\n" + "- step\n" * 51, False),  # prose fails open: only what it says counts
         # A step exists by its raw text, not by what the display keeps of it.
         ("**Go =** **merge PR #3 into main**", True),
         # A value with no letter or digit is no step: the list below is read, and with none the label fails closed.
         ("Go line: .\n- git push origin main", True),
         ("Go: ...\n- merge PR #3 into main", True),
         ("Go line: .", True),
-        ("**Go =** ...", True),
+        ("**Go =** ...", False),
         ("Go line: .\n- git push origin fix/x", False),
         ("We are ready to go:", False),  # prose, not a Go line
+        # Prose ("Go = ..." lines, options) counts only when it says a step pushes, merges, fast-forwards, tags or
+        # commits on main: not a negation, main as a base, a PR into main, or a target it doesn't name.
+        ("**Go = I push the branch and open its PR into main.** Nothing merges.", False),
+        ("**Go = I build on `dev/0.23.0`. Nothing goes to main.**", False),
+        ("**Go = I branch fix/x off main.**", False),
+        ("**Go = I do the option you pick on this Mac.**", False),
+        ("**Go = no push to main.**", False),
+        ("**Go = I merge PR #145.**", False),
+        ("**Go = I push fix/x (3 commits on `main`).**", False),
+        ("**Go = I push fix/x with its PR into main.**", False),
+        ("**Go = I open a PR merging main into next.**", False),
+        ("**Go = I delete the branch. #131 merged into `main` as the squash commit.**", False),
+        ("Options:\n- **(a) Rebase.** Rebase fix/x onto main.\n- **(b) Hold.** Nothing.", False),
+        ("**Go = I fast-forward main to next.**", True),
+        ("**Go = I push tag v1.2.0 on main.**", True),
+        ('**Go = I commit "release 1.2" on `main`.**', True),
+        ("**Go = I push the release commit to main.**", True),
+        # A Publish label is a line's own, or a short capitalised one mid-line; prose with "published:" is none.
+        ("Done locally, nothing published: the branches stay here.", False),
+        ("**push.json** [hub/push.py]: each sub gains a field.", False),
+        # Explicit steps whose verbs publish nothing take one click, unless they name main.
+        ("Publish: delete branch ranker", False),
+        ("Publish: post the comment /security-scan on PR #330", False),
+        ("Publish: close PR #12", False),
+        ("Publish: retarget PR #12 to main", True),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):

@@ -238,9 +238,12 @@ def cut_line(v: str) -> str:
 # "Merge:" at the start of one; it may carry bold marks and up to 40 characters before its colon ("**Publish**:",
 # "Publish (prod):"). A line that starts with such a word but has no such colon is a publish step too, and a
 # label with nothing after it takes the list right below it as its steps.
-PUBLISH = re.compile(r"\bpublish\w*+([^:\n]{0,40}+):", re.I | re.A)  # quotes and code allowed in the label
+# Mid-line, a label is capitalised and short ("**Go = x.** Publish (prod): ..."), so prose ("nothing published: ...",
+# "publish the bundle: ...") is not one; a line's own label may be any case and longer ("Publish to main: ...").
+PUBLISH = re.compile(r"\bP(?:ublish|UBLISH)\w*+(\s*+(?:\([^)\n]{0,30}+\)|`[^`\n]{0,20}+`)?\s*+\**+)\s*+:", re.A)
+PUBLISH_AT_START = re.compile(r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+publish\w*+([^:\n]{0,40}+):", re.I | re.A)  # a line's own label
 _AT_START = r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+"  # possessive: a long run of * or _ costs its length
-_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}+):""", re.I | re.A)
+_STEP_LABEL = re.compile(_AT_START + r"(?:push|merge)(\s*+(?:\([^)\n]{0,30}+\))?\s*+\**+)\s*+:", re.I | re.A)  # "Push:", "**Merge (prod):**"
 _PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I | re.A)
 _LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 # The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
@@ -298,7 +301,9 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
     fix/x, main"), and in a Publish line every step publishes. A publishing step counts unless it positively names
     a branch that isn't main or master (fail closed: "merge PR #145", "push to origin"); with `strict` off only one
     that names main or master counts; with `any_main` (a go line) any step that names main or master counts, whatever
-    its verb ("land fix/x on main", "reset main"). Opening a pull request, into main or not, moves nothing."""
+    its verb ("land fix/x on main", "reset main"). Opening a pull request, into main or not, moves nothing, nor
+    does a step whose only verbs publish nothing (delete a branch, post a comment, close or retarget a PR) unless
+    it names main."""
     if _TAGS.search(line):  # the tag rule
         return True
     writes = publish
@@ -309,12 +314,51 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
         if _PR_OPEN.search(step) and not own:
             writes = publish
             continue
+        if not own and _NONPUB.search(step) and not _MAIN.search(step):  # "delete branch x", "post the comment"
+            writes = publish
+            continue
         if any_main and _MAIN.search(step):
             return True
         writes = writes or own
         if not writes or _TAGS.search(step):
             continue
         if _MAIN.search(step) or (strict and not _named(step, bare=not own)):
+            return True
+    return False
+
+
+# Verbs that publish nothing: a Publish step made of them alone is one click, unless it names main.
+_NONPUB = re.compile(r"\b(?:open|create|raise|file|delete|remove|post|comment|reply|close|retarget|edit|rename|label|"
+                     r"request|approve|review)(?:s|d|ed|ing)?\b", re.I | re.A)
+# The prose tier ("**Go = ...**" lines, option bullets): only a positive statement that a step pushes, merges,
+# fast-forwards, tags, commits or lands on main counts. Sentences and clauses are read apart; a negated one, main
+# as a base ("off main", "from main", "based on main") and a PR into main without a merge say nothing about main.
+_PROSE_STEPS = re.compile(r"[,;]|&&|\b(?:and|then|but|once|after|when|since)\b|[.!?]\**\s+", re.I | re.A)
+# Present-tense actions only: "#131 merged into main" or "the tag is pushed" tells what happened, not what Go does.
+_PROSE_WRITES = re.compile(r"\b(?:push(?:es|ing)?|(?:auto-?)?merg(?:e|es|ing)|fast[- ]?forward(?:s|ing)?|ff|"
+                           r"tag(?:s|ging)?|(?:(?<=\bI )|(?<=\bwe ))commit)\b", re.I | re.A)  # "the commit" is a noun: "I commit" is the verb
+_NEGATED = re.compile(r"\b(?:no|nothing|never|not|none|without|neither|nor|nobody)\b|n't\b", re.I | re.A)
+_MAIN_AS_BASE = re.compile(r"\b(?:off|from|based\s+on|on\s+top\s+of|against|behind|ahead\s+of|than|rebased?\s+on(?:to)?|"
+                           r"\d+\s+(?:\w+\s+){0,2}?commits?\s+on(?:\s+top\s+of)?)"
+                           r"\s+(?:the\s+)?[`'\"]?(?:origin/)?(?:main|master)\b[`'\"]?"
+                           r"|\b(?:main|master)['’]s\b"  # "main's commits"
+                           r"|\b(?:main|master)[`'\"]?\s+into\s+[`'\"]?(?!main\b|master\b)[\w./-]+", re.I | re.A)  # "merging main into next"
+_PR_TO_MAIN = re.compile(r"\b(?:PRs?|pull\s+requests?|MRs?)\b[^,;.]{0,60}?\b(?:into|to|against|on)\s+[`'\"]?(?:origin/)?(?:main|master)\b",
+                         re.I | re.A)
+
+
+def says_main(text: str) -> bool:
+    """Whether prose positively says a step moves main: a push, merge, fast-forward, tag, commit or landing whose
+    target or object is main or master ("merge PR #145 (next into main)", "fast-forward main", "push tag v1 on
+    main"). Unknown targets, negations ("nothing merges", "no push to main"), main as a base ("branch fix/x off
+    main") and "open its PR into main" say nothing."""
+    for step in _PROSE_STEPS.split(text):
+        if not step or _NEGATED.search(step) or not (verb := _PROSE_WRITES.search(step)):
+            continue
+        rest = _MAIN_AS_BASE.sub(" ", step)
+        if not re.search(r"merg", verb.group(), re.I):
+            rest = _PR_TO_MAIN.sub(" ", rest)
+        if _MAIN.search(rest):
             return True
     return False
 
@@ -331,7 +375,7 @@ def _line_labels(line: str) -> list:
     or a line that starts with a Publish word), "go" (a go line), "says" (a "Go = ..." or "Go: ..." line) and
     "option" (an option bullet, whose text is the whole line)."""
     out, low = [], line.lower()  # the substring checks skip the patterns on the many lines that can't match
-    m = _first_label(line, PUBLISH) if "publish" in low else None
+    m = (_label_at_start(line, PUBLISH_AT_START) or _first_label(line, PUBLISH)) if "publish" in low else None
     if m is None and ("push" in low or "merge" in low):
         m = _label_at_start(line, _STEP_LABEL)
     if m is not None:
@@ -423,26 +467,27 @@ def _steps(masked: str) -> list:
                 continue
             items, i, inner = _list_below(lines, i, seen)
             out += [(kind, label, line_value(it), it, line) for it in items]
-            if not items and (kind != "says" or label == "="):  # a bare "go:" is prose ("ready to go:")
+            if not items and kind != "says":  # prose with nothing to read says nothing
                 out.append((kind, label, "", "", line))  # an empty label with nothing readable below it: fail closed
             for item_line, item_labels in inner:
                 for k, lab, r in item_labels:
                     st = _step(k, lab, r, item_line)
-                    if st is not None or k != "says" or lab == "=":
+                    if st is not None or k != "says":
                         out.append(st or (k, lab, "", "", item_line))
     return out
 
 
 def _hit(kind: str, label: str, raw: str) -> bool:
-    """Whether one step makes its card a prod go: a Publish step that might touch main (or names nothing), a go line
-    or "Go =" line that names main or moves a branch with no other named, an option that moves main."""
+    """Whether one step makes its card a prod go. Explicit declarations fail closed: a Publish step that might touch
+    main or names nothing, a go line that names main or moves a branch with no other named. Prose ("Go = ..." lines,
+    option bullets) counts only when it says a step moves main (says_main)."""
+    if kind in ("says", "option"):
+        return says_main(raw)
     if not _WORD.search(raw):  # a step that names nothing: an empty label with no list, or the one past STEP_CAP
         return True
     if kind == "publish":
         return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
-    if kind in ("go", "says"):
-        return moves_main(raw, any_main=True)
-    return moves_main(raw, strict=False)
+    return moves_main(raw, any_main=True)
 
 
 def _reason(kind: str, label: str, shown: str, raw: str, line: str) -> str:
