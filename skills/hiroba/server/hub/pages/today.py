@@ -13,7 +13,7 @@ from pathlib import Path
 
 from hub.store import answers_aside, holds  # on a line of its own, so it merges into later branches cleanly
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
-from hub.drafts import STATUS_ORDER, cut_line, drafts, go_lines, fmt_choice, parse, parse_decision, parse_report, resolved_line
+from hub.drafts import STATUS_ORDER, confirm_text, drafts, prod_go, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
@@ -32,9 +32,8 @@ T_JS = _asset("today.js")
 
 
 def go_line(text: str, title: str) -> str:
-    """What the confirm step says it authorizes: the card's go line (hub.drafts.go_lines), else its title."""
-    gl = go_lines(text)
-    return cut_line(gl[0]) if gl else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
+    """What the confirm step says it authorizes: the card's go line, else its Publish lines, else its title."""
+    return confirm_text(text, title)
 
 
 def _kind(d: dict) -> str:

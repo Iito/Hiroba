@@ -818,8 +818,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, got) if got else self.send(404, b"not found", "text/plain")
         # A decision that publishes to main is a prod go as well (prod_go reads its Publish and go lines): checked
         # on the bytes read, before the item, sha and record steps, so the version recorded is the version checked.
-        prod = approves and prod_go(rel.as_posix(), data.decode("utf-8", errors="replace"))
-        if prod and body.get("confirmed") is not True:
+        if approves and body.get("confirmed") is not True and prod_go(rel.as_posix(), data.decode("utf-8", errors="replace")):
             return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
         if path == "/api/decision" and body.get("item") is not None:
             return self.decision_item(rel, data, body)

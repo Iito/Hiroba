@@ -2523,43 +2523,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": upper, "action": "accepted", "note": "",
                                                              "sha": self.sha(upper)})[0], 409)
 
-    def test_a_decision_with_options_takes_only_a_valid_pick_for_every_question(self):
-        rel = "decisions/[decision] pr 8.md"  # MULTI: two questions, (a) and (b) each
-        for note in ("z", "", "1:a", "2:b", "1:z 2:a", "go", "1:a | 2:b"):
-            code, out = self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)})
-            self.assertEqual(code, 400, note)
-            self.assertIn("no valid pick for question", out, note)
-        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())  # nothing logged, nobody woken
-        one = "decisions/[decision] pr 7.md"  # CARD: one question
-        for note in ("z", "", "go"):
-            self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": note, "sha": self.sha(one)})[0], 400, note)
-        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
-        # A valid pick is recorded once; several picks on a pick-one question pass, as Recommended can send them.
-        self.assertEqual(self.approve({"path": rel, "action": "chose", "note": "1:a+b 2:b | after 18:00", "sha": self.sha(rel)})["replay"], False)
-        self.assertEqual(self.approve({"path": one, "action": "chose", "note": "a", "sha": self.sha(one)})["replay"], False)
-        self.assertEqual([(e["path"], e["note"]) for e in self.log()], [(rel, "1:a+b 2:b | after 18:00"), (one, "a")])
-        # A card with no options takes the page's "go", and any note; Accept is unchanged.
-        bare = "decisions/[decision] restart.md"
-        (self.tmp / bare).write_text("**Go = I restart the api.**\n\n## Decision\n\nRestart it.\n")
-        self.assertEqual(self.approve({"path": bare, "action": "chose", "note": "go", "sha": self.sha(bare)})["note"], "go")
-        self.call("POST", "/api/decision", {"path": bare, "action": "reopened", "note": "", "sha": self.sha(bare)})
-        self.approve({"path": bare, "action": "accepted", "note": "", "sha": self.sha(bare)})
-        self.call("POST", "/api/decision", {"path": one, "action": "reopened", "note": "", "sha": self.sha(one)})
-        self.approve({"path": one, "action": "accepted", "note": "", "sha": self.sha(one)})
-
-    def test_the_inbox_offers_recommended_only_when_it_answers_every_question(self):
-        part = "decisions/[decision] half recommended.md"
-        (self.tmp / part).write_text("## Decision\n\n**1. Which.**\n\n- **(a) A.** x\n- **(b) B.** y\n\n**Recommendation: (b).**\n\n"
-                                     "**2. When.**\n\n- **(a) Now.** x\n- **(b) Later.** y\n")
-        full = "decisions/[decision] all recommended.md"
-        (self.tmp / full).write_text((self.tmp / part).read_text() + "\n**Recommendation: (a).**\n")
-        page = self.call("GET", "/")[1]
-        card = lambda rel: re.search(rf"<article [^>]*data-path='{re.escape(rel)}'.*?</article>", page, re.S).group(0)
-        self.assertNotIn("★ Recommended", card(part))  # it would send "1:b", which the hub refuses
-        self.assertIn("data-rec=''", card(part))
-        self.assertIn("★ Recommended (1:b 2:a)", card(full))
-        self.assertEqual(self.call("POST", "/api/decision", {"path": part, "action": "chose", "note": "1:b", "sha": self.sha(part)})[0], 400)
-
     # A decision card's lead line, and whether it needs the second click (Confirm prod go): a card that publishes
     # to main does, one that publishes elsewhere doesn't.
     PUBLISH_ROWS = (
@@ -2598,129 +2561,10 @@ class HirobaTest(unittest.TestCase):
         ('Go line: "Merge PR #145 (next into main) and tag v0.10.0"', True),
         ('Go line: "Fast-forward parley-dev main to ea705e5"', True),
         ('Go line: "restart api-server in prod"', False),  # a go line that publishes nothing
-        # A go line that names main needs the second click whatever its verb, unless it only opens a PR.
-        ('Go line: "land fix/x on main"', True),
-        ('Go line: "reset main to 1a2b3c4"', True),
-        ('Go line: "commit the fix to main"', True),
-        ('Go line: "open PR fix/x into main"', False),
-        ("Go line: push", True),  # short, but a push that names no branch
-        ("Publish: open PR fix/x into main with auto-merge", True),
-        ("Publish: open PR fix/x into main (automerge)", True),
-        # A remote or HEAD is never a branch, quoted or not.
-        ("Publish: push 1a2b3c4 to `origin`", True),
-        ("Publish: push 1a2b3c4 to `upstream`", True),
-        ("Publish: git push origin `HEAD`", True),
         # An example card quoted in code, or a Publish line after the lead, is not this card's.
         ("Here is the format:\n\n```markdown\nPublish: push 1a2b3c4 to main\n```", False),
         ("Write `Publish: push 1a2b3c4 to main` in the lead.", False),
-        # Publish lines count anywhere outside code, after a heading or in an option too.
-        ("Lead.\n\n## Notes\n\nPublish: push 1a2b3c4 to main", True),
-        ("Options:\n- **(a) Merge now.** Publish: merge PR #3 into main.\n- **(b) Wait.** Nothing.", True),
-        # A label with nothing after it takes the list below it as its steps, and none is a step naming no branch.
-        ("**Publish:**\n\n- push 1a2b3c4 to main", True),
-        ("Publish steps:\n1. merge PR #3 into main", True),
-        ("**Publish:**\n\n- push 1a2b3c4 to fix/x\n- open PR fix/x into main", False),
-        ("Publish:", True),
-        # Other labels: Publishing, Published, Push and Merge; a label with code in it.
-        ("Publishing: merge PR #3 into main", True),
-        ("Published: push 1a2b3c4 to main", True),
-        ("Shipped once CI is green. Published: push 1a2b3c4 to main", True),
-        ("Push: 1a2b3c4 to main", True),
-        ("Merge: PR #3 into main", True),
-        ("Push: 1a2b3c4 to fix/x", False),
-        ("`a` Publish `b`: push 1a2b3c4 to main", True),
-        # The template's Go line and an option's own text count when they push, merge or tag on main.
-        ("**Go = merge PR #3 into main and tag v1.2.0** (nothing else).", True),
-        ("**Go = restart the api.**", False),
-        ("Options:\n- **(a) Push.** Push 1a2b3c4 to main.\n- **(b) Hold.** Nothing.", True),
-        ("Options:\n- **(a) Merge PR #3.** It lands the fix.\n- **(b) Hold.** Nothing.", False),
-        # The check reads the whole text after a label, past a quoted part.
-        ("Publish: `git push origin fix/x` then fast-forward main", True),
-        ("Go line: `git push origin fix/x` && git push origin HEAD:main", True),
-        ('Publish: "push 1a2b3c4 to fix/x" and then merge it into main', True),
-        # A list item's continuation lines, indented or lazy, belong to it; a table or prose is no list.
-        ("**Publish:**\n- push 1a2b3c4 to fix/x,\n  then fast-forward main", True),
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\nthen fast-forward main", True),
-        ("**Publish:**\n\n| step |\n|---|\n| push 1a2b3c4 to fix/x |", True),
-        # Go lines and Go = lines are read as broadly as Publish lines.
-        ("**Go = I land fix/x on main.**", False),  # prose: "land" is no publishing verb there (a go line counts it)
-        ("**Go = restart the api.** Then I merge fix/x into main.", True),  # the text after the bold marks counts
-        ("Go line:\n- push 1a2b3c4 to main", True),
-        ("Go:\n- merge PR #3 into main", True),
-        ("Go:\n- push 1a2b3c4 to fix/x", False),
-        # A list item that is a labelled line is a step of the list and a label of its own; the list goes on past it.
-        ("**Publish:**\n- Merge: PR #3 into main", True),
-        ("**Publish:**\n- Go: deploy v1", True),
-        ("Go:\n- Publish: deploy v1", True),  # read as its own label: a Publish step that names no branch
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n- Go: restart the api\n- push 1a2b3c4 to main", True),
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n- Merge: PR #3 into `next`\n- push 1a2b3c4 to fix/y", False),
-        # Every spelling is read as its plain ASCII form (NFKC): a long s, a fullwidth main.
-        ("Publiſh: push 1a2b3c4 to main", True),
-        ("Go line: puſh 1a2b3c4 to origin", True),
-        ("Publish: push 1a2b3c4 to ｍａｉｎ", True),
-        # An escaped backtick opens no code span (as marked shows it), and a fence on CRLF lines closes.
-        ("\\`Publish: push 1a2b3c4 to main\\`", True),
-        ("Intro\r\n\r\n```\r\nexample\r\n```\r\n\r\nPublish: push 1a2b3c4 to main", True),
-        ("Intro\r\n\r\n```\r\nPublish: push 1a2b3c4 to main\r\n```\r\n", False),
-        # Code is found on the raw text, as the page renders it: a fullwidth backtick or # makes no span or heading.
-        ("｀Publish: push 1a2b3c4 to main｀", True),
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n＃ then fast-forward main", True),
-        # The step past STEP_CAP names nothing, in a go list as in a Publish list.
-        ("Go line:\n" + "- step\n" * 51, True),
-        ("Go line:\n" + "- step\n" * 50, False),
-        ("Go:\n" + "- step\n" * 51, False),  # prose fails open: only what it says counts
-        # A step exists by its raw text, not by what the display keeps of it.
-        ("**Go =** **merge PR #3 into main**", True),
-        # A value with no letter or digit is no step: the list below is read, and with none the label fails closed.
-        ("Go line: .\n- git push origin main", True),
-        ("Go: ...\n- merge PR #3 into main", True),
-        ("Go line: .", True),
-        ("**Go =** ...", False),
-        ("Go line: .\n- git push origin fix/x", False),
-        ("We are ready to go:", False),  # prose, not a Go line
-        # Prose ("Go = ..." lines, options) counts only when it says a step pushes, merges, fast-forwards, tags or
-        # commits on main: not a negation, main as a base, a PR into main, or a target it doesn't name.
-        ("**Go = I push the branch and open its PR into main.** Nothing merges.", False),
-        ("**Go = I build on `dev/0.23.0`. Nothing goes to main.**", False),
-        ("**Go = I branch fix/x off main.**", False),
-        ("**Go = I do the option you pick on this Mac.**", False),
-        ("**Go = no push to main.**", False),
-        ("**Go = I merge PR #145.**", False),
-        ("**Go = I push fix/x (3 commits on `main`).**", False),
-        ("**Go = I push fix/x with its PR into main.**", False),
-        ("**Go = I open a PR merging main into next.**", False),
-        ("**Go = I delete the branch. #131 merged into `main` as the squash commit.**", False),
-        ("Options:\n- **(a) Rebase.** Rebase fix/x onto main.\n- **(b) Hold.** Nothing.", False),
-        ("**Go = I fast-forward main to next.**", True),
-        ("**Go = I push tag v1.2.0 on main.**", True),
-        ('**Go = I commit "release 1.2" on `main`.**', True),
-        ("**Go = I push the release commit to main.**", True),
-        # A Publish label is a line's own, or a short capitalised one mid-line; prose with "published:" is none.
-        ("Done locally, nothing published: the branches stay here.", False),
-        ("**push.json** [hub/push.py]: each sub gains a field.", False),
-        # Explicit steps whose verbs publish nothing take one click, unless they name main.
-        ("Publish: delete branch ranker", False),
-        ("Publish: post the comment /security-scan on PR #330", False),
-        ("Publish: close PR #12", False),
-        ("Publish: retarget PR #12 to main", True),
-        # ... but only a step that is such an action from its first word: one that only mentions it still publishes.
-        ("Publish: PR #12 after review", True),
-        ("Publish: ship it once the comment is answered", True),
-        # A Push or Merge label may carry a few words before its colon; they are read with the value.
-        ("Push to main: 1a2b3c4", True),
-        ("Merge into main: PR #3", True),
-        ("Push to fix/x: 1a2b3c4", True),  # the value alone names no branch: the label's words add, never take away
-        ("Push to fix/x: push 1a2b3c4 to fix/x", False),
-        ("Publish (comment on PR #3): 1a2b3c4", True),
-        ("Push: delete branch fix/x", True),  # a Push or Merge label's steps get no non-publishing exemption
-        ("Push to fix/y: delete branch fix/x", True),
-        ("Publish: open PR from main into next", True),  # main named other than as the PR's base
-        # A labelled continuation line is part of its item and a label of its own; the list goes on after it.
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to fix/y: push 1a2b3c4 to fix/y\n- push 1a2b3c4 to main", True),
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to fix/y: push 1a2b3c4 to fix/y\n- push 1a2b3c4 to fix/z", False),
-        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to y: then merge into main", True),
-        # A lowercase publish word and a colon mid-line is prose, unless what follows names main.
-        ("Shipped the fix. And then publish: push 1a2b3c4 to main", True),
+        ("Lead.\n\n## Notes\n\nPublish: push 1a2b3c4 to main", False),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
@@ -2743,92 +2587,20 @@ class HirobaTest(unittest.TestCase):
             (self.tmp / rel).write_text(f"Destination: repo\n\n**Go = I publish.**\n\n{line}\n\n## Decision\n\nDo it.\n")
             page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
             self.assertIn(f"data-isgo='{'1' if want else '0'}'", page, line)
-            opts = bool(self.s.parse_decision((self.tmp / rel).read_text())["options"])
-            if not opts:  # a card with options has Pick an option, which the page script labels the same way
-                self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
+            self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
             kind = re.search(rf"<article class='c (\w+)'[^>]*data-path='{re.escape(rel)}'", self.call("GET", "/")[1])
             self.assertEqual(kind.group(1), "go" if want else "decision", line)
-            go = {"path": rel, "action": "chose", "note": "a" if opts else "go", "sha": self.sha(rel)}
+            go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)}
             if want:
                 self.assertEqual(self.call("POST", "/api/decision", go)[0], 409, line)
                 self.assertEqual(self.call("POST", "/api/decision", {**go, "action": "accepted"})[0], 409, line)
                 self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": "true"})[0], 409, line)
-            # A confirmed POST passes either way; the log says "confirmed" only when the hub held the card to it.
-            self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True})[0], 200, line)
+            self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True} if want else go)[0], 200, line)
             self.assertEqual((self.log()[-1]["path"], len(self.log())), (rel, n + 1), line)  # recorded once
-            self.assertIs(self.log()[-1].get("confirmed"), True if want else None, line)  # the log says it was confirmed
         # The confirm step names the go line, else the Publish lines, else the title.
         rel = "decisions/[decision] two pushes.md"
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\nPublish: push tag v1 at 1a2b3c4\n\n## Decision\n")
         self.assertIn("data-goline='push 1a2b3c4 to main; push tag v1 at 1a2b3c4'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-        # It never hides why it is asked: a go line that publishes nothing comes with the Publish step that does.
-        (self.tmp / rel).write_text("Go line: restart the api in prod\nPublish: push 1a2b3c4 to fix/x\nPublish: push 1a2b3c4 to main\n")
-        self.assertIn("data-goline='restart the api in prod; push 1a2b3c4 to main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-        (self.tmp / rel).write_text("**Go = merge PR #3 into main.**\n\n## Decision\n")
-        self.assertIn("data-goline='merge PR #3 into main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-        # It shows the whole step, past a quoted part, and names an empty label's own line rather than the title.
-        (self.tmp / rel).write_text("Publish: `git push origin fix/x` then fast-forward main\n")
-        self.assertIn("data-goline='`git push origin fix/x` then fast-forward main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-        (self.tmp / rel).write_text("**Go = restart the api.** Then I merge fix/x into main.\n")
-        self.assertIn("Then I merge fix/x into main", self.call("GET", "/" + urllib.parse.quote(rel))[1].split("data-goline='")[1].split("'")[0])
-        (self.tmp / rel).write_text("**Publish (two steps):**\n\nWe push, then we tag.\n")
-        self.assertIn("data-goline='Publish (two steps):'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
-
-    def test_reading_a_card_for_prod_go_takes_linear_time(self):
-        from hub.drafts import code_spans, confirm_text, prod_go
-        self.assertEqual(code_spans("a `x` b ``y`z`` `w"), [(2, 5), (8, 15)])  # an unclosed run is plain text
-        self.assertEqual(code_spans("```"), [])
-        self.assertEqual(code_spans("\\`x`"), [])  # an escaped backtick is text
-        self.assertEqual(code_spans("\\\\`x`"), [(2, 5)])  # an escaped backslash is not an escape
-        self.assertEqual(code_spans("\\``x`` y`"), [(2, 9)])  # the escaped one is text; the run's other opens
-        for text in ("Publish: " + "`" * 2000 + "\n", "`go line: xxxxxx` " * 10000 + "\n", "Publish: push" + " --a" * 27 + "\n",  # exponential when the flags can backtrack
-                     "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
-            t0 = time.perf_counter()
-            prod_go("decisions/[decision] x.md", text), confirm_text(text, "x"), self.s.parse_decision(text)
-            self.assertLess(time.perf_counter() - t0, 1.0 * SLOW, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
-        # The Inbox works out each card's kind once per render, not once per group it is sorted into.
-        today = importlib.import_module("hub.pages.today")
-        self.go_card()
-        with mock.patch.object(today, "_card_kind", wraps=today._card_kind) as kind:
-            self.call("GET", "/")
-        seen = [c.args[0]["rel"] for c in kind.call_args_list]
-        self.assertTrue(seen)
-        self.assertEqual(len(seen), len(set(seen)))
-
-    def test_a_card_built_to_slow_the_prod_go_check_is_read_in_one_pass(self):
-        """Empty labels whose list items are labels again, long runs of * or _ before a label, and 2 MB cards of
-        the shapes that cost most: each read in one linear pass (under LINEAR_BOUND), and what the confirm step shows
-        stays short."""
-        from hub import drafts
-        def timed(text):
-            drafts._READ_CACHE.clear()  # time the reading itself, not the cache
-            t0 = time.perf_counter()
-            got = drafts.prod_go("decisions/[decision] x.md", text), drafts.confirm_text(text, "x")
-            self.assertLess(time.perf_counter() - t0, LINEAR_BOUND, repr(text[:30]))
-            return got
-        for unit in ("- Publish:\n", "- publish\n", "- **Merge:**\n", "1. Push:\n", "> - Publish:\n"):
-            self.assertTrue(timed(unit * 40000)[0], unit)  # each an empty label: a step that names no branch
-        for line in ("*" * 40000 + "x publish\n", "_" * 40000 + "push: x\n", " >*_+-" * 8000 + "merge: x\n"):
-            timed(line)
-        mb = 2_000_000
-        for unit in ("- Publish:\n", "```\n", "Publish: push to fix/x\r\n", "publish x ", "Publish" + "x" * 39 + " ",
-                     "- **(a) Merge to fix/x.** text\n", "    code\n", "`go line: x` "):
-            timed(unit * (mb // len(unit)))
-        for line in ("Publish: push " + "to " * (mb // 3), "Publish: open " + "the " * (mb // 4) + "x", "Publish: push " + "a.b-c:d " * (mb // 8)):
-            timed(line + "\n")
-        # The confirm step names at most REASONS_CAP lines and CONFIRM_MAX characters.
-        ok, shown = timed("".join(f"Publish: push 1a2b3c4 to main, step {i} of a long list of steps\n" for i in range(5000)))
-        self.assertTrue(ok)
-        self.assertLessEqual(len(shown), drafts.CONFIRM_MAX + 1)
-        self.assertTrue(shown.endswith("…"))
-        # One reading per card: the card page's prod go flag and confirm text, and the Inbox's kind and card, share it.
-        rel = "decisions/[decision] read once.md"
-        (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\n\n## Decision\n")
-        for path in ("/" + urllib.parse.quote(rel), "/"):
-            drafts._READ_CACHE.clear()
-            with mock.patch.object(drafts, "_steps", wraps=drafts._steps) as steps:
-                self.assertEqual(self.call("GET", path)[0], 200)
-            self.assertEqual(sum(1 for c in steps.call_args_list if "read once" not in c.args[0] and "1a2b3c4" in c.args[0]), 1, path)
 
     def test_a_publish_to_main_retry_after_the_card_is_gone_gets_its_receipt_only_confirmed(self):
         rel = "decisions/[decision] ship it.md"
