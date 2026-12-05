@@ -2032,12 +2032,36 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Go line", got[0])
         self.assertEqual(self.lint_dec(card, "[decision] restart"), [])
         self.assertEqual(self.lint_dec('Go line: "kubectl rollout restart deploy/api"\n\n' + card, "[go] restart"), [])
+        # a go line is read unquoted, to the end of the line
+        self.assertEqual(self.lint_dec("Go line: restart the api\n\n" + card, "[go] restart"), [])
         # a line that says "go line" but that the hub cannot read gets its own sentence
-        got = self.lint_dec("Go line: restart the api\n\n" + card, "[go] restart")
-        self.assertEqual(len(got), 1, got)
-        self.assertIn("cannot read it", got[0])
+        for bad in ("Go line: ok", "The go line is restart the api"):
+            got = self.lint_dec(bad + "\n\n" + card, "[go] restart")
+            self.assertEqual(len(got), 1, got)
+            self.assertIn("cannot read it", got[0])
         # a go line only in a quoted code block is not this card's
         self.assertEqual(len(self.lint_dec('```\nGo line: "kubectl rollout restart deploy/api"\n```\n' + card, "[go] restart")), 1)
+        # a [go] card with a Publish step, or a decision whose own lines make it a prod go, has something to confirm
+        self.assertEqual(self.lint_dec("Publish: push fix/x to `fix/x`\n\n" + card, "[go] restart"), [])
+        self.assertEqual(self.lint_dec(card + "\nGo line: git push origin main\n", "[decision] restart"), [])
+        self.assertEqual(self.lint_dec(card.replace("I restart it.", "I push the fix to main."), "[go] restart"), [])  # a line that names main
+
+    def test_lint_flags_a_publish_step_that_names_no_branch(self):
+        card = "Destination: x\n\n**Go = I merge it.**\n\n## Decision\n\n%s\n"
+        got = self.lint_dec(card % "Publish: merge PR #12 into next")
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("backticks", got[0])
+        for ok in ("Publish: merge PR #12 into `next`", "Publish: push fix to fix/x", "Publish: open a pull request"):
+            self.assertEqual(self.lint_dec(card % ok), [], ok)
+        # a step that needs the second click anyway (main, a tag) is not "only because" of a plain word
+        self.assertEqual(self.lint_dec(card % "Publish: push to main"), [])
+        self.assertEqual(self.lint_dec(card % "Publish: push tag v1"), [])
+        self.assertEqual(self.lint_dec(card % "Publish (main): merge PR #12 into next"), [])
+        # prose that uses the word, and a step with no verb of its own, are not steps to fix
+        self.assertEqual(self.lint_dec(card % "The change publishes the fix: a push was refused, so merge PR #12 later"), [])
+        self.assertEqual(self.lint_dec(card % "Publish: delete branch ranker"), [])
+        self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[go] x"), [])  # a go card asks for it already
+        self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[done] x"), [])
 
     def test_lint_flags_a_heading_inside_a_message_draft(self):
         def draft(body):
@@ -2095,6 +2119,17 @@ class HirobaTest(unittest.TestCase):
         crlf = card.replace("\n", "\r\n")
         self.assertEqual(len(self.lint_dec(card)), 1)
         self.assertEqual(self.lint_dec(crlf), self.lint_dec(card))
+
+    def test_lint_stays_fast_on_a_two_megabyte_card_of_backticks_and_labels(self):
+        row = "Publish: `a` `b` Go line: `c` `d` push `e` and `f`: `g`\n"
+        lines = row * (2_000_000 // len(row))
+        one = ("Publish: " + "`a` Go line: " * 150000)[:2_000_000]
+        nogo = ("Merge: `a` and `b`: `c` push `d`\n" * 70000)
+        for text in (lines, one, "`" * 1_000_000, nogo):  # bare backticks cost mask_code 55 ms a call per 2 MB
+            for name in ("[decision] x", "[go] x"):
+                t0 = time.monotonic()
+                self.lint_dec("Destination: x\n\n" + text, name)
+                self.assertLess(time.monotonic() - t0, 1.0, (name, text[:20]))
 
     def test_lint_stays_fast_on_pathological_input(self):
         fenced = "Destination: x\n\n## Draft (markdown)\n\n```\n" + "## h\n" * 20000 + "```\n" + "\n```\n## g\n```\n" * 8000 + "\n## Slack (mrkdwn)\n\nHi\n"
