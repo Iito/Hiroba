@@ -834,8 +834,7 @@ class Handler(BaseHTTPRequestHandler):
             bad = self.report_click(rel, data, body["action"], note)
             if bad:
                 return self.send(400, bad.encode(), "text/plain")
-            # "confirmed" in the log means the hub held this version to Confirm prod go and got it, nothing less
-            got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
+            got = record(rel.as_posix(), body["action"], note, data, confirmed=approves and body.get("confirmed") is True)
             if got is None:
                 metrics.log("click.refused", path=rel.as_posix(), sha=sha(data), action=body["action"], by="reviewer")
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
