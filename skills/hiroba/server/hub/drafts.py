@@ -6,6 +6,7 @@ import bisect
 import hashlib
 import re
 import threading
+import unicodedata
 from collections import OrderedDict
 
 from hub.config import LATE_FOLDERS, ROOT
@@ -184,23 +185,22 @@ def _in_code_span(line: str, pos: int) -> bool:
 # A card's go line: "Go line: <the change>", or with a short label before the colon ("Go line to type in my tab:
 # `...`"). The colon is required, so prose such as 'the go line below is "x"' is not one; and only the words
 # "go line" count: a bare "type" also matched kubectl's --type and picked up command fragments.
-GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}+:""", re.I)  # {0,40}+: a label without its colon fails once
+GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}+:""", re.I | re.A)  # {0,40}+: a label without its colon fails once
 _CLOSERS = {'"': '"”', "“": '”"', "`": "`"}
 LINE_MAX = 300  # a longer go line is cut, with an ellipsis
 
 
 def line_value(rest: str) -> str:
-    """What follows a "Go line:" (or "Publish:") label, as the change it names: the rest of the line without the
-    Markdown bold marks and the full stop around it, and without one outer pair of quotes or backticks, cut at the
-    last matching closer so the quotes and backticks inside stay ("git commit -m "x" && git push")."""
+    """What follows a "Go line:" (or "Publish:") label, as the confirm step shows it: the rest of the line without
+    the Markdown bold marks and the full stop around it, and without one outer pair of quotes or backticks when the
+    closer ends the value, so the quotes inside stay ("git commit -m "x" && git push") and nothing after a closer
+    is dropped. For display only: the prod go check reads the raw text."""
     v = re.sub(r"^\*\*", "", rest.strip()).strip()  # "**Go line:** x"
     for end in ("**", ".", "**"):  # 'x".**', '"x"**.', "x**"
         if v.endswith(end):
             v = v[: -len(end)].rstrip()
-    if v[:1] in _CLOSERS:
-        last = max(v.rfind(c) for c in _CLOSERS[v[0]])
-        if last > 0:
-            v = v[1:last]
+    if len(v) > 1 and v[0] in _CLOSERS and v[-1] in _CLOSERS[v[0]] and not (v[0] == "`" and "`" in v[1:-1]):
+        v = v[1:-1]  # a backtick pair only when it is one code span
     return v.strip()
 
 
@@ -227,27 +227,27 @@ def cut_line(v: str) -> str:
 # "Merge:" at the start of one; it may carry bold marks and up to 40 characters before its colon ("**Publish**:",
 # "Publish (prod):"). A line that starts with such a word but has no such colon is a publish step too, and a
 # label with nothing after it takes the list right below it as its steps.
-PUBLISH = re.compile(r"\bpublish\w*+([^:\n]{0,40}+):", re.I)  # quotes and code allowed in the label
+PUBLISH = re.compile(r"\bpublish\w*+([^:\n]{0,40}+):", re.I | re.A)  # quotes and code allowed in the label
 _AT_START = r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+"  # possessive: a long run of * or _ costs its length
-_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}+):""", re.I)
-_PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I)
+_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}+):""", re.I | re.A)
+_PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I | re.A)
 _LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 # The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
-_GO_SAYS = re.compile(r"\bgo\s*[=:]", re.I)
+_GO_SAYS = re.compile(r"\bgo\s*[=:]", re.I | re.A)
 # A step that moves a branch, and the branch main or master.
-_WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|(?:auto-?)?merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
-_MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I)
-_STEPS = re.compile(r"[,;]|&&|\b(?:and|then)\b", re.I)
+_WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|(?:auto-?)?merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I | re.A)
+_MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I | re.A)
+_STEPS = re.compile(r"[,;]|&&|\b(?:and|then)\b", re.I | re.A)
 # Opening a pull request (into main or anywhere) moves no branch.
-_PR_OPEN = re.compile(r"\b(?:open|create|raise|file)(?:s|ed|ing)?\b(?:\s+(?:an|a|the|draft|new)\b)*+\s+(?:PRs?|pull\s+requests?|MRs?)\b", re.I)
+_PR_OPEN = re.compile(r"\b(?:open|create|raise|file)(?:s|ed|ing)?\b(?:\s+(?:an|a|the|draft|new)\b)*+\s+(?:PRs?|pull\s+requests?|MRs?)\b", re.I | re.A)
 # Where a step goes, as a name to check with _branch: "to fix/x", "into `next`", "push origin fix/x", "HEAD:fix/x".
 _NAME = r"""([`'"“]?)([^\s`'"”]+)[`'"”]?"""
-_TARGETS = (re.compile(r"\b(?:to|into|onto)\s+(?:the\s+)?(?:branch\s+)?" + _NAME, re.I),
-            re.compile(r"\bpush(?:\s+--?[\w-]+)*+\s+[\w.][\w.-]*\s+" + _NAME, re.I),  # *+: no backtracking into the flags
-            re.compile(r"(?<!\S)[\w./^~@-]+:" + _NAME))
-_SHA_WORD = re.compile(r"[0-9a-f]{7,40}", re.I)
+_TARGETS = (re.compile(r"\b(?:to|into|onto)\s+(?:the\s+)?(?:branch\s+)?" + _NAME, re.I | re.A),
+            re.compile(r"\bpush(?:\s+--?[\w-]+)*+\s+[\w.][\w.-]*\s+" + _NAME, re.I | re.A),  # *+: no backtracking into the flags
+            re.compile(r"(?<!\S)[\w./^~@-]+:" + _NAME, re.A))
+_SHA_WORD = re.compile(r"[0-9a-f]{7,40}", re.I | re.A)
 # The tag rule, kept apart so it can be dropped on its own: a line that tags anything needs the second click.
-_TAGS = re.compile(r"\btag(?:s|ged|ging)?\b", re.I)
+_TAGS = re.compile(r"\btag(?:s|ged|ging)?\b", re.I | re.A)
 
 
 def _branch(quote: str, name: str) -> bool:
@@ -338,54 +338,86 @@ def _line_labels(line: str) -> list:
 
 
 def _list_below(lines: list, i: int, seen: dict) -> tuple:
-    """The list items from line `i` on (blank lines between them allowed), and the index of the first line after
-    them. A line that is itself a label ends the list, so every line is read once, and past STEP_CAP items one
-    more step ("") stands for the rest."""
-    items = []
+    """The list items from line `i` on, each with its continuation lines (indented, or lazy: right below it, not
+    a list item, a heading or a label), the index of the first line after them, and the items that are labelled
+    lines themselves ("- Merge: PR #3 into main"), as (line, labels): such an item is a step of the list and its
+    own label too. Blank lines may sit between items; a line that is a label but no item ends the list. Every line
+    is read once, and past STEP_CAP items one more step ("") stands for the rest."""
+    items, inner, gap = [], [], False
     while i < len(lines):
         line = lines[i]
         if not line.strip():
-            i += 1
+            gap, i = True, i + 1
             continue
+        labels = seen.pop(i) if i in seen else _line_labels(line)
         m = _LIST_STEP.match(line)
-        if m is not None:
-            seen[i] = _line_labels(line)  # the main loop reads it from here when the list stops at it
-        if m is None or seen[i]:
+        if m is not None and len(items) < STEP_CAP:
+            items.append(m.group(1))
+            if labels:
+                inner.append((line, labels))
+        elif m is None and not labels and items and (line[:1] in " \t" or not gap) and not line.lstrip().startswith("#"):
+            items[-1] += " " + line.strip()
+        else:
+            if m is not None:  # past STEP_CAP
+                items.append("")
+            seen[i] = labels  # the main loop reads this line next
             break
-        if len(items) == STEP_CAP:
-            items.append("")
-            break
-        items.append(line_value(m.group(1)))
-        i += 1
-    return items, i
+        gap, i = False, i + 1
+    return items, i, inner
+
+
+def _step(kind: str, label: str, rest: str, line: str):
+    """One label's step as (kind, label, shown, raw, line), or None when the label has nothing after it."""
+    shown = line.strip() if kind == "option" else line_value(rest)
+    if kind == "says":
+        shown = shown.split("**", 1)[0].strip()
+    return (kind, label, shown, line if kind == "option" else rest, line) if shown or kind == "option" else None
 
 
 def _steps(masked: str) -> list:
-    """Every step a card's labels name, in order, as (kind, label, value): one pass over the lines."""
+    """Every step a card's labels name, in order, as (kind, label, shown, raw, line): `raw` is the text the prod go
+    check reads, whole; `shown` the same for display (line_value); `line` the label's own line. A Publish, go or
+    "Go =" label with nothing after it takes the list right below it; an empty Publish label with none is one step
+    that names nothing. A labelled item of such a list is read as an item and as a label of its own (without a list
+    of its own, so each line is read once)."""
     lines, out, i, seen = masked.split("\n"), [], 0, {}
     while i < len(lines):
         line = lines[i]
         labels = seen.pop(i) if i in seen else _line_labels(line)
         i += 1
         for kind, label, rest in labels:
-            v = line if kind == "option" else line_value(rest)
-            if kind == "says":
-                v = v.split("**", 1)[0].strip()
-            if v or kind != "publish":
-                out.append((kind, label, v))
+            step = _step(kind, label, rest, line)
+            if step is not None:
+                out.append(step)
                 continue
-            items, i = _list_below(lines, i, seen)
-            out += [(kind, label, it) for it in items] or [(kind, label, "")]
+            items, i, inner = _list_below(lines, i, seen)
+            out += [(kind, label, line_value(it), it, line) for it in items]
+            if not items and kind == "publish":
+                out.append((kind, label, "", "", line))
+            for item_line, item_labels in inner:
+                for k, lab, r in item_labels:
+                    st = _step(k, lab, r, item_line)
+                    if st is not None or k == "publish":
+                        out.append(st or (k, lab, "", "", item_line))
     return out
 
 
-def _hit(kind: str, label: str, v: str) -> bool:
-    """Whether one step makes its card a prod go."""
+def _hit(kind: str, label: str, raw: str) -> bool:
+    """Whether one step makes its card a prod go: a Publish step that might touch main (or names nothing), a go line
+    or "Go =" line that names main or moves a branch with no other named, an option that moves main."""
     if kind == "publish":
-        return not v or bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(v, publish=True)
-    if kind == "go":
-        return moves_main(v, any_main=True)
-    return moves_main(v) if kind == "says" else moves_main(v, strict=False)
+        return not raw.strip(" *") or bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
+    if kind in ("go", "says"):
+        return moves_main(raw, any_main=True)
+    return moves_main(raw, strict=False)
+
+
+def _reason(kind: str, label: str, shown: str, line: str) -> str:
+    """How the confirm step names a step that made its card a prod go: the step, with its label, or the label's
+    own line when the step is empty, so it never shows a bare title or a label with no step."""
+    if not shown:
+        return line.replace("**", "").strip()
+    return f"{label}: {shown}" if label and kind == "publish" else shown
 
 
 _READ_CACHE, _READ_LOCK = OrderedDict(), threading.Lock()
@@ -400,15 +432,15 @@ def _reading(text: str) -> tuple:
         if key in _READ_CACHE:
             _READ_CACHE.move_to_end(key)
             return _READ_CACHE[key]
-    steps = _steps(mask_code(text))
+    steps = _steps(mask_code(unicodedata.normalize("NFKC", text)))
     reasons = []
-    for kind, label, v in steps:
-        if _hit(kind, label, v):
-            reasons.append(cut_line(f"{label}: {v}" if label and kind == "publish" else v))
+    for kind, label, shown, raw, line in steps:
+        if _hit(kind, label, raw):
+            reasons.append(cut_line(_reason(kind, label, shown, line)))
             if len(reasons) == REASONS_CAP:
                 break
-    go = next((cut_line(v) for kind, _, v in steps if kind == "go" and len(v) >= 6), "")
-    shown = tuple(cut_line(f"{label}: {v}" if label else v) for kind, label, v in steps if kind == "publish" and v)[:REASONS_CAP]
+    go = next((cut_line(v) for kind, _, v, _, _ in steps if kind == "go" and len(v) >= 6), "")
+    shown = tuple(cut_line(f"{label}: {v}" if label else v) for kind, label, v, _, _ in steps if kind == "publish" and v)[:REASONS_CAP]
     got = (tuple(reasons), go, shown)
     with _READ_LOCK:
         _READ_CACHE[key] = got
@@ -419,7 +451,7 @@ def _reading(text: str) -> tuple:
 
 def go_lines(text: str, least: int = 6) -> list:
     """Every go line of a card, whole, in order, outside code; a value under `least` characters is left out."""
-    return [v for kind, _, v in _steps(mask_code(text)) if kind == "go" and len(v) >= least]
+    return [v for kind, _, v, _, _ in _steps(mask_code(unicodedata.normalize("NFKC", text))) if kind == "go" and len(v) >= least]
 
 
 def publish_lines(text: str) -> list:
@@ -427,7 +459,7 @@ def publish_lines(text: str) -> list:
     and what follows the colon; a line that starts with a Publish word and has no colon gives ("", the rest of it);
     a label with nothing after it gives one step per item of the list right below it, or ("", "") when there is
     none, which counts as a step that names no branch."""
-    return [(label, v) for kind, label, v in _steps(mask_code(text)) if kind == "publish"]
+    return [(label, v) for kind, label, v, _, _ in _steps(mask_code(unicodedata.normalize("NFKC", text))) if kind == "publish"]
 
 
 def prod_go_reasons(text: str) -> list:
