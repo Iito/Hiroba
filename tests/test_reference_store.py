@@ -79,6 +79,13 @@ RANKING_FIXTURE = [
     ("decision", "push-the-docs", "Push the docs", "Publish: push def456 to docs\nPublish: open PR docs into main", {}, "active"),
     ("decision", "late-go-line", "A long card", "x " * 1000 + "\nGo line: unicorn", {}, "active"),
     ("decision", "retired-push", "Push main, retired", "Publish: push 1 to main", {}, "retired"),
+    # A "kind/" query: the fact says "spindll" and "project" more often, but project/spindll is the one named.
+    ("project", "spindll", "spindll", "Imported from memory.", {}, "active"),
+    ("fact", "spindll-server", "Spindll server", "spindll spindll spindll, a project project project.", {"memory_type": "project"}, "active"),
+    ("fact", "commit-rules", "Commit message rules", "Conventional Commits.", {}, "active"),
+    ("fact", "release-steps-ja", "リリース手順", "まずタグを打つ。", {}, "active"),
+    # Postgres stores 1e20 as 100000000000000000000: a number in fields is not searchable, so no store finds "1e".
+    ("fact", "archive-disk", "Archive disk", "The big one.", {"bytes": 1e20, "unit": "bytes"}, "active"),
 ]
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
@@ -108,20 +115,33 @@ class RankingContract:
                                                        "decision/push-the-docs", "decision/phone-app-1-2-release",
                                                        "decision/merge-pr-12"],
             # Decisions whose prose says "commit hours" don't match: only their id, title, picks and go lines count.
-            ("commit hours", ()): ["rule/commit-dates-outside-business-hours"],
+            ("commit hours", ()): ["rule/commit-dates-outside-business-hours", "fact/commit-rules"],
             ("jerry", ()): ["machine/jerry", "decision/dev-hub-on-jerry", "fact/hub-port"],
             # The long history repeats "build box" forty times, and still comes after the two-line SSH fact.
             ("build box", ()): ["rule/claim-build-box", "machine/build-box", "fact/build-box-ssh", "fact/build-box-history",
                                 "project/phone-app", "term/track-d", "fact/testflight-builds"],
             ("buildbox", ()): ["machine/build-box", "rule/claim-build-box", "fact/build-box-ssh", "fact/build-box-history"],
             # "release" and "released" find each other's forms ("releases", "pushed").
-            ("release", ()): ["fact/testflight-builds", "fact/release-flow", "decision/phone-app-1-2-release",
-                              "rule/claim-build-box", "project/phone-app"],
-            ("released", ()): ["fact/testflight-builds", "fact/release-flow", "decision/phone-app-1-2-release",
-                               "rule/claim-build-box", "project/phone-app"],
-            ("go card", ()): ["rule/no-push-to-main", "fact/go-card-titles", "term/go-line", "decision/late-go-line",
+            ("release", ()): ["fact/testflight-builds", "fact/release-flow", "fact/release-steps-ja",
+                              "decision/phone-app-1-2-release", "rule/claim-build-box", "project/phone-app"],
+            ("released", ()): ["fact/testflight-builds", "fact/release-flow", "fact/release-steps-ja",
+                               "decision/phone-app-1-2-release", "rule/claim-build-box", "project/phone-app"],
+            ("go card", ()): ["fact/go-card-titles", "rule/no-push-to-main", "term/go-line", "decision/late-go-line",
                               "decision/dev-hub-on-jerry", "decision/phone-app-1-2-release"],
-            ("m4 pro", ()): ["machine/build-box"],
+            ("m4 pro", ()): ["machine/build-box", "fact/spindll-server"],  # "pro" starts "project"
+            # A word naming a kind counts for entries of that kind, which must still match another word; "kind/id"
+            # names the entry. A kind name alone matches only entries whose text says it.
+            ("project/spindll", ()): ["project/spindll", "fact/spindll-server"],
+            ("machine/jerry", ()): ["machine/jerry", "decision/dev-hub-on-jerry", "fact/hub-port"],
+            ("machine jerry", ()): ["machine/jerry", "decision/dev-hub-on-jerry", "fact/hub-port"],
+            ("rules commit", ()): ["rule/commit-dates-outside-business-hours", "fact/commit-rules"],
+            ("rules", ()): ["fact/commit-rules"],
+            ("machine", ()): [],
+            ("the machine for the hub", ()): ["machine/jerry", "fact/hub-port", "fact/postgres-store",
+                                              "decision/dev-hub-on-jerry"],  # stop words drop out
+            ("手順", ()): ["fact/release-steps-ja"],  # a CJK word matches inside a token
+            ("uildbox", ()): [],  # a squashed query matches an id from the start of one of its parts only
+            ("1e", ()): [],
             ("unicorn", ()): [],  # a go line past a decision's first 2,000 characters isn't read, on any store
             ("hub", ()): ["fact/hub-port", "fact/postgres-store", "decision/dev-hub-on-jerry", "machine/jerry"],
             ("", (("kind", "rule"),)): ["rule/no-push-to-main", "rule/claim-build-box", "rule/public-text-says-i",
@@ -132,6 +152,7 @@ class RankingContract:
                                                                   "project/web-app"],
         }
         self.assertEqual({k: self.refs(k[0], **dict(k[1])) for k in expect}, expect)
+        self.assertEqual(self.refs("jerry jerry"), self.refs("jerry"))  # a repeated word counts once
 
     def put_at(self, minute, kind, id_, title, body="", fields=None):
         self.st.put(kind, id_, title, body, fields or {}, max_body=ref.MAX_CARD_BODY)
@@ -155,9 +176,9 @@ class RankingContract:
     def test_a_decision_matches_on_its_go_lines_and_picks_not_its_prose(self):
         body = 'Accepted.\n\nGo line: "Ship the zebra"\nPublish: push v1 to narwhal\n\nThe card\'s prose: unicorn.'
         self.put_at(1, "decision", "ship-it", "Ship it", body + "\n" + "x " * 1000 + "\nGo line: okapi",
-                    {"picks": "b", "destination": "example/repo (main)"})
+                    {"picks": "2:quagga", "destination": "example/repo (main)"})
         self.put_at(2, "fact", "unicorn", "A fact", "Its body counts: unicorn.")
-        for q in ("zebra", "narwhal", "repo", "ship"):
+        for q in ("zebra", "narwhal", "repo", "ship", "quagga"):  # quagga: only in its picks
             self.assertEqual(self.refs(q), ["decision/ship-it"], q)
         self.assertEqual(self.refs("unicorn"), ["fact/unicorn"])
         self.assertEqual(self.refs("okapi"), [])  # a go line past the first 2,000 characters isn't read
@@ -169,8 +190,12 @@ class RankingContract:
         three = ["decision/ship-zebra-4", "decision/ship-zebra-3", "decision/ship-zebra-2", "fact/notes"]
         self.assertEqual(self.refs("zebra"), three)
         self.assertEqual(self.refs("zebra", limit=4), three)  # the cap comes before the limit
+        # The last decision shown says how many the cap left out; nothing else carries the field.
+        self.assertEqual([h.get("more_decisions") for h in self.st.search("zebra")], [None, None, 2, None])
+        self.assertEqual([h.get("more_decisions") for h in self.st.search("zebra", limit=2)], [None, None])
         self.assertEqual(len(self.refs("zebra", kind="decision")), 5)
         self.assertEqual(len(self.refs("zebra", decision_cap=None)), 6)
+        self.assertNotIn("more_decisions", json.dumps(self.st.search("zebra", decision_cap=None)))
         self.assertEqual(len(self.refs("")), 6)  # no query, no cap: a listing of everything
 
     def test_a_sql_store_reads_only_the_top_of_a_decision(self):
@@ -184,12 +209,38 @@ class RankingContract:
             self.st.search("long")
         self.assertEqual(seen, {"decision": ref.SEARCH_DECISION_CHARS, "fact": 6000})
 
+    def test_a_word_as_written_beats_the_same_word_found_only_by_its_stem(self):
+        self.put_at(1, "fact", "branching-model", "Branching model", "next takes features.")
+        self.put_at(2, "fact", "branch-cleanup", "Branch cleanup", "Delete a branch, never the branch the branch PR uses.")
+        self.assertEqual(self.refs("branching"), ["fact/branching-model", "fact/branch-cleanup"])
+        self.put_at(3, "fact", "one-machine", "One machine", "")
+        self.assertEqual(self.refs("machines", kind="fact"), ["fact/one-machine"])  # by the stem: not a kind match here
+
+    def test_every_word_in_the_title_counts_for_more_than_the_same_words_in_the_body(self):
+        self.put_at(1, "machine", "storm", "Windows PC with a GPU", "x " * 30)
+        self.put_at(2, "machine", "notes", "Windows notes", "pc gpu pc gpu pc gpu")  # as many hits, and shorter
+        self.assertEqual(self.refs("windows pc gpu"), ["machine/storm", "machine/notes"])
+
+    def test_a_repeated_word_counts_once(self):
+        self.put_at(1, "fact", "zebra", "Zebra")  # first for "zebra", by its exact id
+        self.put_at(2, "fact", "zebra-notes", "Zebra notes", "zebra zebra zebra")  # would win if each copy scored
+        self.assertEqual(self.refs("zebra"), ["fact/zebra", "fact/zebra-notes"])
+        self.assertEqual(self.refs("zebra zebra Zebra"), ["fact/zebra", "fact/zebra-notes"])
+
     def test_equal_scores_go_newest_first_then_by_ref(self):
         self.put_at(1, "fact", "b-tie", "Tie", "same words")
         self.put_at(1, "fact", "a-tie", "Tie", "same words")
         self.put_at(2, "fact", "c-tie", "Tie", "same words")
         for _ in range(3):
             self.assertEqual(self.refs("tie"), ["fact/c-tie", "fact/a-tie", "fact/b-tie"])
+
+
+class StemTest(unittest.TestCase):
+    def test_endings_come_off_only_when_enough_is_left(self):
+        for word, stem in (("released", "releas"), ("releases", "releas"), ("release", "releas"), ("releasing", "releas"),
+                           ("pushes", "push"), ("hours", "hour"), ("rules", "rule"),
+                           ("string", "string"), ("uses", "uses"), ("use", "use")):
+            self.assertEqual(ref._stem(word), stem, word)
 
 
 class StoreContract(RankingContract):
