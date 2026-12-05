@@ -87,7 +87,7 @@ final class HirobaMenuCoreTests: XCTestCase {
             "    2 decisions",
             "    1 findings card",
             "3 older cards still pending",
-            "5 live sessions · 2 blocked on you · 1 waiting in a tab",
+            "5 live sessions · 2 working · 2 blocked on you · 1 waiting in a tab",
             "An agent is listening",
         ])
         XCTAssertEqual(lines.filter(\.opensInbox).count, 5)
@@ -95,7 +95,19 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill", "hand.raised.fill", "tray.full.fill"])
         XCTAssertEqual(MenuText.glance(.ok(s)).map(\.count), [2, 3, 4])
         XCTAssertEqual(MenuText.glanceText(.ok(s)), "2 sessions working, 3 sessions blocked on you, 4 cards waiting for you")
-        XCTAssertEqual(MenuText.symbol(.ok(s)), "tray")
+        XCTAssertNil(MenuText.symbol(.ok(s)))  // Hiroba's logo
+    }
+
+    func testSettingsHideACountFromTheMenuBarNotFromTheMenu() throws {
+        let s = try sample()
+        XCTAssertEqual(MenuText.glance(.ok(s), showing: [.working, .cards]).map(\.count), [2, 4])
+        XCTAssertEqual(MenuText.glanceText(.ok(s), showing: [.blocked]), "3 sessions blocked on you")
+        XCTAssertEqual(MenuText.glance(.ok(s), showing: []), [])
+        // The menu keeps every count whatever the menu bar shows.
+        let menu = MenuText.lines(.ok(s), host: "h").map(\.text)
+        XCTAssertTrue(menu.contains("4 cards need you"))
+        XCTAssertTrue(menu.contains { $0.contains("2 working") && $0.contains("2 blocked on you") })
+        XCTAssertEqual(Set(GlanceKind.allCases.map(\.rawValue)), ["working", "blocked", "cards"])  // saved by these names
     }
 
     func testAQuietHubShowsNoBadge() throws {
@@ -106,8 +118,8 @@ final class HirobaMenuCoreTests: XCTestCase {
         s.hub.update = nil
         XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill"])  // zeros left out: one session working
         s.sessions.working = 0
-        XCTAssertEqual(MenuText.glance(.ok(s)), [])  // a quiet hub is the bare icon
-        XCTAssertEqual(MenuText.symbol(.ok(s)), "tray")
+        XCTAssertEqual(MenuText.glance(.ok(s)), [])  // a quiet hub is the bare logo
+        XCTAssertNil(MenuText.symbol(.ok(s)))
         XCTAssertEqual(MenuText.lines(.ok(s), host: "h").map(\.text),
                        ["Hiroba v0.23.0 at h", "Nothing needs you", "1 live session", "No agent is listening"])
         XCTAssertEqual(MenuText.lines(.ok(s), host: "h").last?.kind, .warning)

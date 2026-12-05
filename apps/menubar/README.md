@@ -9,7 +9,9 @@ swift test             # the tests (config, the hub's summary, what the menu say
 ```
 
 - `Sources/HirobaMenuCore`: everything but the menu, Foundation only, so it is tested without a screen.
-- `Sources/HirobaMenu`: the SwiftUI `MenuBarExtra`.
+- `Sources/HirobaMenu`: the SwiftUI `MenuBarExtra`, and `Logo.swift`, Hiroba's logo drawn as the menu bar icon.
+- `AppIcon.png`: the app icon, the plugin's `.claude-plugin/icon.png` on the macOS icon grid. `install.sh` makes the
+  `.icns` from it.
 - `Tests/HirobaMenuCoreTests/summary.json`: a sample of the hub's `GET /api/summary`. `tests/test_hiroba.py` holds the
   hub to the same shape, so neither side changes it alone.
 

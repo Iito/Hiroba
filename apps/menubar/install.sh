@@ -31,8 +31,17 @@ swift build --package-path "$here" -c release --product HirobaMenu
 bin="$(swift build --package-path "$here" -c release --show-bin-path)/HirobaMenu"
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/HirobaMenu"
+# The app icon, from AppIcon.png (Hiroba's logo on the macOS icon grid, 1024 px): every size an .icns holds.
+set_dir="$(mktemp -d)/AppIcon.iconset"
+mkdir -p "$set_dir"
+for s in 16 32 128 256 512; do
+  sips -z "$s" "$s" "$here/AppIcon.png" --out "$set_dir/icon_${s}x${s}.png" >/dev/null
+  sips -z $((s * 2)) $((s * 2)) "$here/AppIcon.png" --out "$set_dir/icon_${s}x${s}@2x.png" >/dev/null
+done
+iconutil -c icns "$set_dir" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$(dirname "$set_dir")"
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -42,6 +51,7 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>CFBundleName</key><string>$name</string>
   <key>CFBundleDisplayName</key><string>$name</string>
   <key>CFBundleExecutable</key><string>HirobaMenu</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
@@ -61,4 +71,4 @@ mkdir -p "$HOME/Applications"
 rm -rf "$dest"
 cp -R "$app" "$dest"
 open "$dest"
-echo "installed $dest and started it: look for the tray icon in the menu bar"
+echo "installed $dest and started it: look for Hiroba's logo in the menu bar"
