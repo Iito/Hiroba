@@ -2492,6 +2492,8 @@ class HirobaTest(unittest.TestCase):
         # prose that uses the word, and a step with no verb of its own, are not steps to fix
         self.assertEqual(self.lint_dec(card % "The change publishes the fix: a push was refused, so merge PR #12 later"), [])
         self.assertEqual(self.lint_dec(card % "Publish: delete branch ranker"), [])
+        got = self.lint_dec(card % "Push: PR #12 into next")  # a Push or Merge label is a publish step too
+        self.assertEqual(len(got), 1, got)
         self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[go] x"), [])  # a go card asks for it already
         self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[done] x"), [])
 
@@ -2562,6 +2564,25 @@ class HirobaTest(unittest.TestCase):
                 t0 = time.monotonic()
                 self.lint_dec("Destination: x\n\n" + text, name)
                 self.assertLess(time.monotonic() - t0, 1.0, (name, text[:20]))
+
+    def test_lint_stays_fast_on_the_click_paths_worst_shapes(self):
+        # The shapes the prod go reader is tested on (empty labels in long lists, runs of backticks, labels on one long
+        # line), at 1 MB: the lint reads a card through the click path once or twice, never once per rule.
+        def fill(unit):
+            return unit * (1_000_000 // len(unit))
+        shapes = {
+            "list_publish_empty": fill("- Publish:\n"), "list_push_empty": fill("- Push:\n"), "num_publish_empty": fill("1. Publish:\n"),
+            "publish_then_list": "Publish:\n" + fill("- push to fix/x\n"), "empty_labels_blank": fill("Publish:\n\n"),
+            "nested_ticks": "Publish: " + "".join("`" * i + "a" for i in range(1, 1400)) + "\n", "mismatched_ticks": fill("`` ` "),
+            "ticks_then_labels": fill("` Publish x "), "labels_long_line": fill("publish x "), "goline_long_line": fill("go line x "),
+            "go_says_long": fill("go = "), "options_deep": fill("- **(a) Merge to fix/x.** text\n"), "steps_and": "Publish: " + fill("push and "),
+            "targets_to": "Publish: push " + fill("to "), "tags": "Publish: " + fill("tag "),
+        }
+        for shape, text in shapes.items():
+            for name in ("[decision] x", "[go] x"):
+                t0 = time.monotonic()
+                self.lint_dec("Destination: x\n\n" + text, name)
+                self.assertLess(time.monotonic() - t0, 1.0, (shape, name))
 
     def test_lint_stays_fast_on_pathological_input(self):
         fenced = "Destination: x\n\n## Draft (markdown)\n\n```\n" + "## h\n" * 20000 + "```\n" + "\n```\n## g\n```\n" * 8000 + "\n## Slack (mrkdwn)\n\nHi\n"
