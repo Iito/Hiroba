@@ -3,7 +3,10 @@ Layer: config -> store -> drafts."""
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
 import bisect
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 
 from hub.config import LATE_FOLDERS, ROOT
 from hub.store import load_state, sha, snapshot, status_of, visible
@@ -181,7 +184,7 @@ def _in_code_span(line: str, pos: int) -> bool:
 # A card's go line: "Go line: <the change>", or with a short label before the colon ("Go line to type in my tab:
 # `...`"). The colon is required, so prose such as 'the go line below is "x"' is not one; and only the words
 # "go line" count: a bare "type" also matched kubectl's --type and picked up command fragments.
-GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}:""", re.I)
+GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}+:""", re.I)  # {0,40}+: a label without its colon fails once
 _CLOSERS = {'"': '"”', "“": '”"', "`": "`"}
 LINE_MAX = 300  # a longer go line is cut, with an ellipsis
 
@@ -213,26 +216,6 @@ def _first_label(line: str, label: re.Pattern):
     return None
 
 
-def _labelled(masked: str, label: re.Pattern, least: int) -> list:
-    """The value of every `label` line of an already masked text (what follows the label on its line), in order,
-    leaving out a label in an inline code span."""
-    out = []
-    for line in masked.split("\n"):
-        m = _first_label(line, label)
-        if m is not None:
-            v = line_value(line[m.end():])
-            if len(v) >= least:
-                out.append(v)
-    return out
-
-
-def go_lines(text: str, least: int = 6) -> list:
-    """Every go line of a card, whole, in order. One in a code block or an inline code span is a quoted example's,
-    not this card's. A value under `least` characters is not a go line (for the confirm step's text: the prod go
-    check reads them all)."""
-    return _labelled(mask_code(text), GO_LINE, least)
-
-
 def cut_line(v: str) -> str:
     return v if len(v) <= LINE_MAX else v[:LINE_MAX].rstrip() + "…"
 
@@ -244,9 +227,9 @@ def cut_line(v: str) -> str:
 # "Merge:" at the start of one; it may carry bold marks and up to 40 characters before its colon ("**Publish**:",
 # "Publish (prod):"). A line that starts with such a word but has no such colon is a publish step too, and a
 # label with nothing after it takes the list right below it as its steps.
-PUBLISH = re.compile(r"\bpublish\w*([^:\n]{0,40}):", re.I)  # quotes and code allowed in the label
-_AT_START = r"^[\s>*_+-]*(?:\d+[.)]\s*)?[*_]*"
-_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}):""", re.I)
+PUBLISH = re.compile(r"\bpublish\w*+([^:\n]{0,40}+):", re.I)  # quotes and code allowed in the label
+_AT_START = r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+"  # possessive: a long run of * or _ costs its length
+_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}+):""", re.I)
 _PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I)
 _LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 # The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
@@ -271,6 +254,8 @@ def _branch(quote: str, name: str) -> bool:
     """Whether a step's target is positively a branch: in quotes or backticks, or with a "/", "-" or "_" in it
     ("fix/x", "release-2"). A plain word ("to land the fix"), a URL, a host path, a PR, a commit sha is not."""
     name = name.rstrip(").,;:!?*") if not quote else name
+    if not quote and not re.search(r"[/_-]", name):  # the common case, a plain word, decided first
+        return False
     if (not re.fullmatch(r"[A-Za-z0-9][\w./-]*", name) or _SHA_WORD.fullmatch(name) or "." in name.split("/")[0] and "/" in name
             or name.lower() in ("origin", "upstream", "remote", "head")  # a remote or a commit, quoted or not
             or re.search(r"(?:^|/)pulls?/\d", name, re.I) or re.fullmatch(r"PRs?", name, re.I)):
@@ -281,8 +266,12 @@ def _branch(quote: str, name: str) -> bool:
 def _named(step: str, bare: bool) -> bool:
     """Whether a step names its branch positively. `bare`: a step that borrowed its verb ("push to fix/x, fix/y")
     may be the name alone."""
-    if any(_branch(m.group(1), m.group(2)) for pat in _TARGETS for m in pat.finditer(step)):
-        return True
+    for pat in _TARGETS:
+        for k, m in enumerate(pat.finditer(step)):
+            if k == 200:  # a step that names this many candidates names none positively: fail closed
+                return False
+            if _branch(m.group(1), m.group(2)):
+                return True
     m = re.fullmatch(r"\s*" + _NAME + r"\s*", step) if bare else None
     return bool(m and _branch(m.group(1), m.group(2)))
 
@@ -290,42 +279,6 @@ def _named(step: str, bare: bool) -> bool:
 def _label_at_start(line: str, pat: re.Pattern):
     m = pat.match(line)
     return m if m is not None and not _in_code_span(line, m.end() - 1) else None
-
-
-def publish_lines(text: str) -> list:
-    """The card's publish steps, as (label, value), from anywhere in it outside code. A label line gives its label
-    and what follows the colon; a line that starts with a Publish word and has no colon gives ("", the
-    rest of it); a label with nothing after it gives one step per item of the list right below it, or ("", "")
-    when there is none, which counts as a step that names no branch."""
-    lines, out = mask_code(text).split("\n"), []
-    for i, line in enumerate(lines):
-        m = _first_label(line, PUBLISH) or _label_at_start(line, _STEP_LABEL)
-        if m is not None:
-            label, v = m.group(1).strip(" *_"), line_value(line[m.end():])
-        elif (start := _label_at_start(line, _PUBLISH_START)) is not None:
-            label, v = "", line_value(line[start.end():])
-        else:
-            continue
-        if v:
-            out.append((label, v))
-            continue
-        steps, j = [], i + 1
-        while j < len(lines) and (not lines[j].strip() or (item := _LIST_STEP.match(lines[j]))):
-            if lines[j].strip():
-                steps.append(line_value(item.group(1)))
-            j += 1
-        out += [(label, st) for st in steps] or [(label, "")]
-    return out
-
-
-def _go_says(text: str) -> list:
-    """The values of a card's "**Go = ...**" and "Go: ..." lines outside code, up to the closing bold marks."""
-    return [v.split("**", 1)[0].strip() for v in _labelled(mask_code(text), _GO_SAYS, 1)]
-
-
-def _option_texts(text: str) -> list:
-    """The first line of every option bullet outside code ("- **(a) Merge now.** It lands on main.")."""
-    return [line for line in mask_code(text).split("\n") if OPTION.match(line)]
 
 
 def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: bool = False) -> bool:
@@ -355,6 +308,135 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
     return False
 
 
+# How much of a card the prod go check keeps: steps read from one label's list (one more past it counts as a step
+# that names no branch), lines kept as reasons, and the length of what the confirm step shows.
+STEP_CAP = 50
+REASONS_CAP = 50
+CONFIRM_MAX = 2000
+
+
+def _line_labels(line: str) -> list:
+    """The labels on one masked line, as (kind, label, what follows it): "publish" (a Publish, Push or Merge label,
+    or a line that starts with a Publish word), "go" (a go line), "says" (a "Go = ..." or "Go: ..." line) and
+    "option" (an option bullet, whose text is the whole line)."""
+    out, low = [], line.lower()  # the substring checks skip the patterns on the many lines that can't match
+    m = _first_label(line, PUBLISH) if "publish" in low else None
+    if m is None and ("push" in low or "merge" in low):
+        m = _label_at_start(line, _STEP_LABEL)
+    if m is not None:
+        out.append(("publish", m.group(1).strip(" *_"), line[m.end():]))
+    elif "publish" in low and (m := _label_at_start(line, _PUBLISH_START)) is not None:
+        out.append(("publish", "", line[m.end():]))
+    if "go" in low:
+        if (m := _first_label(line, GO_LINE)) is not None:
+            out.append(("go", "", line[m.end():]))
+        if (m := _first_label(line, _GO_SAYS)) is not None:
+            out.append(("says", "", line[m.end():]))
+    if "**(" in line and OPTION.match(line):
+        out.append(("option", "", line))
+    return out
+
+
+def _list_below(lines: list, i: int, seen: dict) -> tuple:
+    """The list items from line `i` on (blank lines between them allowed), and the index of the first line after
+    them. A line that is itself a label ends the list, so every line is read once, and past STEP_CAP items one
+    more step ("") stands for the rest."""
+    items = []
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        m = _LIST_STEP.match(line)
+        if m is not None:
+            seen[i] = _line_labels(line)  # the main loop reads it from here when the list stops at it
+        if m is None or seen[i]:
+            break
+        if len(items) == STEP_CAP:
+            items.append("")
+            break
+        items.append(line_value(m.group(1)))
+        i += 1
+    return items, i
+
+
+def _steps(masked: str) -> list:
+    """Every step a card's labels name, in order, as (kind, label, value): one pass over the lines."""
+    lines, out, i, seen = masked.split("\n"), [], 0, {}
+    while i < len(lines):
+        line = lines[i]
+        labels = seen.pop(i) if i in seen else _line_labels(line)
+        i += 1
+        for kind, label, rest in labels:
+            v = line if kind == "option" else line_value(rest)
+            if kind == "says":
+                v = v.split("**", 1)[0].strip()
+            if v or kind != "publish":
+                out.append((kind, label, v))
+                continue
+            items, i = _list_below(lines, i, seen)
+            out += [(kind, label, it) for it in items] or [(kind, label, "")]
+    return out
+
+
+def _hit(kind: str, label: str, v: str) -> bool:
+    """Whether one step makes its card a prod go."""
+    if kind == "publish":
+        return not v or bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(v, publish=True)
+    if kind == "go":
+        return moves_main(v, any_main=True)
+    return moves_main(v) if kind == "says" else moves_main(v, strict=False)
+
+
+_READ_CACHE, _READ_LOCK = OrderedDict(), threading.Lock()
+
+
+def _reading(text: str) -> tuple:
+    """(reasons, go line, publish lines) of a card's text, each cut for display: the lines that make it a prod go,
+    its first go line of 6 characters or more, and its Publish steps. The text is masked and read once, and the
+    answer kept for the last 256 texts read, so the Inbox, the card page and the server's check share one reading."""
+    key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+    with _READ_LOCK:
+        if key in _READ_CACHE:
+            _READ_CACHE.move_to_end(key)
+            return _READ_CACHE[key]
+    steps = _steps(mask_code(text))
+    reasons = []
+    for kind, label, v in steps:
+        if _hit(kind, label, v):
+            reasons.append(cut_line(f"{label}: {v}" if label and kind == "publish" else v))
+            if len(reasons) == REASONS_CAP:
+                break
+    go = next((cut_line(v) for kind, _, v in steps if kind == "go" and len(v) >= 6), "")
+    shown = tuple(cut_line(f"{label}: {v}" if label else v) for kind, label, v in steps if kind == "publish" and v)[:REASONS_CAP]
+    got = (tuple(reasons), go, shown)
+    with _READ_LOCK:
+        _READ_CACHE[key] = got
+        while len(_READ_CACHE) > 256:
+            _READ_CACHE.popitem(last=False)
+    return got
+
+
+def go_lines(text: str, least: int = 6) -> list:
+    """Every go line of a card, whole, in order, outside code; a value under `least` characters is left out."""
+    return [v for kind, _, v in _steps(mask_code(text)) if kind == "go" and len(v) >= least]
+
+
+def publish_lines(text: str) -> list:
+    """The card's publish steps, as (label, value), from anywhere in it outside code. A label line gives its label
+    and what follows the colon; a line that starts with a Publish word and has no colon gives ("", the rest of it);
+    a label with nothing after it gives one step per item of the list right below it, or ("", "") when there is
+    none, which counts as a step that names no branch."""
+    return [(label, v) for kind, label, v in _steps(mask_code(text)) if kind == "publish"]
+
+
+def prod_go_reasons(text: str) -> list:
+    """The lines of a decision card that make it a prod go (prod_go), in card order, at most REASONS_CAP: Publish
+    steps that might touch main (one with no value or a label naming main or a tag included), and go lines, "Go =
+    ..." lines and option bullets that do."""
+    return list(_reading(text)[0])
+
+
 def prod_go(rel: str, text: str) -> bool:
     """Whether a card needs Go, then Confirm prod go. `rel` is its path in the drafts folder ("decisions/x.md"),
     `text` its content. A card named "[go] ..." always does, in any folder. A card in decisions/ also does when a
@@ -363,28 +445,19 @@ def prod_go(rel: str, text: str) -> bool:
     parts = rel.split("/")
     if parts[-1].lower().startswith("[go]"):
         return True
-    return len(parts) > 1 and parts[0] == "decisions" and bool(prod_go_reasons(text))
-
-
-def prod_go_reasons(text: str) -> list:
-    """The lines of a decision card that make it a prod go (prod_go), in this order: its Publish steps that might
-    touch main (one with no value or a label naming main or a tag included), then its go lines, "Go = ..." lines and
-    option bullets that do."""
-    out = [f"{label}: {v}" if label else v for label, v in publish_lines(text)
-           if not v or _MAIN.search(label) or _TAGS.search(label) or moves_main(v, publish=True)]
-    out += [v for v in go_lines(text, 1) if moves_main(v, any_main=True)]
-    out += [v for v in _go_says(text) if moves_main(v)]
-    return out + [v for v in _option_texts(text) if moves_main(v, strict=False)]
+    return len(parts) > 1 and parts[0] == "decisions" and bool(_reading(text)[0])
 
 
 def confirm_text(text: str, title: str) -> str:
     """What Confirm prod go says it authorizes: the card's go line and every line that made it a prod go
-    (prod_go_reasons), so the step never hides why it is asked; else its Publish lines, else its title."""
-    parts = go_lines(text)[:1]
-    parts += [r for r in prod_go_reasons(text) if r not in parts]
-    if not parts:
-        parts = [f"{label}: {v}" if label else v for label, v in publish_lines(text) if v]
-    return "; ".join(cut_line(p) for p in parts) or re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
+    (prod_go_reasons), so the step never hides why it is asked; else its Publish lines, else its title. At most
+    CONFIRM_MAX characters."""
+    reasons, go, shown = _reading(text)
+    parts = ([go] if go else []) + [r for r in reasons if r != go]
+    out = "; ".join(parts or shown)
+    if len(out) > CONFIRM_MAX:
+        out = out[:CONFIRM_MAX].rstrip() + "…"
+    return out or re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
 
 
 def parse_decision(text: str) -> dict:
