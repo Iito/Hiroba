@@ -36,6 +36,13 @@ def go_line(text: str, title: str) -> str:
 
 
 def _kind(d: dict) -> str:
+    """The card's kind on the Inbox, worked out once per card per render (each listing builds its own dicts)."""
+    if "_kind" not in d:
+        d["_kind"] = _card_kind(d)
+    return d["_kind"]
+
+
+def _card_kind(d: dict) -> str:
     n = d["name"].lower()
     text = ""
     if d["platform"] == "decisions":
