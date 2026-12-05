@@ -14,7 +14,8 @@ struct HirobaMenuApp: App {
         } label: {
             // One image, drawn here: the menu bar drops images placed inside a Text, and draws an HStack unreliably.
             Image(nsImage: BarLabel.image(warning: MenuText.symbol(model.state),
-                                          count: model.showCount ? MenuText.badge(model.state) : nil))
+                                          count: model.showCount ? MenuText.badge(model.state) : nil,
+                                          dark: model.darkBar))
                 .accessibilityLabel(MenuText.badgeText(model.state))
                 .help(MenuText.badgeText(model.state))
         }
@@ -32,11 +33,16 @@ final class Model: ObservableObject {
         didSet { UserDefaults.standard.set(showCount, forKey: Model.showCountKey) }
     }
     private static let showCountKey = "showCardCount"
+    /// Whether the menu bar is dark, for the logo's colour beside a red badge. It follows the wallpaper as well as
+    /// the system appearance, so it is read from the menu bar's own window, and watched.
+    @Published var darkBar = NSApp?.effectiveAppearance.isDark ?? false
+    private var barWatch: NSKeyValueObservation?
     private var timer: Timer?
 
     init() {
         showCount = UserDefaults.standard.object(forKey: Model.showCountKey) as? Bool ?? true
         refresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.watchBar() }
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
@@ -47,7 +53,19 @@ final class Model: ObservableObject {
         return u.port.map { "\(u.host ?? "?"):\($0)" } ?? (u.host ?? "?")
     }
 
+    /// Watches the menu bar's window, this app's status item's, for a light or dark menu bar.
+    func watchBar() {
+        guard barWatch == nil,
+              let bar = NSApp.windows.first(where: { String(describing: type(of: $0)).contains("StatusBar") })
+        else { return }
+        barWatch = bar.observe(\.effectiveAppearance, options: [.initial, .new]) { w, _ in
+            let dark = w.effectiveAppearance.isDark
+            Task { @MainActor [weak self] in self?.darkBar = dark }
+        }
+    }
+
     func refresh() {
+        watchBar()
         let cfg: HubConfig
         do {
             cfg = try HubConfig.load(from: HubConfig.path())
@@ -132,4 +150,8 @@ struct MenuContent: View {
         }
         Button("Quit Hiroba Menu") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
     }
+}
+
+extension NSAppearance {
+    var isDark: Bool { bestMatch(from: [.aqua, .darkAqua]) == .darkAqua }
 }
