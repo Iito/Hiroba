@@ -14,4 +14,5 @@ async function refSave(formId, extra){
   if(res) location.href = '/ref/' + res.kind + '/' + res.id;
 }
 async function refRestore(ref, v){ if(await refPost('/api/refui/restore', {ref:ref, version:v})) location.reload() }
+async function refVerify(ref){ if(await refPost('/api/refui/verify', {ref:ref})) location.reload() }
 async function refUnlink(f, rel, t){ if(await refPost('/api/refui/unlink', {ref:f, from:f, rel:rel, to:t})) location.reload() }

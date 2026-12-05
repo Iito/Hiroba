@@ -15,7 +15,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 import urllib.parse
 from pathlib import Path
@@ -5059,7 +5059,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(decide(headers={"Authorization": "Bearer secret-abc"}), 401)
         self.assertEqual(decide(headers={"Cookie": "di_review=guess"}), 401)
         for path, body in (("/api/settings", {}), ("/api/save", {"path": rel, "sha": "x", "content": "x"}),
-                           ("/api/pair/approve", {"pin": "123456"}), ("/api/refui/save", {"ref": "rule/x", "title": "t"})):
+                           ("/api/pair/approve", {"pin": "123456"}), ("/api/refui/save", {"ref": "rule/x", "title": "t"}),
+                           ("/api/refui/verify", {"ref": "fact/x"})):
             self.assertEqual(self.call("POST", path, body)[0], 401, path)
         self.assertEqual(decide(headers=cookie), 200)
         # The agent API itself is untouched.
@@ -5373,6 +5374,37 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(self.s.is_agent_path("/api/refui/save"))
         self.assertTrue(self.s.is_agent_path("/api/ref/fact/x"))
         self.assertFalse(self.s.is_agent_path("/ref/rule/x"))
+
+    def test_still_true_on_the_entry_page_posts_to_refui_verify(self):
+        st = self.ref_on()
+        st.put("fact", "old-fact", "Old fact", "Body.")
+        st.put("rule", "a-rule", "A rule", "Body.", source={"by": "user"})
+        if hasattr(st, "entries"):  # in memory
+            st.entries[("fact", "old-fact")]["verified_at"] -= timedelta(days=100, minutes=5)
+        else:  # SQLite or Postgres: the database stamps its own clock, so move the entry's instead of patching ours
+            with st._conn() as c:
+                c.execute("UPDATE ref_entries SET verified_at=%s WHERE kind='fact' AND id='old-fact'" if hasattr(st, "dsn") else
+                          "UPDATE ref_entries SET verified_at=? WHERE kind='fact' AND id='old-fact'",
+                          (datetime.now(timezone.utc) - timedelta(days=100, minutes=5) if hasattr(st, "dsn") else
+                           (datetime.now(timezone.utc) - timedelta(days=100, minutes=5)).isoformat(),))
+        page = self.call("GET", "/ref/fact/old-fact")[1]
+        self.assertIn("refVerify('fact/old-fact')", page)
+        self.assertIn("Still true", page)
+        self.assertIn("checked 100 days ago", page)
+        self.assertIn("unverified", page)
+        for kind, id_ in (("rule", "a-rule"),):
+            self.assertNotIn("Still true", self.call("GET", f"/ref/{kind}/{id_}")[1])
+        # The reviewer's click: 200, the flag clears and the age restarts. An agent's key is refused.
+        self.assertTrue(self.s.is_reviewer_path("/api/refui/verify"))
+        cookie = self.signed_in()
+        self.assertEqual(self.agent("POST", "/api/refui/verify", {"ref": "fact/old-fact"})[0], 401)
+        self.assertTrue(st.get("fact", "old-fact")["unverified"])
+        code, out = self.call("POST", "/api/refui/verify", {"ref": "fact/old-fact"}, headers=cookie)
+        self.assertEqual(code, 200, out)
+        self.assertFalse(st.get("fact", "old-fact")["unverified"])
+        page = self.call("GET", "/ref/fact/old-fact", headers=cookie)[1]
+        self.assertIn("checked today", page)
+        self.assertEqual(self.call("POST", "/api/refui/verify", {"ref": "fact/missing"}, headers=cookie)[0], 404)
 
     def test_board_py_ref_commands_against_a_live_hub(self):
         self.ref_on()
@@ -8977,6 +9009,7 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual((code, out), (403, self.RO_MSG), path_)
         for path_, body in (("/api/refui/save", {"ref": "rule/x", "title": "t", "body": "b"}),
                             ("/api/refui/save", {"ref": "fact/build-box", "title": "t", "version": 1}),
+                            ("/api/refui/verify", {"ref": "fact/build-box"}),
                             ("/api/refui/restore", {"ref": "rule/keep-me", "version": 1}),
                             ("/api/refui/unlink", {"ref": "fact/build-box", "from": "fact/build-box", "rel": "see", "to": "fact/other"})):
             code, out = self.call("POST", path_, body)
@@ -8999,7 +9032,7 @@ class HirobaTest(unittest.TestCase):
         for url in ("/ref", "/ref?q=heavy", "/ref/fact/build-box", "/ref/rule/keep-me", "/ref/decision/pr-9"):
             out = self.call("GET", url)[1]
             self.assertIn("This hub's reference is read-only", out, url)
-            for gone in ("id='rf-new'", "id='rf-edit'", "<button>Save", "refRestore(", "refUnlink(", "Make it a rule", ">Edit<"):
+            for gone in ("id='rf-new'", "id='rf-edit'", "<button>Save", "refRestore(", "refUnlink(", "Make it a rule", ">Edit<", "refVerify(", "Still true"):
                 self.assertNotIn(gone, out, f"{gone} on {url}")
         self.assertIn("Heavy jobs run on the M4 Pro", self.call("GET", "/ref?q=heavy")[1])  # still browsable
         self.assertIn("Use it.", self.call("GET", "/ref/fact/build-box")[1])
@@ -9011,6 +9044,7 @@ class HirobaTest(unittest.TestCase):
         for have in ("id='rf-edit'", "refUnlink(", "Edit</summary>"):
             self.assertIn(have, self.call("GET", "/ref/fact/build-box")[1])
         self.assertIn("id='rf-new'", self.call("GET", "/ref")[1])
+        self.assertIn("refVerify('fact/build-box')", self.call("GET", "/ref/fact/build-box")[1])
 
     def test_dev_implies_a_read_only_reference(self):
         rw, path = self.ro_hub(DEV=True)

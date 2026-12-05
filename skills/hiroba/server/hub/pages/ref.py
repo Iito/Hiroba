@@ -137,13 +137,17 @@ def ref_entry_page(raw: str) -> bytes:
             "<div class='row'><button>Save rule</button></div></form></details>"
         )
     seen = str(e.get("verified_at") or "")[:16].replace("T", " ")
+    n = e.get("checked_days")
+    ago = "checked today" if n == 0 else f"checked {n} day{'' if n == 1 else 's'} ago" if isinstance(n, int) else f"checked {esc(seen)}"
+    still = ("" if ro or kind not in refmod.AGENT_KINDS else
+             f" <button class='sm' title='Say this is still true: its age starts again' onclick=\"refVerify('{esc(ref_)}')\">Still true</button>")
     body = (
         f"{_css('ref.css')}<div class='rf'><div class='meta'><a href='/ref'>Reference</a> · <a href='/ref?kind={kind}'>{kind}</a></div>"
         + (READ_ONLY_NOTE if ro else "") +
-        f"<h1>{esc(e['title'])}</h1><div class='meta'><code>{esc(ref_)}</code> · v{e['version']} · checked {esc(seen)}"
+        f"<h1>{esc(e['title'])}</h1><div class='meta'><code>{esc(ref_)}</code> · v{e['version']} · <span title='{esc(seen)}'>{ago}</span>"
         + (" <span class='tag warn'>unverified</span>" if e.get("unverified") else "")
         + (" <span class='tag'>retired</span>" if e["state"] != "active" else "")
-        + f" {_ref_source(e.get('source') or {})}</div><div id='rf-err' class='blk' style='display:none'></div>"
+        + still + f" {_ref_source(e.get('source') or {})}</div><div id='rf-err' class='blk' style='display:none'></div>"
         + (f"<div class='body'>{linkify(e['body'])}</div>" if e["body"] else "")
         + (f"<h2>Fields</h2><table>{fields}</table>" if fields else "")
         + (f"<h2>Links</h2><table>{links}</table>" if links else "")
