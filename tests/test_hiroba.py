@@ -1737,6 +1737,27 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / rel).write_text("Go line to type in my tab: `go for the mesh mode on prd`\n\nkubectl --type merge -p '{\"x\":1}'\n")
         self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/")[1])
 
+    def test_a_go_line_is_read_to_the_end_of_its_line(self):
+        from hub.pages.today import go_line
+        cases = {
+            'Go line: "merge `next` into `main` and tag v1"\n': "merge `next` into `main` and tag v1",
+            'Go line: "git commit -m "release" && git push"\n': 'git commit -m "release" && git push',
+            '**Go = restart.** Go line: "restart api in prod".\n': "restart api in prod",
+            "**Go line: `deploy x`**\n": "deploy x",
+            "Go line: terraform apply prod.plan\n": "terraform apply prod.plan",
+            "**Go line: restart the api.**\n": "restart the api",
+            "**Go line:** “roll back the canary”.\n": "roll back the canary",
+            "Go line to type in my tab: `go for the mesh mode on prd`\n": "go for the mesh mode on prd",
+            # Not go lines: no colon after "go line", one in an inline code span, one under 6 characters.
+            'The go line below is "as written"\n': "the title",
+            'Write `Go line: "the change"` on its own line.\n': "the title",
+            'Go line: "abc"\n': "the title",
+        }
+        for text, want in cases.items():
+            self.assertEqual(go_line(text, "[go] the title"), want, text)
+        long = "x" * 400
+        self.assertEqual(go_line(f"Go line: {long}\n", "t"), "x" * 300 + "…")
+
     def beat(self, name, **kw):
         d = self.tmp / ".sessions"
         (d / "by-name").mkdir(parents=True, exist_ok=True)

@@ -148,6 +148,49 @@ def _in_code_span(line: str, pos: int) -> bool:
     return any(m.start() < pos < m.end() - 1 for m in re.finditer(r"(`+)(?:(?!\1).)+?\1", line))
 
 
+# A card's go line: "Go line: <the change>", or with a short label before the colon ("Go line to type in my tab:
+# `...`"). The colon is required, so prose such as 'the go line below is "x"' is not one; and only the words
+# "go line" count: a bare "type" also matched kubectl's --type and picked up command fragments.
+GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}:(.*)""", re.I)
+_CLOSERS = {'"': '"”', "“": '”"', "`": "`"}
+LINE_MAX = 300  # a longer go line is cut, with an ellipsis
+
+
+def line_value(rest: str) -> str:
+    """What follows a "Go line:" (or "Publish:") label, as the change it names: the rest of the line without the
+    Markdown bold marks and the full stop around it, and without one outer pair of quotes or backticks, cut at the
+    last matching closer so the quotes and backticks inside stay ("git commit -m "x" && git push")."""
+    v = re.sub(r"^\*\*", "", rest.strip()).strip()  # "**Go line:** x"
+    for end in ("**", ".", "**"):  # 'x".**', '"x"**.', "x**"
+        if v.endswith(end):
+            v = v[: -len(end)].rstrip()
+    if v[:1] in _CLOSERS:
+        last = max(v.rfind(c) for c in _CLOSERS[v[0]])
+        if last > 0:
+            v = v[1:last]
+    return v.strip()
+
+
+def go_lines(text: str) -> list:
+    """Every go line of a card, whole, in order. One in a code block or an inline code span is a quoted example's,
+    not this card's. A value under 6 characters is not a go line."""
+    out = []
+    for line in mask_code(text).split("\n"):
+        pos = 0
+        while (m := GO_LINE.search(line, pos)) is not None:
+            if not _in_code_span(line, m.start()):
+                v = line_value(m.group(1))
+                if len(v) >= 6:
+                    out.append(v)
+                break
+            pos = m.start() + 1
+    return out
+
+
+def cut_line(v: str) -> str:
+    return v if len(v) <= LINE_MAX else v[:LINE_MAX].rstrip() + "…"
+
+
 def parse_decision(text: str) -> dict:
     """Options are bullets like `- **(a) Title.** ...`; the recommendation line names letters.
 
