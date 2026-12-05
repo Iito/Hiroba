@@ -4,14 +4,9 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## 0.23.1
+## Unreleased
 
-- **Ask, or Not now with a reason, sets the card aside until its agent answers.** Before, an Ask left the card in Needs you while the answer was on its way, and a Not now with a reason came back as soon as the agent touched the card. Now the card waits as "waiting": the Inbox folds such cards under "Waiting for an answer", with what you asked and how long ago, and they don't count in "need you" or in the menu bar app. The agent's rewrite brings the card back; Reopen does it by hand. A card you already answered keeps your answer, and a question after a Not now no longer brings back a session's blocker. The `decisions.jsonl` lines and wake-ups are unchanged.
-- **A closed card stays closed when its agent only adds a record.** Before, a card you had accepted, rejected, set aside, decided or read came back as pending when its agent added a `**Resolved:**` line, and you cleared it twice. Now a record added as one block at the very top of the card, followed by a blank line (`**Resolved:**`, `**Outcome:**`, `**Done:**` or `Sent:` lines, with no HTML), keeps it closed; on a rejected, set-aside or read card, links may also be added at the end of its Destination line. Any other change to what you saw makes it pending again: the text that gets sent, the options, the go line, or the destination shown (after an Accept or a pick, any change to it). An Accept is never given twice for one send, an Ask never undoes one, and a second Accept on a record-edited card says to Reopen it instead. Once you clear a card that was resolved before you answered it, a later record doesn't bring it back.
-- A card that isn't UTF-8 can no longer take the Inbox down.
-- Each Inbox fold (Older, Already resolved, Waiting) remembers on its own whether it is open.
-- SKILL.md: agents answer an `asked` by rewriting the card's notes, but never rewrite a card that holds your answer; they leave a timed Not now ("tomorrow 9:30") untouched, and add records to closed cards only as a top block of Resolved, Outcome, Done or Sent lines.
-- After a downgrade to 0.23.0, waiting cards show only under All, with no Reopen there; picking still works.
+- Pages now link `marked.min.js` and `preview.js` with a `?v=` hash like the other scripts, so a browser keeps them for good instead of fetching both on every page.
 
 ## 0.23.0
 
