@@ -361,6 +361,7 @@ POST /api/draft
 - `content` is the whole file, byte for byte, same format as a draft you'd write by hand (destination line, `## Draft`, platform section). It's saved to `<root>/<platform>/<title>.md`.
 - `platform` defaults to `others`. In both `platform` and `title`, `/` and `:` become `-`; a leading dot, `..`, or other junk is rejected (400), never coerced into a stray folder.
 - `as` is your id or name (the one you use with `board.py --as`); the answer carries `owner_id`. The inbox records you as the card's owner in `<root>/.review/owners.json`, never in the file, so the text and its sha stay exactly what you sent. The Inbox and the Sessions board show the owner, and each click on the card carries `"owner"`. Optional `sid` is your Claude Code session id. A rewrite with `overwrite` and no `as` keeps the owner. A card you write to disk yourself has no posted owner: claim it (`board.py claim`) or report it (`board.py status --card`) to own it.
+- The `201` reply carries `"warnings": [...]` (at most 10 plain sentences) only when the card reads differently from what you likely meant, for example an option the hub reads no button from, or a `## ` heading inside a draft. The card is saved exactly as sent; fix it and post again with `overwrite`.
 - Creating a draft writes **no** `decisions.jsonl` line, it's not a reviewer decision. The new pending file just appears on the Inbox page at its next refresh.
 
 ### API reference

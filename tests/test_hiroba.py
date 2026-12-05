@@ -1927,6 +1927,148 @@ class HirobaTest(unittest.TestCase):
             code, _ = self.call("POST", "/api/draft", {"platform": "decisions", "title": title, "content": "x"}, headers=auth)
             self.assertEqual(code, 400, title)
 
+    LINT_BASE = ("Destination: x\n\n**Go = I do it.**\n\n## Decision\n\n- **(a) Patch.** x\n- **(b) Rewrite.** y\n\n"
+                 "**Recommendation: (a).** Why.\n")
+
+    def lint(self, platform, name, text):
+        return importlib.import_module("hub.lint").lint_card(platform, name, text)
+
+    def lint_dec(self, text, name="[decision] t"):
+        return self.lint("decisions", name, text)
+
+    def test_lint_a_clean_card_has_no_warnings(self):
+        self.assertEqual(self.lint_dec(self.LINT_BASE), [])
+        self.assertEqual(self.lint("slack", "[reply] x", DRAFT), [])
+        for folder in ("findings", "reports", "backlog"):  # not message drafts: no Destination or heading rules
+            self.assertEqual(self.lint(folder, "x", "no destination\n\n## A\n\n## B\n"), [], folder)
+
+    def test_lint_flags_a_bullet_that_looks_like_an_option_but_gets_no_button(self):
+        base = self.LINT_BASE
+        for bad in ("- **(a) Use *fast* path.** x", "- **(A) Patch.** x", "- **(a)** Patch. x", "1. **(a) Patch.** x"):
+            got = self.lint_dec(base.replace("- **(a) Patch.** x", bad))
+            self.assertTrue(any("looks like an option" in w for w in got), (bad, got))
+        # near misses: a real option, a sentence that starts with a bold word, an option in a quoted code block
+        self.assertEqual(self.lint_dec(base + "\n- **Note:** not an option\n"), [])
+        self.assertEqual(self.lint_dec(base + "\n```\n- **(A) Quoted.** x\n```\n"), [])
+
+    def test_lint_flags_a_recommendation_that_preselects_nothing(self):
+        base = self.LINT_BASE
+        for bad in ("**Recommendation:** (a). Why.", "**Recommended: (a).** Why.", "**Recommendation: (z).** Why.",
+                    "**Recommendation: the first one.**"):
+            got = self.lint_dec(base.replace("**Recommendation: (a).** Why.", bad))
+            self.assertTrue(any("no option letter" in w for w in got), (bad, got))
+        self.assertEqual(self.lint_dec(base.replace("**Recommendation: (a).** Why.", "Recommendation: (a). Why.")), [])
+        self.assertEqual(self.lint_dec(base.replace("**Recommendation: (a).** Why.", "")), [])
+
+    def test_lint_flags_two_letters_recommended_on_a_pick_one_question(self):
+        base = self.LINT_BASE
+        got = self.lint_dec(base.replace("Recommendation: (a).", "Recommendation: (a) or (b)."))
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("pick-one", got[0])
+        self.assertEqual(self.lint_dec(base.replace("Recommendation: (a).", "Recommendation: (a), not (b).")), [])
+        both = base.replace("Recommendation: (a).", "Recommendation: (a), with (b).").replace("## Decision\n\n", "## Decision\n\nOptions (choose any):\n")
+        self.assertEqual(self.lint_dec(both), [])
+
+    def test_lint_flags_question_headings_the_parser_does_not_read(self):
+        def card(h1, h2):
+            return (f"Destination: x\n\n**Go = I do it.**\n\n{h1}\n\n- **(a) Patch.** x\n- **(b) Rewrite.** y\n\n"
+                    f"{h2}\n\n- **(a) Yes.** x\n- **(b) No.** y\n")
+        for h1, h2 in (("### Question 1: Fix", "### Question 2: Docs"), ("**Q1. Fix.**", "**Q2. Docs.**"),
+                       ("**1) Fix**", "**2) Docs**")):
+            got = self.lint_dec(card(h1, h2))
+            self.assertTrue(any("merge into one" in w for w in got), (h1, got))
+        self.assertEqual(self.lint_dec(card("**1. Fix.**", "**2. Docs.**")), [])
+        self.assertEqual(self.lint_dec(card("### 1. Fix", "### 2. Docs")), [])
+
+    def test_lint_flags_combine_words_in_the_lead_outside_parentheses(self):
+        def card(lead):
+            return f"Destination: x\n\n{lead}\n\n## Decision\n\n- **(a) Patch.** x\n- **(b) Rewrite.** y\n\n**Recommendation: (a).**\n"
+        got = self.lint_dec(card("**Go = I pick any free port and restart.**"))
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("pick any", got[0])
+        self.assertEqual(self.lint_dec(card("**Go = I restart.** Options (choose any):")), [])
+        self.assertEqual(self.lint_dec(card("**Go = I restart.**")), [])
+        # a question's own title is read the same way
+        multi = ("Destination: x\n\n## Decision\n\n**1. Which port, pick any.**\n\n- **(a) A.** x\n- **(b) B.** y\n\n"
+                 "**2. Extras (choose any).**\n\n- **(a) C.** x\n- **(b) D.** y\n")
+        got = self.lint_dec(multi)
+        self.assertEqual(len(got), 1, got)
+
+    def test_lint_flags_a_card_the_hub_will_show_as_already_resolved(self):
+        def card(lead, opts=True):
+            return f"Destination: x\n\n{lead}\n\n## Decision\n\n" + ("- **(a) Patch.** x\n- **(b) Rewrite.** y\n" if opts else "Facts.\n")
+        got = self.lint_dec(card("**Decision needed by Friday.**"))
+        self.assertTrue(any("already resolved" in w for w in got), got)
+        self.assertTrue(any("already resolved" in w for w in self.lint_dec(card("**Outcome:** shipped", False), "[go] ship")))
+        # near misses: no options and no tag (a plain record), a [done] record, a word that only starts like one
+        self.assertEqual(self.lint_dec(card("**Outcome:** shipped", False), "plain"), [])
+        self.assertEqual(self.lint_dec(card("**Outcome:** shipped"), "[done] ship"), [])
+        self.assertEqual(self.lint_dec(card("**Decisive factor:** cost")), [])
+
+    def test_lint_flags_a_go_card_without_a_go_line(self):
+        card = "Destination: x\n\n**Go = I restart it.**\n\n## Decision\n\nFacts.\n"
+        got = self.lint_dec(card, "[go] restart")
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("Go line", got[0])
+        self.assertEqual(self.lint_dec(card, "[decision] restart"), [])
+        self.assertEqual(self.lint_dec('Go line: "kubectl rollout restart deploy/api"\n\n' + card, "[go] restart"), [])
+        # a go line only in a quoted code block is not this card's
+        self.assertEqual(len(self.lint_dec('```\nGo line: "kubectl rollout restart deploy/api"\n```\n' + card, "[go] restart")), 1)
+
+    def test_lint_flags_a_heading_inside_a_message_draft(self):
+        def draft(body):
+            return f"Destination: https://github.com/o/r/pull/1\n\n## Draft (markdown)\n\n{body}\n\n## GitHub (GFM)\n\nsame text as above\n"
+        got = self.lint("github", "[comment] x", draft("## Summary\n\nFixes it."))
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("## Summary", got[0])
+        self.assertEqual(len(self.lint("github", "[comment] x", draft("```\n## Summary\n\nFixes it.\n```"))), 1)
+        self.assertEqual(self.lint("github", "[comment] x", draft("### Summary\n\nFixes it.")), [])
+        self.assertEqual(self.lint("github", "[comment] x", draft("Use `## Summary` as the heading.")), [])
+
+    def test_lint_flags_a_message_draft_with_a_bold_or_missing_destination(self):
+        body = "\n\n## Draft (markdown)\n\nHello\n\n## Slack (mrkdwn)\n\n```\nHello\n```\n"
+        got = self.lint("slack", "x", "**Destination:** #chan" + body)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("bold", got[0])
+        got = self.lint("slack", "x", "To: #chan" + body)
+        self.assertEqual(len(got), 1, got)
+        self.assertIn("no `Destination", got[0])
+        self.assertEqual(self.lint("slack", "x", "Destination: #chan" + body), [])
+        self.assertEqual(self.lint("slack", "x", "https://example.slack.com/archives/C1/p1" + body), [])  # a bare link still names it
+
+    def test_lint_keeps_to_ten_short_sentences(self):
+        lint = importlib.import_module("hub.lint")
+        card = "Destination: x\n\n" + "".join(f"- **(A) Option {i} " + "x" * 300 + ".** y\n" for i in range(3))
+        got = lint.lint_card("decisions", "x", card)
+        self.assertTrue(got and all(len(w) < 200 for w in got), got)
+        with mock.patch.object(lint, "_message_warnings", lambda text: ["w"] * 25):
+            self.assertEqual(len(lint.lint_card("slack", "x", "x")), 10)
+
+    def test_the_shipped_sample_cards_have_no_lint_warnings(self):
+        files = sorted(self.SAMPLES.glob("*/*.md"))
+        self.assertTrue(files)
+        for f in files:
+            self.assertEqual(self.lint(f.parent.name, f.stem, f.read_text()), [], f.name)
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        for m in re.finditer(r"~~~markdown\n(.*?)\n~~~", skill, re.S):
+            self.assertEqual(self.lint("slack", "x", m.group(1)), [], m.group(1)[:30])
+        dec = re.search(r"## Writing a decision card.*?```markdown\n(.*?)\n```", skill, re.S)
+        self.assertEqual(self.lint_dec(dec.group(1)), [])
+
+    def test_posting_a_card_with_a_lint_warning_still_creates_it_and_lists_the_warning(self):
+        self.s.config.TOKEN = "secret-abc"
+        auth = {"Authorization": "Bearer secret-abc"}
+        code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": "[decision] clean", "content": self.LINT_BASE}, headers=auth)
+        self.assertEqual(code, 201)
+        self.assertNotIn("warnings", json.loads(out.split("\r\n\r\n", 1)[1]))
+        flawed = self.LINT_BASE  # a [go] card with no go line
+        code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": "[go] flawed", "content": flawed}, headers=auth)
+        self.assertEqual(code, 201)
+        reply = json.loads(out.split("\r\n\r\n", 1)[1])
+        self.assertEqual(reply["path"], "decisions/[go] flawed.md")
+        self.assertEqual(len(reply["warnings"]), 1, reply)
+        self.assertEqual((self.tmp / reply["path"]).read_bytes(), flawed.encode())
+
     def test_a_japanese_card_title_round_trips(self):
         st = self.ref_on()
         auth = {"Authorization": "Bearer secret-abc"}
