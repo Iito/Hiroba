@@ -191,6 +191,9 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
         print(f"reference store: couldn't record {rel}: {e}", flush=True)
 
 
+RULE_IDS_SHOWN = 30
+
+
 def ref_index_text(limit: int = 15) -> str:
     """The compact index the session-start hook shows: what exists, so agents look before asking."""
     st = ref_store()
@@ -203,7 +206,14 @@ def ref_index_text(limit: int = 15) -> str:
     # Ids only: this text lands in every session's context, and titles are free text any key holder
     # can write. An id is lowercase-with-dashes, too narrow to carry instructions; ref get shows the rest.
     recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
-    return f"Reference store: {counts}. Recently updated: {recent}."
+    # The rules come first: they bind every session, and a session that never reads them can't follow them.
+    rules = [h["ref"] for h in st.search("", "rule", 100)]
+    bind = ""
+    if rules:
+        shown = rules[:RULE_IDS_SHOWN]
+        more = f", +{len(rules) - len(shown)} more" if len(rules) > len(shown) else ""
+        bind = f"Rules that bind you: {', '.join(shown)}{more} (read them: board.py ref rules). "
+    return f"{bind}Reference store: {counts}. Recently updated: {recent}."
 
 
 # Upward names (refs is below drafts/sessions): bound at the end so the import cycle resolves, only called at run time.

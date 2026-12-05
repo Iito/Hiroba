@@ -4981,6 +4981,41 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
         self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
 
+    def test_the_index_hint_starts_with_the_rule_ids_and_never_their_titles(self):
+        st = self.ref_on()
+        st.put("fact", "some-fact", "A fact", source={"by": "a"})
+        st.put("rule", "zz-mine", "Obey the secret title words", "Body.", source={"by": "user", "via": "reference page"})
+        st.put("rule", "retired-one", "Retired title", "Body.", source={"by": "user"}, state="retired")
+        text = self.agent("GET", "/api/ref/index")[1]["text"]
+        self.assertTrue(text.startswith("Rules that bind you: "), text)
+        rules_part = text.split(" (read them: board.py ref rules)")[0]
+        for rid in ("rule/zz-mine", "rule/findings-go-on-a-card"):
+            self.assertIn(rid, rules_part)
+        self.assertNotIn("retired-one", text)
+        self.assertLess(text.index("rule/zz-mine"), text.index("Reference store: "))
+        self.assertIn("Reference store: 1 fact, 4 rules.", text)
+        for title in ("Obey the secret title words", "Retired title", *[r["title"] for r in st.search("", "rule", 100)]):
+            self.assertNotIn(title, text)
+        # At most 30 ids, then how many more.
+        for n in range(28):
+            st.put("rule", f"extra-{n:02d}", f"Extra {n}", "Body.", source={"by": "user"})
+        text = self.agent("GET", "/api/ref/index")[1]["text"]
+        head = text.split(" (read them")[0]
+        self.assertEqual(head.count("rule/"), 30)
+        self.assertTrue(head.endswith(", +2 more"), head)
+
+    def test_board_py_ref_rules_lists_ref_title_and_source(self):
+        st = self.ref_on()
+        st.put("rule", "zz-mine", "Mine first", "Long body.", source={"by": "user", "via": "reference page"})
+        st.put("fact", "not-a-rule", "A fact", "Body.")
+        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "rules"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("rule/zz-mine  Mine first\n    source: user via reference page\n", r.stdout)
+        self.assertRegex(r.stdout, r"rule/findings-go-on-a-card  .+\n    source: Hiroba default\n")
+        self.assertNotIn("not-a-rule", r.stdout)
+        self.assertEqual(r.stdout.count("source: "), 4)
+
     def test_board_py_ref_shows_how_long_ago_an_agent_entry_was_checked(self):
         st = self.ref_on()
         url = self.live()
