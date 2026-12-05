@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from datetime import timedelta
 from unittest import mock
 import urllib.parse
 from pathlib import Path
@@ -4947,6 +4948,25 @@ class HirobaTest(unittest.TestCase):
         r = self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "s-r"}, "ref", "set", "fact/y", "--title", "t", "--body", "b")
         self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
         self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
+
+    def test_board_py_ref_shows_how_long_ago_an_agent_entry_was_checked(self):
+        st = self.ref_on()
+        url = self.live()
+        env = {**os.environ, "HIROBA_URL": url, "HIROBA_TOKEN": "secret-abc"}
+        cli = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", *a], env=env,
+                                        capture_output=True, text=True, timeout=20)
+        st.put("fact", "aged-fact", "Aged fact", "zebra body")
+        st.put("rule", "aged-rule", "Aged rule", "zebra body", source={"by": "user"})
+        ref_mod = importlib.import_module("ref")
+        real = ref_mod._now
+        with mock.patch.object(ref_mod, "_now", lambda: real() + timedelta(days=12, minutes=5)):
+            out = cli("search", "zebra").stdout
+            self.assertRegex(out, r"fact/aged-fact  Aged fact  checked 12d ago")
+            self.assertRegex(out, r"rule/aged-rule  Aged rule\n")  # a rule's age is not shown
+            self.assertIn("v1  Aged fact  checked 12d ago", cli("get", "fact/aged-fact").stdout)
+            self.assertNotIn("checked", cli("get", "rule/aged-rule").stdout.splitlines()[0])
+        with mock.patch.object(ref_mod, "_now", lambda: real() + timedelta(days=95)):
+            self.assertIn("Aged fact [unverified]  checked 95d ago", cli("search", "zebra").stdout)
 
     def test_claude_memory_import_sends_work_facts_only(self):
         st = self.ref_on()

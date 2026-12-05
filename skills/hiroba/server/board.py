@@ -997,6 +997,12 @@ def _ref_url(r: str) -> str:
     return "/api/ref/" + urllib.parse.quote(r.strip("/"), safe="/")
 
 
+def _checked(e: dict) -> str:
+    """"  checked 12d ago" for an entry an agent writes; a rule or a decision has no age worth showing."""
+    days = e.get("checked_days")
+    return f"  checked {days}d ago" if e.get("kind") in ("machine", "project", "term", "fact") and isinstance(days, int) else ""
+
+
 def cmd_ref(a, root: Path) -> None:
     """The reference store on the inbox server: look things up before asking another session,
     record what got settled. Always over HTTP, like messages."""
@@ -1011,7 +1017,7 @@ def cmd_ref(a, root: Path) -> None:
             return print(json.dumps(d, ensure_ascii=False))
         for h in d:
             flags = "".join(f" [{f}]" for f, on in (("unverified", h.get("unverified")), ("retired", h.get("state") != "active")) if on)
-            print(f"{h['ref']}  {h['title']}{flags}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
+            print(f"{h['ref']}  {h['title']}{flags}{_checked(h)}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
         if not d:
             print("nothing found")
         return
@@ -1028,7 +1034,7 @@ def cmd_ref(a, root: Path) -> None:
             return print(json.dumps(d, ensure_ascii=False))
         src = d.get("source") or {}
         print(f"{d['kind']}/{d['id']}  v{d['version']}  {d['title']}" + ("  [unverified]" if d.get("unverified") else "")
-              + ("  [retired]" if d.get("state") != "active" else ""))
+              + ("  [retired]" if d.get("state") != "active" else "") + _checked(d))
         if src.get("by") == "hiroba" and src.get("default"):
             print("source: Hiroba default")  # seeded from default_rules.json; binds like the user's own rules
         else:

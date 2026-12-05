@@ -226,7 +226,7 @@ def _hit(e: dict, q: str) -> dict:
     snip = ("…" if start else "") + snip[start:start + 160] + ("…" if len(snip) > start + 160 else "")
     return {"ref": f"{e['kind']}/{e['id']}", "kind": e["kind"], "id": e["id"], "title": e["title"], "snippet": snip,
             "state": e["state"], "version": e["version"], "unverified": e.get("unverified", False),
-            "source": e.get("source", {})}
+            "checked_days": e.get("checked_days"), "source": e.get("source", {})}
 
 
 SCHEMA = [
