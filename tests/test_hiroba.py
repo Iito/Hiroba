@@ -584,7 +584,7 @@ class HirobaTest(unittest.TestCase):
         page = self.call("GET", "/" + urllib.parse.quote("decisions/[decision] pr 7.md"))[1]
         self.assertIn("<pre class='md-src'>Destination:", page)
         self.assertIn("**Go = do the options you pick.**", page)
-        self.assertIn("<script src='/_static/marked.min.js'>", page)
+        self.assertRegex(page, r"<script src='/_static/marked\.min\.js\?v=[0-9a-f]{10}'>")
         (self.tmp / "slack" / "x.md").write_text("<script>alert(1)</script>")
         self.assertNotIn("<script>alert", self.call("GET", "/slack/x.md")[1])
 
@@ -1987,6 +1987,14 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("200", raw.split("\r\n", 1)[0], path)
             self.assertIn("Cache-Control: no-store", raw, path)
             self.assertNotIn("immutable", raw, path)
+        # marked and preview.js: linked with a hash on a card page, kept for good under it (marked lives in vendor/).
+        self.put("slack/Some card.md", "Destination: x\n\n## Draft\n\nhi")
+        page = self.call("GET", "/slack/Some%20card.md")[1]
+        for f in ("marked.min.js", "preview.js"):
+            m = re.search(r"<script src='(/_static/" + re.escape(f) + r"\?v=[0-9a-f]{10})'>", page)
+            self.assertTrue(m, f)
+            self.assertIn("immutable", self.call("GET", m.group(1))[1], f)
+            self.assertIn("Cache-Control: no-store", self.call("GET", "/_static/" + f)[1], f)
         # The stylesheet goes out as CSS.
         raw = self.call("GET", self.s._asset_url("app.css"))[1]
         self.assertIn("Content-Type: text/css", raw)

@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- Pages now link `marked.min.js` and `preview.js` with a `?v=` hash like the other scripts, so a browser keeps them for good instead of fetching both on every page.
+
 ## 0.23.0
 
 - **Python 3.12 or newer is required; 3.9 is no longer supported** (BREAKING). The hub, `board.py`, the plugin's hooks, the updater and `install.sh --container` all need Python 3.12 or newer. macOS's own `/usr/bin/python3` is 3.9: on a Mac, `brew install python@3.13`. Each entry point on an older Python says what to install instead of failing (the hub also suggests the Docker install, `install.sh --container`); `install.sh` picks a Python 3.12 or newer and refuses a `--python` that isn't; a hook first runs itself on a newer Python if the machine has one (Homebrew's), and otherwise tells the session at its start, never failing a turn. CI tests 3.12 and 3.13, and macOS with no optional packages on 3.12, all several tests at a time (`tests/run.py`), and cancels a pull request's older runs.

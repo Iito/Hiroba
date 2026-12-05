@@ -40,7 +40,7 @@ def _asset(name: str) -> str:
 def _asset_url(name: str) -> str:
     """/_static/<name>?v=<hash>: the page's link to a file. The hash changes with the bytes, so the browser can
     keep the file for good (see Handler.send) and a new release is fetched by its new URL."""
-    return f"/_static/{name}?v={hashlib.sha256((HERE / 'static' / name).read_bytes()).hexdigest()[:10]}"
+    return f"/_static/{name}?v={hashlib.sha256((HERE / STATIC[name]).read_bytes()).hexdigest()[:10]}"
 
 
 def _css(*names: str) -> str:
@@ -254,7 +254,7 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
         "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'>" + icon_links() +
         f"<title>{esc(site_title(title))}</title>{_css('app.css')}</head>"
         f"<body {attrs}>{dev_strip()}{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
-        f"<script src='/_static/marked.min.js'></script><script src='/_static/preview.js'></script>{_js('finding.js')}{_js('app.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
+        f"{_js('marked.min.js')}{_js('preview.js')}{_js('finding.js')}{_js('app.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
     ).encode()
 
 
