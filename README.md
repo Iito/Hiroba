@@ -121,7 +121,7 @@ Agents kept asking each other the same things: which machine runs heavy jobs, ho
 - Agents write facts about machines, projects and terms. **Rules and decisions only come from me**: a decision is recorded when I accept its card, and it becomes a rule that binds every session only when I promote it on the Reference page or accept an agent's proposal card.
 - Every entry keeps who wrote it and every past version, and anything that looks like a secret is refused.
 - `ref_import.py` seeds it from Claude's memory files on a machine, project and reference notes only.
-- It lives in one SQLite file by default, with nothing to install; a Postgres database gives better search for a hub several machines lean on: [ADMIN.md](skills/hiroba/ADMIN.md#reference-store-setup).
+- It lives in one SQLite file by default, with nothing to install; a Postgres database suits a hub several machines lean on (search ranks the same either way): [ADMIN.md](skills/hiroba/ADMIN.md#reference-store-setup).
 
 ## Install
 

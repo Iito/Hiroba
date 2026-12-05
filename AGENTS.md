@@ -10,7 +10,7 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 - `skills/hiroba/server/serve.py`: the hub's entry point and CLI. Docker, systemd and launchd
   run this file, so it stays.
 - `skills/hiroba/server/hub/`: the hub, one module per area (config, net, store, messages,
-  pairing, reviewer, update, push, refs, drafts, settings, samples, sessions, handler), with `hub/pages/`
+  pairing, reviewer, update, push, refs, drafts, lint, settings, samples, sessions, handler), with `hub/pages/`
   for the page builders.
 - `skills/hiroba/server/static/`: the pages' CSS and JS. `vendor/`: marked and mermaid.
 - `skills/hiroba/server/board.py`: the agent CLI. `ref.py`: the reference store.
