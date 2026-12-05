@@ -8,8 +8,8 @@ import bisect
 import re
 
 from hub.config import SYSTEM_FOLDERS
-from hub.drafts import COMBINE, OPTION, PLATFORM_TITLE, QUESTION, RECO, SECTION, fence_spans, go_lines, mask_code, moves_main, \
-    norm_eol, parse, parse_decision, prod_go, prod_go_reasons, publish_lines, resolved_line
+from hub.drafts import COMBINE, OPTION, PLATFORM_TITLE, QUESTION, RECO, SECTION, confirm_text, fence_spans, mask_code, moves_main, \
+    norm_eol, parse, parse_decision, prod_go, publish_lines, resolved_line
 from hub.settings import platform_table
 
 MAX_WARNINGS = 10
@@ -47,11 +47,11 @@ def _starts_sentence(before: str) -> bool:
     return not before or before[-1] in ".!?:\n"
 
 
-def _go_line_warning(name: str, text: str, masked: str, publish: list) -> list:
+def _go_line_warning(name: str, text: str, masked: str) -> list:
     """Rule 7, kept apart so it follows the click path's reader: a [go] card (prod_go is true for it whatever its text)
-    whose confirm step has nothing to name but the title: no go line, no Publish step, no line that made it a prod go.
-    The cheap reads come first: a card with a go line or a Publish step never pays for prod_go_reasons."""
-    if not prod_go(f"decisions/{name}.md", "") or go_lines(text) or any(v for _, v in publish) or prod_go_reasons(text):
+    whose confirm step has nothing to name but the title: confirm_text with no title to fall back on is empty, that is,
+    no go line, no Publish step and no line that made it a prod go. One reading of the card, cached by the click path."""
+    if not prod_go(f"decisions/{name}.md", "") or confirm_text(text, ""):
         return []
     if re.search(r"\bgo line\b", masked, re.I):
         return ["A line mentions the go line but the hub cannot read it, so the confirm step names only the card's title: "
@@ -61,12 +61,14 @@ def _go_line_warning(name: str, text: str, masked: str, publish: list) -> list:
 
 
 def _publish_warning(publish: list) -> list:
-    """Rule 10: a Publish step that needs the second click only because its branch is not named positively."""
+    """Rule 10: an explicit Publish, Push or Merge step that takes Confirm prod go only because its branch is a plain
+    word the hub cannot tell from main. Asked as the click path asks it (moves_main on the step with its label, every
+    step publishing): it counts, and still counts with `strict` off only if it names main or a tag, which is not this."""
     for label, v in publish:
-        # A real step: a plain "Publish:" or "Publish (prod):" label (a longer one is prose that uses the word) whose
-        # value has a verb of its own (push, merge) and needs the click only for the branch it names.
-        if v and (not label or label.startswith("(")) and not re.search(r"\b(?:main|master)\b", label, re.I) and moves_main(v) and moves_main(v, publish=True) \
-                and not moves_main(v, publish=True, strict=False):
+        if not v or (label and not label.startswith("(")) or re.search(r"\b(?:main|master)\b", label, re.I):
+            continue  # nothing to read, a long label (prose that uses the word), or a label that names main
+        step = f"{label} {v}" if label else v
+        if moves_main(step, publish=True) and not moves_main(step, publish=True, strict=False):
             return [f"The publish step \"{v[:40]}\" names no branch the hub can tell from main, so Go takes a second click: "
                     "write the branch in backticks or with a / - _ (fix/x), unless main is meant."]
     return []
@@ -144,11 +146,10 @@ def _decision_warnings(name: str, text: str) -> list:
 
     # 7. A card that needs Go, then Confirm prod go, with nothing for the confirm step to name.
     if tag != "done":
-        publish = publish_lines(text)
-        out += _go_line_warning(name, text, masked, publish)
+        out += _go_line_warning(name, text, masked)
         # 10. A publish step that fails closed only because its branch is a plain word.
         if tag != "go":
-            out += _publish_warning(publish)
+            out += _publish_warning(publish_lines(text))
     return out
 
 
