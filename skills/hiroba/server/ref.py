@@ -50,6 +50,14 @@ SEARCH_KIND_WEIGHT = {"rule": 1.5, "decision": 0.6}  # every other kind 1.0
 SEARCH_DECISION_CAP = 3  # decisions in a search over every kind; kind="decision" or decision_cap=None shows them all
 SEARCH_SUFFIXES = ("ing", "es", "ed", "s")  # stripped from a word and a token alike: "released" finds "release"
 SEARCH_MIN_STEM = 4  # a suffix (or a final "e") comes off only if this much is left: "string" stays "string"
+SEARCH_STEMMED_HIT = 0.25  # a match found only once both sides are stemmed counts this much of one as written:
+# "branching" finds "branch", but an entry that says "branching" comes first
+SEARCH_EVERY_WORD_IN_TITLE = 2.0  # a query of two or more words that all hit the id or the title
+# Left out of the all-words test and the score, unless the query has nothing else: "which machine runs the hub".
+SEARCH_STOP_WORDS = frozenset("a an and for how i in is of on or the to what which who".split())
+# A word with one of these (Chinese, Japanese, Korean) matches a token that contains it anywhere: "手順" finds
+# "リリース手順", since those scripts don't put spaces between words.
+SEARCH_CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]")
 
 # Things that look like credentials. The store is readable by every key holder, so a match is
 # refused outright instead of stored. Kept loose on purpose: a false positive costs a reworded fact.
@@ -229,29 +237,58 @@ def _tokens(text: str) -> list:
     return re.findall(r"\w+", text.lower())
 
 
+def _strings(v):
+    """The strings in a fields value, keys included; numbers and the like are left out, so that Postgres
+    rewriting a jsonb number (1.50 -> 1.5) can't change what a search finds."""
+    if isinstance(v, str):
+        yield v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield str(k)
+            yield from _strings(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from _strings(x)
+
+
 def _searchable(e: dict) -> tuple:
     """(the id's and title's tokens, the rest's). A decision's rest is its picks, its destination, and the Go line
     and Publish: lines in the first SEARCH_DECISION_CHARS of its body: the card's prose would match nearly any query."""
     head = _tokens(e["id"] + " " + e["title"])
     f = e.get("fields") or {}
     if e["kind"] == "decision":
-        text = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
         lines = [l for l in (e.get("body") or "").splitlines() if l.startswith(SEARCH_DECISION_LINES)]  # _rank cut it
-        rest = " ".join([text(f.get("picks", "")), text(f.get("destination", "")), *lines])
+        rest = " ".join([*_strings(f.get("picks")), *_strings(f.get("destination")), *lines])
     else:
-        rest = (e.get("body") or "") + " " + json.dumps(f, ensure_ascii=False)
+        rest = " ".join([e.get("body") or "", *_strings(f)])
     return head, _tokens(rest)
+
+
+def _query(q: str) -> tuple:
+    """(the words that count, the kind a "kind/" prefix names, the query squashed for an id match).
+    "machine/jerry" is the words "machine" and "jerry", squashed to "jerry"; stop words drop out unless nothing
+    else is left."""
+    q = q.strip()
+    m = re.fullmatch(r"(%s)s?/(\S+)" % "|".join(KINDS), q, re.I)
+    named = m.group(1).lower() if m else None
+    if m:
+        q = m.group(2)
+    own = list(dict.fromkeys(_tokens(q)))  # a repeated word counts once, in the squashed id too
+    words = list(dict.fromkeys(([named] if named else []) + own))
+    words = [w for w in words if w not in SEARCH_STOP_WORDS] or words
+    return words, named, re.sub(r"[^a-z0-9]", "", "".join(own))
 
 
 def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: bool,
           decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
     """The one search ranking, done in Python so every store gives the same list. A query word matches a token it
-    is a prefix of, before or after _stem ("build" finds "build-box", "released" finds "release"), and a query
-    squashed to letters and digits matches an id the same way ("m4pro" finds machine/m4-pro). Entries that match
-    every word come first; then by score, newest, ref. Fine for a few thousand entries, which is what one person's
+    is a prefix of, before or after _stem ("build" finds "build-box", "released" finds "release"); a word naming a
+    kind ("machine", "rules") matches every entry of that kind; and the query squashed to letters and digits
+    matches an id from the start of one of its parts ("m4pro" finds machine/m4-pro). Entries that match every word
+    come first; then by score, newest, ref. A search over every kind keeps decision_cap decisions, and the last one
+    shown says how many it left out (more_decisions). Fine for a few thousand entries, which is what one person's
     agents keep: rows hold at most SEARCH_DECISION_CHARS of a decision's body."""
-    words = list(dict.fromkeys(_tokens(q)))
-    squashed = re.sub(r"[^a-z0-9]", "", q.lower())
+    words, named, squashed = _query(q)
     hits, parsed, vocab = [], [], set()
     for e in rows:
         if kind and e["kind"] != kind:
@@ -267,20 +304,37 @@ def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: boo
         head_set, counts = set(head), collections.Counter(rest)
         vocab.update(head_set, counts)
         parsed.append((e, head_set, counts, len(head) + len(rest)))
-    # Which tokens each word matches, worked out once over every distinct token rather than once per entry.
-    matching = [{t for t in vocab if t.startswith(w) or _stem(t).startswith(sw)} for w, sw in ((w, _stem(w)) for w in words)]
+    # Which tokens each word matches, as written and in all, worked out once over every distinct token rather than
+    # once per entry.
+    matching = []
+    for w in words:
+        if SEARCH_CJK.search(w):
+            matching.append((w, {t for t in vocab if w in t}, set()))
+        else:
+            sw = _stem(w)
+            written = {t for t in vocab if t.startswith(w)}
+            matching.append((w, written, {t for t in vocab if t not in written and _stem(t).startswith(sw)}))
     for e, head_set, counts, length in parsed:
         id_parts = re.findall(r"[a-z0-9]+", e["id"].lower())
         by_id = len(squashed) >= 3 and any("".join(id_parts[k:]).startswith(squashed) for k in range(len(id_parts)))
-        score, matched = 0.0, 0
-        for m in matching:
-            in_head = by_id or not head_set.isdisjoint(m)
-            n = sum(counts[t] for t in m.intersection(counts))
-            if in_head or n:
+        score, matched, in_title, found = 0.0, 0, 0, False
+        for w, written, stemmed in matching:
+            # A word naming the entry's kind ("machine jerry", "rules commit") counts for it like a title word, but
+            # an entry must be found by its own text too: a kind name alone lists nothing (that is --kind).
+            # The squashed id stands for the words it was made of, not for the kind a "kind/" prefix named.
+            own = 1.0 if (by_id and w != named) or not head_set.isdisjoint(written) \
+                else SEARCH_STEMMED_HIT if not head_set.isdisjoint(stemmed) else 0.0
+            head = 1.0 if w in (e["kind"], e["kind"] + "s") else own
+            n = sum(counts[t] for t in written.intersection(counts)) + SEARCH_STEMMED_HIT * sum(counts[t] for t in stemmed.intersection(counts))
+            found = found or bool(own or n)
+            if head or n:
                 matched += 1
-                score += SEARCH_TITLE_HIT * in_head + SEARCH_BODY_HIT * min(n, SEARCH_BODY_HITS)
-        if not matched:
+                in_title += head > 0
+                score += SEARCH_TITLE_HIT * head + SEARCH_BODY_HIT * min(n, SEARCH_BODY_HITS)
+        if not found:
             continue
+        if len(words) > 1 and in_title == len(words):
+            score += SEARCH_EVERY_WORD_IN_TITLE
         if squashed and squashed == "".join(id_parts):
             score += SEARCH_EXACT_ID
         score = score / math.sqrt(1 + length / SEARCH_LENGTH_PIVOT) * SEARCH_KIND_WEIGHT.get(e["kind"], 1.0)
@@ -294,7 +348,13 @@ def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: boo
             if decisions > decision_cap:
                 continue
         out.append(e)
-    return [_hit(public(e), q) for e in out[:limit]]
+    shown = [_hit(public(e), q) for e in out[:limit]]
+    # The decision the cap stopped at says how many it left out: an optional field, so the reply stays the list
+    # older clients read. Past the limit it says nothing, as the ones left out would have been past it too.
+    shown_decisions = [h for h in shown if h["kind"] == "decision"]
+    if shown_decisions and decision_cap is not None and decisions > decision_cap and len(shown_decisions) == decision_cap:
+        shown_decisions[-1]["more_decisions"] = decisions - decision_cap
+    return shown
 
 
 def _hit(e: dict, q: str) -> dict:

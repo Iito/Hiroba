@@ -5445,19 +5445,26 @@ class HirobaTest(unittest.TestCase):
         for n in range(5):
             st.put("decision", f"ship-zebra-{n}", f"Ship zebra {n}", source={"by": "user"})
         st.put("fact", "zebra-notes", "Notes", "A zebra.")
-        kinds = lambda q: [h["kind"] for h in self.agent("GET", "/api/ref?" + q)[1]]
-        self.assertEqual(kinds("q=zebra").count("decision"), 3)
-        self.assertEqual(kinds("q=zebra&all=1").count("decision"), 5)
-        self.assertEqual(kinds("q=zebra&kind=decision").count("decision"), 5)
+        hits = lambda q: self.agent("GET", "/api/ref?" + q)[1]
+        self.assertEqual([h["kind"] for h in hits("q=zebra")].count("decision"), 3)
+        self.assertEqual([h.get("more_decisions") for h in hits("q=zebra") if h["kind"] == "decision"], [None, None, 2])
+        self.assertEqual([h["kind"] for h in hits("q=zebra&all=1")].count("decision"), 5)
+        self.assertEqual([h["kind"] for h in hits("q=zebra&kind=decision")].count("decision"), 5)
         self.assertEqual(self.call("GET", "/ref?q=zebra")[1].count("href='/ref/decision/ship-zebra-"), 5)  # the page: no cap
         env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
         cli = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "search", *a], env=env,
                                         capture_output=True, text=True, timeout=20).stdout
         out = cli("zebra")
-        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decisions: --kind decision")), (3, 1), out)
+        self.assertEqual((out.count("decision/ship-zebra-"), out.count("2 more decisions: --kind decision")), (3, 1), out)
         out = cli("zebra", "--kind", "decision")
-        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decisions")), (5, 0), out)
-        self.assertNotIn("more decisions", cli("notes"))
+        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decision")), (5, 0), out)
+        self.assertNotIn("more decision", cli("notes"))
+        # A hub that doesn't send more_decisions (older than this one) gets no hint, even with three decisions shown.
+        real = st.search
+        strip = lambda *a, **k: [{x: v for x, v in h.items() if x != "more_decisions"} for h in real(*a, **k)]
+        with mock.patch.object(st, "search", strip):
+            out = cli("zebra")
+        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decision")), (3, 0), out)
 
     def test_the_index_hint_starts_with_the_rule_ids_and_never_their_titles(self):
         st = self.ref_on()
