@@ -6,6 +6,7 @@ and `hosts/pi/package.json`.
 
 ## Unreleased
 
+- The push watcher no longer rewrites `push.json` every 5 seconds once a device is subscribed; it writes only when the set of cards changes.
 - Pages now link `marked.min.js` and `preview.js` with a `?v=` hash like the other scripts, so a browser keeps them for good instead of fetching both on every page.
 
 ## 0.23.0
