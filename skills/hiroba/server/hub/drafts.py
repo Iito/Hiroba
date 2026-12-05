@@ -377,9 +377,13 @@ def prod_go_reasons(text: str) -> list:
 
 
 def confirm_text(text: str, title: str) -> str:
-    """What Confirm prod go says it authorizes: the card's go line, else its Publish lines, else its title."""
-    gl = go_lines(text) or ["; ".join(f"{label}: {v}" if label else v for label, v in publish_lines(text))]
-    return cut_line(gl[0]) if gl[0] else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
+    """What Confirm prod go says it authorizes: the card's go line and every line that made it a prod go
+    (prod_go_reasons), so the step never hides why it is asked; else its Publish lines, else its title."""
+    parts = go_lines(text)[:1]
+    parts += [r for r in prod_go_reasons(text) if r not in parts]
+    if not parts:
+        parts = [f"{label}: {v}" if label else v for label, v in publish_lines(text) if v]
+    return "; ".join(cut_line(p) for p in parts) or re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
 
 
 def parse_decision(text: str) -> dict:

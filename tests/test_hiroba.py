@@ -1721,6 +1721,11 @@ class HirobaTest(unittest.TestCase):
         rel = "decisions/[decision] two pushes.md"
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\nPublish: push tag v1 at 1a2b3c4\n\n## Decision\n")
         self.assertIn("data-goline='push 1a2b3c4 to main; push tag v1 at 1a2b3c4'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        # It never hides why it is asked: a go line that publishes nothing comes with the Publish step that does.
+        (self.tmp / rel).write_text("Go line: restart the api in prod\nPublish: push 1a2b3c4 to fix/x\nPublish: push 1a2b3c4 to main\n")
+        self.assertIn("data-goline='restart the api in prod; push 1a2b3c4 to main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        (self.tmp / rel).write_text("**Go = merge PR #3 into main.**\n\n## Decision\n")
+        self.assertIn("data-goline='merge PR #3 into main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
 
     def test_reading_a_card_for_prod_go_takes_linear_time(self):
         from hub.drafts import code_spans, confirm_text, prod_go
