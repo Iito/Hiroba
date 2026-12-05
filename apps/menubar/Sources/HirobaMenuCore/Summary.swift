@@ -62,25 +62,11 @@ public struct MenuLine: Equatable {
 }
 
 public enum MenuText {
-    /// One count in the menu bar itself: an SF Symbol and its number, with what it means for the tooltip.
-    public struct Glance: Equatable {
-        public var symbol: String
-        public var count: Int
-        public var meaning: String
-    }
-
-    /// What the menu bar shows at a glance, left to right: sessions working, sessions blocked on you (a blocker, or
-    /// waiting in a tab), and cards waiting for you. A zero is left out, so a quiet hub is the bare logo. Settings →
-    /// Show Counts in the Menu Bar hides them all together; the menu keeps them.
-    public static func glance(_ state: HubState) -> [Glance] {
-        guard case .ok(let s) = state else { return [] }
-        let all = [
-            Glance(symbol: "bolt.fill", count: s.sessions.working, meaning: "sessions working"),
-            Glance(symbol: "hand.raised.fill", count: s.sessions.blocked + s.sessions.waiting,
-                   meaning: "sessions blocked on you"),
-            Glance(symbol: "tray.full.fill", count: s.inbox.needYou, meaning: "cards waiting for you"),
-        ]
-        return all.filter { $0.count > 0 }
+    /// The number beside the logo in the menu bar: every card waiting for you, one total. Nil when nothing waits or
+    /// the hub can't be read, so a quiet hub is the bare logo. The menu has it by kind, and the sessions.
+    public static func badge(_ state: HubState) -> Int? {
+        guard case .ok(let s) = state, s.inbox.needYou > 0 else { return nil }
+        return s.inbox.needYou
     }
 
     /// The SF Symbol in place of Hiroba's logo: a warning when the hub can't be read, else nil (the logo).
@@ -89,9 +75,13 @@ public enum MenuText {
         return nil
     }
 
-    /// The counts as one line, for the tooltip and for tests: "2 sessions working, 3 sessions blocked on you".
-    public static func glanceText(_ state: HubState) -> String {
-        glance(state).map { "\($0.count) \($0.meaning)" }.joined(separator: ", ")
+    /// The menu bar item's tooltip and accessibility text.
+    public static func badgeText(_ state: HubState) -> String {
+        switch state {
+        case .loading: return "Hiroba"
+        case .failed(let e): return "Hiroba: \(e.description)"
+        case .ok: return badge(state).map { "Hiroba: \(count($0, "card")) waiting for you" } ?? "Hiroba: nothing waits for you"
+        }
     }
 
     public static func lines(_ state: HubState, host: String) -> [MenuLine] {

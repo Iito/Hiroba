@@ -6,9 +6,10 @@ import AppKit
 enum Logo {
     static let image: NSImage = {
         let size: CGFloat = 18
-        let img = NSImage(size: NSSize(width: size, height: size), flipped: true) { _ in
-            let s = size / 64
-            func pt(_ p: (CGFloat, CGFloat)) -> NSPoint { NSPoint(x: p.0 * s, y: p.1 * s) }
+        let s = size / 64
+        let left: CGFloat = 16  // the paper spans x 17 to 47 of the SVG's 64: no empty sides in the menu bar
+        let img = NSImage(size: NSSize(width: 32 * s, height: size), flipped: true) { _ in
+            func pt(_ p: (CGFloat, CGFloat)) -> NSPoint { NSPoint(x: (p.0 - left) * s, y: p.1 * s) }
             let paper: [[(CGFloat, CGFloat)]] = [
                 [(46.3, 19.4), (41.5, 29.5), (30.2, 28.1), (28.8, 17.4), (38.6, 11.7)],
                 [(38.6, 11.7), (28.8, 17.4), (27.7, 11.9), (36.7, 3.2)],

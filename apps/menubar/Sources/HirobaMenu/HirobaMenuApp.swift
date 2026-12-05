@@ -3,7 +3,7 @@ import HirobaMenuCore
 import ServiceManagement
 import SwiftUI
 
-/// Hiroba in the menu bar: what waits on you, at a glance, from the hub `~/.config/hiroba/config.json` names.
+/// Hiroba in the menu bar: what waits on you, from the hub `~/.config/hiroba/config.json` names.
 @main
 struct HirobaMenuApp: App {
     @StateObject private var model = Model()
@@ -12,13 +12,11 @@ struct HirobaMenuApp: App {
         MenuBarExtra {
             MenuContent(model: model)
         } label: {
-            // One Text with the symbols inline: a menu bar label draws a single text run reliably, a stack of views
-            // not always.
-            let icon = MenuText.symbol(model.state).map { Image(systemName: $0) } ?? Image(nsImage: Logo.image)
-            (model.showCounts ? MenuText.glance(model.state) : []).reduce(Text(icon)) { line, g in
-                line + Text("  ") + Text(Image(systemName: g.symbol)) + Text(" \(g.count)")
-            }
-            .help(MenuText.glanceText(model.state))
+            // One image, drawn here: the menu bar drops images placed inside a Text, and draws an HStack unreliably.
+            Image(nsImage: BarLabel.image(warning: MenuText.symbol(model.state),
+                                          count: model.showCount ? MenuText.badge(model.state) : nil))
+                .accessibilityLabel(MenuText.badgeText(model.state))
+                .help(MenuText.badgeText(model.state))
         }
         .menuBarExtraStyle(.menu)
     }
@@ -29,15 +27,15 @@ final class Model: ObservableObject {
     @Published var state: HubState = .loading
     @Published var config: HubConfig?
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
-    /// Settings → Show Counts in the Menu Bar: on until the user turns it off. The menu shows the counts either way.
-    @Published var showCounts: Bool {
-        didSet { UserDefaults.standard.set(showCounts, forKey: Model.showCountsKey) }
+    /// Settings → Show Cards Waiting in the Menu Bar: on until the user turns it off. The menu has the count either way.
+    @Published var showCount: Bool {
+        didSet { UserDefaults.standard.set(showCount, forKey: Model.showCountKey) }
     }
-    private static let showCountsKey = "showCounts"
+    private static let showCountKey = "showCardCount"
     private var timer: Timer?
 
     init() {
-        showCounts = UserDefaults.standard.object(forKey: Model.showCountsKey) as? Bool ?? true
+        showCount = UserDefaults.standard.object(forKey: Model.showCountKey) as? Bool ?? true
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -125,8 +123,8 @@ struct MenuContent: View {
         Divider()
         Button("Refresh") { model.refresh() }.keyboardShortcut("r")
         Menu("Settings") {
-            // The menu above keeps every count; this only hides them from the menu bar.
-            Toggle("Show Counts in the Menu Bar", isOn: $model.showCounts)
+            // The menu above keeps the count; this only hides it from the menu bar.
+            Toggle("Show Cards Waiting in the Menu Bar", isOn: $model.showCount)
             Toggle("Launch at Login", isOn: Binding(get: { model.launchAtLogin },
                                                     set: { _ in model.toggleLaunchAtLogin() }))
             Divider()
