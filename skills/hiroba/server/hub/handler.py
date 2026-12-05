@@ -1516,7 +1516,10 @@ class Handler(BaseHTTPRequestHandler):
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
-        warnings = lint_card(platform, title, content)  # advice only: the file is already written as sent
+        try:
+            warnings = lint_card(platform, title, content)  # advice only: the file is already written as sent
+        except Exception:  # a lint bug must never turn a saved card into a 500 (a retry would then 409)
+            warnings = []
         if warnings:
             reply["warnings"] = warnings
         if rec:
