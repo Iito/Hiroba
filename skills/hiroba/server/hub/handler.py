@@ -838,8 +838,8 @@ class Handler(BaseHTTPRequestHandler):
     def report_click(self, rel: Path, data: bytes, action: str, note: str) -> str:
         """Why a card-wide click isn't valid for its folder, or "". A verdict belongs to a finding, so
         it needs an item; a report is "read" only when it asks nothing, and a report with questions is
-        answered (chose) only when every question has a valid pick. A findings card with findings takes only
-        Not now and Ask card-wide: the rest is per finding."""
+        answered (chose) only when every question has a valid pick, as is a decision card with options. A findings
+        card with findings takes only Not now and Ask card-wide: the rest is per finding."""
         ctype = card_type(rel.parts[0]) if len(rel.parts) > 1 else ""
         if action == "verdict":
             return "bad request: a verdict needs an item"
@@ -859,6 +859,13 @@ class Handler(BaseHTTPRequestHandler):
                 left = unanswered(qs, note)
                 if left:
                     return "bad request: no valid pick for question " + ", ".join(left)
+        if action == "chose" and len(rel.parts) > 1 and rel.parts[0] == "decisions":
+            # Every question needs a valid pick, or the agent is woken by an answer it can't act on. Several picks
+            # on a pick-one question pass (Recommended can send them). A card with no options takes any note ("go").
+            dec = parse_decision(data.decode("utf-8", errors="replace"))
+            left = unanswered(dec, note) if dec["options"] else []
+            if left:
+                return "bad request: no valid pick for question " + ", ".join(left)
         return ""
 
     def decision_item(self, rel: Path, data: bytes, body: dict) -> None:

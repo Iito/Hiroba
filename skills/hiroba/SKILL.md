@@ -99,7 +99,7 @@ A card can ask several questions. Open each one with `**1. Question.**` on its o
 ```
 
 - `(choose any)` goes in that question's title, and makes only that question's options combinable.
-- The page says "Answer each question, then Go." and refuses a Go until every question has a pick.
+- The page says "Answer each question, then Go." and refuses a Go until every question has a pick; the hub refuses one too.
 - The answer arrives as `1:b 2:a+b`.
 
 ## Which card
