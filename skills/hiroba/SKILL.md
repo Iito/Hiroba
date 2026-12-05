@@ -383,8 +383,8 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | `GET /api/board` | none; a key (or the signed-in browser, like the page) | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |
 | `POST /api/pair/start` | `name`; no key needed, from the LAN, a VPN or an address in `allowed_ips` | `201 {id, pin, expires}`, `403` from the internet, `429` too many waiting or asked within 30 s |
 | `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name`, handed over once |
-| `GET /api/ref` | `?q=&kind=&limit=&retired=1` | `200 [{ref, title, snippet, version, unverified, source}]`, `503` no database |
-| `GET /api/ref/<kind>/<id>` | `/versions` for its history | `200 {kind, id, title, body, fields, state, source, version, links}`, `404` |
+| `GET /api/ref` | `?q=&kind=&limit=&retired=1` | `200 [{ref, title, snippet, version, unverified, checked_days, source}]`, `503` no database |
+| `GET /api/ref/<kind>/<id>` | `/versions` for its history | `200 {kind, id, title, body, fields, state, source, version, unverified, checked_days, links}`, `404` |
 | `POST /api/ref/<kind>/<id>` | `as` (id or name), `title`, `body`, `fields`, `state`, `version` (required to update) | `200` entry, `409` version, `403` rule/decision, `422` secret |
 | `POST /api/ref/<kind>/<id>/verify` | `as` | `200` entry |
 | `POST /api/ref/link`, `/api/ref/unlink` | `as`, `from`, `rel` (lowercase-with-dashes), `to` | `201` / `200 {removed}`, `404` a missing end |

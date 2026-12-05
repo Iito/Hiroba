@@ -69,9 +69,9 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 **Review UI**: a Reference page next to Sessions, behind the same LAN allowlist as the other review pages: search, browse by kind, edit, retire, and history with rollback. Paired agent keys can't open it, as with every review page.
 
-**Session start**: the hook adds a short index (kinds, counts, the most-used ids, at most about 40 lines) and one line of instruction: check `board.py ref search` before asking another session, and record the answer with `ref set` once a question is settled.
+**Session start**: the hook adds a short index (kinds, counts, the recently updated ids, at most about 40 lines), led by a "Rules that bind you" line: the ids of the active rules (30 at most, then "+N more"), never their titles, and a pointer to `board.py ref rules` and one line of instruction: check `board.py ref search` before asking another session, and record the answer with `ref set` once a question is settled.
 
-**Staleness**: an entry with no write or verify for a while shows as "unverified" in search results, so agents re-check it instead of trusting it blindly. The limit depends on the kind: a machine 30 days, a fact or a project 90, a term 180. A rule and a decision are never flagged, since they are the user's words. On a hub that may write, the Reference page's entry view has a "Still true" button for those four kinds. `checked_days` in the API says how many whole days ago the entry was last written or verified.
+**Staleness**: an entry with no write or verify for a while shows as "unverified" in search results, so agents re-check it instead of trusting it blindly. The limit depends on the kind: a machine 30 days, a fact or a project 90, a term 180. A rule and a decision are never flagged, since they are the user's words. On a hub that may write, the Reference page's entry view has a "Still true" button for those four kinds. `checked_days` in the API says how many whole days ago the entry was last written or verified (never negative; 0 means under 24 hours, shown as "checked today").
 
 ## Deployment
 
