@@ -32,7 +32,13 @@ Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
 
 **history**: every write appends the full previous row, so any entry can be shown as it was and rolled back.
 
-**search**: a generated `tsvector` over title, body and fields, with a GIN index, plus `pg_trgm` for fuzzy matches on ids and titles ("buildbox" finds `machine/build-box`). Both extensions are trusted in Postgres 15, so the database owner can create them without a superuser.
+**search**: one ranking, in Python (`ref._rank`), so a query gives the same list on SQLite, Postgres and the in-memory store. The stores select by kind and state only; Postgres still has its generated `tsvector` column, GIN index and `pg_trgm` index from before 0.24.0, which search no longer reads.
+
+- **What is searched.** For a decision: its id, title, `fields.picks`, `fields.destination`, and the lines starting `Go line` or `Publish:` in the first 2,000 characters of its body (the SQL stores fetch no more of it). The rest of a decision card is prose that matches nearly anything: decisions were 54% of the entries and 68% of the text, and crowded the facts and rules out. Every other kind: id, title, body and fields.
+- **Matching.** Tokens are runs of letters, digits and `_`, lowercased. A query word matches a token it is a prefix of, as written or with `s`, `es`, `ed`, `ing` or a final `e` taken off both ("released" finds "release"). The query squashed to letters and digits also matches an id ("buildbox" finds `machine/build-box`).
+- **Order.** Entries that match every word first, then by score, then newest, then by ref. The score adds, per word, 3 for a hit in the id or title and 1 for each other matching token (at most 3), divides by `sqrt(1 + tokens / 300)` so a long entry needs more hits, and weighs a rule 1.5 and a decision 0.6. The constants are named at the top of `ref.py`.
+- **The decision cap.** A search over every kind shows at most 3 decisions, then the other hits. `kind=decision` and `GET /api/ref?all=1` show them all, and so does the Reference page. `board.py ref search` prints `more decisions: --kind decision` when it shows 3.
+- **Speed.** Measured on an M-series Mac with 2,000 synthetic entries (54% decisions): about 65 ms a search on SQLite, 85 ms on a local Postgres. The live reference has about 250.
 
 ## Who can write what
 
@@ -48,7 +54,7 @@ Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
 **CLI** (`board.py`, local or over HTTP like the rest):
 
 ```bash
-board.py ref search "build box claim"          # ranked hits: kind/id, title, one-line snippet
+board.py ref search "build box claim"          # ranked hits: kind/id, title, one-line snippet; at most 3 decisions
 board.py ref get machine/build-box             # full entry with its links and source
 board.py ref set fact/go-card-titles --title "Go card titles start with a letter" --body - < text.md
 board.py ref link project/web-app runs-on machine/build-box
@@ -60,7 +66,7 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 | method, path | does |
 |---|---|
-| `GET /api/ref?q=&kind=` | search |
+| `GET /api/ref?q=&kind=&all=` | search; `all=1` lifts the cap of 3 decisions |
 | `GET /api/ref/<kind>/<id>` | one entry, its links, and its source |
 | `POST /api/ref/<kind>/<id>` | create or update a fact-kind entry (send `version` when updating) |
 | `POST /api/ref/link` | add a link |

@@ -1020,6 +1020,8 @@ def cmd_ref(a, root: Path) -> None:
             print(f"{h['ref']}  {h['title']}{flags}{_checked(h)}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
         if not d:
             print("nothing found")
+        elif a.query and not a.kind and sum(h.get("kind") == "decision" for h in d) == 3:  # the hub shows at most 3 decisions here
+            print("more decisions: --kind decision")
         return
     if op == "rules":
         code, d = http("GET", "/api/ref?kind=rule&limit=100")

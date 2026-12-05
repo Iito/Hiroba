@@ -1,8 +1,8 @@
 """Reference store: the shared, typed facts agents look up before asking each other.
 
 Three backends behind one interface: SqliteStore (one file, stdlib; the default), PgStore
-(Postgres via psycopg, with real text search, for a hub several machines lean on), and MemoryStore
-for tests. serve.py imports this module only when the store is used.
+(Postgres via psycopg, for a hub several machines lean on), and MemoryStore for tests. All three rank a
+search the same way, in Python (_rank). serve.py imports this module only when the store is used.
 
 Kinds agents may write: machine, project, term, fact. Kinds only the user makes: rule, decision
 (see serve.py: decisions come from accepted cards, rules from an accepted proposal card or the
@@ -10,9 +10,12 @@ Reference page).
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import copy
+import functools
 import json
+import math
 import os
 import re
 import threading
@@ -33,6 +36,20 @@ MAX_TITLE = 200
 # Days without a write or a verify before an entry shows as unverified. A rule and a decision are the user's words
 # and never go stale on a clock, so they have no entry here.
 UNVERIFIED_DAYS = {"machine": 30, "fact": 90, "project": 90, "term": 180}
+
+# Search ranking (_rank), the same on every store. Tuned on a live reference where decisions were half the entries
+# and two thirds of the text, and so crowded out the facts and rules a search was after.
+SEARCH_DECISION_CHARS = 2000  # how much of a decision's body a search reads; the SQL stores fetch no more
+SEARCH_DECISION_LINES = ("Go line", "Publish:")  # the only lines of that body it matches: a decision's prose is the card's
+SEARCH_TITLE_HIT = 3.0  # a query word in the id or the title
+SEARCH_BODY_HIT = 1.0  # each token it matches in the rest of the entry...
+SEARCH_BODY_HITS = 3  # ...counted at most this many times
+SEARCH_EXACT_ID = 3.0  # the whole query, squashed, is the id ("m4pro" for machine/m4-pro)
+SEARCH_LENGTH_PIVOT = 300  # tokens: a score is divided by sqrt(1 + tokens / pivot), so a long entry needs more hits
+SEARCH_KIND_WEIGHT = {"rule": 1.5, "decision": 0.6}  # every other kind 1.0
+SEARCH_DECISION_CAP = 3  # decisions in a search over every kind; kind="decision" or decision_cap=None shows them all
+SEARCH_SUFFIXES = ("ing", "es", "ed", "s")  # stripped from a word and a token alike: "released" finds "release"
+SEARCH_MIN_STEM = 4  # a suffix (or a final "e") comes off only if this much is left: "string" stays "string"
 
 # Things that look like credentials. The store is readable by every key holder, so a match is
 # refused outright instead of stored. Kept loose on purpose: a false positive costs a reworded fact.
@@ -109,7 +126,7 @@ def public(e: dict) -> dict:
 
 
 class MemoryStore:
-    """In-process store with the same behaviour as PgStore, minus real ranking."""
+    """In-process store with the same behaviour as PgStore."""
 
     def __init__(self, read_only: bool = False):
         self.read_only = read_only
@@ -181,10 +198,11 @@ class MemoryStore:
         with self.lock:
             return [public(copy.deepcopy(h)) for h in reversed(self.history.get((kind, id_), []))]
 
-    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
+               decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
         with self.lock:
             rows = [copy.deepcopy(e) for e in self.entries.values()]
-        return _rank(rows, q, kind, limit, include_retired)
+        return _rank(rows, q, kind, limit, include_retired, decision_cap)
 
     def index(self) -> dict:
         with self.lock:
@@ -197,25 +215,86 @@ class MemoryStore:
             return {"counts": counts, "entries": recent[:40]}
 
 
-def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: bool) -> list:
-    """Word-count ranking done in Python, for the stores without a search engine of their own. Fine
-    for a reference of hundreds or a few thousand entries, which is what one person's agents keep."""
-    words = [w for w in re.findall(r"\w+", q.lower()) if w]
+@functools.lru_cache(maxsize=65536)
+def _stem(w: str) -> str:
+    """A token without its plural or tense ending: "released", "releases" and "release" all give "releas"."""
+    for suf in SEARCH_SUFFIXES:
+        if w.endswith(suf) and len(w) - len(suf) >= SEARCH_MIN_STEM:
+            w = w[:-len(suf)]
+            break
+    return w[:-1] if w.endswith("e") and len(w) > SEARCH_MIN_STEM else w
+
+
+def _tokens(text: str) -> list:
+    return re.findall(r"\w+", text.lower())
+
+
+def _searchable(e: dict) -> tuple:
+    """(the id's and title's tokens, the rest's). A decision's rest is its picks, its destination, and the Go line
+    and Publish: lines in the first SEARCH_DECISION_CHARS of its body: the card's prose would match nearly any query."""
+    head = _tokens(e["id"] + " " + e["title"])
+    f = e.get("fields") or {}
+    if e["kind"] == "decision":
+        text = lambda v: v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        lines = [l for l in (e.get("body") or "").splitlines() if l.startswith(SEARCH_DECISION_LINES)]  # _rank cut it
+        rest = " ".join([text(f.get("picks", "")), text(f.get("destination", "")), *lines])
+    else:
+        rest = (e.get("body") or "") + " " + json.dumps(f, ensure_ascii=False)
+    return head, _tokens(rest)
+
+
+def _rank(rows: list, q: str, kind: str | None, limit: int, include_retired: bool,
+          decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
+    """The one search ranking, done in Python so every store gives the same list. A query word matches a token it
+    is a prefix of, before or after _stem ("build" finds "build-box", "released" finds "release"), and a query
+    squashed to letters and digits matches an id the same way ("m4pro" finds machine/m4-pro). Entries that match
+    every word come first; then by score, newest, ref. Fine for a few thousand entries, which is what one person's
+    agents keep: rows hold at most SEARCH_DECISION_CHARS of a decision's body."""
+    words = list(dict.fromkeys(_tokens(q)))
     squashed = re.sub(r"[^a-z0-9]", "", q.lower())
-    hits = []
+    hits, parsed, vocab = [], [], set()
     for e in rows:
         if kind and e["kind"] != kind:
             continue
         if e["state"] != "active" and not include_retired:
             continue
-        hay = " ".join([e["kind"], e["id"], e["title"], e["body"], json.dumps(e["fields"])]).lower()
-        score = sum(hay.count(w) + 3 * (w in e["id"] or w in e["title"].lower()) for w in words) if words else 1
-        if len(squashed) >= 3 and squashed in e["id"].replace("-", ""):
-            score += 5
-        if score:
-            hits.append((score, e["updated_at"], e))
-    hits.sort(key=lambda h: (-h[0], -h[1].timestamp()))
-    return [_hit(public(e), q) for _, _, e in hits[:limit]]
+        if e["kind"] == "decision":
+            e["body"] = (e.get("body") or "")[:SEARCH_DECISION_CHARS]  # what the SQL stores fetch: the same snippet
+        if not words:
+            hits.append((False, 0.0, e))
+            continue
+        head, rest = _searchable(e)
+        head_set, counts = set(head), collections.Counter(rest)
+        vocab.update(head_set, counts)
+        parsed.append((e, head_set, counts, len(head) + len(rest)))
+    # Which tokens each word matches, worked out once over every distinct token rather than once per entry.
+    matching = [{t for t in vocab if t.startswith(w) or _stem(t).startswith(sw)} for w, sw in ((w, _stem(w)) for w in words)]
+    for e, head_set, counts, length in parsed:
+        id_parts = re.findall(r"[a-z0-9]+", e["id"].lower())
+        by_id = len(squashed) >= 3 and any("".join(id_parts[k:]).startswith(squashed) for k in range(len(id_parts)))
+        score, matched = 0.0, 0
+        for m in matching:
+            in_head = by_id or not head_set.isdisjoint(m)
+            n = sum(counts[t] for t in m.intersection(counts))
+            if in_head or n:
+                matched += 1
+                score += SEARCH_TITLE_HIT * in_head + SEARCH_BODY_HIT * min(n, SEARCH_BODY_HITS)
+        if not matched:
+            continue
+        if squashed and squashed == "".join(id_parts):
+            score += SEARCH_EXACT_ID
+        score = score / math.sqrt(1 + length / SEARCH_LENGTH_PIVOT) * SEARCH_KIND_WEIGHT.get(e["kind"], 1.0)
+        hits.append((matched < len(words), score, e))
+    stamp = lambda e: e["updated_at"].timestamp() if e.get("updated_at") else 0.0
+    hits.sort(key=lambda h: (h[0], -h[1], -stamp(h[2]), f"{h[2]['kind']}/{h[2]['id']}"))
+    out, decisions = [], 0
+    for _, _, e in hits:
+        if e["kind"] == "decision" and words and kind is None and decision_cap is not None:
+            decisions += 1
+            if decisions > decision_cap:
+                continue
+        out.append(e)
+    return [_hit(public(e), q) for e in out[:limit]]
 
 
 def _hit(e: dict, q: str) -> dict:
@@ -253,8 +332,9 @@ SCHEMA = [
         kind text NOT NULL, id text NOT NULL, version int NOT NULL, row jsonb NOT NULL,
         changed_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (kind, id, version))""",
 ]
-# Optional: fuzzy matching on ids and titles ("buildbox" finds machine/build-box). pg_trgm is a trusted
-# extension, so the database owner may create it; without it search still works, just less forgiving.
+# Optional: a trigram index on ids and titles. pg_trgm is a trusted extension, so the database owner may create it.
+# Search no longer reads it, nor the search column (since 0.24.0 every store ranks in _rank); both stay so an older
+# hub on the same database keeps working, and so nothing needs migrating.
 TRGM = [
     "CREATE EXTENSION IF NOT EXISTS pg_trgm",
     "CREATE INDEX IF NOT EXISTS ref_entries_trgm ON ref_entries USING gin ((kind || '/' || id || ' ' || title) gin_trgm_ops)",
@@ -375,39 +455,20 @@ class PgStore:
             rows = c.execute("SELECT row FROM ref_history WHERE kind=%s AND id=%s ORDER BY version DESC", (kind, id_)).fetchall()
         return [r["row"] for r in rows]
 
-    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
+               decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
+        # Ranked in Python like the other stores (_rank), so a query gives the same list everywhere; see TRGM.
         where, args = [], []
         if kind:
             where.append("kind = %s")
             args.append(kind)
         if not include_retired:
             where.append("state = 'active'")
-        q = q.strip()
-        if q:
-            # Any word may hit, as a prefix ("build" finds "build-box") in plain or stemmed form ("release"
-            # finds "released"), and a squashed id matches too ("buildbox" finds machine/build-box).
-            words = re.findall(r"\w+", q.lower())
-            tsq = " | ".join(w + ":*" for w in words) or "''"
-            squashed = re.sub(r"[^a-z0-9]", "", q.lower())
-            match = ("(search @@ to_tsquery('simple', %s) OR search @@ to_tsquery('english', %s)"
-                     " OR (length(%s) >= 3 AND replace(id, '-', '') LIKE '%%' || %s || '%%'))")
-            margs = [tsq, tsq, squashed, squashed]
-            rank = "(ts_rank(search, to_tsquery('simple', %s)) + ts_rank(search, to_tsquery('english', %s)) + (replace(id, '-', '') = %s)::int"
-            rargs = [tsq, tsq, squashed]
-            if self.trgm:
-                rank += " + similarity(kind || '/' || id || ' ' || title, %s)"
-                rargs.append(q)
-            rank += ")"
-            where.append(match)
-            args += margs
-            order = f"{rank} DESC, updated_at DESC"
-            oargs = rargs
-        else:
-            order, oargs = "updated_at DESC", []
-        sql = f"SELECT {COLS} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "") + f" ORDER BY {order} LIMIT %s"
+        cols = COLS.replace("body,", f"CASE WHEN kind = 'decision' THEN left(body, {int(SEARCH_DECISION_CHARS)}) ELSE body END AS body,")
+        sql = f"SELECT {cols} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "")
         with self._conn() as c:
-            rows = c.execute(sql, (*args, *oargs, limit)).fetchall()
-        return [_hit(public(r), q) for r in rows]
+            rows = c.execute(sql, args).fetchall()
+        return _rank(rows, q, kind, limit, include_retired, decision_cap)
 
     def index(self) -> dict:
         with self._conn() as c:
@@ -439,7 +500,7 @@ SQLITE_SCHEMA = [
 
 class SqliteStore:
     """One file, stdlib only: the default, so a hub has a reference store with nothing to install.
-    Same behaviour as PgStore; search ranks in Python (_rank) instead of with Postgres' text search."""
+    Same behaviour as PgStore, search ranking included (_rank)."""
 
     def __init__(self, path, read_only: bool = False):
         import sqlite3
@@ -572,10 +633,19 @@ class SqliteStore:
             rows = c.execute("SELECT row FROM ref_history WHERE kind=? AND id=? ORDER BY version DESC", (kind, id_)).fetchall()
         return [json.loads(r["row"]) for r in rows]
 
-    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False) -> list:
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
+               decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
+        where, args = [], []
+        if kind:
+            where.append("kind = ?")
+            args.append(kind)
+        if not include_retired:
+            where.append("state = 'active'")
+        cols = COLS.replace("body,", f"CASE WHEN kind = 'decision' THEN substr(body, 1, {int(SEARCH_DECISION_CHARS)}) ELSE body END AS body,")
+        sql = f"SELECT {cols} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "")
         with self._conn() as c:
-            rows = [self._entry(r) for r in c.execute(f"SELECT {COLS} FROM ref_entries").fetchall()]
-        return _rank(rows, q, kind, limit, include_retired)
+            rows = [self._entry(r) for r in c.execute(sql, args).fetchall()]
+        return _rank(rows, q, kind, limit, include_retired, decision_cap)
 
     def index(self) -> dict:
         with self._conn() as c:

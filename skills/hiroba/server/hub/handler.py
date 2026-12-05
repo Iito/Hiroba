@@ -1059,8 +1059,10 @@ class Handler(BaseHTTPRequestHandler):
                 limit = min(max(1, int(q.get("limit", ["20"])[0])), 100)
             except ValueError:
                 return self.send(400, b"bad request", "text/plain")
+            # A search over every kind shows at most 3 decisions (ref.SEARCH_DECISION_CAP); all=1 shows them all.
             return self.ref_call(st.search, q.get("q", [""])[0][:300], kind or None, limit,
-                                 include_retired=q.get("retired", [""])[0] == "1")
+                                 include_retired=q.get("retired", [""])[0] == "1",
+                                 **({"decision_cap": None} if q.get("all", [""])[0] == "1" else {}))
         if path == "/api/ref/index":
             return self.ref_call(lambda: {**st.index(), "text": ref_index_text()})
         versions = path.endswith("/versions")

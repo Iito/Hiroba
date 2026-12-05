@@ -173,13 +173,13 @@ The non-container service install has no channels: this hub runs as a service, s
 
 ### Reference store setup
 
-On by default: the hub keeps the reference in one SQLite file, `<root>/.review/reference.sqlite3` (mode 600), stdlib only, with nothing to set up. Search ranks words in Python, which is plenty for one person's reference (hundreds or a few thousand entries).
+On by default: the hub keeps the reference in one SQLite file, `<root>/.review/reference.sqlite3` (mode 600), stdlib only, with nothing to set up. Search ranks words in Python, the same way on every backend, which is plenty for one person's reference (hundreds or a few thousand entries).
 
 `"database_url"` in the server's `~/.config/hiroba/config.json` (or `HIROBA_DATABASE_URL`) picks something else:
 
 - `"off"`: no reference store; `/api/ref` answers 503 and the Reference page says it's off.
 - `"sqlite:/path/to/file.sqlite3"`: SQLite somewhere else.
-- `"postgresql://hiroba:<password>@127.0.0.1:5432/hiroba"`: Postgres, with real text search and fuzzy ids (`pg_trgm`), for a hub several machines lean on.
+- `"postgresql://hiroba:<password>@127.0.0.1:5432/hiroba"`: Postgres, for a hub several machines lean on. A search there ranks like SQLite's: since 0.24.0 the hub no longer uses Postgres' text search or `pg_trgm` for it.
 
 For Postgres:
 

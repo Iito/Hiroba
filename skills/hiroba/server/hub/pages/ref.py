@@ -45,7 +45,7 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         return _ref_unavailable()
     try:
         ix = st.index()
-        hits = st.search(q, kind if kind in refmod.KINDS else None, 60, include_retired=retired)
+        hits = st.search(q, kind if kind in refmod.KINDS else None, 60, include_retired=retired, decision_cap=None)
     except Exception as e:
         print(f"reference store error: {e}", flush=True)
         return _ref_unavailable()
