@@ -4924,13 +4924,14 @@ class HirobaTest(unittest.TestCase):
         st.put("fact", "old-fact", "Old fact", "Body.")
         st.put("rule", "a-rule", "A rule", "Body.", source={"by": "user"})
         if hasattr(st, "entries"):  # in memory
-            st.entries[("fact", "old-fact")]["verified_at"] -= timedelta(days=100, minutes=5)
+            for k in ("verified_at", "updated_at"):
+                st.entries[("fact", "old-fact")][k] -= timedelta(days=100, minutes=5)
         else:  # SQLite or Postgres: the database stamps its own clock, so move the entry's instead of patching ours
             with st._conn() as c:
-                c.execute("UPDATE ref_entries SET verified_at=%s WHERE kind='fact' AND id='old-fact'" if hasattr(st, "dsn") else
-                          "UPDATE ref_entries SET verified_at=? WHERE kind='fact' AND id='old-fact'",
-                          (datetime.now(timezone.utc) - timedelta(days=100, minutes=5) if hasattr(st, "dsn") else
-                           (datetime.now(timezone.utc) - timedelta(days=100, minutes=5)).isoformat(),))
+                c.execute("UPDATE ref_entries SET verified_at=%s, updated_at=%s WHERE kind='fact' AND id='old-fact'" if hasattr(st, "dsn") else
+                          "UPDATE ref_entries SET verified_at=?, updated_at=? WHERE kind='fact' AND id='old-fact'",
+                          (2 * [datetime.now(timezone.utc) - timedelta(days=100, minutes=5) if hasattr(st, "dsn") else
+                                (datetime.now(timezone.utc) - timedelta(days=100, minutes=5)).isoformat()]))
         page = self.call("GET", "/ref/fact/old-fact")[1]
         self.assertIn("refVerify('fact/old-fact')", page)
         self.assertIn("Still true", page)
@@ -4949,6 +4950,8 @@ class HirobaTest(unittest.TestCase):
         page = self.call("GET", "/ref/fact/old-fact", headers=cookie)[1]
         self.assertIn("checked today", page)
         self.assertEqual(self.call("POST", "/api/refui/verify", {"ref": "fact/missing"}, headers=cookie)[0], 404)
+        for bad in ("rule/a-rule", "decision/pr-1"):  # the button is hidden for them, and the route refuses them too
+            self.assertEqual(self.call("POST", "/api/refui/verify", {"ref": bad}, headers=cookie)[0], 400, bad)
 
     def test_board_py_ref_commands_against_a_live_hub(self):
         self.ref_on()
@@ -5003,6 +5006,16 @@ class HirobaTest(unittest.TestCase):
         head = text.split(" (read them")[0]
         self.assertEqual(head.count("rule/"), 30)
         self.assertTrue(head.endswith(", +2 more"), head)
+
+    def test_the_rules_hint_and_ref_rules_count_past_100_rules(self):
+        st = self.ref_on()
+        for n in range(110):
+            st.put("rule", f"bulk-{n:03d}", f"Bulk {n}", "Body.", source={"by": "user"})
+        text = self.agent("GET", "/api/ref/index")[1]["text"]
+        self.assertIn(", +83 more (read them", text)  # 113 rules (3 defaults), 30 shown
+        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "rules"], env=env, capture_output=True, text=True, timeout=20)
+        self.assertIn("showing 100 of 113", r.stdout)
 
     def test_board_py_ref_rules_lists_ref_title_and_source(self):
         st = self.ref_on()

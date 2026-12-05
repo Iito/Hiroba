@@ -158,6 +158,12 @@ class StoreContract:
         with self._aged(12):
             self.assertEqual(self.st.get("fact", "x")["checked_days"], 12)
 
+    def test_an_age_is_never_negative_when_a_clock_runs_ahead(self):
+        self.st.put("fact", "ahead", "Ahead")
+        self.backdate("fact", "ahead", -1)  # verified_at almost a day in the future, as with a database clock that runs ahead
+        e = self.st.get("fact", "ahead")
+        self.assertEqual((e["checked_days"], e["unverified"]), (0, False))
+
     def test_verify_clears_the_flag_and_resets_checked_days(self):
         self.st.put("fact", "old", "Old")
         self.backdate("fact", "old", 100)
@@ -192,8 +198,14 @@ class MemoryStoreTest(StoreContract, unittest.TestCase):
     def store(self):
         return ref.MemoryStore()
 
+    def test_the_newer_of_updated_and_verified_sets_the_age(self):
+        self.st.put("fact", "fresh", "Fresh")
+        self.st.entries[("fact", "fresh")]["verified_at"] -= timedelta(days=100)  # updated_at stays now
+        self.assertEqual(self.st.get("fact", "fresh")["checked_days"], 0)
+
     def backdate(self, kind, id_, days):
-        self.st.entries[(kind, id_)]["verified_at"] -= timedelta(days=days, minutes=5)
+        for k in ("verified_at", "updated_at"):
+            self.st.entries[(kind, id_)][k] -= timedelta(days=days, minutes=5)
 
 
 class SqliteStoreTest(StoreContract, unittest.TestCase):
@@ -205,7 +217,7 @@ class SqliteStoreTest(StoreContract, unittest.TestCase):
     def backdate(self, kind, id_, days):
         at = (ref._now() - timedelta(days=days, minutes=5)).isoformat()
         with self.st._conn() as c:
-            c.execute("UPDATE ref_entries SET verified_at=? WHERE kind=? AND id=?", (at, kind, id_))
+            c.execute("UPDATE ref_entries SET verified_at=?, updated_at=? WHERE kind=? AND id=?", (at, at, kind, id_))
 
     def test_the_default_file_is_private_and_survives_a_restart(self):
         self.st.put("fact", "kept", "Kept", "body", {"a": 1})
@@ -350,8 +362,8 @@ class PgStoreTest(StoreContract, unittest.TestCase):
 
     def backdate(self, kind, id_, days):
         with self.st._conn() as c:  # Postgres stamps its own clock (now()), which a test can't patch
-            c.execute("UPDATE ref_entries SET verified_at = now() - make_interval(days => %s, mins => 5) WHERE kind=%s AND id=%s",
-                      (days, kind, id_))
+            c.execute("UPDATE ref_entries SET verified_at = now() - make_interval(days => %s, mins => 5), updated_at = now() - make_interval(days => %s, mins => 5) WHERE kind=%s AND id=%s",
+                      (days, days, kind, id_))
 
     def test_fuzzy_ids(self):
         self.st.put("machine", "m4-pro", "M4 Pro")

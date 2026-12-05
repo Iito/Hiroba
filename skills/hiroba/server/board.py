@@ -1031,6 +1031,11 @@ def cmd_ref(a, root: Path) -> None:
             src = h.get("source") or {}
             print(f"{h['ref']}  {h['title']}\n    source: " + ("Hiroba default" if src.get("by") == "hiroba" and src.get("default")
                                                               else f"{src.get('by', '?')} via {src.get('via', '?')}"))
+        if len(d) >= 100:
+            c2, ix = http("GET", "/api/ref/index")
+            total = (ix.get("counts") or {}).get("rule", len(d)) if c2 == 200 and isinstance(ix, dict) else len(d)
+            if total > len(d):
+                print(f"showing {len(d)} of {total}")
         print("nothing binds you yet" if not d else "Read one in full: board.py ref get rule/<id>")
         return
     if op == "index":

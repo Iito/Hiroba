@@ -208,10 +208,11 @@ def ref_index_text(limit: int = 15) -> str:
     recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
     # The rules come first: they bind every session, and a session that never reads them can't follow them.
     rules = [h["ref"] for h in st.search("", "rule", 100)]
+    total = max(len(rules), ix["counts"].get("rule", 0))
     bind = ""
     if rules:
         shown = rules[:RULE_IDS_SHOWN]
-        more = f", +{len(rules) - len(shown)} more" if len(rules) > len(shown) else ""
+        more = f", +{total - len(shown)} more" if total > len(shown) else ""
         bind = f"Rules that bind you: {', '.join(shown)}{more} (read them: board.py ref rules). "
     return f"{bind}Reference store: {counts}. Recently updated: {recent}."
 

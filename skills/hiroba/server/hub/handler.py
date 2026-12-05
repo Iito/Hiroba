@@ -1149,6 +1149,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.ref_call(st.put, kind, id_, old["title"], old["body"], old.get("fields") or {},
                                  {**src, "restored": old["version"]}, cur["version"], old.get("state", "active"))
         if path == "/api/refui/verify":
+            if kind not in refmod.AGENT_KINDS:  # a rule or a decision is the user's own words: it has no age to restart
+                return self.send(400, b"bad request: only a machine, project, term or fact can be verified", "text/plain")
             return self.ref_call(st.verify, kind, id_)  # "still true": the reviewer checked it, so its age restarts
         if path == "/api/refui/unlink":
             (fk, fi), (tk, ti) = ref_parse(body.get("from")), ref_parse(body.get("to"))

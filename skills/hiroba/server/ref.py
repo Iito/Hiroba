@@ -99,9 +99,10 @@ def public(e: dict) -> dict:
     for k in ("verified_at", "created_at", "updated_at"):
         if isinstance(out.get(k), datetime):
             out[k] = out[k].isoformat(timespec="seconds")
-    seen = e.get("verified_at") or e.get("updated_at")
-    if isinstance(seen, datetime):
-        days = (_now() - seen).days
+    # Postgres stamps its own clock, which can run ahead of this one: an age is never negative.
+    stamps = [t for t in (e.get("verified_at"), e.get("updated_at")) if isinstance(t, datetime)]
+    if stamps:
+        days = max(0, (_now() - max(stamps)).days)
         out["checked_days"] = days
         out["unverified"] = days >= UNVERIFIED_DAYS.get(e.get("kind"), float("inf"))
     return out
