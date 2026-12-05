@@ -2203,7 +2203,16 @@ class HirobaTest(unittest.TestCase):
         # A Push or Merge label may carry a few words before its colon; they are read with the value.
         ("Push to main: 1a2b3c4", True),
         ("Merge into main: PR #3", True),
-        ("Push to fix/x: 1a2b3c4", False),
+        ("Push to fix/x: 1a2b3c4", True),  # the value alone names no branch: the label's words add, never take away
+        ("Push to fix/x: push 1a2b3c4 to fix/x", False),
+        ("Publish (comment on PR #3): 1a2b3c4", True),
+        ("Push: delete branch fix/x", True),  # a Push or Merge label's steps get no non-publishing exemption
+        ("Push to fix/y: delete branch fix/x", True),
+        ("Publish: open PR from main into next", True),  # main named other than as the PR's base
+        # A labelled continuation line is part of its item and a label of its own; the list goes on after it.
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to fix/y: push 1a2b3c4 to fix/y\n- push 1a2b3c4 to main", True),
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to fix/y: push 1a2b3c4 to fix/y\n- push 1a2b3c4 to fix/z", False),
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n  Push to y: then merge into main", True),
         # A lowercase publish word and a colon mid-line is prose, unless what follows names main.
         ("Shipped the fix. And then publish: push 1a2b3c4 to main", True),
     )
