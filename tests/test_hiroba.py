@@ -4984,6 +4984,25 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
         self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
 
+    def test_a_search_shows_three_decisions_and_all_1_the_page_and_kind_show_the_rest(self):
+        st = self.ref_on()
+        for n in range(5):
+            st.put("decision", f"ship-zebra-{n}", f"Ship zebra {n}", source={"by": "user"})
+        st.put("fact", "zebra-notes", "Notes", "A zebra.")
+        kinds = lambda q: [h["kind"] for h in self.agent("GET", "/api/ref?" + q)[1]]
+        self.assertEqual(kinds("q=zebra").count("decision"), 3)
+        self.assertEqual(kinds("q=zebra&all=1").count("decision"), 5)
+        self.assertEqual(kinds("q=zebra&kind=decision").count("decision"), 5)
+        self.assertEqual(self.call("GET", "/ref?q=zebra")[1].count("href='/ref/decision/ship-zebra-"), 5)  # the page: no cap
+        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
+        cli = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "search", *a], env=env,
+                                        capture_output=True, text=True, timeout=20).stdout
+        out = cli("zebra")
+        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decisions: --kind decision")), (3, 1), out)
+        out = cli("zebra", "--kind", "decision")
+        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decisions")), (5, 0), out)
+        self.assertNotIn("more decisions", cli("notes"))
+
     def test_the_index_hint_starts_with_the_rule_ids_and_never_their_titles(self):
         st = self.ref_on()
         st.put("fact", "some-fact", "A fact", source={"by": "a"})

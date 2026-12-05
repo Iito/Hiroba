@@ -11,7 +11,7 @@ import tempfile
 import threading
 import types
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -42,7 +42,157 @@ class DefaultRulesTest(unittest.TestCase):
         self.assertNotIn("inbox card (decisions/)", body)
 
 
-class StoreContract:
+LONG_PROSE = " ".join(f"filler{i % 40}" for i in range(1500))
+# One synthetic reference: every store must rank it the same way, to the entry (RankingContract.test_parity...).
+# Each row: kind, id, title, body, fields, state. Row i is stamped updated_at = T0 + i minutes, so later rows are newer.
+RANKING_FIXTURE = [
+    ("machine", "build-box", "Build box (M4 Pro)", "48 GB. Runs phone builds and model races. Claim it first.", {"host": "build-box.local"}, "active"),
+    ("machine", "jerry", "jerry, the Raspberry Pi", "Hosts the hub on port 8790. SSH as pi.", {"host": "192.168.1.33"}, "active"),
+    ("machine", "old-laptop", "Old laptop", "Retired from builds.", {}, "retired"),
+    ("rule", "commit-dates-outside-business-hours", "Commit dates fall outside business hours",
+     "Weekdays 10:00-19:00 are business hours. Set the author and committer dates outside them.", {}, "active"),
+    ("rule", "public-text-says-i", "Public text says I", "READMEs, PRs and issues say I, not we.", {}, "active"),
+    ("rule", "claim-build-box", "Claim the build box before heavy jobs", "board.py claim build-box with a TTL; release it after.", {}, "active"),
+    ("rule", "no-push-to-main", "Never push to main without a go", "Every push to main needs the user's go card.", {}, "active"),
+    ("fact", "release-flow", "Release flow: tags on main",
+     "Push the branch, open a PR into main, merge, then tag main. Releases are pushed by the maintainer; main stays green.", {}, "active"),
+    ("fact", "go-card-titles", "Go card titles start with a letter", "POST /api/draft refuses '[go]'.", {"area": "inbox"}, "active"),
+    ("fact", "hub-port", "The hub listens on 8790", "jerry serves the hub; board.py talks to it over HTTP.", {}, "active"),
+    ("fact", "build-box-ssh", "Build box SSH", "ssh build-box.local", {}, "active"),
+    ("fact", "build-box-history", "Build box history", "build box " * 40 + LONG_PROSE, {}, "active"),
+    ("fact", "testflight-builds", "Builds released to TestFlight", "The phone app is released every Friday.", {}, "active"),
+    ("fact", "sqlite-default", "SQLite is the default store", "One file in .review, nothing to install.", {}, "active"),
+    ("fact", "postgres-store", "Postgres for a shared hub", "Set database_url; psycopg is needed.", {}, "active"),
+    ("fact", "old-release-steps", "Old release steps", "Tag by hand, push main.", {}, "retired"),
+    ("term", "track-d", "Track D", "ChatApp settings view, on the build box with Qwen3.", {}, "active"),
+    ("term", "go-line", "Go line", "The line of a go card that its Go acts on.", {}, "active"),
+    ("project", "web-app", "web-app", "Deploys from main; a push needs CI.", {"repo": "example/web-app", "branch": "main"}, "active"),
+    ("project", "phone-app", "phone-app", "Release builds run on the build box.", {}, "active"),
+    ("decision", "web-app-pushes-to-main-tonight", "web-app pushes to main tonight",
+     "Accepted.\n\nDestination: web-app (main)\n\nPublish: push abc123 to main\n\nThe card's prose: release flow, commit hours, jerry.",
+     {"picks": "", "destination": "web-app (main)"}, "active"),
+    ("decision", "phone-app-1-2-release", "phone-app 1.2 release",
+     'Chose a.\n\nGo line: "Push the 1.2 tag to main"\n\nProse: the build box, commit hours.', {"picks": "a", "destination": "phone-app (main)"}, "active"),
+    ("decision", "merge-pr-12", "Merge PR 12 into main", "Accepted.\n\nPublish: merge PR #12 into main\n\nProse: jerry, push.", {}, "active"),
+    ("decision", "dev-hub-on-jerry", "Run the dev hub on jerry", 'Accepted.\n\nGo line: "Deploy the dev hub to jerry"\n\nProse: commit hours.', {}, "active"),
+    ("decision", "rename-the-settings-page", "Rename the settings page", "Prose only: commit hours, push to main, the build box.", {}, "active"),
+    ("decision", "push-the-docs", "Push the docs", "Publish: push def456 to docs\nPublish: open PR docs into main", {}, "active"),
+    ("decision", "late-go-line", "A long card", "x " * 1000 + "\nGo line: unicorn", {}, "active"),
+    ("decision", "retired-push", "Push main, retired", "Publish: push 1 to main", {}, "retired"),
+]
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class RankingContract:
+    """Search ranking (ref._rank). Every store ranks in Python from the same rows, so each list is asserted exactly
+    and must come out the same on Memory, SQLite and Postgres."""
+
+    def load_ranking_fixture(self):
+        for i, (kind, id_, title, body, fields, state) in enumerate(RANKING_FIXTURE):
+            self.st.put(kind, id_, title, body, fields, {"by": "test"}, state=state, max_body=ref.MAX_CARD_BODY)
+            self.stamp(kind, id_, T0 + timedelta(minutes=i))
+
+    def refs(self, q, **kw):
+        return [h["ref"] for h in self.st.search(q, **kw)]
+
+    def test_parity_one_fixture_ranks_the_same_on_every_store(self):
+        self.load_ranking_fixture()
+        expect = {
+            # The cap: three decisions, then the rest. A rule and a fact with the words in their text come first.
+            ("push main", ()): ["rule/no-push-to-main", "fact/release-flow", "decision/web-app-pushes-to-main-tonight",
+                                "project/web-app", "decision/push-the-docs", "decision/phone-app-1-2-release"],
+            ("push main", (("kind", "decision"),)): ["decision/web-app-pushes-to-main-tonight", "decision/push-the-docs",
+                                                     "decision/phone-app-1-2-release", "decision/merge-pr-12"],
+            ("push main", (("decision_cap", None),)): ["rule/no-push-to-main", "fact/release-flow",
+                                                       "decision/web-app-pushes-to-main-tonight", "project/web-app",
+                                                       "decision/push-the-docs", "decision/phone-app-1-2-release",
+                                                       "decision/merge-pr-12"],
+            # Decisions whose prose says "commit hours" don't match: only their id, title, picks and go lines count.
+            ("commit hours", ()): ["rule/commit-dates-outside-business-hours"],
+            ("jerry", ()): ["machine/jerry", "decision/dev-hub-on-jerry", "fact/hub-port"],
+            # The long history repeats "build box" forty times, and still comes after the two-line SSH fact.
+            ("build box", ()): ["rule/claim-build-box", "machine/build-box", "fact/build-box-ssh", "fact/build-box-history",
+                                "project/phone-app", "term/track-d", "fact/testflight-builds"],
+            ("buildbox", ()): ["machine/build-box", "rule/claim-build-box", "fact/build-box-ssh", "fact/build-box-history"],
+            # "release" and "released" find each other's forms ("releases", "pushed").
+            ("release", ()): ["fact/testflight-builds", "fact/release-flow", "decision/phone-app-1-2-release",
+                              "rule/claim-build-box", "project/phone-app"],
+            ("released", ()): ["fact/testflight-builds", "fact/release-flow", "decision/phone-app-1-2-release",
+                               "rule/claim-build-box", "project/phone-app"],
+            ("go card", ()): ["rule/no-push-to-main", "fact/go-card-titles", "term/go-line", "decision/late-go-line",
+                              "decision/dev-hub-on-jerry", "decision/phone-app-1-2-release"],
+            ("m4 pro", ()): ["machine/build-box"],
+            ("unicorn", ()): [],  # a go line past a decision's first 2,000 characters isn't read, on any store
+            ("hub", ()): ["fact/hub-port", "fact/postgres-store", "decision/dev-hub-on-jerry", "machine/jerry"],
+            ("", (("kind", "rule"),)): ["rule/no-push-to-main", "rule/claim-build-box", "rule/public-text-says-i",
+                                        "rule/commit-dates-outside-business-hours"],  # no query: newest first
+            ("main", (("include_retired", True), ("limit", 6))): ["rule/no-push-to-main", "fact/release-flow",
+                                                                  "decision/web-app-pushes-to-main-tonight",
+                                                                  "decision/retired-push", "decision/merge-pr-12",
+                                                                  "project/web-app"],
+        }
+        self.assertEqual({k: self.refs(k[0], **dict(k[1])) for k in expect}, expect)
+
+    def put_at(self, minute, kind, id_, title, body="", fields=None):
+        self.st.put(kind, id_, title, body, fields or {}, max_body=ref.MAX_CARD_BODY)
+        self.stamp(kind, id_, T0 + timedelta(minutes=minute))
+
+    def test_an_entry_with_every_word_outranks_one_with_only_some(self):
+        self.put_at(1, "fact", "both", "Notes", "We deploy on a friday.")
+        self.put_at(2, "fact", "one", "Deploy deploy", "deploy deploy deploy")  # scores more, newer, but lacks "friday"
+        self.assertEqual(self.refs("deploy friday"), ["fact/both", "fact/one"])
+
+    def test_a_rule_outranks_an_equal_fact_and_a_fact_an_equal_decision(self):
+        for minute, kind in enumerate(("rule", "fact", "decision")):  # the decision newest: it would win a tie
+            self.put_at(minute, kind, "deploy-freeze", "Deploy freeze")
+        self.assertEqual(self.refs("deploy freeze"), ["rule/deploy-freeze", "fact/deploy-freeze", "decision/deploy-freeze"])
+
+    def test_a_long_body_does_not_beat_a_short_exact_one(self):
+        self.put_at(1, "fact", "build-box-ssh", "Build box SSH", "ssh build-box.local")
+        self.put_at(2, "fact", "build-box-history", "Build box history", "build box " * 40 + LONG_PROSE)
+        self.assertEqual(self.refs("build box"), ["fact/build-box-ssh", "fact/build-box-history"])
+
+    def test_a_decision_matches_on_its_go_lines_and_picks_not_its_prose(self):
+        body = 'Accepted.\n\nGo line: "Ship the zebra"\nPublish: push v1 to narwhal\n\nThe card\'s prose: unicorn.'
+        self.put_at(1, "decision", "ship-it", "Ship it", body + "\n" + "x " * 1000 + "\nGo line: okapi",
+                    {"picks": "b", "destination": "example/repo (main)"})
+        self.put_at(2, "fact", "unicorn", "A fact", "Its body counts: unicorn.")
+        for q in ("zebra", "narwhal", "repo", "ship"):
+            self.assertEqual(self.refs(q), ["decision/ship-it"], q)
+        self.assertEqual(self.refs("unicorn"), ["fact/unicorn"])
+        self.assertEqual(self.refs("okapi"), [])  # a go line past the first 2,000 characters isn't read
+
+    def test_a_search_over_every_kind_shows_three_decisions_unless_asked_for_more(self):
+        for n in range(5):
+            self.put_at(n, "decision", f"ship-zebra-{n}", f"Ship zebra {n}")
+        self.put_at(9, "fact", "notes", "Notes", "A zebra, once.")  # ranks below every decision
+        three = ["decision/ship-zebra-4", "decision/ship-zebra-3", "decision/ship-zebra-2", "fact/notes"]
+        self.assertEqual(self.refs("zebra"), three)
+        self.assertEqual(self.refs("zebra", limit=4), three)  # the cap comes before the limit
+        self.assertEqual(len(self.refs("zebra", kind="decision")), 5)
+        self.assertEqual(len(self.refs("zebra", decision_cap=None)), 6)
+        self.assertEqual(len(self.refs("")), 6)  # no query, no cap: a listing of everything
+
+    def test_a_sql_store_reads_only_the_top_of_a_decision(self):
+        if isinstance(self.st, ref.MemoryStore):
+            self.skipTest("nothing to fetch")
+        self.put_at(1, "decision", "long", "Long card", "x " * 3000)
+        self.put_at(2, "fact", "long", "Long fact", "y " * 3000)
+        seen = {}
+        real = ref._rank
+        with mock.patch.object(ref, "_rank", lambda rows, *a: seen.update({r["kind"]: len(r["body"]) for r in rows}) or real(rows, *a)):
+            self.st.search("long")
+        self.assertEqual(seen, {"decision": ref.SEARCH_DECISION_CHARS, "fact": 6000})
+
+    def test_equal_scores_go_newest_first_then_by_ref(self):
+        self.put_at(1, "fact", "b-tie", "Tie", "same words")
+        self.put_at(1, "fact", "a-tie", "Tie", "same words")
+        self.put_at(2, "fact", "c-tie", "Tie", "same words")
+        for _ in range(3):
+            self.assertEqual(self.refs("tie"), ["fact/c-tie", "fact/a-tie", "fact/b-tie"])
+
+
+class StoreContract(RankingContract):
     def store(self):
         raise NotImplementedError
 
@@ -207,6 +357,9 @@ class MemoryStoreTest(StoreContract, unittest.TestCase):
         for k in ("verified_at", "updated_at"):
             self.st.entries[(kind, id_)][k] -= timedelta(days=days, minutes=5)
 
+    def stamp(self, kind, id_, at):
+        self.st.entries[(kind, id_)]["updated_at"] = at
+
 
 class SqliteStoreTest(StoreContract, unittest.TestCase):
     def store(self):
@@ -218,6 +371,10 @@ class SqliteStoreTest(StoreContract, unittest.TestCase):
         at = (ref._now() - timedelta(days=days, minutes=5)).isoformat()
         with self.st._conn() as c:
             c.execute("UPDATE ref_entries SET verified_at=?, updated_at=? WHERE kind=? AND id=?", (at, at, kind, id_))
+
+    def stamp(self, kind, id_, at):
+        with self.st._conn() as c:
+            c.execute("UPDATE ref_entries SET updated_at=? WHERE kind=? AND id=?", (at.isoformat(), kind, id_))
 
     def test_the_default_file_is_private_and_survives_a_restart(self):
         self.st.put("fact", "kept", "Kept", "body", {"a": 1})
@@ -364,6 +521,10 @@ class PgStoreTest(StoreContract, unittest.TestCase):
         with self.st._conn() as c:  # Postgres stamps its own clock (now()), which a test can't patch
             c.execute("UPDATE ref_entries SET verified_at = now() - make_interval(days => %s, mins => 5), updated_at = now() - make_interval(days => %s, mins => 5) WHERE kind=%s AND id=%s",
                       (days, days, kind, id_))
+
+    def stamp(self, kind, id_, at):
+        with self.st._conn() as c:
+            c.execute("UPDATE ref_entries SET updated_at=%s WHERE kind=%s AND id=%s", (at, kind, id_))
 
     def test_fuzzy_ids(self):
         self.st.put("machine", "m4-pro", "M4 Pro")
