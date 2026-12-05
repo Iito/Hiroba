@@ -244,7 +244,12 @@ def cut_line(v: str) -> str:
 PUBLISH = re.compile(r"\bP(?:ublish|UBLISH)\w*+(\s*+(?:\([^)\n]{0,30}+\)|`[^`\n]{0,20}+`)?\s*+\**+)\s*+:", re.A)
 PUBLISH_AT_START = re.compile(r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+publish\w*+([^:\n]{0,40}+):", re.I | re.A)  # a line's own label
 _AT_START = r"^[\s>*_+-]*+(?:\d+[.)]\s*+)?[*_]*+"  # possessive: a long run of * or _ costs its length
-_STEP_LABEL = re.compile(_AT_START + r"(?:push|merge)(\s*+(?:\([^)\n]{0,30}+\))?\s*+\**+)\s*+:", re.I | re.A)  # "Push:", "**Merge (prod):**"
+# "Push:", "**Merge (prod):**", "Push to main:": the word, then a space and up to 40 characters, before the colon
+# (not "push.json]:"). The label's words are read with the value ("Push to fix/x: abc1234").
+_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)(\s*+(?:\([^)\n]{0,30}+\))?\s*+\**+|\s[^:\n"“”`]{0,40}+)\s*+:""", re.I | re.A)
+# Any Publish word and a colon, mid-line and in any case: not a label by itself ("nothing published: ..."), but one
+# whose text names main fails closed ("... and then publish: push abc to main").
+_PUBLISH_ANY = re.compile(r"\bpublish\w*+[^:\n`]{0,40}+:", re.I | re.A)  # a colon in code ("`Publish: x`") is the code's
 _PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I | re.A)
 _LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 # The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
@@ -312,10 +317,10 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
         if not step.strip():
             continue
         own = bool(_WRITES.search(step))
-        if _PR_OPEN.search(step) and not own:
+        if _NONPUB_STEP.match(step) and _PR_OPEN.search(step) and not own:
             writes = publish
             continue
-        if not own and _NONPUB.search(step) and not _MAIN.search(step):  # "delete branch x", "post the comment"
+        if not own and _NONPUB_STEP.match(step) and not _MAIN.search(step):  # "delete branch x", "post the comment"
             writes = publish
             continue
         if any_main and _MAIN.search(step):
@@ -328,9 +333,16 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
     return False
 
 
-# Verbs that publish nothing: a Publish step made of them alone is one click, unless it names main.
-_NONPUB = re.compile(r"\b(?:open|create|raise|file|delete|remove|post|comment|reply|close|retarget|edit|rename|label|"
-                     r"request|approve|review)(?:s|d|ed|ing)?\b", re.I | re.A)
+# A step that is, from its first word, an action that publishes nothing: delete a branch, post a comment, close,
+# open, retarget or edit a PR, ask for or give a review. "PR #12 after review" is not one (it only mentions one).
+_NONPUB_STEP = re.compile(
+    r"^[\s\W\d]*+(?:(?:I|we|then|also|and|first|next)\s+)*"
+    r"(?:(?:delete|remove)[sd]?\s+(?:the\s+)?(?:(?:remote|local|merged)\s+)?branch(?:es)?\b"
+    r"|(?:post|leave|add)(?:s|ed)?\s+(?:the\s+|a\s+)?comment|comments?\s+on\b|repl(?:y|ies)\s+to\b"
+    r"|close[sd]?\s+(?:the\s+)?(?:PR|pull\s+request|issue|#\d)"
+    r"|(?:open|create|raise|file)(?:s|ed|ing)?\s+(?:(?:a|an|the|its|draft|new)\s+)*(?:PRs?|pull\s+requests?|MRs?)\b"
+    r"|(?:retarget|edit|rename)(?:s|ed|ing)?\s+(?:the\s+)?(?:PR|pull\s+request|#\d)"
+    r"|request(?:s|ed)?\s+(?:a\s+)?review|approve[sd]?\s+(?:the\s+)?(?:PR|#\d))", re.I | re.A)
 # The prose tier ("**Go = ...**" lines, option bullets): only a positive statement that a step pushes, merges,
 # fast-forwards, tags, commits or lands on main counts. Sentences and clauses are read apart; a negated one, main
 # as a base ("off main", "from main", "based on main") and a PR into main without a merge say nothing about main.
@@ -382,6 +394,8 @@ def _line_labels(line: str) -> list:
     if m is not None:
         out.append(("publish", m.group(1).strip(" *_"), line[m.end():]))
     elif "publish" in low and (m := _label_at_start(line, _PUBLISH_START)) is not None:
+        out.append(("publish", "", line[m.end():]))
+    elif "publish" in low and (m := _first_label(line, _PUBLISH_ANY)) is not None and _MAIN.search(line[m.end():]):
         out.append(("publish", "", line[m.end():]))
     if "go" in low:
         if (m := _first_label(line, GO_LINE)) is not None:
@@ -487,7 +501,7 @@ def _hit(kind: str, label: str, raw: str) -> bool:
     if not _WORD.search(raw):  # a step that names nothing: an empty label with no list, or the one past STEP_CAP
         return True
     if kind == "publish":
-        return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
+        return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(f"{label} {raw}" if label else raw, publish=True)
     return moves_main(raw, any_main=True)
 
 
