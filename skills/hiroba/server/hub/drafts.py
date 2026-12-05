@@ -341,8 +341,8 @@ def _line_labels(line: str) -> list:
     if "go" in low:
         if (m := _first_label(line, GO_LINE)) is not None:
             out.append(("go", "", line[m.end():]))
-        if (m := _first_label(line, _GO_SAYS)) is not None:
-            out.append(("says", "", line[m.end():]))
+        if (m := _first_label(line, _GO_SAYS)) is not None:  # its label is "=" or ":", which form it is
+            out.append(("says", "=" if "=" in m.group() else ":", line[m.end():]))
     if "**(" in line and OPTION.match(line):
         out.append(("option", "", line))
     return out
@@ -391,7 +391,7 @@ def _list_below(lines: list, i: int, seen: dict) -> tuple:
     return items, i, inner
 
 
-_NOTHING = re.compile(r"""[\s*_`'"“”‘’]+""")
+_WORD = re.compile(r"[A-Za-z0-9]")  # a value with none of these names nothing: bold marks, quotes, ".", "..."
 
 
 def _step(kind: str, label: str, rest: str, line: str):
@@ -399,9 +399,9 @@ def _step(kind: str, label: str, rest: str, line: str):
     shown = line.strip() if kind == "option" else line_value(rest)
     if kind == "says":
         shown = shown.split("**", 1)[0].strip()
-    # Whether the label has a step is decided on the raw text, not on what line_value leaves of it: only bold marks,
-    # quotes and blanks count as nothing ("**Publish:**", 'Go line: ""' with its steps in a list below).
-    empty = kind != "option" and not _NOTHING.sub("", rest)
+    # Whether the label has a step is decided on the raw text, not on what line_value leaves of it, and a value with
+    # no letter or digit is no step ("**Publish:**", 'Go line: ""', "Go line: ."): its steps are in the list below.
+    empty = kind != "option" and not _WORD.search(rest)
     return None if empty else (kind, label, shown, line if kind == "option" else rest, line)
 
 
@@ -423,12 +423,12 @@ def _steps(masked: str) -> list:
                 continue
             items, i, inner = _list_below(lines, i, seen)
             out += [(kind, label, line_value(it), it, line) for it in items]
-            if not items and kind == "publish":
-                out.append((kind, label, "", "", line))
+            if not items and (kind != "says" or label == "="):  # a bare "go:" is prose ("ready to go:")
+                out.append((kind, label, "", "", line))  # an empty label with nothing readable below it: fail closed
             for item_line, item_labels in inner:
                 for k, lab, r in item_labels:
                     st = _step(k, lab, r, item_line)
-                    if st is not None or k == "publish":
+                    if st is not None or k != "says" or lab == "=":
                         out.append(st or (k, lab, "", "", item_line))
     return out
 
@@ -436,7 +436,7 @@ def _steps(masked: str) -> list:
 def _hit(kind: str, label: str, raw: str) -> bool:
     """Whether one step makes its card a prod go: a Publish step that might touch main (or names nothing), a go line
     or "Go =" line that names main or moves a branch with no other named, an option that moves main."""
-    if not _NOTHING.sub("", raw):  # a step that names nothing: an empty Publish label, or the one past STEP_CAP
+    if not _WORD.search(raw):  # a step that names nothing: an empty label with no list, or the one past STEP_CAP
         return True
     if kind == "publish":
         return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
@@ -448,7 +448,7 @@ def _hit(kind: str, label: str, raw: str) -> bool:
 def _reason(kind: str, label: str, shown: str, raw: str, line: str) -> str:
     """How the confirm step names a step that made its card a prod go: the step, with its label, or the label's
     own line when the step is empty, so it never shows a bare title or a label with no step."""
-    if not _NOTHING.sub("", raw):
+    if not _WORD.search(raw):
         return line.replace("**", "").strip()
     if kind != "option" and line_value(raw) != shown:  # shown left part of what triggered it out: show the raw text
         shown = raw.strip()
