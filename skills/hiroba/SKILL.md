@@ -167,7 +167,7 @@ Destination: hiroba roadmap
 
 ## Acting on the log
 
-Each line in `decisions.jsonl` looks like `{"ts", "path", "action", "note", "sha"}`, plus `"confirmed": true` on an approval given through **Confirm prod go** (act on a prod go only when it has it), plus `"owner"` when the card belongs to a session: the one that posted it with `as`, else the one holding a live claim on it, else the one whose `board.py status --card` points at it. Act on a line whose `owner` is another session only if that session asked you to.
+Each line in `decisions.jsonl` looks like `{"ts", "path", "action", "note", "sha"}`, plus `"confirmed": true` on the approval of a prod go given through **Confirm prod go** (act on a prod go only when it has it), plus `"owner"` when the card belongs to a session: the one that posted it with `as`, else the one holding a live claim on it, else the one whose `board.py status --card` points at it. Act on a line whose `owner` is another session only if that session asked you to.
 
 A card's version gets one approval line (`accepted` or `chose`): a retried click is not logged again, and any other click on that version is refused until the card is reopened. A second line for the same card and sha comes only after a `reopened` line.
 

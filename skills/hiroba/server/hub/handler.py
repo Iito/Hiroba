@@ -794,7 +794,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, got) if got else self.send(404, b"not found", "text/plain")
         # A decision that publishes to main is a prod go as well (prod_go reads its Publish and go lines): checked
         # on the bytes read, before the item, sha and record steps, so the version recorded is the version checked.
-        if approves and body.get("confirmed") is not True and prod_go(rel.as_posix(), data.decode("utf-8", errors="replace")):
+        prod = approves and prod_go(rel.as_posix(), data.decode("utf-8", errors="replace"))
+        if prod and body.get("confirmed") is not True:
             return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
         if path == "/api/decision" and body.get("item") is not None:
             return self.decision_item(rel, data, body)
@@ -805,7 +806,8 @@ class Handler(BaseHTTPRequestHandler):
             bad = self.report_click(rel, data, body["action"], note)
             if bad:
                 return self.send(400, bad.encode(), "text/plain")
-            got = record(rel.as_posix(), body["action"], note, data, confirmed=approves and body.get("confirmed") is True)
+            # "confirmed" in the log means the hub held this version to Confirm prod go and got it, nothing less
+            got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
             if got is None:
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
             if got.get("replay") and got.get("sha") != sha(data):
