@@ -2164,6 +2164,13 @@ class HirobaTest(unittest.TestCase):
         ("Go:\n" + "- step\n" * 50, False),
         # A step exists by its raw text, not by what the display keeps of it.
         ("**Go =** **merge PR #3 into main**", True),
+        # A value with no letter or digit is no step: the list below is read, and with none the label fails closed.
+        ("Go line: .\n- git push origin main", True),
+        ("Go: ...\n- merge PR #3 into main", True),
+        ("Go line: .", True),
+        ("**Go =** ...", True),
+        ("Go line: .\n- git push origin fix/x", False),
+        ("We are ready to go:", False),  # prose, not a Go line
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
