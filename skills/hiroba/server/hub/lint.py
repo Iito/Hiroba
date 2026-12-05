@@ -62,13 +62,17 @@ def _go_line_warning(name: str, text: str, masked: str) -> list:
 
 def _publish_warning(publish: list) -> list:
     """Rule 10: an explicit Publish, Push or Merge step that takes Confirm prod go only because its branch is a plain
-    word the hub cannot tell from main. Asked as the click path asks it (moves_main on the step with its label, every
-    step publishing): it counts, and still counts with `strict` off only if it names main or a tag, which is not this."""
+    word the hub cannot tell from main. Asked as the click path asks it: moves_main on the value and on the label with
+    the value, every step publishing, a Push or Merge label's steps with no non-publishing exemption; and it still
+    counts with `strict` off only if it names main or a tag, which is not this case."""
     for label, v in publish:
-        if not v or (label and not label.startswith("(")) or re.search(r"\b(?:main|master)\b", label, re.I):
+        short = bool(re.match(r"(?i)(?:push|merge)\b", label)) or not label or label.startswith("(")
+        if not v or not short or re.search(r"\b(?:main|master)\b", label, re.I):
             continue  # nothing to read, a long label (prose that uses the word), or a label that names main
-        step = f"{label} {v}" if label else v
-        if moves_main(step, publish=True) and not moves_main(step, publish=True, strict=False):
+        texts = [v] + ([f"{label} {v}"] if label else [])
+        nonpub = not re.match(r"(?i)(?:push|merge)\b", label)
+        if any(moves_main(t, publish=True, nonpub=nonpub) for t in texts) \
+                and not any(moves_main(t, publish=True, strict=False, nonpub=nonpub) for t in texts):
             return [f"The publish step \"{v[:40]}\" names no branch the hub can tell from main, so Go takes a second click: "
                     "write the branch in backticks or with a / - _ (fix/x), unless main is meant."]
     return []

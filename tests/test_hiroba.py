@@ -2494,6 +2494,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.lint_dec(card % "Publish: delete branch ranker"), [])
         got = self.lint_dec(card % "Push: PR #12 into next")  # a Push or Merge label is a publish step too
         self.assertEqual(len(got), 1, got)
+        self.assertEqual(len(self.lint_dec(card % "Merge: PR #12 into next")), 1)
+        self.assertEqual(self.lint_dec(card % "Push: PR #12 into `next`"), [])
+        self.assertEqual(len(self.lint_dec(card % "Merge: delete branch ranker")), 1)  # a Merge label's steps merge, whatever they say
         self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[go] x"), [])  # a go card asks for it already
         self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[done] x"), [])
 
