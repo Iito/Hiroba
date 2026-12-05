@@ -301,7 +301,7 @@ def _label_at_start(line: str, pat: re.Pattern):
     return m if m is not None and not _in_code_span(line, m.end() - 1) else None
 
 
-def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: bool = False) -> bool:
+def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: bool = False, nonpub: bool = True) -> bool:
     """Whether a Publish or go line might push, merge, fast-forward or tag on main or master. The line is split
     into steps (at commas, "and", "then", "&&"); a step without a verb of its own takes the one before it ("push to
     fix/x, main"), and in a Publish line every step publishes. A publishing step counts unless it positively names
@@ -309,7 +309,8 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
     that names main or master counts; with `any_main` (a go line) any step that names main or master counts, whatever
     its verb ("land fix/x on main", "reset main"). Opening a pull request, into main or not, moves nothing, nor
     does a step whose only verbs publish nothing (delete a branch, post a comment, close or retarget a PR) unless
-    it names main."""
+    it names main; an opened PR only when it names main in no other way than as the PR's base. With `nonpub` off
+    (a Push or Merge label's steps) neither is skipped."""
     if _TAGS.search(line):  # the tag rule
         return True
     writes = publish
@@ -317,10 +318,10 @@ def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: 
         if not step.strip():
             continue
         own = bool(_WRITES.search(step))
-        if _NONPUB_STEP.match(step) and _PR_OPEN.search(step) and not own:
+        if nonpub and not own and _NONPUB_STEP.match(step) and _PR_OPEN.search(step) and not _MAIN.search(_PR_TO_MAIN.sub(" ", step)):
             writes = publish
             continue
-        if not own and _NONPUB_STEP.match(step) and not _MAIN.search(step):  # "delete branch x", "post the comment"
+        if nonpub and not own and _NONPUB_STEP.match(step) and not _MAIN.search(step):  # "delete branch x", "post the comment"
             writes = publish
             continue
         if any_main and _MAIN.search(step):
@@ -356,7 +357,7 @@ _MAIN_AS_BASE = re.compile(r"\b(?:off|from|based\s+on|on\s+top\s+of|against|behi
                            r"\s+(?:the\s+)?[`'\"]?(?:origin/)?(?:main|master)\b[`'\"]?"
                            r"|\b(?:main|master)['’]s\b"  # "main's commits"
                            r"|\b(?:main|master)[`'\"]?\s+into\s+[`'\"]?(?!main\b|master\b)[\w./-]+", re.I | re.A)  # "merging main into next"
-_PR_TO_MAIN = re.compile(r"\b(?:PRs?|pull\s+requests?|MRs?)\b[^,;.]{0,60}?\b(?:into|to|against|on)\s+[`'\"]?(?:origin/)?(?:main|master)\b",
+_PR_TO_MAIN = re.compile(r"\b(?:PRs?|pull\s+requests?|MRs?)\b(?:[^,;.]|\.(?=\S)){0,60}?\b(?:into|to|against|on)\s+[`'\"]?(?:origin/)?(?:main|master)\b",
                          re.I | re.A)
 
 
@@ -389,9 +390,11 @@ def _line_labels(line: str) -> list:
     "option" (an option bullet, whose text is the whole line)."""
     out, low = [], line.lower()  # the substring checks skip the patterns on the many lines that can't match
     m = (_label_at_start(line, PUBLISH_AT_START) or _first_label(line, PUBLISH)) if "publish" in low else None
-    if m is None and ("push" in low or "merge" in low):
-        m = _label_at_start(line, _STEP_LABEL)
-    if m is not None:
+    if m is None and ("push" in low or "merge" in low) and (m := _label_at_start(line, _STEP_LABEL)) is not None:
+        # a Push or Merge label keeps its word ("Push to fix/x"): its steps push or merge, whatever else they say
+        word = re.search(r"(?i)push|merge", m.group()).group()
+        out.append(("publish", (word + m.group(1)).strip(" *_"), line[m.end():]))
+    elif m is not None:
         out.append(("publish", m.group(1).strip(" *_"), line[m.end():]))
     elif "publish" in low and (m := _label_at_start(line, _PUBLISH_START)) is not None:
         out.append(("publish", "", line[m.end():]))
@@ -423,10 +426,11 @@ def _plain(masked: str) -> str:
 
 def _list_below(lines: list, i: int, seen: dict) -> tuple:
     """The list items from line `i` on, each with its continuation lines (indented, or lazy: right below it, not
-    a list item, a heading or a label), the index of the first line after them, and the items that are labelled
-    lines themselves ("- Merge: PR #3 into main"), as (line, labels): such an item is a step of the list and its
-    own label too. Blank lines may sit between items; a line that is a label but no item ends the list. Every line
-    is read once, and past STEP_CAP items one more step ("") stands for the rest."""
+    a list item or a heading), the index of the first line after them, and the items and continuation lines that
+    are labelled lines themselves ("- Merge: PR #3 into main"), as (line, labels): such a line is part of the list
+    and a label of its own too. Blank lines may sit between items; a label that is neither an item nor a
+    continuation ends the list. Every line is read once, and past STEP_CAP items one more step ("") stands for the
+    rest."""
     items, inner, gap = [], [], False
     while i < len(lines):
         line = lines[i]
@@ -439,8 +443,10 @@ def _list_below(lines: list, i: int, seen: dict) -> tuple:
             items.append(m.group(1))
             if labels:
                 inner.append((line, labels))
-        elif m is None and not labels and items and (line[:1] in " \t" or not gap) and not line.lstrip().startswith("#"):
-            items[-1] += " " + line.strip()
+        elif m is None and items and (line[:1] in " \t" or not gap) and not line.lstrip().startswith("#"):
+            items[-1] += " " + line.strip()  # a continuation line, labelled or not: the list goes on after it
+            if labels:
+                inner.append((line, labels))  # and a label of its own
         else:
             if m is not None:  # past STEP_CAP
                 items.append("")
@@ -501,7 +507,11 @@ def _hit(kind: str, label: str, raw: str) -> bool:
     if not _WORD.search(raw):  # a step that names nothing: an empty label with no list, or the one past STEP_CAP
         return True
     if kind == "publish":
-        return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(f"{label} {raw}" if label else raw, publish=True)
+        # The value on its own, the label, and the two read together: the label's words can add a reason, never
+        # take one away. A Push or Merge label's steps get no non-publishing exemption.
+        nonpub = not re.match(r"(?i)(?:push|merge)\b", label)
+        return (bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True, nonpub=nonpub)
+                or bool(label) and moves_main(f"{label} {raw}", publish=True, nonpub=nonpub))
     return moves_main(raw, any_main=True)
 
 
