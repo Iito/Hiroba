@@ -322,7 +322,7 @@ A message prints as `#12 from hiroba-dev (k7q2) at 10:00`: answer with `--to k7q
 The hub keeps a shared reference (on by default; `ADMIN.md`, "Reference store setup"): what machines exist, what a project's conventions are, what a term means, what the user decided. **Look there before asking another session**, and record the answer once a question is settled, so the next session doesn't ask again.
 
 ```bash
-board.py ref search build box claim                     # ranked: kind/id, title, snippet
+board.py ref search build box claim                     # ranked: kind/id, title, "checked 12d ago", snippet
 board.py ref get machine/build-box                      # body, fields, source, links
 board.py ref set fact/<id> --as <you> --title "<one line>" --body "<details>"   # "-" reads stdin
 board.py ref set fact/<id> --as <you> --version 3 --body "<new details>"       # updates name the version you read
