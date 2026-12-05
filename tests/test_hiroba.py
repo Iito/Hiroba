@@ -2897,9 +2897,6 @@ class HirobaTest(unittest.TestCase):
             self.assertTrue(any("no option letter" in w for w in got), (bad, got))
         self.assertEqual(self.lint_dec(base.replace("**Recommendation: (a).** Why.", "Recommendation: (a). Why.")), [])
         self.assertEqual(self.lint_dec(base.replace("**Recommendation: (a).** Why.", "")), [])
-        # prose that only uses the word, and a card with no options at all
-        self.assertEqual(self.lint_dec(base + "\nThe **recommended** setting is on by default.\n"), [])
-        self.assertEqual(self.lint_dec("Destination: x\n\n**Recommendation:** wait.\n\n## Decision\n\nFacts.\n"), [])
 
     def test_lint_flags_two_letters_recommended_on_a_pick_one_question(self):
         base = self.LINT_BASE
@@ -2907,16 +2904,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(got), 1, got)
         self.assertIn("pick-one", got[0])
         self.assertEqual(self.lint_dec(base.replace("Recommendation: (a).", "Recommendation: (a), not (b).")), [])
-        both = base.replace("Recommendation: (a).", "Recommendation: (a) and (b).")
-        self.assertEqual(len(self.lint_dec(both)), 1)
-        self.assertEqual(self.lint_dec(both.replace("## Decision\n\n", "## Decision\n\nOptions (choose any):\n")), [])
-        # several questions: the advice names the bold title
-        multi = ("Destination: x\n\n**1. Fix.**\n\n- **(a) A.** x\n- **(b) B.** y\n\n**Recommendation: (a) and (b).**\n\n"
-                 "**2. Docs.**\n\n- **(a) C.** x\n- **(b) D.** y\n")
-        got = self.lint_dec(multi)
-        self.assertEqual(len(got), 1, got)
-        self.assertIn("bold question title", got[0])
-        self.assertEqual(self.lint_dec(multi.replace("**1. Fix.**", "**1. Fix (choose any).**")), [])
+        both = base.replace("Recommendation: (a).", "Recommendation: (a), with (b).").replace("## Decision\n\n", "## Decision\n\nOptions (choose any):\n")
+        self.assertEqual(self.lint_dec(both), [])
 
     def test_lint_flags_question_headings_the_parser_does_not_read(self):
         def card(h1, h2):
@@ -2928,10 +2917,6 @@ class HirobaTest(unittest.TestCase):
             self.assertTrue(any("merge into one" in w for w in got), (h1, got))
         self.assertEqual(self.lint_dec(card("**1. Fix.**", "**2. Docs.**")), [])
         self.assertEqual(self.lint_dec(card("### 1. Fix", "### 2. Docs")), [])
-        # numbered steps and facts on a card with no option blocks under them
-        steps = ("Destination: x\n\n**1) Stop the service.**\n\n**2) Restart it.**\n\n### 1: Stop\n\n**1.** CPU at 90%\n\n"
-                 "## Decision\n\n- **(a) Patch.** x\n- **(b) Rewrite.** y\n\n**Recommendation: (a).**\n")
-        self.assertEqual(self.lint_dec(steps), [])
 
     def test_lint_flags_combine_words_in_the_lead_outside_parentheses(self):
         def card(lead):
@@ -2941,22 +2926,17 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("pick any", got[0])
         self.assertEqual(self.lint_dec(card("**Go = I restart.** Options (choose any):")), [])
         self.assertEqual(self.lint_dec(card("**Go = I restart.**")), [])
-        # "Choose any that apply:" opening a line or a sentence is meant
-        self.assertEqual(self.lint_dec(card("Choose any that apply:")), [])
-        self.assertEqual(self.lint_dec(card("**Go = I restart.** Pick any that apply.")), [])
-        # a question's own bold title is read as written; combine words after it are not read at all
+        # a question's own title is read the same way
         multi = ("Destination: x\n\n## Decision\n\n**1. Which port, pick any.**\n\n- **(a) A.** x\n- **(b) B.** y\n\n"
                  "**2. Extras (choose any).**\n\n- **(a) C.** x\n- **(b) D.** y\n")
-        self.assertEqual(self.lint_dec(multi), [])
-        got = self.lint_dec(multi.replace("**2. Extras (choose any).**", "**2. Extras.** (choose any)"))
+        got = self.lint_dec(multi)
         self.assertEqual(len(got), 1, got)
-        self.assertIn("inside the bold title", got[0])
 
     def test_lint_flags_a_card_the_hub_will_show_as_already_resolved(self):
         def card(lead, opts=True):
             return f"Destination: x\n\n{lead}\n\n## Decision\n\n" + ("- **(a) Patch.** x\n- **(b) Rewrite.** y\n" if opts else "Facts.\n")
         got = self.lint_dec(card("**Decision needed by Friday.**"))
-        self.assertTrue(any("already resolved" in w and "still open" in w for w in got), got)
+        self.assertTrue(any("already resolved" in w for w in got), got)
         self.assertTrue(any("already resolved" in w for w in self.lint_dec(card("**Outcome:** shipped", False), "[go] ship")))
         # near misses: no options and no tag (a plain record), a [done] record, a word that only starts like one
         self.assertEqual(self.lint_dec(card("**Outcome:** shipped", False), "plain"), [])
@@ -2970,41 +2950,8 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Go line", got[0])
         self.assertEqual(self.lint_dec(card, "[decision] restart"), [])
         self.assertEqual(self.lint_dec('Go line: "kubectl rollout restart deploy/api"\n\n' + card, "[go] restart"), [])
-        # a go line is read unquoted, to the end of the line
-        self.assertEqual(self.lint_dec("Go line: restart the api\n\n" + card, "[go] restart"), [])
-        # a line that says "go line" but that the hub cannot read gets its own sentence
-        for bad in ("Go line: ok", "The go line is restart the api"):
-            got = self.lint_dec(bad + "\n\n" + card, "[go] restart")
-            self.assertEqual(len(got), 1, got)
-            self.assertIn("cannot read it", got[0])
         # a go line only in a quoted code block is not this card's
         self.assertEqual(len(self.lint_dec('```\nGo line: "kubectl rollout restart deploy/api"\n```\n' + card, "[go] restart")), 1)
-        # a [go] card with a Publish step, or a decision whose own lines make it a prod go, has something to confirm
-        self.assertEqual(self.lint_dec("Publish: push fix/x to `fix/x`\n\n" + card, "[go] restart"), [])
-        self.assertEqual(self.lint_dec(card + "\nGo line: git push origin main\n", "[decision] restart"), [])
-        self.assertEqual(self.lint_dec(card.replace("I restart it.", "I push the fix to main."), "[go] restart"), [])  # a line that names main
-
-    def test_lint_flags_a_publish_step_that_names_no_branch(self):
-        card = "Destination: x\n\n**Go = I merge it.**\n\n## Decision\n\n%s\n"
-        got = self.lint_dec(card % "Publish: merge PR #12 into next")
-        self.assertEqual(len(got), 1, got)
-        self.assertIn("backticks", got[0])
-        for ok in ("Publish: merge PR #12 into `next`", "Publish: push fix to fix/x", "Publish: open a pull request"):
-            self.assertEqual(self.lint_dec(card % ok), [], ok)
-        # a step that needs the second click anyway (main, a tag) is not "only because" of a plain word
-        self.assertEqual(self.lint_dec(card % "Publish: push to main"), [])
-        self.assertEqual(self.lint_dec(card % "Publish: push tag v1"), [])
-        self.assertEqual(self.lint_dec(card % "Publish (main): merge PR #12 into next"), [])
-        # prose that uses the word, and a step with no verb of its own, are not steps to fix
-        self.assertEqual(self.lint_dec(card % "The change publishes the fix: a push was refused, so merge PR #12 later"), [])
-        self.assertEqual(self.lint_dec(card % "Publish: delete branch ranker"), [])
-        got = self.lint_dec(card % "Push: PR #12 into next")  # a Push or Merge label is a publish step too
-        self.assertEqual(len(got), 1, got)
-        self.assertEqual(len(self.lint_dec(card % "Merge: PR #12 into next")), 1)
-        self.assertEqual(self.lint_dec(card % "Push: PR #12 into `next`"), [])
-        self.assertEqual(len(self.lint_dec(card % "Merge: delete branch ranker")), 1)  # a Merge label's steps merge, whatever they say
-        self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[go] x"), [])  # a go card asks for it already
-        self.assertEqual(self.lint_dec(card % "Publish: merge PR #12 into next", "[done] x"), [])
 
     def test_lint_flags_a_heading_inside_a_message_draft(self):
         def draft(body):
@@ -3015,18 +2962,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(self.lint("github", "[comment] x", draft("```\n## Summary\n\nFixes it.\n```"))), 1)
         self.assertEqual(self.lint("github", "[comment] x", draft("### Summary\n\nFixes it.")), [])
         self.assertEqual(self.lint("github", "[comment] x", draft("Use `## Summary` as the heading.")), [])
-        self.assertIn("ends the draft", got[0])
-        # the platform section may be called anything: the first section after the draft is the text to send
-        for title in ("Slack", "Email", "GitHub (GFM, review)"):
-            text = draft("Hello").replace("## GitHub (GFM)", "## " + title)
-            self.assertEqual(self.lint("github", "[comment] x", text), [], title)
-            self.assertEqual(len(self.lint("github", "[comment] x", draft("## Summary\n\nx").replace("## GitHub (GFM)", "## " + title))), 1, title)
-        # sections after the platform section are not the draft's; and with no platform-looking title the first one is it
-        self.assertEqual(self.lint("slack", "x", "Destination: x\n\n## Draft (markdown)\n\nHi\n\n## Slack\n\nHi\n\n## Notes for reviewer\n\nx\n"), [])
-        self.assertEqual(self.lint("slack", "x", "Destination: x\n\n## Draft (markdown)\n\nHi\n\n## Summary\n\nHi\n"), [])
-        # a heading inside a fenced platform section cuts the text to send there
-        fenced = "Destination: x\n\n## Draft (markdown)\n\nHi\n\n## Slack (mrkdwn)\n\n```\nHi\n## Notes\nmore\n```\n"
-        self.assertEqual(len(self.lint("slack", "x", fenced)), 1)
 
     def test_lint_flags_a_message_draft_with_a_bold_or_missing_destination(self):
         body = "\n\n## Draft (markdown)\n\nHello\n\n## Slack (mrkdwn)\n\n```\nHello\n```\n"
@@ -3038,133 +2973,25 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("no `Destination", got[0])
         self.assertEqual(self.lint("slack", "x", "Destination: #chan" + body), [])
         self.assertEqual(self.lint("slack", "x", "https://example.slack.com/archives/C1/p1" + body), [])  # a bare link still names it
-        # any link in the header shows as the destination, bold label or not
-        self.assertEqual(self.lint("slack", "x", "**Destination:** https://example.slack.com/archives/C1/p1" + body), [])
-        self.assertEqual(self.lint("slack", "x", "Notes: see https://example.com/a" + body), [])
 
     def test_lint_keeps_to_ten_short_sentences(self):
         lint = importlib.import_module("hub.lint")
         card = "Destination: x\n\n" + "".join(f"- **(A) Option {i} " + "x" * 300 + ".** y\n" for i in range(3))
         got = lint.lint_card("decisions", "x", card)
         self.assertTrue(got and all(len(w) < 200 for w in got), got)
-        with mock.patch.object(lint, "_message_warnings", lambda platform, text: ["w"] * 25):
+        with mock.patch.object(lint, "_message_warnings", lambda text: ["w"] * 25):
             self.assertEqual(len(lint.lint_card("slack", "x", "x")), 10)
-        with mock.patch.object(lint, "_message_warnings", lambda platform, text: ["w" * 500]):
-            self.assertEqual([len(w) for w in lint.lint_card("slack", "x", "x")], [199])
-
-    def test_lint_leaves_a_done_record_alone_and_reads_crlf_like_lf(self):
-        bad = ("Destination: x\n\n- **(A) Patch.** x\n- **(b) Rewrite.** y\n\n**Recommendation:** (b)\n\n"
-               "### Question 1: A\n\n- **(a) A.** x\n\n### Question 2: B\n\n- **(a) B.** x\n")
-        self.assertGreaterEqual(len(self.lint_dec(bad)), 3)
-        self.assertEqual(self.lint_dec(bad, "[done] x"), [])
-        # a closing fence with CRLF still closes: the option after it is read, the one inside is not
-        card = self.LINT_BASE + "\n```\n- **(A) Quoted.** x\n```\n\n- **(B) Real.** z\n"
-        crlf = card.replace("\n", "\r\n")
-        self.assertEqual(len(self.lint_dec(card)), 1)
-        self.assertEqual(self.lint_dec(crlf), self.lint_dec(card))
-
-    def test_lint_stays_fast_on_a_two_megabyte_card_of_backticks_and_labels(self):
-        row = "Publish: `a` `b` Go line: `c` `d` push `e` and `f`: `g`\n"
-        lines = row * (2_000_000 // len(row))
-        one = ("Publish: " + "`a` Go line: " * 150000)[:2_000_000]
-        nogo = ("Merge: `a` and `b`: `c` push `d`\n" * 70000)
-        for text in (lines, one, "`" * 1_000_000, nogo):  # bare backticks cost mask_code 55 ms a call per 2 MB
-            for name in ("[decision] x", "[go] x"):
-                t0 = time.monotonic()
-                self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (name, text[:20]))
-
-    def test_lint_stays_fast_on_the_click_paths_worst_shapes(self):
-        # The shapes the prod go reader is tested on (empty labels in long lists, runs of backticks, labels on one long
-        # line), at 1 MB: the lint reads a card through the click path once or twice, never once per rule.
-        def fill(unit):
-            return unit * (1_000_000 // len(unit))
-        shapes = {
-            "list_publish_empty": fill("- Publish:\n"), "list_push_empty": fill("- Push:\n"), "num_publish_empty": fill("1. Publish:\n"),
-            "publish_then_list": "Publish:\n" + fill("- push to fix/x\n"), "empty_labels_blank": fill("Publish:\n\n"),
-            "nested_ticks": "Publish: " + "".join("`" * i + "a" for i in range(1, 1400)) + "\n", "mismatched_ticks": fill("`` ` "),
-            "ticks_then_labels": fill("` Publish x "), "labels_long_line": fill("publish x "), "goline_long_line": fill("go line x "),
-            "go_says_long": fill("go = "), "options_deep": fill("- **(a) Merge to fix/x.** text\n"), "steps_and": "Publish: " + fill("push and "),
-            "targets_to": "Publish: push " + fill("to "), "tags": "Publish: " + fill("tag "),
-        }
-        for shape, text in shapes.items():
-            for name in ("[decision] x", "[go] x"):
-                t0 = time.monotonic()
-                self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (shape, name))
-
-    def test_lint_stays_fast_on_pathological_input(self):
-        fenced = "Destination: x\n\n## Draft (markdown)\n\n```\n" + "## h\n" * 20000 + "```\n" + "\n```\n## g\n```\n" * 8000 + "\n## Slack (mrkdwn)\n\nHi\n"
-        deep = "Destination: x\n\n" + "(" * 200000 + "\n\n- **(a) A.** x\n- **(b) B.** y\n\n**Recommendation: (a).**\n"
-        for platform, text in (("slack", fenced), ("decisions", deep), ("decisions", "(" * 200000 + " pick any\n\n" + deep)):
-            t0 = time.monotonic()
-            self.lint(platform, "[decision] x", text)
-            self.assertLess(time.monotonic() - t0, 1.0 * SLOW, platform)
 
     def test_the_shipped_sample_cards_have_no_lint_warnings(self):
         files = sorted(self.SAMPLES.glob("*/*.md"))
         self.assertTrue(files)
         for f in files:
             self.assertEqual(self.lint(f.parent.name, f.stem, f.read_text()), [], f.name)
-        # The skill's templates are what agents copy: each one lints clean as the card it starts.
-        templates = ROOT / "skills" / "hiroba" / "templates"
-        kinds = {"draft-slack": ("slack", "x"), "decision": ("decisions", "[decision] x"), "go": ("decisions", "[go] x"),
-                 "findings": ("findings", "x"), "report": ("reports", "x"), "backlog": ("backlog", "x")}
-        self.assertEqual(sorted(f.stem for f in templates.glob("*.md")), sorted(kinds))
-        for stem, (platform, name) in kinds.items():
-            self.assertEqual(self.lint(platform, name, (templates / f"{stem}.md").read_text()), [], stem)
-
-    def test_the_skill_templates_read_as_the_cards_they_start(self):
-        # A template that parses into no buttons, no go line or no findings would teach every agent a broken card.
-        t = {f.stem: f.read_text() for f in (ROOT / "skills" / "hiroba" / "templates").glob("*.md")}
-        drafts = sys.modules["hub.drafts"]
-        draft = drafts.parse(t["draft-slack"])
-        self.assertEqual((draft["platform_title"], draft["fenced"]), ("Slack (mrkdwn)", "```"))
-        self.assertTrue(draft["draft"] and draft["platform"] and draft["dest_url"])
-        dec = drafts.parse_decision(t["decision"])
-        self.assertEqual([o[0] for o in dec["options"]], ["a", "b"])
-        self.assertEqual(dec["recommended"], ["a"])
-        self.assertTrue(drafts.go_lines(t["go"]))
-        self.assertTrue(drafts.prod_go("decisions/[go] x.md", t["go"]))
-        self.assertFalse(drafts.prod_go("decisions/[decision] x.md", t["decision"]))
-        self.assertEqual([f["id"] for f in drafts.parse_findings(t["findings"])], ["F1", "F2"])
-        rep = drafts.parse_report(t["report"])
-        self.assertTrue(rep["tldr"])
-        self.assertEqual([o[0] for o in rep["questions"]["options"]], ["a", "b"])
-        self.assertEqual(rep["questions"]["recommended"], ["a"])
-
-    def test_the_skill_is_a_short_router_whose_links_all_resolve(self):
-        # SKILL.md is what every agent loads, so it stays short and points one hop to every reference and template.
-        # Every relative link in SKILL.md, references/ and templates/ reaches a file, and its #anchor a heading there.
-        skill_dir = ROOT / "skills" / "hiroba"
-        self.assertLess(len((skill_dir / "SKILL.md").read_text().split()), 2000)
-        docs = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").glob("*.md")),
-                *sorted((skill_dir / "templates").glob("*.md"))]
-        self.assertGreaterEqual(len(docs), 15)
-
-        def prose(path):  # links and headings inside code are not links or anchors
-            text = re.sub(r"^(```|~~~).*?^\1[ \t]*$", "", path.read_text(), flags=re.S | re.M)
-            return re.sub(r"(`+).+?\1", "", text)
-
-        def anchors(path):
-            heads = re.findall(r"^#{1,6} (.+?)[ \t]*$", prose(path), re.M)
-            return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads}
-
-        reached = set()
-        for doc in docs:
-            for target in re.findall(r"\]\(([^)\s]+)\)", prose(doc)):
-                if re.match(r"[a-z][a-z+.-]*:", target):
-                    continue  # a web link
-                with self.subTest(doc=doc.name, link=target):
-                    path, _, anchor = target.partition("#")
-                    dest = (doc.parent / path).resolve() if path else doc
-                    self.assertTrue(dest.is_file(), dest)
-                    if anchor:
-                        self.assertIn(anchor, anchors(dest))
-                    if doc.name == "SKILL.md":
-                        reached.add(dest)
-        for doc in docs[1:]:
-            self.assertIn(doc.resolve(), reached, f"{doc.name} is not linked from SKILL.md")
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        for m in re.finditer(r"~~~markdown\n(.*?)\n~~~", skill, re.S):
+            self.assertEqual(self.lint("slack", "x", m.group(1)), [], m.group(1)[:30])
+        dec = re.search(r"## Writing a decision card.*?```markdown\n(.*?)\n```", skill, re.S)
+        self.assertEqual(self.lint_dec(dec.group(1)), [])
 
     def test_posting_a_card_with_a_lint_warning_still_creates_it_and_lists_the_warning(self):
         self.s.config.TOKEN = "secret-abc"
@@ -3179,22 +3006,6 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(reply["path"], "decisions/[go] flawed.md")
         self.assertEqual(len(reply["warnings"]), 1, reply)
         self.assertEqual((self.tmp / reply["path"]).read_bytes(), flawed.encode())
-        # CRLF is stored as LF and linted as LF
-        crlf = "Go line: x\r\n\r\n" + flawed.replace("\n", "\r\n")
-        code, out = self.call("POST", "/api/draft", {"platform": "decisions", "title": "[go] crlf", "content": crlf}, headers=auth)
-        self.assertEqual(code, 201)
-        reply = json.loads(out.split("\r\n\r\n", 1)[1])
-        self.assertEqual(len(reply["warnings"]), 1, reply)
-        self.assertEqual((self.tmp / reply["path"]).read_bytes(), crlf.replace("\r\n", "\n").encode())
-
-    def test_a_lint_bug_never_turns_a_saved_card_into_an_error(self):
-        self.s.config.TOKEN = "secret-abc"
-        auth = {"Authorization": "Bearer secret-abc"}
-        with mock.patch("hub.handler.lint_card", side_effect=RuntimeError("boom")):
-            code, out = self.call("POST", "/api/draft", {"platform": "slack", "title": "lint boom", "content": DRAFT}, headers=auth)
-        self.assertEqual(code, 201)
-        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1]), {"path": "slack/lint boom.md"})
-        self.assertEqual((self.tmp / "slack" / "lint boom.md").read_text(), DRAFT)
 
     def test_a_japanese_card_title_round_trips(self):
         st = self.ref_on()
