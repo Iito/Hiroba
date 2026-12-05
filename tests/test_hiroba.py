@@ -1759,6 +1759,40 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(seen)
         self.assertEqual(len(seen), len(set(seen)))
 
+    def test_a_card_built_to_slow_the_prod_go_check_is_read_in_one_pass(self):
+        """Empty labels whose list items are labels again, long runs of * or _ before a label, and 2 MB cards of
+        the shapes that cost most: each read in well under a second, and what the confirm step shows stays short."""
+        from hub import drafts
+        def timed(text):
+            drafts._READ_CACHE.clear()  # time the reading itself, not the cache
+            t0 = time.perf_counter()
+            got = drafts.prod_go("decisions/[decision] x.md", text), drafts.confirm_text(text, "x")
+            self.assertLess(time.perf_counter() - t0, 1.0, repr(text[:30]))
+            return got
+        for unit in ("- Publish:\n", "- publish\n", "- **Merge:**\n", "1. Push:\n", "> - Publish:\n"):
+            self.assertTrue(timed(unit * 40000)[0], unit)  # each an empty label: a step that names no branch
+        for line in ("*" * 40000 + "x publish\n", "_" * 40000 + "push: x\n", " >*_+-" * 8000 + "merge: x\n"):
+            timed(line)
+        mb = 2_000_000
+        for unit in ("- Publish:\n", "```\n", "Publish: push to fix/x\r\n", "publish x ", "Publish" + "x" * 39 + " ",
+                     "- **(a) Merge to fix/x.** text\n", "    code\n", "`go line: x` "):
+            timed(unit * (mb // len(unit)))
+        for line in ("Publish: push " + "to " * (mb // 3), "Publish: open " + "the " * (mb // 4) + "x", "Publish: push " + "a.b-c:d " * (mb // 8)):
+            timed(line + "\n")
+        # The confirm step names at most REASONS_CAP lines and CONFIRM_MAX characters.
+        ok, shown = timed("".join(f"Publish: push 1a2b3c4 to main, step {i} of a long list of steps\n" for i in range(5000)))
+        self.assertTrue(ok)
+        self.assertLessEqual(len(shown), drafts.CONFIRM_MAX + 1)
+        self.assertTrue(shown.endswith("…"))
+        # One reading per card: the card page's prod go flag and confirm text, and the Inbox's kind and card, share it.
+        rel = "decisions/[decision] read once.md"
+        (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\n\n## Decision\n")
+        for path in ("/" + urllib.parse.quote(rel), "/"):
+            drafts._READ_CACHE.clear()
+            with mock.patch.object(drafts, "_steps", wraps=drafts._steps) as steps:
+                self.assertEqual(self.call("GET", path)[0], 200)
+            self.assertEqual(sum(1 for c in steps.call_args_list if "read once" not in c.args[0] and "1a2b3c4" in c.args[0]), 1, path)
+
     def test_a_publish_to_main_retry_after_the_card_is_gone_gets_its_receipt_only_confirmed(self):
         rel = "decisions/[decision] ship it.md"
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\n\n## Decision\n\nShip.\n")
