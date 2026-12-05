@@ -1609,6 +1609,19 @@ class HirobaTest(unittest.TestCase):
         self.call("POST", "/api/decision", {"path": one, "action": "reopened", "note": "", "sha": self.sha(one)})
         self.approve({"path": one, "action": "accepted", "note": "", "sha": self.sha(one)})
 
+    def test_the_inbox_offers_recommended_only_when_it_answers_every_question(self):
+        part = "decisions/[decision] half recommended.md"
+        (self.tmp / part).write_text("## Decision\n\n**1. Which.**\n\n- **(a) A.** x\n- **(b) B.** y\n\n**Recommendation: (b).**\n\n"
+                                     "**2. When.**\n\n- **(a) Now.** x\n- **(b) Later.** y\n")
+        full = "decisions/[decision] all recommended.md"
+        (self.tmp / full).write_text((self.tmp / part).read_text() + "\n**Recommendation: (a).**\n")
+        page = self.call("GET", "/")[1]
+        card = lambda rel: re.search(rf"<article [^>]*data-path='{re.escape(rel)}'.*?</article>", page, re.S).group(0)
+        self.assertNotIn("★ Recommended", card(part))  # it would send "1:b", which the hub refuses
+        self.assertIn("data-rec=''", card(part))
+        self.assertIn("★ Recommended (1:b 2:a)", card(full))
+        self.assertEqual(self.call("POST", "/api/decision", {"path": part, "action": "chose", "note": "1:b", "sha": self.sha(part)})[0], 400)
+
     # A decision card's lead line, and whether it needs the second click (Confirm prod go): a card that publishes
     # to main does, one that publishes elsewhere doesn't.
     PUBLISH_ROWS = (
