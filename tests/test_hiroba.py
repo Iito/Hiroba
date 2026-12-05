@@ -2156,6 +2156,14 @@ class HirobaTest(unittest.TestCase):
         ("\\`Publish: push 1a2b3c4 to main\\`", True),
         ("Intro\r\n\r\n```\r\nexample\r\n```\r\n\r\nPublish: push 1a2b3c4 to main", True),
         ("Intro\r\n\r\n```\r\nPublish: push 1a2b3c4 to main\r\n```\r\n", False),
+        # Code is found on the raw text, as the page renders it: a fullwidth backtick or # makes no span or heading.
+        ("｀Publish: push 1a2b3c4 to main｀", True),
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n＃ then fast-forward main", True),
+        # The step past STEP_CAP names nothing, in a go list as in a Publish list.
+        ("Go:\n" + "- step\n" * 51, True),
+        ("Go:\n" + "- step\n" * 50, False),
+        # A step exists by its raw text, not by what the display keeps of it.
+        ("**Go =** **merge PR #3 into main**", True),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
@@ -2203,6 +2211,8 @@ class HirobaTest(unittest.TestCase):
         # It shows the whole step, past a quoted part, and names an empty label's own line rather than the title.
         (self.tmp / rel).write_text("Publish: `git push origin fix/x` then fast-forward main\n")
         self.assertIn("data-goline='`git push origin fix/x` then fast-forward main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        (self.tmp / rel).write_text("**Go = restart the api.** Then I merge fix/x into main.\n")
+        self.assertIn("Then I merge fix/x into main", self.call("GET", "/" + urllib.parse.quote(rel))[1].split("data-goline='")[1].split("'")[0])
         (self.tmp / rel).write_text("**Publish (two steps):**\n\nWe push, then we tag.\n")
         self.assertIn("data-goline='Publish (two steps):'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
 
