@@ -61,43 +61,26 @@ public struct MenuLine: Equatable {
     }
 }
 
-/// One of the counts the menu bar can show. Settings turns each on or off; the menu always has them all.
-public enum GlanceKind: String, CaseIterable, Identifiable {
-    case working, blocked, cards
-
-    public var id: String { rawValue }
-
-    /// Its name in Settings → Show in the Menu Bar.
-    public var title: String {
-        switch self {
-        case .working: return "Sessions Working"
-        case .blocked: return "Sessions Blocked on You"
-        case .cards: return "Cards Waiting for You"
-        }
-    }
-}
-
 public enum MenuText {
     /// One count in the menu bar itself: an SF Symbol and its number, with what it means for the tooltip.
     public struct Glance: Equatable {
-        public var kind: GlanceKind
         public var symbol: String
         public var count: Int
         public var meaning: String
     }
 
     /// What the menu bar shows at a glance, left to right: sessions working, sessions blocked on you (a blocker, or
-    /// waiting in a tab), and cards waiting for you, those Settings shows. A zero is left out, so a quiet hub is the
-    /// bare logo.
-    public static func glance(_ state: HubState, showing: Set<GlanceKind> = Set(GlanceKind.allCases)) -> [Glance] {
+    /// waiting in a tab), and cards waiting for you. A zero is left out, so a quiet hub is the bare logo. Settings →
+    /// Show Counts in the Menu Bar hides them all together; the menu keeps them.
+    public static func glance(_ state: HubState) -> [Glance] {
         guard case .ok(let s) = state else { return [] }
         let all = [
-            Glance(kind: .working, symbol: "bolt.fill", count: s.sessions.working, meaning: "sessions working"),
-            Glance(kind: .blocked, symbol: "hand.raised.fill", count: s.sessions.blocked + s.sessions.waiting,
+            Glance(symbol: "bolt.fill", count: s.sessions.working, meaning: "sessions working"),
+            Glance(symbol: "hand.raised.fill", count: s.sessions.blocked + s.sessions.waiting,
                    meaning: "sessions blocked on you"),
-            Glance(kind: .cards, symbol: "tray.full.fill", count: s.inbox.needYou, meaning: "cards waiting for you"),
+            Glance(symbol: "tray.full.fill", count: s.inbox.needYou, meaning: "cards waiting for you"),
         ]
-        return all.filter { $0.count > 0 && showing.contains($0.kind) }
+        return all.filter { $0.count > 0 }
     }
 
     /// The SF Symbol in place of Hiroba's logo: a warning when the hub can't be read, else nil (the logo).
@@ -107,8 +90,8 @@ public enum MenuText {
     }
 
     /// The counts as one line, for the tooltip and for tests: "2 sessions working, 3 sessions blocked on you".
-    public static func glanceText(_ state: HubState, showing: Set<GlanceKind> = Set(GlanceKind.allCases)) -> String {
-        glance(state, showing: showing).map { "\($0.count) \($0.meaning)" }.joined(separator: ", ")
+    public static func glanceText(_ state: HubState) -> String {
+        glance(state).map { "\($0.count) \($0.meaning)" }.joined(separator: ", ")
     }
 
     public static func lines(_ state: HubState, host: String) -> [MenuLine] {

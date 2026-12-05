@@ -15,10 +15,10 @@ struct HirobaMenuApp: App {
             // One Text with the symbols inline: a menu bar label draws a single text run reliably, a stack of views
             // not always.
             let icon = MenuText.symbol(model.state).map { Image(systemName: $0) } ?? Image(nsImage: Logo.image)
-            MenuText.glance(model.state, showing: model.shown).reduce(Text(icon)) { line, g in
+            (model.showCounts ? MenuText.glance(model.state) : []).reduce(Text(icon)) { line, g in
                 line + Text("  ") + Text(Image(systemName: g.symbol)) + Text(" \(g.count)")
             }
-            .help(MenuText.glanceText(model.state, showing: model.shown))
+            .help(MenuText.glanceText(model.state))
         }
         .menuBarExtraStyle(.menu)
     }
@@ -29,16 +29,15 @@ final class Model: ObservableObject {
     @Published var state: HubState = .loading
     @Published var config: HubConfig?
     @Published var launchAtLogin = SMAppService.mainApp.status == .enabled
-    /// The counts the menu bar shows (Settings → Show in the Menu Bar). All of them until the user hides one.
-    @Published var shown: Set<GlanceKind> {
-        didSet { UserDefaults.standard.set(shown.map(\.rawValue).sorted(), forKey: Model.shownKey) }
+    /// Settings → Show Counts in the Menu Bar: on until the user turns it off. The menu shows the counts either way.
+    @Published var showCounts: Bool {
+        didSet { UserDefaults.standard.set(showCounts, forKey: Model.showCountsKey) }
     }
-    private static let shownKey = "menuBarCounts"
+    private static let showCountsKey = "showCounts"
     private var timer: Timer?
 
     init() {
-        let saved = UserDefaults.standard.stringArray(forKey: Model.shownKey)
-        shown = saved.map { Set($0.compactMap(GlanceKind.init(rawValue:))) } ?? Set(GlanceKind.allCases)
+        showCounts = UserDefaults.standard.object(forKey: Model.showCountsKey) as? Bool ?? true
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -93,11 +92,6 @@ final class Model: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    func showing(_ kind: GlanceKind) -> Binding<Bool> {
-        Binding(get: { self.shown.contains(kind) },
-                set: { on in if on { self.shown.insert(kind) } else { self.shown.remove(kind) } })
-    }
-
     func local(_ action: LocalHub.Action) {
         LocalHub().run(action)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.refresh() }
@@ -131,14 +125,12 @@ struct MenuContent: View {
         Divider()
         Button("Refresh") { model.refresh() }.keyboardShortcut("r")
         Menu("Settings") {
-            // The menu above keeps every count; these only choose what the menu bar shows.
-            Text("Show in the Menu Bar")
-            ForEach(GlanceKind.allCases) { kind in
-                Toggle(kind.title, isOn: model.showing(kind))
-            }
-            Divider()
+            // The menu above keeps every count; this only hides them from the menu bar.
+            Toggle("Show Counts in the Menu Bar", isOn: $model.showCounts)
             Toggle("Launch at Login", isOn: Binding(get: { model.launchAtLogin },
                                                     set: { _ in model.toggleLaunchAtLogin() }))
+            Divider()
+            Button("More…") { model.open("settings") }  // the hub's own Settings page
         }
         Button("Quit Hiroba Menu") { NSApplication.shared.terminate(nil) }.keyboardShortcut("q")
     }
