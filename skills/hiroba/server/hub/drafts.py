@@ -171,24 +171,133 @@ def line_value(rest: str) -> str:
     return v.strip()
 
 
-def go_lines(text: str) -> list:
-    """Every go line of a card, whole, in order. One in a code block or an inline code span is a quoted example's,
-    not this card's. A value under 6 characters is not a go line."""
+def _labelled(masked: str, label: re.Pattern, least: int) -> list:
+    """The value of every `label` line of an already masked text, in order, leaving out one in an inline code span."""
     out = []
-    for line in mask_code(text).split("\n"):
+    for line in masked.split("\n"):
         pos = 0
-        while (m := GO_LINE.search(line, pos)) is not None:
+        while (m := label.search(line, pos)) is not None:
             if not _in_code_span(line, m.start()):
                 v = line_value(m.group(1))
-                if len(v) >= 6:
+                if len(v) >= least:
                     out.append(v)
                 break
             pos = m.start() + 1
     return out
 
 
+def go_lines(text: str) -> list:
+    """Every go line of a card, whole, in order. One in a code block or an inline code span is a quoted example's,
+    not this card's. A value under 6 characters is not a go line."""
+    return _labelled(mask_code(text), GO_LINE, 6)
+
+
 def cut_line(v: str) -> str:
     return v if len(v) <= LINE_MAX else v[:LINE_MAX].rstrip() + "…"
+
+
+# ---------- prod go: the cards that need Go, then Confirm prod go ----------
+
+# A decision card's "Publish: push <sha> to fix/x": what the agent publishes on Go, read from the card's lead. The
+# label may carry bold marks and up to 40 characters before its colon ("**Publish**:", "Publish (prod):"), and a
+# lead line that starts with the word Publish but has no such colon is a publish step too.
+PUBLISH = re.compile(r"""\bpublish\b([^:\n"“”`]{0,40}):(.*)""", re.I)
+_PUBLISH_START = re.compile(r"^[\s>*_+-]*(?:\d+[.)]\s*)?[*_]*publish\b", re.I)
+# A step that moves a branch, and the branch main or master.
+_WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
+_MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I)
+_STEPS = re.compile(r"[,;]|&&|\b(?:and|then)\b", re.I)
+# Opening a pull request (into main or anywhere) moves no branch.
+_PR_OPEN = re.compile(r"\b(?:open|create|raise|file)(?:s|ed|ing)?\b(?:\s+(?:a|an|the|draft|new))*\s+(?:PRs?|pull\s+requests?|MRs?)\b", re.I)
+# Where a step goes, as a name to check with _branch: "to fix/x", "into `next`", "push origin fix/x", "HEAD:fix/x".
+_NAME = r"""([`'"“]?)([^\s`'"”]+)[`'"”]?"""
+_TARGETS = (re.compile(r"\b(?:to|into|onto)\s+(?:the\s+)?(?:branch\s+)?" + _NAME, re.I),
+            re.compile(r"\bpush(?:\s+--?[\w-]+)*\s+[\w.-]+\s+" + _NAME, re.I),
+            re.compile(r"(?<!\S)[\w./^~@-]+:" + _NAME))
+_SHA_WORD = re.compile(r"[0-9a-f]{7,40}", re.I)
+# The tag rule, kept apart so it can be dropped on its own: a line that tags anything needs the second click.
+_TAGS = re.compile(r"\btag(?:s|ged|ging)?\b", re.I)
+
+
+def _branch(quote: str, name: str) -> bool:
+    """Whether a step's target is positively a branch: in quotes or backticks, or with a "/", "-" or "_" in it
+    ("fix/x", "release-2"). A plain word ("to land the fix"), a URL, a host path, a PR, a commit sha is not."""
+    name = name.rstrip(").,;:!?*") if not quote else name
+    if (not re.fullmatch(r"[A-Za-z0-9][\w./-]*", name) or _SHA_WORD.fullmatch(name) or "." in name.split("/")[0] and "/" in name
+            or re.search(r"(?:^|/)pulls?/\d", name, re.I) or re.fullmatch(r"PRs?", name, re.I)):
+        return False
+    return bool(quote) or bool(re.search(r"[/_-]", name))
+
+
+def _named(step: str, bare: bool) -> bool:
+    """Whether a step names its branch positively. `bare`: a step that borrowed its verb ("push to fix/x, fix/y")
+    may be the name alone."""
+    if any(_branch(m.group(1), m.group(2)) for pat in _TARGETS for m in pat.finditer(step)):
+        return True
+    m = re.fullmatch(r"\s*" + _NAME + r"\s*", step) if bare else None
+    return bool(m and _branch(m.group(1), m.group(2)))
+
+
+def publish_lines(text: str) -> list:
+    """The card's publish steps, as (label, value), from its lead (before the first "## " heading; the whole card
+    when nothing comes before one), outside code. A "Publish ...:" line gives its label and what follows the colon;
+    a lead line that starts with Publish and has no colon gives ("", the rest of it)."""
+    masked = mask_code(text)
+    lead = re.split(r"^## ", masked, maxsplit=1, flags=re.M)[0]
+    out = []
+    for line in (lead if lead.strip() else masked).split("\n"):
+        pos, m = 0, None
+        while (m := PUBLISH.search(line, pos)) is not None and _in_code_span(line, m.start()):
+            pos = m.start() + 1
+        if m is not None:
+            out.append((m.group(1).strip(" *_"), line_value(m.group(2))))
+        elif (start := _PUBLISH_START.match(line)) and not _in_code_span(line, start.end() - 1):
+            out.append(("", line_value(line[start.end():])))
+    return out
+
+
+def moves_main(line: str, publish: bool = False) -> bool:
+    """Whether a Publish or go line might push, merge, fast-forward or tag on main or master. The line is split
+    into steps (at commas, "and", "then", "&&"); a step without a verb of its own takes the one before it ("push to
+    fix/x, main"), and in a Publish line every step publishes. A publishing step counts unless it positively names
+    a branch that isn't main or master (fail closed: "merge PR #145", "push to origin"). Opening a pull request,
+    into main or not, moves nothing."""
+    if _TAGS.search(line):  # the tag rule
+        return True
+    writes = publish
+    for step in _STEPS.split(line):
+        if not step.strip():
+            continue
+        own = bool(_WRITES.search(step))
+        if _PR_OPEN.search(step) and not own:
+            writes = publish
+            continue
+        writes = writes or own
+        if not writes or _TAGS.search(step):
+            continue
+        if _MAIN.search(step) or not _named(step, bare=not own):
+            return True
+    return False
+
+
+def prod_go(rel: str, text: str) -> bool:
+    """Whether a card needs Go, then Confirm prod go. `rel` is its path in the drafts folder ("decisions/x.md"),
+    `text` its content. A card named "[go] ..." always does, in any folder. A card in decisions/ also does when a
+    Publish line in its lead, or its go line, pushes, merges, fast-forwards or tags on main (moves_main). The
+    server's check, the card page and the Inbox all ask this, so they can't disagree."""
+    parts = rel.split("/")
+    if parts[-1].lower().startswith("[go]"):
+        return True
+    if len(parts) < 2 or parts[0] != "decisions":
+        return False
+    return (any(_MAIN.search(label) or _TAGS.search(label) or moves_main(v, publish=True) for label, v in publish_lines(text))
+            or any(moves_main(v) for v in go_lines(text)))
+
+
+def confirm_text(text: str, title: str) -> str:
+    """What Confirm prod go says it authorizes: the card's go line, else its Publish lines, else its title."""
+    gl = go_lines(text) or ["; ".join(f"{label}: {v}" if label else v for label, v in publish_lines(text))]
+    return cut_line(gl[0]) if gl[0] else re.sub(r"^\[(go|done|decision)\]\s*", "", title, flags=re.I)
 
 
 def parse_decision(text: str) -> dict:

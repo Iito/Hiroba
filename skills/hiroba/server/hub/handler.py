@@ -42,7 +42,7 @@ from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allow
 from hub.push import (push_keys, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
-                        parse_decision, parse_report, parse_findings, rebuild, resolved_line, set_resolution, unanswered)
+                        parse_decision, parse_report, parse_findings, prod_go, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
 from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, lan_open, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
@@ -71,6 +71,7 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
 IMAGE_MAX = 5 * 1024 * 1024
 IMAGE_JSON_MAX = IMAGE_MAX * 4 // 3 + 4096  # the upload is base64 in JSON
 IMAGE_NAME = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
+SHA_HEX = re.compile(r"[0-9a-f]{64}")  # a card version's sha (store.sha), the name of its file in the history
 # Anything under the drafts folder can be agent-written: sandboxed, with no scripts, a file can't act as this
 # origin (which carries the reviewer's sign-in cookie), and nosniff keeps a browser from reading it as HTML.
 FILE_HEADERS = {"Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'",
@@ -785,8 +786,16 @@ class Handler(BaseHTTPRequestHandler):
         except (FileNotFoundError, NotADirectoryError):
             # Gone, most likely because the agent acted on this approval and removed the card before the
             # page saw the answer: a retry of that same approval gets its receipt, anything else a 404.
+            # A retry of a prod go needs the confirm step too: the version it names is in the history.
+            if approves and body.get("confirmed") is not True and isinstance(body.get("sha"), str) and SHA_HEX.fullmatch(body["sha"]) \
+                    and prod_go(rel.as_posix(), version_text(body["sha"])):
+                return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
             got = replay_approval(rel.as_posix(), body["action"], note, body.get("sha")) if approves else None
             return self.send_json(200, got) if got else self.send(404, b"not found", "text/plain")
+        # A decision that publishes to main is a prod go as well (prod_go reads its Publish and go lines): checked
+        # on the bytes read, before the item, sha and record steps, so the version recorded is the version checked.
+        if approves and body.get("confirmed") is not True and prod_go(rel.as_posix(), data.decode("utf-8", errors="replace")):
+            return self.send(409, b"A [go] card needs Confirm prod go.", "text/plain")
         if path == "/api/decision" and body.get("item") is not None:
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
@@ -1517,6 +1526,7 @@ class Handler(BaseHTTPRequestHandler):
         relp = rel.as_posix()
         data = target.read_bytes()
         text = data.decode("utf-8", errors="replace")
+        isgo = prod_go(relp, text)  # what the server holds to Confirm prod go (the POST checks the same)
         info = parse(text)
         platform = rel.parts[0] if len(rel.parts) > 1 else ""
         st = load_state().get(relp, {})
@@ -1710,7 +1720,7 @@ class Handler(BaseHTTPRequestHandler):
                 prop = is_proposal(rel.as_posix())
                 decision_bar = (
                     "<div class='bar' id='vbar'><div class='in'>"
-                    f"<button class='ok' onclick='choose([])'>{'✓ Save' if prop else '✓ Authorize' if rel.name.lower().startswith('[go]') else '✓ Go ahead'}</button>"
+                    f"<button class='ok' onclick='choose([])'>{'✓ Save' if prop else '✓ Authorize' if isgo else '✓ Go ahead'}</button>"
                     + ("<button onclick=\"decide('rejected')\">Drop</button>" if prop else "<button onclick=\"decide('dismissed')\">Not now</button>")
                     + "<button onclick='edit(true)'>Edit</button>"
                     "<button onclick=\"decide('refresh')\" title='Update'>↻<span class='lbl'> Update</span></button><button onclick=\"decide('asked')\" title='Ask a question or add an instruction (does not decide)'>Ask</button><span class='sp'></span>"
@@ -1750,7 +1760,7 @@ class Handler(BaseHTTPRequestHandler):
         )
         attrs = (
             f"data-path='{esc(relp)}' data-sha='{sha(data)}' data-kind='{esc(platform)}' "
-            f"data-ctype='{esc(ctype)}' data-isgo='{'1' if rel.name.lower().startswith('[go]') else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
+            f"data-ctype='{esc(ctype)}' data-isgo='{'1' if isgo else '0'}' data-goline='{esc(go_line(text, rel.stem))}' "
             f"data-next='{esc(href(nxt) if nxt else '')}' data-prev='{esc(href(prv) if prv else '')}' "
             f"data-mentions='{esc(json.dumps(mentions))}' data-fmt='{esc(platform_table().get(platform, {}).get('format', 'text'))}' "
             f"data-sender='{esc(load_settings()['voice']['sender'] or 'You')}' "

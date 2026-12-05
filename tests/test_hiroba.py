@@ -1585,6 +1585,98 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": upper, "action": "accepted", "note": "",
                                                              "sha": self.sha(upper)})[0], 409)
 
+    # A decision card's lead line, and whether it needs the second click (Confirm prod go): a card that publishes
+    # to main does, one that publishes elsewhere doesn't.
+    PUBLISH_ROWS = (
+        ("Publish: push 1a2b3c4 to fix/x", False),
+        ("Publish: open PR fix/x into main", False),  # opening a pull request changes nothing on main
+        ("Publish: open PR x into next", False),
+        ("Publish: push 1a2b3c4 to fix/x, then open PR fix/x into main", False),
+        ("**Publish:** merge PR #12 into `next`.", False),  # a plain word is a branch only in backticks or quotes
+        ("Publish: git push origin fix/x", False),
+        ("Publish: git push origin HEAD:fix/x", False),
+        ("Publish: push 1a2b3c4 to fix/x and fix/y", False),
+        ("Publish (prod): push 1a2b3c4 to release-2", False),
+        ("Publish the fix to fix/x once CI is green", False),
+        ("Publish: push 1a2b3c4 to main", True),
+        ("Publish: merge PR #145", True),  # no branch named: fail closed
+        ("Publish: push tag v0.10.0 at 1a2b3c4", True),  # the tag rule
+        ("**Publish: git push origin HEAD:refs/heads/master**", True),
+        ("Publish: fast-forward to ea705e5", True),  # a commit, not a branch: fail closed
+        # Only a positively named branch other than main takes one click: a word, a URL or a remote is no branch.
+        ("Publish: merge PR #12 to land the fix", True),
+        ("Publish: push to https://github.com/o/r", True),
+        ("Publish: push to origin", True),
+        ("Publish: merge PR #12 into next", True),
+        # A step with no verb of its own takes the one before it.
+        ("Publish: push 1a2b3c4 to dev and main", True),
+        ("Publish: push 1a2b3c4 to fix/x, main", True),
+        ('Go line: "push 1a2b3c4 to fix/x, main"', True),
+        # The label may carry bold marks or a few words, and a line that starts with Publish counts without one.
+        ("**Publish**: push 1a2b3c4 to main", True),
+        ("Publish to main: PR #12", True),
+        ("Publish to main: push 1a2b3c4 to fix/x", True),  # the label names main: fail closed
+        ("Publish (prod): merge PR #12", True),
+        ("**Go = I ship it.** Publish (prod): merge PR #12", True),
+        ("Publish once CI is green", True),
+        ("Publish: PR #12", True),
+        ('Go line: "Merge PR #145 (next into main) and tag v0.10.0"', True),
+        ('Go line: "Fast-forward parley-dev main to ea705e5"', True),
+        ('Go line: "restart api-server in prod"', False),  # a go line that publishes nothing
+        # An example card quoted in code, or a Publish line after the lead, is not this card's.
+        ("Here is the format:\n\n```markdown\nPublish: push 1a2b3c4 to main\n```", False),
+        ("Write `Publish: push 1a2b3c4 to main` in the lead.", False),
+        ("Lead.\n\n## Notes\n\nPublish: push 1a2b3c4 to main", False),
+    )
+
+    def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
+        from hub.drafts import moves_main, prod_go
+        for line, want in self.PUBLISH_ROWS:
+            self.assertIs(prod_go("decisions/[decision] x.md", f"Destination: repo\n\n{line}\n\n## Decision\n\nDo it.\n"), want, line)
+        self.assertTrue(prod_go("decisions/[go] restart api.md", ""))
+        self.assertTrue(prod_go("slack/[GO] anything.md", "hi"))  # the name counts in any folder, as before
+        self.assertFalse(prod_go("slack/[reply] x.md", "Publish: push 1a2b3c4 to main\n"))  # the content only in decisions/
+        self.assertFalse(prod_go("[decision] x.md", "Publish: push 1a2b3c4 to main\n"))
+        # With nothing before the first heading, the whole card is its lead.
+        self.assertTrue(prod_go("decisions/[decision] x.md", "## Decision\n\nPublish: push 1a2b3c4 to main\n"))
+        # The tag rule is one condition: a tagging line needs the second click whatever else it says.
+        self.assertTrue(moves_main("push 1a2b3c4 to fix/x, tag it v1"))
+
+    def test_a_publish_to_main_card_needs_the_confirm_step_and_the_page_says_so(self):
+        """For every row: the card page's data-isgo and button, the Inbox's kind and what the POST enforces agree."""
+        for n, (line, want) in enumerate(self.PUBLISH_ROWS):
+            rel = f"decisions/[decision] publish {n}.md"
+            (self.tmp / rel).write_text(f"Destination: repo\n\n**Go = I publish.**\n\n{line}\n\n## Decision\n\nDo it.\n")
+            page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+            self.assertIn(f"data-isgo='{'1' if want else '0'}'", page, line)
+            self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
+            kind = re.search(rf"<article class='c (\w+)'[^>]*data-path='{re.escape(rel)}'", self.call("GET", "/")[1])
+            self.assertEqual(kind.group(1), "go" if want else "decision", line)
+            go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)}
+            if want:
+                self.assertEqual(self.call("POST", "/api/decision", go)[0], 409, line)
+                self.assertEqual(self.call("POST", "/api/decision", {**go, "action": "accepted"})[0], 409, line)
+                self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": "true"})[0], 409, line)
+            self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True} if want else go)[0], 200, line)
+            self.assertEqual((self.log()[-1]["path"], len(self.log())), (rel, n + 1), line)  # recorded once
+        # The confirm step names the go line, else the Publish lines, else the title.
+        rel = "decisions/[decision] two pushes.md"
+        (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\nPublish: push tag v1 at 1a2b3c4\n\n## Decision\n")
+        self.assertIn("data-goline='push 1a2b3c4 to main; push tag v1 at 1a2b3c4'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+
+    def test_a_publish_to_main_retry_after_the_card_is_gone_gets_its_receipt_only_confirmed(self):
+        rel = "decisions/[decision] ship it.md"
+        (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\n\n## Decision\n\nShip.\n")
+        go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel), "confirmed": True}
+        self.assertEqual(self.approve(go)["replay"], False)
+        (self.tmp / rel).unlink()  # the agent acted on it and removed the card
+        self.approve({k: v for k, v in go.items() if k != "confirmed"}, 409)
+        self.assertEqual(self.approve(go)["replay"], True)
+        self.assertEqual(len(self.log()), 1)
+        # The sha names a file in the history only when it is a sha: never a path to another card.
+        (self.tmp / "decisions" / "[decision] live.md").write_text("Publish: push 1a2b3c4 to main\n")
+        self.approve({**go, "confirmed": False, "sha": "../../decisions/[decision] live"}, 404)
+
     def test_a_card_title_may_use_the_reply_prefixes_commas_and_apostrophes(self):
         self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
