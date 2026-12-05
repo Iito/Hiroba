@@ -805,7 +805,7 @@ class Handler(BaseHTTPRequestHandler):
             bad = self.report_click(rel, data, body["action"], note)
             if bad:
                 return self.send(400, bad.encode(), "text/plain")
-            got = record(rel.as_posix(), body["action"], note, data)
+            got = record(rel.as_posix(), body["action"], note, data, confirmed=approves and body.get("confirmed") is True)
             if got is None:
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
             if approves:  # the receipt: what was recorded, or with "replay" what had been already

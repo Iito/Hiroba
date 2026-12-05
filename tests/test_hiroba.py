@@ -1717,6 +1717,7 @@ class HirobaTest(unittest.TestCase):
                 self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": "true"})[0], 409, line)
             self.assertEqual(self.call("POST", "/api/decision", {**go, "confirmed": True} if want else go)[0], 200, line)
             self.assertEqual((self.log()[-1]["path"], len(self.log())), (rel, n + 1), line)  # recorded once
+            self.assertIs(self.log()[-1].get("confirmed"), True if want else None, line)  # the log says it was confirmed
         # The confirm step names the go line, else the Publish lines, else the title.
         rel = "decisions/[decision] two pushes.md"
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\nPublish: push tag v1 at 1a2b3c4\n\n## Decision\n")

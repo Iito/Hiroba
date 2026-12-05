@@ -322,7 +322,8 @@ def replay_approval(rel: str, action: str, note: str, digest: str):
     return got or None
 
 
-def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "", once: bool = False):
+def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_sha: str = "", once: bool = False,
+           confirmed: bool = False):
     """Log a click and update the card's state, and return the entry logged, or None when the click was
     refused. With `item` (a finding id such as "F3") the click is for
     that one finding: its state key is "<rel>#F3", and `item_sha` (the finding's sha) is what it is
@@ -331,7 +332,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
     comes back; the check and the write happen under one lock, so two clicks at once record one.
     A card-wide approval is recorded once per version the same way: repeating it logs nothing and
     returns the first one's receipt (with "replay": True), and any other click on that version
-    returns None until the card is reopened (_replay)."""
+    returns None until the card is reopened (_replay). With `confirmed` (the click came through Confirm prod go)
+    the entry carries "confirmed": true, so an agent can check that a prod go was confirmed."""
     snapshot(rel, data)
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
@@ -344,6 +346,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             entry = {"ts": ts, "path": rel, "item": item, "action": action, "note": note, "sha": item_sha or sha(data)}
         else:
             entry = {"ts": ts, "path": rel, "action": action, "note": note, "sha": sha(data)}
+            if confirmed:
+                entry["confirmed"] = True
         key = f"{rel}#{item}" if item else rel
         held = state.get(key) or {}
         if once and held.get("sha") == entry["sha"] and held.get("status") in ("fix", "later", "wontfix"):
