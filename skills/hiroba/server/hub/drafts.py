@@ -237,11 +237,18 @@ def cut_line(v: str) -> str:
 
 # ---------- prod go: the cards that need Go, then Confirm prod go ----------
 
-# A decision card's "Publish: push <sha> to fix/x": what the agent publishes on Go, read from the card's lead. The
-# label may carry bold marks and up to 40 characters before its colon ("**Publish**:", "Publish (prod):"), and a
-# lead line that starts with the word Publish but has no such colon is a publish step too.
-PUBLISH = re.compile(r"""\bpublish\b([^:\n"“”`]{0,40}):""", re.I)
-_PUBLISH_START = re.compile(r"^[\s>*_+-]*(?:\d+[.)]\s*)?[*_]*publish\b", re.I)
+# A decision card's "Publish: push <sha> to fix/x": what the agent publishes on Go, read anywhere outside code. The
+# label is any word starting with "publish" ("Publishing:", "Published:"), anywhere on a line, or "Push:" or
+# "Merge:" at the start of one; it may carry bold marks and up to 40 characters before its colon ("**Publish**:",
+# "Publish (prod):"). A line that starts with such a word but has no such colon is a publish step too, and a
+# label with nothing after it takes the list right below it as its steps.
+PUBLISH = re.compile(r"\bpublish\w*([^:\n]{0,40}):", re.I)  # quotes and code allowed in the label
+_AT_START = r"^[\s>*_+-]*(?:\d+[.)]\s*)?[*_]*"
+_STEP_LABEL = re.compile(_AT_START + r"""(?:push|merge)\b([^:\n"“”`]{0,40}):""", re.I)
+_PUBLISH_START = re.compile(_AT_START + r"publish\w*", re.I)
+_LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
+# The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
+_GO_SAYS = re.compile(r"\bgo\s*[=:]", re.I)
 # A step that moves a branch, and the branch main or master.
 _WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
 _MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I)
@@ -277,28 +284,53 @@ def _named(step: str, bare: bool) -> bool:
     return bool(m and _branch(m.group(1), m.group(2)))
 
 
+def _label_at_start(line: str, pat: re.Pattern):
+    m = pat.match(line)
+    return m if m is not None and not _in_code_span(line, m.end() - 1) else None
+
+
 def publish_lines(text: str) -> list:
-    """The card's publish steps, as (label, value), from its lead (before the first "## " heading; the whole card
-    when nothing comes before one), outside code. A "Publish ...:" line gives its label and what follows the colon;
-    a lead line that starts with Publish and has no colon gives ("", the rest of it)."""
-    masked = mask_code(text)
-    lead = re.split(r"^## ", masked, maxsplit=1, flags=re.M)[0]
-    out = []
-    for line in (lead if lead.strip() else masked).split("\n"):
-        m = _first_label(line, PUBLISH)
+    """The card's publish steps, as (label, value), from anywhere in it outside code. A label line gives its label
+    and what follows the colon; a line that starts with a Publish word and has no colon gives ("", the
+    rest of it); a label with nothing after it gives one step per item of the list right below it, or ("", "")
+    when there is none, which counts as a step that names no branch."""
+    lines, out = mask_code(text).split("\n"), []
+    for i, line in enumerate(lines):
+        m = _first_label(line, PUBLISH) or _label_at_start(line, _STEP_LABEL)
         if m is not None:
-            out.append((m.group(1).strip(" *_"), line_value(line[m.end():])))
-        elif (start := _PUBLISH_START.match(line)) and not _in_code_span(line, start.end() - 1):
-            out.append(("", line_value(line[start.end():])))
+            label, v = m.group(1).strip(" *_"), line_value(line[m.end():])
+        elif (start := _label_at_start(line, _PUBLISH_START)) is not None:
+            label, v = "", line_value(line[start.end():])
+        else:
+            continue
+        if v:
+            out.append((label, v))
+            continue
+        steps, j = [], i + 1
+        while j < len(lines) and (not lines[j].strip() or (item := _LIST_STEP.match(lines[j]))):
+            if lines[j].strip():
+                steps.append(line_value(item.group(1)))
+            j += 1
+        out += [(label, st) for st in steps] or [(label, "")]
     return out
 
 
-def moves_main(line: str, publish: bool = False) -> bool:
+def _go_says(text: str) -> list:
+    """The values of a card's "**Go = ...**" and "Go: ..." lines outside code, up to the closing bold marks."""
+    return [v.split("**", 1)[0].strip() for v in _labelled(mask_code(text), _GO_SAYS, 1)]
+
+
+def _option_texts(text: str) -> list:
+    """The first line of every option bullet outside code ("- **(a) Merge now.** It lands on main.")."""
+    return [line for line in mask_code(text).split("\n") if OPTION.match(line)]
+
+
+def moves_main(line: str, publish: bool = False, strict: bool = True) -> bool:
     """Whether a Publish or go line might push, merge, fast-forward or tag on main or master. The line is split
     into steps (at commas, "and", "then", "&&"); a step without a verb of its own takes the one before it ("push to
     fix/x, main"), and in a Publish line every step publishes. A publishing step counts unless it positively names
-    a branch that isn't main or master (fail closed: "merge PR #145", "push to origin"). Opening a pull request,
-    into main or not, moves nothing."""
+    a branch that isn't main or master (fail closed: "merge PR #145", "push to origin"); with `strict` off only one
+    that names main or master counts. Opening a pull request, into main or not, moves nothing."""
     if _TAGS.search(line):  # the tag rule
         return True
     writes = publish
@@ -312,7 +344,7 @@ def moves_main(line: str, publish: bool = False) -> bool:
         writes = writes or own
         if not writes or _TAGS.search(step):
             continue
-        if _MAIN.search(step) or not _named(step, bare=not own):
+        if _MAIN.search(step) or (strict and not _named(step, bare=not own)):
             return True
     return False
 
@@ -320,15 +352,22 @@ def moves_main(line: str, publish: bool = False) -> bool:
 def prod_go(rel: str, text: str) -> bool:
     """Whether a card needs Go, then Confirm prod go. `rel` is its path in the drafts folder ("decisions/x.md"),
     `text` its content. A card named "[go] ..." always does, in any folder. A card in decisions/ also does when a
-    Publish line in its lead, or its go line, pushes, merges, fast-forwards or tags on main (moves_main). The
+    Publish step, its go line or an option might push, merge, fast-forward or tag on main (prod_go_reasons). The
     server's check, the card page and the Inbox all ask this, so they can't disagree."""
     parts = rel.split("/")
     if parts[-1].lower().startswith("[go]"):
         return True
-    if len(parts) < 2 or parts[0] != "decisions":
-        return False
-    return (any(_MAIN.search(label) or _TAGS.search(label) or moves_main(v, publish=True) for label, v in publish_lines(text))
-            or any(moves_main(v) for v in go_lines(text)))
+    return len(parts) > 1 and parts[0] == "decisions" and bool(prod_go_reasons(text))
+
+
+def prod_go_reasons(text: str) -> list:
+    """The lines of a decision card that make it a prod go (prod_go), in this order: its Publish steps that might
+    touch main (one with no value or a label naming main or a tag included), then its go lines, "Go = ..." lines and
+    option bullets that do."""
+    out = [f"{label}: {v}" if label else v for label, v in publish_lines(text)
+           if not v or _MAIN.search(label) or _TAGS.search(label) or moves_main(v, publish=True)]
+    out += [v for v in go_lines(text) + _go_says(text) if moves_main(v)]
+    return out + [v for v in _option_texts(text) if moves_main(v, strict=False)]
 
 
 def confirm_text(text: str, title: str) -> str:

@@ -1650,7 +1650,27 @@ class HirobaTest(unittest.TestCase):
         # An example card quoted in code, or a Publish line after the lead, is not this card's.
         ("Here is the format:\n\n```markdown\nPublish: push 1a2b3c4 to main\n```", False),
         ("Write `Publish: push 1a2b3c4 to main` in the lead.", False),
-        ("Lead.\n\n## Notes\n\nPublish: push 1a2b3c4 to main", False),
+        # Publish lines count anywhere outside code, after a heading or in an option too.
+        ("Lead.\n\n## Notes\n\nPublish: push 1a2b3c4 to main", True),
+        ("Options:\n- **(a) Merge now.** Publish: merge PR #3 into main.\n- **(b) Wait.** Nothing.", True),
+        # A label with nothing after it takes the list below it as its steps, and none is a step naming no branch.
+        ("**Publish:**\n\n- push 1a2b3c4 to main", True),
+        ("Publish steps:\n1. merge PR #3 into main", True),
+        ("**Publish:**\n\n- push 1a2b3c4 to fix/x\n- open PR fix/x into main", False),
+        ("Publish:", True),
+        # Other labels: Publishing, Published, Push and Merge; a label with code in it.
+        ("Publishing: merge PR #3 into main", True),
+        ("Published: push 1a2b3c4 to main", True),
+        ("Shipped once CI is green. Published: push 1a2b3c4 to main", True),
+        ("Push: 1a2b3c4 to main", True),
+        ("Merge: PR #3 into main", True),
+        ("Push: 1a2b3c4 to fix/x", False),
+        ("`a` Publish `b`: push 1a2b3c4 to main", True),
+        # The template's Go line and an option's own text count when they push, merge or tag on main.
+        ("**Go = merge PR #3 into main and tag v1.2.0** (nothing else).", True),
+        ("**Go = restart the api.**", False),
+        ("Options:\n- **(a) Push.** Push 1a2b3c4 to main.\n- **(b) Hold.** Nothing.", True),
+        ("Options:\n- **(a) Merge PR #3.** It lands the fix.\n- **(b) Hold.** Nothing.", False),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
@@ -1673,10 +1693,12 @@ class HirobaTest(unittest.TestCase):
             (self.tmp / rel).write_text(f"Destination: repo\n\n**Go = I publish.**\n\n{line}\n\n## Decision\n\nDo it.\n")
             page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
             self.assertIn(f"data-isgo='{'1' if want else '0'}'", page, line)
-            self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
+            opts = bool(self.s.parse_decision((self.tmp / rel).read_text())["options"])
+            if not opts:  # a card with options has Pick an option, which the page script labels the same way
+                self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
             kind = re.search(rf"<article class='c (\w+)'[^>]*data-path='{re.escape(rel)}'", self.call("GET", "/")[1])
             self.assertEqual(kind.group(1), "go" if want else "decision", line)
-            go = {"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel)}
+            go = {"path": rel, "action": "chose", "note": "a" if opts else "go", "sha": self.sha(rel)}
             if want:
                 self.assertEqual(self.call("POST", "/api/decision", go)[0], 409, line)
                 self.assertEqual(self.call("POST", "/api/decision", {**go, "action": "accepted"})[0], 409, line)
