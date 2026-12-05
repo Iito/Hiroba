@@ -33,23 +33,19 @@ RAN = re.compile(r"^Ran (\d+) tests? in", re.M)
 SKIPPED = re.compile(r"skipped=(\d+)")
 
 
-def test_ids(modules: list[str]) -> tuple[list[str], list[str]]:
-    """Every test id, and those marked serial (a `serial` attribute on the test method): run alone, after the rest."""
+def test_ids(modules: list[str]) -> list[str]:
     out: list[str] = []
-    alone: list[str] = []
 
     def walk(s):
         for t in s:
             if isinstance(t, unittest.TestSuite):
                 walk(t)
-            elif getattr(getattr(t, getattr(t, "_testMethodName", ""), None), "serial", False):
-                alone.append(t.id())
             else:
                 out.append(t.id())
     sys.path.insert(0, str(ROOT))
     walk(unittest.TestLoader().loadTestsFromNames(modules))
     # A module that fails to import becomes one "failed import" test: running it by its id shows the error.
-    return out, alone
+    return out
 
 
 def chunks(ids: list[str], n: int) -> list[list[str]]:
@@ -85,33 +81,24 @@ def run(modules: list[str], jobs: int, cache: str, start: float) -> int:
     sys.pycache_prefix = cache  # this process's compile and imports use it; the workers get it below
     compileall.compile_dir(str(ROOT / "skills"), quiet=1)
     compileall.compile_dir(str(ROOT / "tests"), quiet=1)
-    ids, alone = test_ids(modules)
+    ids = test_ids(modules)
     jobs = max(1, jobs)
     parts = chunks(ids, jobs * 6)  # more chunks than workers: a worker that drew fast tests takes another
     # PYTHONDONTWRITEBYTECODE may stay set (a self-update sets it): the workers then only read what was compiled here.
     env = {**os.environ, "PYTHONPYCACHEPREFIX": cache}
-    print(f"{len(ids)} tests in {len(parts)} chunks on {jobs} workers" + (f", then {len(alone)} alone" if alone else ""),
-          flush=True)
+    print(f"{len(ids)} tests in {len(parts)} chunks on {jobs} workers", flush=True)
     failed, ran, skipped = 0, 0, 0
     slots: queue.Queue = queue.Queue()
     for w in range(jobs):
         slots.put(w)
-    def tally(code: int, out: str) -> None:
-        nonlocal failed, ran, skipped
-        m = RAN.search(out)
-        ran += int(m.group(1)) if m else 0
-        skipped += sum(int(x) for x in SKIPPED.findall(out.splitlines()[-1] if out.strip() else ""))
-        if code:
-            failed += 1
-            print(out, flush=True)
-
     with ThreadPoolExecutor(max_workers=jobs) as pool:
         for code, out in pool.map(lambda c: run_chunk(c, env, slots), parts):
-            tally(code, out)
-    for one in alone:  # with nothing else running: they time real restarts
-        tally(*run_chunk([one], env, slots))
-    parts += [[one] for one in alone]
-    ids += alone
+            m = RAN.search(out)
+            ran += int(m.group(1)) if m else 0
+            skipped += sum(int(x) for x in SKIPPED.findall(out.splitlines()[-1] if out.strip() else ""))
+            if code:
+                failed += 1
+                print(out, flush=True)
     took = time.monotonic() - start
     print(f"Ran {ran} tests in {took:.1f}s on {jobs} workers" + (f", {skipped} skipped" if skipped else ""))
     if ran != len(ids) and not failed:
