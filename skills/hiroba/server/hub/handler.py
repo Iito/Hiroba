@@ -48,6 +48,7 @@ from hub.settings import (logo_colour, card_type, clean_settings, feature, forge
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
+from hub.lint import lint_card
 from hub.pages.today import (go_line, summary, today_page, urgency_context, _kind as card_kind)
 from hub.pages import search as card_search
 from hub.pages.ref import (ref_entry_page, ref_page)
@@ -1520,6 +1521,9 @@ class Handler(BaseHTTPRequestHandler):
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
+        warnings = lint_card(platform, title, content)  # advice only: the file is already written as sent
+        if warnings:
+            reply["warnings"] = warnings
         if rec:
             # Don't let a re-post hand another session's card to a new owner (clicks route to the
             # owner): if a different session already holds it by a live claim or an earlier post,
