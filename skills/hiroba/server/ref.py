@@ -30,7 +30,9 @@ MAX_BODY = 8000
 # against fields.sha; only past this is it cut, with fields.truncated set (hub/refs.py).
 MAX_CARD_BODY = 65536
 MAX_TITLE = 200
-UNVERIFIED_DAYS = 30
+# Days without a write or a verify before an entry shows as unverified. A rule and a decision are the user's words
+# and never go stale on a clock, so they have no entry here.
+UNVERIFIED_DAYS = {"machine": 30, "fact": 90, "project": 90, "term": 180}
 
 # Things that look like credentials. The store is readable by every key holder, so a match is
 # refused outright instead of stored. Kept loose on purpose: a false positive costs a reworded fact.
@@ -99,7 +101,9 @@ def public(e: dict) -> dict:
             out[k] = out[k].isoformat(timespec="seconds")
     seen = e.get("verified_at") or e.get("updated_at")
     if isinstance(seen, datetime):
-        out["unverified"] = (_now() - seen).days >= UNVERIFIED_DAYS
+        days = (_now() - seen).days
+        out["checked_days"] = days
+        out["unverified"] = days >= UNVERIFIED_DAYS.get(e.get("kind"), float("inf"))
     return out
 
 

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import types
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -135,6 +136,36 @@ class StoreContract:
         self.assertEqual({e["ref"] for e in ix["entries"]}, {"fact/a", "fact/b", "rule/c"})
 
 
+    def _aged(self, days):
+        real = ref._now
+        return mock.patch.object(ref, "_now", lambda: real() + timedelta(days=days, minutes=5))
+
+    def test_each_kind_goes_unverified_on_its_own_clock(self):
+        for kind in ("machine", "fact", "project", "term", "rule", "decision"):
+            self.st.put(kind, "x", "X")
+        flagged = {}
+        for days in (29, 30, 89, 90, 179, 180, 400):
+            with self._aged(days):
+                flagged[days] = {k for k in ("machine", "fact", "project", "term", "rule", "decision")
+                                 if self.st.get(k, "x")["unverified"]}
+        self.assertEqual(flagged[29], set())
+        self.assertEqual(flagged[30], {"machine"})
+        self.assertEqual(flagged[89], {"machine"})
+        self.assertEqual(flagged[90], {"machine", "fact", "project"})
+        self.assertEqual(flagged[179], {"machine", "fact", "project"})
+        self.assertEqual(flagged[180], {"machine", "fact", "project", "term"})
+        self.assertEqual(flagged[400], {"machine", "fact", "project", "term"})  # rule and decision never
+        with self._aged(12):
+            self.assertEqual(self.st.get("fact", "x")["checked_days"], 12)
+
+    def test_verify_clears_the_flag_and_resets_checked_days(self):
+        self.st.put("fact", "old", "Old")
+        self.backdate("fact", "old", 100)
+        self.assertEqual((self.st.get("fact", "old")["unverified"], self.st.get("fact", "old")["checked_days"]), (True, 100))
+        v = self.st.verify("fact", "old")
+        self.assertEqual((v["unverified"], v["checked_days"]), (False, 0))
+        self.assertEqual((self.st.get("fact", "old")["unverified"], self.st.get("fact", "old")["checked_days"]), (False, 0))
+
     def test_default_rules_seed_once_and_never_overwrite(self):
         rules = json.loads(DEFAULTS.read_text(encoding="utf-8"))
         self.assertEqual(ref.seed_defaults(self.st, rules), 3)
@@ -161,12 +192,20 @@ class MemoryStoreTest(StoreContract, unittest.TestCase):
     def store(self):
         return ref.MemoryStore()
 
+    def backdate(self, kind, id_, days):
+        self.st.entries[(kind, id_)]["verified_at"] -= timedelta(days=days, minutes=5)
+
 
 class SqliteStoreTest(StoreContract, unittest.TestCase):
     def store(self):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         return ref.open_store("sqlite", self.dir)
+
+    def backdate(self, kind, id_, days):
+        at = (ref._now() - timedelta(days=days, minutes=5)).isoformat()
+        with self.st._conn() as c:
+            c.execute("UPDATE ref_entries SET verified_at=? WHERE kind=? AND id=?", (at, kind, id_))
 
     def test_the_default_file_is_private_and_survives_a_restart(self):
         self.st.put("fact", "kept", "Kept", "body", {"a": 1})
@@ -308,6 +347,11 @@ class PgStoreTest(StoreContract, unittest.TestCase):
         st = ref.PgStore(PG_URL)
         self.assertTrue(st.trgm, "pg_trgm should be creatable by the database owner")
         return st
+
+    def backdate(self, kind, id_, days):
+        with self.st._conn() as c:  # Postgres stamps its own clock (now()), which a test can't patch
+            c.execute("UPDATE ref_entries SET verified_at = now() - make_interval(days => %s, mins => 5) WHERE kind=%s AND id=%s",
+                      (days, kind, id_))
 
     def test_fuzzy_ids(self):
         self.st.put("machine", "m4-pro", "M4 Pro")
