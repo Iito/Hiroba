@@ -28,6 +28,13 @@ except ImportError:
     HAS_CRYPTO = False
 needs_crypto = unittest.skipUnless(HAS_CRYPTO, "passkeys need the cryptography package")
 
+
+def serial(test):
+    """Run alone by tests/run.py, after the parallel chunks: the test times a real server restart, and other test
+    processes beside it on a small CI machine make that slower than the window it checks."""
+    test.serial = True
+    return test
+
 DRAFT = """Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42
 
 ## Draft (markdown)
@@ -4954,6 +4961,7 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- restarts without the agents noticing ----------
 
+    @serial
     def test_a_restart_behind_the_held_socket_refuses_nothing(self):
         import signal as sig
         import socket
@@ -5080,6 +5088,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("refusing to start", r.stderr)
         self.assertIn("Re-run install.sh", r.stderr)
 
+    @serial
     def test_board_py_rides_out_a_server_restart(self):
         import socket
         self.s.config.TOKEN = "secret-abc"
