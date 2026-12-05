@@ -41,13 +41,13 @@ import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for 
 import webpush  # webpush.py next to this file: notifications to the reviewer's devices
 import board  # board.py next to this file: the session-board core, shared with the CLI
 import ids  # ids.py next to this file: session ids, shared with the CLI and the heartbeat hook
-from hub import config, net  # TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL, REF_ASYNC, PROC_ARP and _own are
+from hub import config, net  # TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL, REF_ASYNC and _own are
 # read and assigned as config.X / net.X only: tests and `global` rebind them on the module, one shared binding.
-from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, ALLOWED_MACS, AUTO_COLORS, BOARD_LOCK, CLICK, CLICKS,  # noqa: F401
+from hub.config import (ACTIVE, ACTIVE_LOCK, AUTO_COLORS, BOARD_LOCK, CLICK, CLICKS,  # noqa: F401
                         COLOR, CONFIG_FILE, DECISIONS, FALLBACK_PLATFORM, FORMATS, HOST, HTML_CSP, LISTENERS, LOCK,
                         PLATFORM_DEFS, PLATFORM_KEY, PORT, REVIEW, ROOT, SIGNAL, STATE, STOPPING, SYSTEM_FOLDERS,
                         WAKE, WATCH_CURSOR, _req, _set, _setting)
-from hub.net import local_host, mac_of, own_addresses  # noqa: F401
+from hub.net import local_host, own_addresses  # noqa: F401
 from hub.store import (OWNERS, OWNERS_LOCK, SAFE_SEG, TITLE_SEG, VERSIONS, VERSION_LOG, _from_end, _last_version,
                         _load_versions, _rec, _scope, card_owners, click_is_for, clicks_for, history, jsonl_lines,
                         load_owners, load_state, new_clicks, record, sanitize_seg, set_owner, sha, snapshot, stats_of,
@@ -57,7 +57,7 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         msg_from, msg_state, msg_to, msg_wakes, note_poll, polls, post_message, recent_messages,
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
-        device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
+        device_for_token, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
         pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
 from hub.samples import seed_dev_samples
@@ -160,6 +160,10 @@ def main() -> None:
     else:
         srv = ThreadingHTTPServer((HOST, PORT), Handler)
         print(f"Serving {ROOT} on http://{HOST}:{PORT}", flush=True)
+    if config.LEGACY_ALLOWLIST:
+        print("note: allowed_macs in the config is ignored since 0.23.0: MACs aren't checked any more. List the machines' "
+              "addresses or ranges in allowed_ips" + ("; until then only this machine gets in." if config.ALLOW_FROM == [None]
+                                                    else "."), flush=True)
 
     def stop(signum, frame):
         # Graceful: stop accepting, answer the long-polls now (their clients reconnect to the next

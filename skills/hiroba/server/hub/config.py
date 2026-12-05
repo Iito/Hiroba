@@ -2,6 +2,7 @@
 Imported first by everything else (config -> net -> ...), so it imports none of the hub's own code.
 TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL and REF_ASYNC are assigned through this module by
 tests, so every reader says config.TOKEN rather than importing the name."""
+import ipaddress
 import json
 import os
 import re
@@ -40,9 +41,42 @@ def _set(value) -> set:
 
 ROOT = Path(_setting("root", "~/Documents/drafts")).expanduser().resolve()
 PORT = int(_setting("port", 8790))
-# Other LAN devices allowed, by MAC (ARP lookup per client IP) or by IP. Empty = this machine only.
-ALLOWED_MACS = _set(_setting("allowed_macs", []))
-ALLOWED_IPS = _set(_setting("allowed_ips", []))
+
+
+def _networks(value) -> list:
+    """allowed_ips as networks. An entry that isn't an address or a CIDR range matches nothing, so a typo narrows
+    the filter instead of dropping it (a list of only typos lets this machine alone in)."""
+    out = []
+    for item in sorted(_set(value)):
+        try:
+            out.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            out.append(None)
+    return out
+
+
+# Who gets in is a key (agents) or a sign-in (the reviewer's browser), never an address alone (0.23.0). allowed_ips is
+# an optional filter in front of both: only these addresses or CIDR ranges (the LAN's, a VPN's) reach the hub at
+# all; this machine always does, and a paired machine's key still opens the agent API from anywhere, as in 0.22.
+# Empty: no filter. Until 0.22 it also let an address in without a key or a sign-in; now it only narrows.
+# allowed_macs is gone (a MAC is spoofable and unreadable behind a proxy): a config that relied on it alone gets the
+# narrowest filter, this machine only, until allowed_ips lists the machines' addresses.
+ALLOW_FROM = _networks(_setting("allowed_ips", []))
+LEGACY_ALLOWLIST = ["allowed_macs"] if _setting("allowed_macs", []) else []
+if LEGACY_ALLOWLIST and not ALLOW_FROM:
+    ALLOW_FROM = [None]
+
+
+def allowed_from(ip: str) -> bool:
+    """Whether allowed_ips lets this address in (always, when it lists nothing)."""
+    if not ALLOW_FROM:
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(n is not None and addr.version == n.version and addr in n for n in ALLOW_FROM)
+
 # Bearer token for the write API (POST /api/draft). Unset => the endpoint is disabled (fail closed),
 # so a misconfigured server never exposes an open write path. Generate with `openssl rand -hex 32`.
 TOKEN = _setting("token", "")

@@ -26,6 +26,8 @@ PAIR = threading.Condition()  # guards PAIRS and devices.json; wakes /api/pair/p
 PAIRS: dict = {}  # request id -> {name, ip, pin, ts, status, token}
 PAIR_TTL = 600
 PAIR_MAX = 5  # pending at once: anyone on the LAN can start one
+PAIR_COOLDOWN = 30  # seconds between two pairing requests from one address
+_pair_asked: dict = {}  # address -> when it last asked
 # Endpoints a paired machine's key opens even from an IP that isn't allowlisted (its DHCP lease
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
@@ -65,10 +67,6 @@ def save_devices(devs: list) -> None:
     _dev_cache = (_dev_stamp(), [dict(d) for d in devs])
 
 
-def device_ips() -> set:
-    return {d["ip"] for d in load_devices() if d.get("ip")}
-
-
 def device_for_token(token: str) -> dict | None:
     if not token:
         return None
@@ -97,15 +95,23 @@ def _prune_pairs(now: float) -> None:
             PAIRS.pop(k)
 
 
-def pair_start(name: str, ip: str) -> dict | None:
+def pair_start(name: str, ip: str) -> dict | int | None:
+    """A pending pairing and its PIN; or the seconds to wait when this address asked within PAIR_COOLDOWN; or None
+    when PAIR_MAX requests are already pending. One pending request per address: a new one replaces it."""
     with PAIR:
         now = time.time()
         _prune_pairs(now)
+        for a, t in list(_pair_asked.items()):
+            if now - t >= PAIR_COOLDOWN:
+                _pair_asked.pop(a)
+        if ip in _pair_asked:
+            return max(1, int(PAIR_COOLDOWN - (now - _pair_asked[ip])) + 1)
         for k, p in list(PAIRS.items()):
             if p["ip"] == ip and p["status"] == "pending":  # one pending request per machine
                 PAIRS.pop(k)
         if sum(p["status"] == "pending" for p in PAIRS.values()) >= PAIR_MAX:
             return None
+        _pair_asked[ip] = now  # only a request that was made counts toward the cooldown
         taken = {p["pin"] for p in PAIRS.values() if p["status"] == "pending"}
         pin = f"{secrets.randbelow(10 ** 6):06d}"
         while pin in taken:

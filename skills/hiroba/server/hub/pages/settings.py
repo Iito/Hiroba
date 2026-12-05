@@ -13,7 +13,7 @@ from hub.drafts import drafts
 from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
-from hub.settings import FEATURES, FORGET_RANGE, TONES, lan_open, load_settings
+from hub.settings import FEATURES, FORGET_RANGE, TONES, exposure, lan_open, load_settings
 from hub.update import (CHANNEL_NAMES, allowed_channels, branch_prefix, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
                         update_channel, update_status, valid_branch)
 from hub import logo
@@ -380,27 +380,29 @@ def lan_html() -> str:
         notes.append("This hub runs in a container: its own machine's browser and agents reach it from Docker's gateway, "
                      "which counts as another machine, so leave this on.")
     if on:
-        notes.append("Machines get in through the allowlist, a paired key, the shared token or a trusted proxy, and the "
-                     "reviewer's passcode still guards approvals.")
+        notes.append("Another machine gets in only with an agent key (paired, or the shared token) or a browser signed in "
+                     "with the reviewer's passcode or a passkey; allowed_ips in the config can narrow it to some addresses.")
         if unset:
-            notes.append("<strong>Set a reviewer passcode</strong> before leaving this on: with none, any machine that gets in can "
-                         "approve and change anything. See Settings, Reviewer.")
+            notes.append("<strong>Set a reviewer passcode:</strong> with none, no other machine's browser can open these pages; "
+                         "agents with a key still work. See Settings, Reviewer.")
         if not here:
             notes.append("You are on another machine: turning this off cuts this browser off too, and only the hub's own "
                          "machine can turn it back on.")
     else:
         notes.append("Off: only this machine reaches the hub, by localhost, its own addresses and its own name. Every other "
-                     "request gets 403, even from an allowed address, a paired key or the shared token.")
-    locked = not here and unset
-    if locked:
-        notes.append("Change this from the hub's own machine, or set a reviewer passcode and sign in.")
+                     "request gets 403, even with a paired key, the shared token or a sign-in.")
+    ex = exposure()
+    ignored = ("<span class='meta'><strong>allowed_macs in the config is ignored</strong> since 0.23.0: MACs aren't "
+               "checked any more. List the machines' addresses in allowed_ips.</span>" if ex["ignored"] else "")
     return (
         "<div id='lan'><div class='card'><div class='sub'>Other machines</div>"
         "<div class='row2'><div class='t'><b>Let other machines in</b>"
         "<span>Your phone, a second computer, another agent machine. This machine always reaches its own hub.</span>"
         f"<span class='meta'>{' '.join(notes)}</span><span id='lan-msg' class='meta' role='status'></span></div>"
         f"<label class='sw2'><input type='checkbox' id='lan-sw' data-here='{1 if here else 0}'{' checked' if on else ''}"
-        f"{' disabled' if locked else ''} aria-label='Let other machines in'><span></span></label></div></div></div>"
+        " aria-label='Let other machines in'><span></span></label></div>"
+        f"<div class='row2'><div class='t'><b>Exposure</b><span id='exposure'>{esc(ex['line'])}</span>{ignored}</div></div>"
+        "</div></div>"
     )
 
 

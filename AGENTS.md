@@ -35,8 +35,9 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
   that could record a click twice, record one the reviewer didn't make, or drop one is a bug.
 - **Security-sensitive code changes on purpose, never in passing.** That's `hub/reviewer.py`
   (passcode, cookies, passkeys, re-auth), `hub/pairing.py`, the access checks in
-  `hub/handler.py` (allowlist, Host and Origin checks, tokens, `REVIEWER_PATHS`), and the push
-  allowlist in `webpush.py`. Give each change its own test and say so in the PR.
+  `hub/handler.py` (`allowed`, `admit`, `OPEN_PATHS`, Host and Origin checks, tokens, `REVIEWER_PATHS`),
+  `allowed_ips` in `hub/config.py`, and the push allowlist in `webpush.py`. Give each change its own
+  test and say so in the PR.
 
 ## Tests
 
