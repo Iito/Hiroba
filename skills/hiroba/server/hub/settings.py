@@ -80,12 +80,13 @@ def logo_colour() -> str:
 
 def lan_default() -> bool:
     """Whether "Other machines" starts on for a hub that never saved a choice. On when the hub already lets
-    other machines in, so the update cuts nobody off: an allowlisted MAC or IP, a shared token, a trusted
-    proxy, a paired machine, a host that listens beyond this machine, or a hub in a container (its own
-    machine's requests arrive from the Docker gateway, which counts as another machine). Off otherwise."""
+    other machines in, so the update cuts nobody off: allowed_ips (or the old allowed_macs), a shared
+    token, a trusted proxy, a paired machine, a host that listens beyond this machine, or a hub in a container (its
+    own machine's requests arrive from the Docker gateway, which counts as another machine). Off otherwise."""
     from hub import update
     from hub.pairing import load_devices
-    if update.in_container() or config.ALLOWED_MACS or config.ALLOWED_IPS or config.TOKEN or config.TRUSTED_PROXIES:
+    if (update.in_container() or config.ALLOW_FROM or config.LEGACY_ALLOWLIST or config.TOKEN
+            or config.TRUSTED_PROXIES):
         return True
     if config.HOST_EXPLICIT.lower() not in ("", "127.0.0.1", "::1", "localhost"):
         return True
@@ -288,10 +289,37 @@ def save_settings(new: dict) -> None:
     tmp.replace(SETTINGS)
 
 
+def exposure() -> dict:
+    """Who can reach this hub and how they prove who they are, for Settings → Machines and board.py doctor."""
+    from hub import reviewer
+    from hub.pairing import load_devices
+    if not lan_open():
+        reach = "this machine only"
+    elif config.ALLOW_FROM:
+        reach = "the addresses in allowed_ips"
+    else:
+        reach = "any address that reaches the port"
+    if not reviewer.reviewer_required():
+        sign_in = "no passcode set, so only this machine's browser"
+    else:
+        has_pk = any(reviewer.passkeys(h) for h in config.HOST_NAMES)
+        sign_in = ("passkeys only" if not reviewer.passcode_login_allowed()
+                   else "passcode and passkeys" if has_pk else "passcode")
+    paired = 0 if config.DEV else len(load_devices())
+    keys = [f"{paired} paired machine{'s' if paired != 1 else ''}"] + (["a shared token"] if config.TOKEN and not config.DEV else [])
+    https = bool(config.TRUSTED_PROXIES and config.HOST_NAMES)
+    line = (f"Reachable from {reach} · sign-in: {sign_in} · agent keys: {' and '.join(keys)}"
+            + (" · HTTPS through the proxy" if https else " · no HTTPS proxy"))
+    return {"reach": reach, "sign_in": sign_in, "paired": paired, "shared_token": bool(config.TOKEN) and not config.DEV,
+            "https": https, "ignored": list(config.LEGACY_ALLOWLIST), "line": line}
+
+
 def settings_api() -> dict:
-    """What an agent reads before writing a draft: voice, enabled platforms and how to send there."""
+    """What an agent reads before writing a draft: voice, enabled platforms and how to send there; and the hub's
+    exposure, for board.py doctor."""
     st = load_settings()
     return {
+        "exposure": exposure(),
         **st,
         "tone_text": TONES[st["voice"]["tone"]],
         "platform_info": {k: {"label": v["label"], "color": v["color"], "format": v["format"], "folder": k + "/"}

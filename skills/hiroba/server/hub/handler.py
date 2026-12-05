@@ -24,13 +24,13 @@ import board  # board.py next to serve.py: the session-board core, shared with t
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 import sessionlog  # sessionlog.py next to serve.py: per-session details and history
 from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
-from hub.config import (ACTIVE, ACTIVE_LOCK, ALLOWED_IPS, APPROVALS, ALLOWED_MACS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
+from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
-from hub.net import (local_host, mac_of, own_addresses, own_names)
+from hub.net import (local_host, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
-from hub.pairing import (device_for_token, device_ips, is_agent_path, listening, load_devices, pair_approve,
+from hub.pairing import (device_for_token, is_agent_path, listening, load_devices, pair_approve,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
@@ -142,6 +142,21 @@ def image_ext(data: bytes) -> str:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return ""
+
+
+# Internet-routable ranges Python's is_global calls not global: Teredo and 6to4 tunnels reach the hub from anywhere.
+_TUNNELS = (ipaddress.ip_network("2001::/32"), ipaddress.ip_network("2002::/16"))
+
+
+def public_address(ip: str) -> bool:
+    """An address on the internet, not the LAN, a VPN (CGNAT, Tailscale) or this machine. Unparseable: public."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_global or (a.version == 6 and any(a in n for n in _TUNNELS))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -327,23 +342,73 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def allowed(self) -> bool:
-        ip = self.client_ip()
-        # The "this machine" shortcut is only for a genuine direct connection from a loopback/own
-        # address: a proxied request claiming X-Real-IP: 127.0.0.1 gets the normal allowlist/auth.
+        """The network gate, before anyone is identified: this machine always; another one only while "Other
+        machines" is on and, when allowed_ips lists addresses, from one of them (a paired machine's key opens the
+        agent API from anywhere, as it did in 0.22). Passing it admits nothing by itself: admit() then wants a key
+        or a signed-in browser. The "this machine" shortcut is only for a genuine direct connection
+        (direct_from_here): a proxied request claiming X-Real-IP: 127.0.0.1 is another machine."""
         if self.direct_from_here():
             return True
         if self.other_machines_blocked():
             return False
-        mac = mac_of(ip)
-        self.mac = mac
-        if mac in ALLOWED_MACS or ip in ALLOWED_IPS or (ip in device_ips() and not config.DEV):
+        peer = self.client_address[0].removeprefix("::ffff:")
+        if peer in config.TRUSTED_PROXIES and not self.via_proxy():
+            # A trusted proxy that doesn't say who the client is would make every client look like the proxy: one
+            # address for the filter, the pairing check and the wrong-passcode waits.
+            self.send(403, b"forbidden: the proxy must send X-Real-IP", "text/plain")
+            return False
+        if not config.allowed_from(self.client_ip()):
+            if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
+                return True
+            self.send(403, b"forbidden", "text/plain")
+            return False
+        return True
+
+    # What a signed-out browser must reach to sign in, and nothing more. Pairing (/api/pair/start, /api/pair/poll)
+    # is routed before admit(): the asking machine has no key yet, and a signed-in reviewer approves it.
+    OPEN_PATHS = {"/login", "/login/", "/api/login", "/api/passkey/login/options", "/api/passkey/login",
+                  "/sw.js", "/manifest.webmanifest", "/favicon.ico"}
+    # Reads that agents make as well as the pages, so a key or a signed-in browser. The agent API (AGENT_PATHS and
+    # the reference) is in this class too; its handlers then hold it to the key where only an agent may act.
+    SHARED_GETS = {"/api/settings", "/api/update", "/api/listening", "/api/sha"}
+
+    def browser_ok(self) -> bool:
+        """A browser the reviewer signed in. A hub with no passcode has no one to sign in, so only this machine
+        counts as the reviewer there, and another machine's browser is told to set a passcode first."""
+        if reviewer_required():
+            return reviewer_session(self.headers.get("Cookie", ""), self.client_ip()) is not None
+        return self.direct_from_here()
+
+    def admit(self, path: str, get: bool, query: str = "") -> bool:
+        """Every request past the network gate is an agent with a key or the reviewer's signed-in browser, except
+        OPEN_PATHS and the static files. Answers and returns False otherwise: a page sends a signed-out browser to
+        /login, anything else gets 401."""
+        if path in self.OPEN_PATHS or (get and path.startswith("/_static/")):
             return True
-        # A paired machine's key opens the agent API from any address (its lease changed, say);
-        # never the pages or the approvals. A dev hub has no paired machines.
-        if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
+        shared = is_agent_path(path) or (get and path in self.SHARED_GETS)
+        if shared and config.DEV and self.is_local():
+            # A dev hub answers no agent: not even this machine's own, which with no passcode would pass as the
+            # reviewer below. Its pages' scripts are a browser, and still read these.
+            self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+            return False
+        if self.browser_ok():
             return True
-        self.send(403, b"forbidden", "text/plain")
+        if shared and self.has_key():
+            return True
+        if shared and config.DEV:
+            self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+            return False
+        if get and not path.startswith("/api/"):
+            back = path + ("?" + query if query else "")
+            self.send(302, b"", "text/plain", {"Location": "/login?next=" + urllib.parse.quote(back, safe="")})
+            return False
+        self.send(401, b"Sign in first (open /login in this browser), or send an agent key.", "text/plain")
         return False
+
+    def plain_public(self) -> bool:
+        """Plain HTTP from a public address: a passcode sent on it would cross the internet in the clear. A private,
+        loopback, link-local or shared (CGNAT, Tailscale's 100.64/10) address may still use plain HTTP on its LAN."""
+        return not self.via_https() and public_address(self.client_ip())
 
     def resolve(self, raw: str, missing_ok: bool = False):
         # A non-str path (bad JSON body) or an embedded NUL byte would raise rather than 404, dropping
@@ -384,11 +449,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, b"forbidden: unexpected host", "text/plain")
         if url.path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
-        if url.path == "/api/pair/poll":  # the asking machine isn't allowlisted yet; see pairing above
-            if self.other_machines_blocked():
+        if url.path == "/api/pair/poll":  # the asking machine has no key yet; see pair_start_req
+            if not self.allowed():
                 return
             return self.pair_poll_req(url.query)
-        if not self.allowed():
+        if not self.allowed() or not self.admit(url.path, True, url.query):
             return
         _req.required = reviewer_required()
         _sess = reviewer_session(self.headers.get("Cookie", "")) if _req.required else None
@@ -400,7 +465,7 @@ class Handler(BaseHTTPRequestHandler):
         _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
         if url.path in ("/login", "/login/"):
             return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
-                                             self.via_https()))
+                                             self.via_https(), self.plain_public()))
         if url.path.startswith("/_static/") and logo.lookup(url.path[9:]):  # the logo in a palette colour, made on request
             data, ctype = logo.lookup(url.path[9:])
             ver = urllib.parse.parse_qs(url.query).get("v", [""])[0]
@@ -417,6 +482,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, data, STATIC_TYPES[Path(name).suffix], keep)
             except OSError:
                 return self.send(404, b"static file missing; reinstall", "text/plain")
+        if url.path.startswith("/_static/"):  # open to the signed-out: never fall through to the drafts folder
+            return self.send(404, b"not found", "text/plain")
         if url.path == "/sw.js":  # at the root, so the worker's scope is the whole inbox
             return self.send(200, (HERE / "static" / "sw.js").read_bytes(), "text/javascript; charset=utf-8")
         if url.path == "/manifest.webmanifest":  # lets a phone add the inbox to its Home Screen (iOS push needs that)
@@ -554,11 +621,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
-        if path == "/api/pair/start":  # the asking machine isn't allowlisted yet; see pairing above
-            if self.other_machines_blocked():
+        if path == "/api/pair/start":  # the asking machine has no key yet; see pair_start_req
+            if not self.allowed():
                 return
             return self.pair_start_req()
-        if not self.allowed():
+        if not self.allowed() or not self.admit(path, False):
             return
         if path == "/api/image" and self.body_size() > IMAGE_JSON_MAX:
             return self.send(413, b"image too large: at most 5 MB", "text/plain")
@@ -566,6 +633,9 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             return self.send(400, b"bad request", "text/plain")
         ip = self.client_ip()
+        if "passcode" in body and self.plain_public():
+            return self.send(403, b"Sign in over HTTPS: this inbox takes no passcode over plain HTTP from the internet.",
+                             "text/plain")
         if path == "/api/login":
             st, tok = reviewer_login(str(body.get("passcode") or ""), ip, device_label(self.headers.get("User-Agent", "")))
             if st == "ok":
@@ -914,13 +984,20 @@ class Handler(BaseHTTPRequestHandler):
         # expiring requests. Through a trusted proxy the source address is whatever the proxy forwarded
         # and a stranger can forge it, so a proxied request must already be allowlisted; that keeps the
         # internet from exhausting the pending-pairing slots. Pairing is a reviewer-present LAN flow.
-        if self.via_proxy() and not self.allowed():
-            return
+        # Only from a private address (the LAN, a VPN), or one allowed_ips lists: pairing is a reviewer-present
+        # flow, and the internet mustn't fill the pending slots. Through a trusted proxy the address is the one it
+        # forwarded. allowed() already ran.
+        if not config.ALLOW_FROM and public_address(self.client_ip()):
+            return self.send(403, b"Pairing starts only from the hub's network, or an address in allowed_ips. "
+                                  b"Use a VPN, or the shared token.", "text/plain")
         body = self.read_json(limit=2048)
         name = agent_name((body or {}).get("name")) if isinstance(body, dict) else ""
         if not name:
             return self.send(400, b"bad request: name must be a machine or session name", "text/plain")
         r = pair_start(name, self.client_ip())
+        if isinstance(r, int):  # this address asked a moment ago
+            return self.send(429, f"pairing asked from this address a moment ago; try again in {r} s".encode(),
+                             "text/plain", headers={"Retry-After": str(r)})
         if r is None:
             return self.send(429, b"too many pairing requests waiting; try again in a few minutes", "text/plain")
         self.send_json(201, r)
@@ -1714,6 +1791,8 @@ class Handler(BaseHTTPRequestHandler):
                 headers.setdefault("Set-Cookie", self.session_cookie(_req.refresh))
             headers.setdefault("Content-Security-Policy", HTML_CSP)
             headers.setdefault("X-Frame-Options", "DENY")
+        if self.via_https():  # reached over HTTPS through the proxy: the browser keeps to HTTPS for this name
+            headers.setdefault("Strict-Transport-Security", "max-age=31536000")
         self.send_response(code)
         for k, v in headers.items():
             self.send_header(k, v)
@@ -1725,4 +1804,4 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"{self.client_ip()} mac={getattr(self, 'mac', '-') or '?'} {fmt % args}\n")
+        sys.stderr.write(f"{self.client_ip()} {fmt % args}\n")

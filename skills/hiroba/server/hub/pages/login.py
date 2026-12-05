@@ -6,14 +6,20 @@ from hub.reviewer import PASSCODE_BACK, passcode_login_allowed, passkeys
 from hub.pages.base import _js, esc, page
 
 
-def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool = False) -> bytes:
-    """pk_host: the passkey host name this request came in on (if any); https: whether it came over HTTPS."""
+def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool = False, plain_public: bool = False) -> bytes:
+    """pk_host: the passkey host name this request came in on (if any); https: whether it came over HTTPS;
+    plain_public: plain HTTP from the internet, where no passcode box is shown (the hub would refuse it anyway, but
+    only after it had crossed in the clear)."""
     if not required:
-        body = ("<h1>Sign in</h1><div class='empty'>No reviewer passcode is set, so approvals only check the device's "
-                "address. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
+        body = ("<h1>Sign in</h1><div class='empty'>No reviewer passcode is set, so only the hub's own machine can open "
+                "these pages. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
                 "<code>docker exec -it hiroba python3 /app/serve.py set-passcode</code>).</div>")
     elif signed_in:
         body = "<h1>Sign in</h1><div class='empty'>This browser is signed in. <a href='/'>Back to the Inbox</a></div>"
+    elif plain_public:
+        names = ", ".join(f"<a href='https://{esc(h)}/login'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
+        body = ("<h1>Sign in</h1><div class='empty'>Sign in over HTTPS: this inbox takes no passcode over plain HTTP from "
+                f"the internet. Open {names or 'its HTTPS name'}.</div>")
     else:
         pk = ""
         if not passcode_login_allowed():  # passkey-only: no passcode box, and the way back in said plainly
@@ -43,7 +49,7 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
             "document.getElementById('lf').onsubmit=async e=>{e.preventDefault();"
             "const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},"
             "body:JSON.stringify({passcode:document.getElementById('pc').value})});"
-            "if(r.ok){location.href='/'}else{lm.textContent=await r.text();"
+            "if(r.ok){location.href=pkNext()}else{lm.textContent=await r.text();"
             "document.getElementById('pc').value=''}}</script>"
         )
     return page("Sign in", body, active="", banner=False)

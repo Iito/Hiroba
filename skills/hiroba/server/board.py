@@ -339,7 +339,8 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     if code == 401:
         sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
     if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
-        sys.exit("this machine isn't allowed by the inbox: add its IP or MAC to allowed_ips / allowed_macs on the server")
+        sys.exit("the inbox refused this machine's address: turn on Settings -> Machines -> Other machines, "
+                 "and if the hub's config has allowed_ips, add this machine's address to it")
     return code, data
 
 
@@ -433,13 +434,13 @@ def cmd_doctor(a, root: Path) -> None:
         sys.exit(1)
     say("ok" if code == 200 else "warn", f"hub answers ({code})")
     # /api/session checks the key and never writes; an unknown sid is a 404 behind a good key.
-    # (/api/board won't do: the board is readable on the allowlist alone, key or not.)
     code, body = _probe(url, "/api/session?sid=hiroba-doctor-probe", token)
     if code in (401,):
         say("fail", "the hub refused this machine's key" if token else "no key for the hub",
             f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
     elif code == 403 and body.strip() == b"forbidden":
-        say("fail", "the hub doesn't allow this machine's address", "pair it (board.py pair), or add its IP to allowed_ips on the hub")
+        say("fail", "the hub refuses this machine's address",
+            "turn on Settings -> Machines -> Other machines on the hub, and add this address to allowed_ips if it has one")
     elif code in (200, 404):
         say("ok", "agent API accepts this machine's key")
     else:
@@ -453,6 +454,16 @@ def cmd_doctor(a, root: Path) -> None:
         say("ok", f"reference store: {n} entries")
     elif code == 503:
         say("warn", f"reference store: {body.decode(errors='replace')[:120]}", "ADMIN.md, \"Reference store setup\"")
+    code, body = _probe(url, "/api/settings", token)
+    if code == 200:
+        try:
+            ex = json.loads(body).get("exposure") or {}
+        except (ValueError, AttributeError):
+            ex = {}
+        if ex.get("line"):
+            say("warn" if ex.get("ignored") else "ok", f"hub exposure: {ex['line']}",
+                "allowed_macs in the hub's config is ignored: list the machines' addresses in allowed_ips"
+                if ex.get("ignored") else "")
     mine = _plugin_version()
     code, body = _probe(url, "/api/update", token)
     if code == 200 and mine:

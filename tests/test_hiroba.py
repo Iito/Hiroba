@@ -149,7 +149,8 @@ class HirobaTest(unittest.TestCase):
         # The reference store off unless a test turns it on (ref_on): a click writes to it in the
         # background, which would race this folder's cleanup.
         env = {"HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "none.json"),
-               "HIROBA_ALLOWED_IPS": "10.0.0.5", "HIROBA_DATABASE_URL": "off"}
+               # No address filter (a test sets one with only_from), and none from the environment running the tests.
+               "HIROBA_ALLOWED_IPS": "", "HIROBA_ALLOWED_MACS": "", "HIROBA_DATABASE_URL": "off"}
         self._old = {k: os.environ.get(k) for k in env}
         os.environ.update(env)
         sys.path.insert(0, str(SERVER))
@@ -159,6 +160,9 @@ class HirobaTest(unittest.TestCase):
         import serve
         self.s = serve
         self.s.net._own = (1e18, {"127.0.0.1", "::1"})  # skip ifconfig; this machine = loopback
+        # Other machines on, so the tests' other machines (10.0.0.x...) reach the gate where a key or a sign-in decides.
+        # Tests of the switch's own default remove this first (fresh_settings).
+        self.s.save_settings({"other_machines": True})
 
     def tearDown(self):
         sys.path.remove(str(SERVER))
@@ -181,19 +185,23 @@ class HirobaTest(unittest.TestCase):
                 hdrs.update(extra)
                 h.rfile, h.headers = io.BytesIO(raw), hdrs
                 h.request_version, h.requestline, h.command, h.close_connection = "HTTP/1.1", method, method, True
-                h.mac = ""
 
             def log_message(h, *a):
                 pass
 
-        importlib.import_module("hub.handler").mac_of = lambda _ip: ""  # Handler resolves mac_of from its own module
         h = H()
         (h.do_POST if method == "POST" else h.do_GET)()
         out = h.wfile.getvalue()
         return int(out.split(b" ", 2)[1]), out.decode(errors="replace")
 
-    def api(self, path):
-        return json.loads(self.call("GET", path)[1].split("\r\n\r\n", 1)[1])
+    def api(self, path, **headers):
+        return json.loads(self.call("GET", path, headers=headers)[1].split("\r\n\r\n", 1)[1])
+
+    PAGE_FETCH = {"Sec-Fetch-Site": "same-origin"}  # what a page's own script sends: a browser, not an agent
+
+    def only_from(self, *addrs):
+        """allowed_ips in the config: only these addresses or ranges reach the hub (this machine always does)."""
+        self.s.config.ALLOW_FROM = self.s.config._networks(list(addrs))
 
     def sha(self, rel):
         return hashlib.sha256((self.tmp / rel).read_bytes()).hexdigest()
@@ -201,15 +209,170 @@ class HirobaTest(unittest.TestCase):
     def log(self):
         return [json.loads(l) for l in (self.tmp / ".review" / "decisions.jsonl").read_text().splitlines()]
 
-    def test_access_defaults_to_this_machine_plus_config(self):
+    def test_another_machine_gets_in_with_a_key_or_a_sign_in_never_by_its_address(self):
+        self.assertEqual(self.call("GET", "/")[0], 200)  # this machine, no passcode: the one-machine setup
+        # Another machine with neither: a page sends it to sign in, keeping where it was going; an API answers 401.
+        code, out = self.call("GET", "/decisions/a%20b.md?x=1", ip="10.0.0.5")
+        self.assertEqual(code, 302)
+        self.assertIn("Location: /login?next=%2Fdecisions%2Fa%2520b.md%3Fx%3D1", out)
+        for path in ("/api/settings", "/api/update", "/api/board", "/api/listening", "/api/sha?path=x", "/api/push/key",
+                     "/api/wait?after=0&timeout=0", "/api/inbox?as=x", "/api/ref/index", "/images/" + "0" * 32 + ".png"):
+            self.assertIn(self.call("GET", path, ip="10.0.0.5")[0], (401, 302) if path.startswith("/images") else (401,), path)
+        for path in ("/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/refui/save",
+                     "/api/update/apply", "/api/push/subscribe", "/api/draft", "/api/message"):
+            self.assertEqual(self.call("POST", path, {}, ip="10.0.0.5")[0], 401, path)
+        # What a signed-out browser needs to sign in stays open: the login page, its scripts, the icons.
+        for path in ("/login", "/_static/marked.min.js", "/_static/passkey.js", "/favicon.ico", "/manifest.webmanifest", "/sw.js"):
+            self.assertEqual(self.call("GET", path, ip="10.0.0.5")[0], 200, path)
+        self.assertIn("marked v15.0.12", self.call("GET", "/_static/marked.min.js")[1])
+        # No passcode set: nobody can sign in, so no other machine's browser gets the pages, and /login says why.
+        self.assertIn("only the hub's own machine can open these pages", self.call("GET", "/login", ip="10.0.0.5")[1])
+        # A signed-in browser reads everything; a key reads what agents read, never a page or an approval.
+        cookie = self.signed_in()
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers=cookie)[0], 200)
+        self.assertEqual(self.call("GET", "/api/settings", ip="10.0.0.6", headers=cookie)[0], 200)
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.assertEqual(self.call("GET", "/api/settings", ip="10.0.0.6", headers=key)[0], 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers=key)[0], 302)
+        rel = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)},
+                                   ip="10.0.0.6", headers=key)[0], 401)
+        # With a passcode set, this machine's browser signs in too: its agents could otherwise read every card.
+        self.assertEqual(self.call("GET", "/")[0], 302)
+        self.assertEqual(self.call("GET", "/", headers=cookie)[0], 200)
+
+    def test_allowed_ips_filters_every_way_in_by_address_and_range(self):
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.only_from("10.0.0.5", "192.0.2.0/28", "not-an-address")
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.5")[0], 200)
+        self.assertEqual(self.call("GET", "/login", ip="192.0.2.14")[0], 200)  # in the range
+        for ip in ("10.0.0.6", "192.0.2.16", "2001:db8::1"):  # outside: refused before any key or sign-in is looked at
+            self.assertEqual(self.call("GET", "/login", ip=ip)[0], 403, ip)
+            self.assertEqual(self.call("POST", "/api/message", {"from": "a", "to": "*", "body": "hi"}, ip=ip, headers=key)[0], 403, ip)
+            self.assertEqual(self.call("POST", "/api/pair/start", {"name": "laptop"}, ip=ip)[0], 403, ip)
+        self.assertEqual(self.call("GET", "/")[0], 200)  # this machine is never filtered
+        self.only_from("not-an-address")  # a list of typos lets this machine alone in, never everyone
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.5")[0], 403)
         self.assertEqual(self.call("GET", "/")[0], 200)
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
-        # Static files follow the same list: the bundled Markdown renderer included.
-        code, body = self.call("GET", "/_static/marked.min.js")
-        self.assertEqual(code, 200)
-        self.assertIn("marked v15.0.12", body)
-        self.assertEqual(self.call("GET", "/_static/marked.min.js", ip="10.0.0.6")[0], 403)
+
+    def test_allowed_ips_only_narrows_and_allowed_macs_is_ignored_closed(self):
+        conf = lambda **env: json.loads(subprocess.run(
+            [sys.executable, "-c", "import json,sys; sys.path.insert(0, sys.argv[1]); from hub import config as c; "
+             "print(json.dumps([[str(n) for n in c.ALLOW_FROM], c.LEGACY_ALLOWLIST]))", str(SERVER)],
+            env={**{k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}, "HIROBA_CONFIG": "/nonexistent",
+                 **env}, capture_output=True, text=True, check=True).stdout)
+        self.assertEqual(conf(), [[], []])
+        self.assertEqual(conf(HIROBA_ALLOWED_IPS="10.0.0.5, 192.0.2.0/28"), [["10.0.0.5/32", "192.0.2.0/28"], []])
+        # MACs can't be checked any more: a hub that listed only MACs lets this machine alone in until it lists IPs.
+        self.assertEqual(conf(HIROBA_ALLOWED_MACS="aa:bb:cc:dd:ee:ff"), [["None"], ["allowed_macs"]])
+        self.assertEqual(conf(HIROBA_ALLOWED_MACS="aa:bb:cc:dd:ee:ff", HIROBA_ALLOWED_IPS="10.0.0.5"),
+                         [["10.0.0.5/32"], ["allowed_macs"]])
+        # An address in allowed_ips gets no further than the sign-in: it narrows, it never lets anyone in.
+        self.only_from("10.0.0.5")
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 302)
+        self.assertEqual(self.call("POST", "/api/decision", {}, ip="10.0.0.5")[0], 401)
+        self.s.config.LEGACY_ALLOWLIST = ["allowed_macs"]
+        self.assertEqual(self.api("/api/settings")["exposure"]["ignored"], ["allowed_macs"])
+        self.assertIn("allowed_macs in the config is ignored", self.call("GET", "/settings/machines")[1])
+
+    def test_a_paired_key_opens_the_agent_api_from_outside_allowed_ips_as_in_0_22(self):
+        key = "k" * 64
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(key.encode()), "ip": "10.0.0.9"}])
+        self.s.config.TOKEN = "secret-abc"
+        self.only_from("10.0.0.5")
+        body = {"from": "laptop", "to": "*", "body": "hi"}
+        paired, shared = {"Authorization": f"Bearer {key}"}, {"Authorization": "Bearer secret-abc"}
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.77", headers=paired)[0], 201)  # a new lease
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.77", headers=shared)[0], 403)  # the shared token: no
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.77", headers=paired)[0], 403)  # a page: no
+        self.assertEqual(self.call("POST", "/api/decision", {}, ip="10.0.0.77", headers=paired)[0], 403)
+        self.s.config.DEV = True
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.77", headers=paired)[0], 403)
+
+    def test_a_passcode_never_crosses_the_internet_over_plain_http(self):
+        self.s.set_passcode("correct horse")
+        self.proxied()
+        login = lambda ip, **h: self.call("POST", "/api/login", {"passcode": "correct horse"}, ip=ip, headers=h)
+        code, out = login("8.8.8.8")  # a public address, straight to the port
+        self.assertEqual(code, 403)
+        self.assertIn("Sign in over HTTPS", out)
+        # A browser signed in on the LAN, now on the internet: the passcode it types again for an update is refused too.
+        lan = self.cookie_for("correct horse")
+        self.assertEqual(self.call("POST", "/api/update/apply", {"passcode": "x"}, ip="8.8.8.8", headers=lan)[0], 403)
+        self.assertNotIn("8.8.8.8", self.s._login_fails)  # refused before the passcode is even checked
+        for ip in ("10.0.0.5", "100.101.102.103", "127.0.0.1"):  # the LAN, a tailnet, this machine: plain HTTP is theirs
+            self.assertEqual(login(ip)[0], 200, ip)
+        self.assertEqual(self.via_proxy("POST", "/api/login", {"passcode": "correct horse"}, real="8.8.8.8")[0], 200)  # HTTPS
+        plain = {**self.PROXY, "X-Forwarded-Proto": "http", "X-Real-IP": "8.8.8.8"}
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="172.17.0.2", headers=plain)[0], 403)
+
+    def test_review_fixes_for_a_hub_on_a_public_address(self):
+        self.s.set_passcode("correct horse")
+        self.proxied()
+        # /_static/ is open to the signed-out, so a name it doesn't serve is a 404, never a file from the drafts folder.
+        (self.tmp / "_static").mkdir()
+        (self.tmp / "_static" / "secret.md").write_text("Destination: x\n\nsecret card\n")
+        code, out = self.call("GET", "/_static/secret.md", ip="10.0.0.5")
+        self.assertEqual(code, 404)
+        self.assertNotIn("secret card", out)
+        # Teredo and 6to4 tunnels come from the internet, though Python calls them not global.
+        for ip in ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "2002:808:808::1", "8.8.8.8", "::ffff:8.8.8.8"):
+            self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip=ip)[0], 403, ip)
+            self.assertEqual(self.call("POST", "/api/pair/start", {"name": "laptop"}, ip=ip)[0], 403, ip)
+        self.assertEqual(self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="fd00::5")[0], 200)  # a ULA: the LAN
+        # A trusted proxy that doesn't say who the client is: refused, so every client can't pass as the proxy.
+        bare = {k: v for k, v in self.PROXY.items()}
+        code, out = self.call("GET", "/login", ip="172.17.0.2", headers=bare)
+        self.assertEqual(code, 403)
+        self.assertIn("X-Real-IP", out)
+        # Plain HTTP from the internet: the sign-in page asks for no passcode, it points at the HTTPS name.
+        page = self.call("GET", "/login", ip="8.8.8.8")[1]
+        self.assertNotIn("id='pc'", page)
+        self.assertIn("Sign in over HTTPS", page)
+        self.assertIn("https://inbox.example.jp/login", page)
+        self.assertIn("id='pc'", self.via_proxy("GET", "/login", real="8.8.8.8")[1])  # over HTTPS it does
+        self.assertIn("id='pc'", self.call("GET", "/login", ip="10.0.0.5")[1])  # and on the LAN
+
+    def test_a_dev_hub_answers_no_agent_on_this_machine_even_for_reads(self):
+        self.s.config.DEV = True
+        for path in ("/api/board", "/api/wait?after=0&timeout=0", "/api/listening", "/api/settings", "/api/sha?path=x", "/api/update"):
+            code, out = self.call("GET", path)  # board.py or curl on the dev hub's own machine: no browser headers
+            self.assertEqual(code, 403, path)
+            self.assertIn("dev hub: agents talk to prod", out, path)
+            self.assertNotEqual(self.call("GET", path, headers=self.PAGE_FETCH)[0], 403, path)  # its own pages still read them
+
+    def test_over_https_the_browser_is_told_to_keep_to_https(self):
+        self.proxied()
+        hsts = "Strict-Transport-Security: max-age=31536000"
+        self.assertIn(hsts, self.via_proxy("GET", "/login")[1])
+        self.assertIn(hsts, self.via_proxy("GET", "/")[1])  # the redirect to /login too
+        self.assertNotIn("Strict-Transport", self.call("GET", "/login")[1])  # plain HTTP on the LAN: never
+        plain = {**self.PROXY, "X-Forwarded-Proto": "http", "X-Real-IP": "10.0.0.5"}
+        self.assertNotIn("Strict-Transport", self.call("GET", "/login", ip="172.17.0.2", headers=plain)[1])
+        self.assertNotIn("Strict-Transport", self.call("GET", "/login", ip="10.0.0.6", headers={"X-Forwarded-Proto": "https"})[1])
+
+    def test_settings_say_who_can_reach_the_hub_and_how_they_get_in(self):
+        ex = lambda: self.api("/api/settings")["exposure"]
+        self.assertEqual(ex()["reach"], "any address that reaches the port")  # Other machines on, no allowed_ips
+        self.assertEqual(ex()["sign_in"], "no passcode set, so only this machine's browser")
+        self.assertIn("agent keys: 0 paired machines", ex()["line"])
+        self.assertIn("no HTTPS proxy", ex()["line"])
+        self.s.config.TOKEN = "secret-abc"
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
+        self.only_from("10.0.0.0/24")
+        self.proxied()
+        cookie = self.signed_in()
+        got = json.loads(self.call("GET", "/api/settings", headers=cookie)[1].split("\r\n\r\n", 1)[1])["exposure"]
+        self.assertEqual((got["reach"], got["sign_in"], got["paired"], got["shared_token"], got["https"]),
+                         ("the addresses in allowed_ips", "passcode", 1, True, True))
+        self.assertEqual(got["line"], "Reachable from the addresses in allowed_ips · sign-in: passcode · agent keys: 1 paired "
+                                      "machine and a shared token · HTTPS through the proxy")
+        self.assertIn(f"<span id='exposure'>{got['line']}</span>", self.call("GET", "/settings/machines", headers=cookie)[1])
+        self.s.save_settings({"other_machines": False})
+        self.assertEqual(json.loads(self.call("GET", "/api/settings", headers=cookie)[1].split("\r\n\r\n", 1)[1])["exposure"]["reach"],
+                         "this machine only")
 
     def test_dotfiles_and_traversal_are_refused(self):
         self.assertEqual(self.call("GET", "/.review/decisions.jsonl")[0], 404)
@@ -281,7 +444,7 @@ class HirobaTest(unittest.TestCase):
             return code, json.loads(out.split("\r\n\r\n", 1)[1])
 
         with mock.patch.object(self.s.config, "REF_ASYNC", False):
-            threads = [threading.Thread(target=lambda ip=ip: got.append(choose(ip))) for ip in ("127.0.0.1", "10.0.0.5")]
+            threads = [threading.Thread(target=lambda ip=ip: got.append(choose(ip))) for ip in ("127.0.0.1", "::1")]
             got = []
             for t in threads:
                 t.start()
@@ -1157,7 +1320,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(sorted(left), ["slack/[reply] fix.md", "slack/[reply] fix.md#F1"])  # only the samples' keys, finding keys too
         self.assertEqual((self.tmp / "slack" / "[reply] fix.md").read_bytes(), other)
         self.assertEqual((self.tmp / "slack" / "Mine.md").read_text(), "mine")
-        self.assertEqual(self.api("/api/sha?path=" + urllib.parse.quote(pick))["sha"], self.sha(pick))
+        self.assertEqual(self.api("/api/sha?path=" + urllib.parse.quote(pick), **self.PAGE_FETCH)["sha"], self.sha(pick))
 
     def test_dev_samples_never_write_through_a_symlink_and_a_read_only_root_only_logs(self):
         self.s.config.DEV = True
@@ -1732,7 +1895,7 @@ class HirobaTest(unittest.TestCase):
         for bad in ({"features": {"nope": True}}, {"voice": {"tone": "shouty"}}, {"platforms": {"fax": {"bogus": 1}}},
                     {"features": {"board": "yes"}}, {"platforms": {"slack": {"enabled": 1}}}):
             self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
-        self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}}, ip="10.0.0.6")[0], 403)
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}}, ip="10.0.0.6")[0], 401)
 
     def test_enabled_platforms_get_tabs_before_their_first_draft(self):
         page = self.call("GET", "/")[1]
@@ -1788,9 +1951,11 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("removePlat('others')", page)
 
     def test_settings_never_touch_network_access(self):
+        self.only_from("10.0.0.5")
         self.call("POST", "/api/settings", {"features": {"board": True}, "allowed_ips": ["10.0.0.6"]})
-        self.assertNotIn("allowed_ips", (self.tmp / ".review" / "settings.json").read_text())
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
+        saved = (self.tmp / ".review" / "settings.json").read_text()
+        self.assertNotIn("allowed_ips", saved)
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.6")[0], 403)
 
     # ---------- fences and previews ----------
 
@@ -1870,8 +2035,11 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/draft", body)[0], 401)  # no header
         self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "Bearer nope"})[0], 401)
         self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "secret-abc"})[0], 401)  # no "Bearer "
-        # The LAN allowlist runs first: a blocked IP never reaches the token check.
+        # A key works from any address; allowed_ips runs first, so a filtered address never reaches the key check.
         self.assertEqual(self.call("POST", "/api/draft", body, ip="10.0.0.6",
+                                   headers={"Authorization": "Bearer secret-abc"})[0], 201)
+        self.only_from("10.0.0.5")
+        self.assertEqual(self.call("POST", "/api/draft", {**body, "title": "B"}, ip="10.0.0.6",
                                    headers={"Authorization": "Bearer secret-abc"})[0], 403)
 
     def test_draft_endpoint_writes_and_guards_paths(self):
@@ -1972,6 +2140,7 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(self.agent("POST", path, {"as": "alpha"}, ip="10.0.0.5")[0], 401, path)  # no token configured
         self.s.config.TOKEN = "secret-abc"
         self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, token="nope")[0], 401)
+        self.only_from("10.0.0.5")
         self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha"}, ip="10.0.0.6")[0], 403)
 
     def test_presence_status_claim_release_over_http(self):
@@ -2528,7 +2697,7 @@ class HirobaTest(unittest.TestCase):
     def test_pairing_gives_a_machine_its_own_key_after_the_pin(self):
         stranger = "10.0.0.9"
         self.s.config.TOKEN = "secret-abc"  # (with no token and no paired machine, this machine alone is keyed)
-        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 302)
         d = self.pair(ip=stranger)
         self.assertRegex(d["pin"], r"^\d{3}-\d{3}$")
         page = self.call("GET", "/settings")[1]
@@ -2540,7 +2709,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(poll(ip="10.0.0.8")[0], 404)  # only the machine that asked can collect
         self.assertEqual(poll()[1], {"status": "pending"})
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "000-000" if d["pin"] != "000-000" else "111-111"})[0], 404)
-        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]}, ip=stranger)[0], 403)  # not by itself
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]}, ip=stranger)[0], 401)  # not by itself
         code, r = self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
         self.assertEqual((code, r), (200, {"name": "laptop", "ip": stranger}))
         code, r = poll()
@@ -2551,36 +2720,36 @@ class HirobaTest(unittest.TestCase):
         stored = (self.tmp / ".review" / "devices.json").read_text()
         self.assertNotIn(key, stored)
         self.assertIn(hashlib.sha256(key.encode()).hexdigest(), stored)
-        # Its address is allowed now, and its key works for the agent API.
+        # Its key works for the agent API; its address alone opens nothing, the pages included.
         auth = {"Authorization": f"Bearer {key}"}
-        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 200)
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 302)
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop", "task": "t"}, ip=stranger, headers=auth)[0], 200)
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop", "task": "t"}, ip=stranger)[0], 401)  # address alone: no
         # From a new address (DHCP), the key still opens the agent API, but never the pages or approvals.
         moved = "10.0.0.50"
         self.named("x")
         self.assertEqual(self.jcall("POST", "/api/message", {"from": "laptop", "to": "x", "body": "hi"}, ip=moved, headers=auth)[0], 201)
-        self.assertEqual(self.call("GET", "/", ip=moved, headers=auth)[0], 403)
-        self.assertEqual(self.call("GET", "/settings", ip=moved, headers=auth)[0], 403)
-        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "123-456"}, ip=moved, headers=auth)[0], 403)
-        self.assertEqual(self.jcall("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")}, ip=moved, headers=auth)[0], 403)
+        self.assertEqual(self.call("GET", "/", ip=moved, headers=auth)[0], 302)
+        self.assertEqual(self.call("GET", "/settings", ip=moved, headers=auth)[0], 302)
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": "123-456"}, ip=moved, headers=auth)[0], 401)
+        self.assertEqual(self.jcall("POST", "/api/decision", {"path": "slack/[reply] fix.md", "action": "accepted", "sha": self.sha("slack/[reply] fix.md")}, ip=moved, headers=auth)[0], 401)
         # The shared token from the config file keeps working next to the paired key.
         self.assertEqual(self.agent("POST", "/api/status", {"as": "mac"})[0], 200)
         self.assertIn("config file is set", self.call("GET", "/settings")[1])
-        # Listed with Revoke; revoking cuts the key and the address.
+        # Listed with Revoke; revoking cuts the key.
         dev = json.loads(stored)["devices"][0]
         self.assertIn(f"pairAct('revoke','{dev['id']}','laptop')", self.call("GET", "/settings")[1])
         self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 200)
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 401)
-        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 403)
+        self.assertEqual(self.call("GET", "/", ip=stranger)[0], 302)
         self.assertEqual(self.jcall("POST", "/api/pair/revoke", {"id": dev["id"]})[0], 404)
 
     # ---------- Other machines (LAN access): security-sensitive ----------
 
     def lan_off(self):
-        """Other machines off, with everything that used to admit another machine still set: an allowlisted IP
-        (10.0.0.5) and MAC (""), the shared token, a paired machine's key, a trusted proxy. Returns the paired key."""
-        self.s.config.ALLOWED_MACS.add("")  # call() resolves every MAC to "": this makes any address an allowlisted MAC
+        """Other machines off, with everything that admits another machine still set: allowed_ips covering it, the
+        shared token, a paired machine's key, a trusted proxy (and a sign-in, in the tests). Returns the paired key."""
+        self.only_from("10.0.0.0/24", "192.0.2.0/24")
         self.s.config.TOKEN = "secret-abc"
         key = "paired-key"
         self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(key.encode()), "ip": "10.0.0.9"}])
@@ -2590,8 +2759,8 @@ class HirobaTest(unittest.TestCase):
         return key
 
     def test_a_fresh_hub_keeps_other_machines_out_and_this_machine_in_by_every_name(self):
-        for s in (self.s.config.ALLOWED_IPS, self.s.config.ALLOWED_MACS):
-            s.clear()
+        (self.tmp / ".review" / "settings.json").unlink()  # nothing saved: the default decides
+        self.s.config.ALLOW_FROM, self.s.config.LEGACY_ALLOWLIST = [], []
         net = importlib.import_module("hub.net")
         net._own = (time.time(), {"127.0.0.1", "::1", "192.0.2.10"})
         with mock.patch("hub.update.in_container", return_value=False):
@@ -2611,7 +2780,7 @@ class HirobaTest(unittest.TestCase):
         out = self.call("POST", "/api/login", {"passcode": "correct horse"}, ip="127.0.0.1")[1]  # a reviewer signed in on this machine
         cookie = {"Cookie": next(l for l in out.split("\r\n") if l.startswith("Set-Cookie: "))[12:].split(";")[0]}
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        for ip in ("10.0.0.5", "10.0.0.9", "192.0.2.77"):  # allowlisted IP, the paired machine's IP, an allowlisted MAC
+        for ip in ("10.0.0.5", "10.0.0.9", "192.0.2.77"):  # in allowed_ips, the paired machine's own address
             for path in ("/", "/settings", "/login", "/board", "/api/settings", "/api/inbox?as=x", "/_static/app.js"):
                 for hdrs in ({}, auth, paired, cookie):
                     self.assertEqual(self.call("GET", path, ip=ip, headers=hdrs)[0], 403, (ip, path, hdrs))
@@ -2620,7 +2789,7 @@ class HirobaTest(unittest.TestCase):
                 for hdrs in ({}, auth, paired, cookie):
                     self.assertEqual(self.call("POST", path, b, ip=ip, headers=hdrs)[0], 403, (ip, path, hdrs))
             self.assertEqual(self.call("GET", "/api/wait?as=alpha&timeout=0", ip=ip, headers=paired)[0], 403)
-        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.5")[0], 403)  # a trusted proxy relaying an allowlisted client
+        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.5")[0], 403)  # a trusted proxy relaying a client in allowed_ips
         self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.5", **cookie)[0], 403)
         self.assertEqual(self.via_proxy("POST", "/api/message", body, real="10.0.0.5", **auth)[0], 403)
         self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "laptop"}, real="10.0.0.5")[0], 403)
@@ -2629,39 +2798,45 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/pair/start", d, ip="10.0.0.9")[0], 403)
         self.assertEqual(self.call("GET", "/api/pair/poll?id=abcd&timeout=0", ip="10.0.0.9")[0], 403)
         self.assertEqual(self.s.pending_pairs(), [])
-        # This machine, with and without its own credentials, is untouched.
-        self.assertEqual(self.call("GET", "/")[0], 200)
+        # This machine is untouched: it still signs in, and its key still works.
+        self.assertEqual(self.call("GET", "/")[0], 302)
+        self.assertEqual(self.call("GET", "/", headers=cookie)[0], 200)
         self.assertEqual(self.call("GET", "/login")[0], 200)
         self.assertEqual(self.call("GET", "/_static/app.js")[0], 200)
         self.assertEqual(self.call("GET", "/settings", headers=cookie)[0], 200)
         self.assertEqual(self.call("POST", "/api/message", body, headers=auth)[0], 201)
         self.assertEqual(self.call("POST", "/api/pair/start", d)[0], 201)
 
-    def test_other_machines_on_changes_nothing_about_the_existing_rules(self):
+    def test_other_machines_on_lets_a_key_or_a_sign_in_through(self):
         key = self.lan_off()
-        paired = {"Authorization": f"Bearer {key}"}
+        paired, shared = {"Authorization": f"Bearer {key}"}, {"Authorization": "Bearer secret-abc"}
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403)  # off: even an allowlisted IP is refused
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.5")[0], 403)  # off: nothing gets past the network gate
         self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": True})[0], 200)  # this machine turns it on, no restart
         self.assertTrue(self.s.lan_open())
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowlisted
-        self.assertEqual(self.call("GET", "/", ip="192.0.2.77")[0], 200)  # an allowlisted MAC
-        self.s.config.ALLOWED_MACS.discard("")
-        self.assertEqual(self.call("GET", "/", ip="192.0.2.77")[0], 403)  # no rule matches: as before
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.9")[0], 200)  # the paired machine's address
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.50", headers=paired)[0], 403)  # a paired key opens the agent API only
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.5")[0], 200)
+        # An address alone opens nothing: not one in allowed_ips, not the paired machine's own.
+        for ip in ("10.0.0.5", "10.0.0.9", "192.0.2.77"):
+            self.assertEqual(self.call("GET", "/", ip=ip)[0], 302, ip)
+            self.assertEqual(self.call("POST", "/api/message", body, ip=ip)[0], 401, ip)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.50", headers=paired)[0], 302)  # a key opens the agent API only
         self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.50", headers=paired)[0], 201)
-        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.5", headers={"Authorization": "Bearer secret-abc"})[0], 201)
-        self.assertEqual(self.via_proxy("GET", "/")[0], 200)
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.0.5", headers=shared)[0], 201)
+        self.assertEqual(self.call("POST", "/api/message", body, ip="10.0.1.5", headers=shared)[0], 403)  # outside allowed_ips
+        self.s.set_passcode("correct horse")
+        cookie = self.cookie_for("correct horse")
+        self.assertEqual(self.via_proxy("GET", "/")[0], 302)
+        self.assertEqual(self.via_proxy("GET", "/", **cookie)[0], 200)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.9", headers=cookie)[0], 200)
         self.assertRegex(self.pair(ip="10.0.0.77")["pin"], r"^\d{3}-\d{3}$")  # pairing opens again
         self.assertEqual(self.call("GET", "/api/pair/poll?id=abcd&timeout=0", ip="10.0.0.77")[0], 404)
-        self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": False})[0], 200)  # and off again, at once
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 403)
+        self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": False}, headers=cookie)[0], 200)  # and off again, at once
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5", headers=cookie)[0], 403)
 
     def test_a_hub_that_already_lets_other_machines_in_starts_with_them_on(self):
+        (self.tmp / ".review" / "settings.json").unlink()  # nothing saved: the default decides
         cfg = self.s.config
-        for s in (cfg.ALLOWED_IPS, cfg.ALLOWED_MACS):
-            s.clear()
+        cfg.ALLOW_FROM, cfg.LEGACY_ALLOWLIST = [], []
         base = (cfg.TOKEN, cfg.TRUSTED_PROXIES, cfg.HOST_EXPLICIT)
         self.addCleanup(lambda: (setattr(cfg, "TOKEN", base[0]), setattr(cfg, "TRUSTED_PROXIES", base[1]), setattr(cfg, "HOST_EXPLICIT", base[2])))
         cfg.TOKEN = ""
@@ -2671,8 +2846,9 @@ class HirobaTest(unittest.TestCase):
             cfg.HOST_EXPLICIT = "127.0.0.1"
             self.assertFalse(self.s.lan_default())  # an explicit loopback host is not an opening
             cfg.HOST_EXPLICIT = ""
-            cases = (("an allowlisted IP", lambda: cfg.ALLOWED_IPS.add("10.0.0.5"), lambda: cfg.ALLOWED_IPS.clear()),
-                     ("an allowlisted MAC", lambda: cfg.ALLOWED_MACS.add("aa:bb:cc:dd:ee:ff"), lambda: cfg.ALLOWED_MACS.clear()),
+            cases = (("allowed_ips", lambda: self.only_from("10.0.0.5"), lambda: setattr(cfg, "ALLOW_FROM", [])),
+                     ("an old allowed_macs", lambda: setattr(cfg, "LEGACY_ALLOWLIST", ["allowed_macs"]),
+                      lambda: setattr(cfg, "LEGACY_ALLOWLIST", [])),
                      ("a token", lambda: setattr(cfg, "TOKEN", "t"), lambda: setattr(cfg, "TOKEN", "")),
                      ("a trusted proxy", lambda: setattr(cfg, "TRUSTED_PROXIES", {"172.17.0.2"}), lambda: setattr(cfg, "TRUSTED_PROXIES", set())),
                      ("a paired machine", lambda: self.s.save_devices([{"id": "aa", "name": "l", "token_sha": "x", "ip": "10.0.0.9"}]),
@@ -2690,12 +2866,14 @@ class HirobaTest(unittest.TestCase):
             self.assertTrue(self.s.lan_open())  # in a container the host's own requests are "other machines"
 
     def test_the_first_start_writes_the_choice_down_and_never_overwrites_one(self):
+        (self.tmp / ".review" / "settings.json").unlink()  # nothing saved: the default decides
         cfg, settings = self.s.config, self.tmp / ".review" / "settings.json"
         with mock.patch("hub.update.in_container", return_value=False):
             # A hub that let others in: written on, and it stays on when the allowlist is later emptied.
+            self.only_from("10.0.0.5")
             self.s.migrate_lan()
             self.assertTrue(json.loads(settings.read_text())["other_machines"])
-            cfg.ALLOWED_IPS.clear()
+            cfg.ALLOW_FROM = []
             self.assertTrue(self.s.lan_open())
             # A fresh hub: written off, and it stays off when a token is added to the config later.
             settings.unlink()
@@ -2726,7 +2904,7 @@ class HirobaTest(unittest.TestCase):
         # No passcode: this machine turns it on, no sign-in; another machine can't change it, ever.
         self.assertEqual(flip(True), 200)
         self.assertTrue(self.s.lan_open())
-        self.assertEqual(flip(False, ip="10.0.0.5"), 403)
+        self.assertEqual(flip(False, ip="10.0.0.5"), 401)  # no one to sign in: another machine gets nothing
         self.assertTrue(self.s.lan_open())
         self.assertEqual(self.jcall("POST", "/api/settings", {"other_machines": "yes"})[0], 400)
         # With a passcode: even this machine needs the reviewer's session.
@@ -2749,7 +2927,7 @@ class HirobaTest(unittest.TestCase):
         d.pop("passcode")
         rev.write_text(json.dumps(d))
         self.assertFalse(self.s.reviewer_required())
-        self.assertEqual(flip(False, ip="10.0.0.5", headers=ck), 403)
+        self.assertEqual(flip(False, ip="10.0.0.5", headers=ck), 401)
         self.assertTrue(self.s.lan_open())
 
     def test_the_machines_section_shows_the_switch_and_what_it_means(self):
@@ -2774,11 +2952,9 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("turning this off cuts this browser off", away)
             self.assertIn("data-here='0'", away)
             self.assertNotRegex(away, r"id='lan-sw'[^>]* disabled")
-        # No passcode, another machine: the switch is locked and says why.
+        # No passcode: another machine gets no Settings page at all, only the way to sign in.
         (self.tmp / ".review" / "reviewer.json").unlink()
-        locked = self.call("GET", "/settings/machines", ip="10.0.0.5")[1]
-        self.assertRegex(locked, r"id='lan-sw'[^>]* disabled")
-        self.assertIn("Change this from the hub's own machine", locked)
+        self.assertEqual(self.call("GET", "/settings/machines", ip="10.0.0.5")[0], 302)
         # In a container the page says the host's own requests count as another machine.
         with mock.patch("hub.pages.settings.in_container", return_value=True):
             self.assertIn("Docker's gateway", self.call("GET", "/settings/machines")[1])
@@ -2866,6 +3042,10 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(self.jcall("POST", "/api/pair/start", body, ip="10.0.0.9")[0], 400, body)
         self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "a", "pad": "x" * 5000}, ip="10.0.0.9")[0], 400)
         first = self.pair(ip="10.0.0.20")
+        code, msg = self.jcall("POST", "/api/pair/start", {"name": "laptop"}, ip="10.0.0.20")
+        self.assertEqual(code, 429)  # one address asks at most once per PAIR_COOLDOWN
+        self.assertIn("try again in", msg)
+        importlib.import_module("hub.pairing")._pair_asked.clear()  # the cooldown is over
         again = self.pair(ip="10.0.0.20")  # one pending request per machine: the new one replaces it
         self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={first['id']}", ip="10.0.0.20")[0], 404)
         for i in range(21, 25):
@@ -2995,12 +3175,13 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_trusted_proxy_passes_the_real_client_address_and_nobody_else_can(self):
         self.proxied()
-        self.assertEqual(self.via_proxy("GET", "/")[0], 200)  # 10.0.0.5 is allowed
-        self.assertEqual(self.via_proxy("GET", "/", real="10.0.0.6")[0], 403)
-        self.assertEqual(self.call("GET", "/", ip="172.17.0.2", headers=self.PROXY)[0], 403)  # the proxy itself isn't allowed
+        self.only_from("10.0.0.5")
+        self.assertEqual(self.via_proxy("GET", "/login")[0], 200)  # 10.0.0.5 is in allowed_ips
+        self.assertEqual(self.via_proxy("GET", "/login", real="10.0.0.6")[0], 403)
+        self.assertEqual(self.call("GET", "/login", ip="172.17.0.2", headers=self.PROXY)[0], 403)  # the proxy itself isn't in it
         # Anyone else claiming an address is ignored: 10.0.0.6 stays 10.0.0.6.
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "10.0.0.5"})[0], 403)
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers={"X-Real-IP": "127.0.0.1"})[0], 403)
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.6", headers={"X-Real-IP": "10.0.0.5"})[0], 403)
+        self.assertEqual(self.call("GET", "/login", ip="10.0.0.6", headers={"X-Real-IP": "127.0.0.1"})[0], 403)
 
     def test_a_proxied_request_cannot_claim_the_machine_local_shortcut(self):
         # A genuine direct loopback connection is "this machine" and gets the shortcut; a request that
@@ -3008,16 +3189,24 @@ class HirobaTest(unittest.TestCase):
         # treatment, not a free pass, or a stranger would forge loopback to skip the allowlist entirely.
         self.proxied()
         self.assertEqual(self.call("GET", "/", ip="127.0.0.1")[0], 200)          # direct loopback: this machine
-        self.assertEqual(self.via_proxy("GET", "/", real="127.0.0.1")[0], 403)   # proxied, forging loopback: refused
-        self.assertEqual(self.via_proxy("GET", "/", real="::1")[0], 403)
+        for real in ("127.0.0.1", "::1"):  # proxied, forging loopback: another machine, so it must sign in
+            self.assertEqual(self.via_proxy("GET", "/", real=real)[0], 302, real)
+            self.assertEqual(self.via_proxy("POST", "/api/message", {"from": "a", "to": "*", "body": "x"}, real=real)[0], 401, real)
 
-    def test_pairing_via_the_proxy_requires_the_allowlist(self):
-        # A LAN device can start pairing directly; through the proxy the source is forgeable, so a
-        # proxied request must already be allowlisted or it can't exhaust the pending-pairing slots.
+    def test_pairing_starts_only_from_a_private_address_or_allowed_ips(self):
+        # Pairing is a reviewer-present flow: the internet mustn't fill the pending slots. A LAN or VPN address may
+        # start one, directly or through the proxy (which passes the real address); a public one only when allowed_ips
+        # lets it in.
         self.proxied()
         self.assertEqual(self.call("POST", "/api/pair/start", {"name": "lan-box"}, ip="127.0.0.1")[0], 201)
         self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "known"}, real="10.0.0.5")[0], 201)
-        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "stranger"}, real="203.0.113.9")[0], 403)
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "tailnet"}, real="100.101.102.103")[0], 201)
+        code, out = self.via_proxy("POST", "/api/pair/start", {"name": "stranger"}, real="8.8.8.8")
+        self.assertEqual(code, 403)
+        self.assertIn("allowed_ips", out)
+        self.only_from("8.8.8.0/24")
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "stranger"}, real="8.8.8.8")[0], 201)
+        self.assertEqual(self.via_proxy("POST", "/api/pair/start", {"name": "other"}, real="10.0.0.6")[0], 403)
 
     def test_reviewer_gate_fails_closed_when_the_file_is_unreadable(self):
         rv = self.tmp / ".review" / "reviewer.json"
@@ -3288,7 +3477,8 @@ class HirobaTest(unittest.TestCase):
     @needs_crypto
     def test_without_a_passcode_passkeys_cant_be_added(self):
         self.proxied()
-        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "x"})[0], 409)
+        # No passcode, so no one to sign in: another machine's browser gets nothing to add a passkey to.
+        self.assertEqual(self.via_proxy("POST", "/api/passkey/register/options", {"passcode": "x"})[0], 401)
 
     # ---------- self-update and proposal buttons ----------
 
@@ -3631,7 +3821,8 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
         self.plant_passkey()
         self.assertIn("Switch to passkeys only", self.call("GET", "/settings/passkeys", headers=cookie)[1])
-        self.s.set_passcode_login(False)
+        # Switched from this browser, which stays signed in (every other one is signed out).
+        self.s.set_passcode_login(False, importlib.import_module("hub.reviewer").reviewer_session(cookie["Cookie"])["id"])
         page = self.call("GET", "/settings/passkeys", headers=cookie)[1]
         self.assertNotIn("Switch to passkeys only", page)
         self.assertIn("Passcode sign-in is off", page)
@@ -3815,7 +4006,7 @@ class HirobaTest(unittest.TestCase):
                                    ip="10.0.0.5", headers=cookie)[0]
         for bad in ("", "dev", "/", "a b/", "dev/\n", "../", 5, None, ["dev/"], {"a": 1}, "x" * 40 + "/"):
             d = self.branch_ready(branch_prefix=bad, branches=[{"name": n, "sha": "c" * 40} for n in ("main", "dev/x", "feature/y")])
-            page = self.call("GET", "/settings/version")[1]
+            page = self.call("GET", "/settings/version", headers=cookie)[1]
             picker = page[page.index("id='upbr'"):page.index("</select>", page.index("id='upbr'"))]
             self.assertEqual(re.findall(r"<option value='([^']*)'", picker), ["dev/x"], repr(bad))
             self.assertEqual(post("main"), 400, repr(bad))
@@ -3823,7 +4014,7 @@ class HirobaTest(unittest.TestCase):
             self.assertFalse((d / "request.json").exists(), repr(bad))
         # A valid prefix from the host is followed (the host enforces it; the hub only narrows to it).
         self.branch_ready(branch_prefix="next/", branches=[{"name": n, "sha": "c" * 40} for n in ("next/a", "dev/x")])
-        page = self.call("GET", "/settings/version")[1]
+        page = self.call("GET", "/settings/version", headers=cookie)[1]
         self.assertIn("Only branches named next/… are offered.", page)
         self.assertIn("value='next/a'", page)
         self.assertNotIn("value='dev/x'", page)
@@ -3933,7 +4124,7 @@ class HirobaTest(unittest.TestCase):
         cookie = self.reviewer()
         self.assertEqual(self.chan_post({"channel": "main", "passcode": "correct horse"}, cookie)[0], 409)
         self.assertFalse((d / "request.json").exists())
-        page = self.call("GET", "/settings/version")[1]
+        page = self.call("GET", "/settings/version", headers=cookie)[1]
         self.assertIn("Channel <b class='uv'>Releases</b>", page)
         self.assertNotIn("id='upch'", page)
 
@@ -4148,10 +4339,10 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(line[12:].split(";")[0], ck["Cookie"])
         self.assertIn("SameSite=Lax", line)
         self.assertNotIn("id='signin'", out)
-        # Signed out: no cookie handed out, and the banner shows.
-        out = self.call("GET", "/")[1]
+        # Signed out: no cookie handed out, and the page sends the browser to sign in.
+        code, out = self.call("GET", "/")
+        self.assertEqual(code, 302)
         self.assertNotIn("Set-Cookie: ", out)
-        self.assertIn("id='signin'", out)
 
     def test_an_older_python_gets_told_what_to_install(self):
         # Hiroba needs Python 3.12 or newer. Each entry point says so on an older one, before anything a newer
@@ -4198,6 +4389,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("agent API accepts this machine's key", r.stdout)
         self.assertIn(f"chmod 600 {cfg}", r.stdout)  # a key in a world-readable file
+        self.assertIn("hub exposure: Reachable from any address that reaches the port", r.stdout)
+
         self.assertNotIn("secret-abc", r.stdout + r.stderr)
         r = doctor(HIROBA_TOKEN="wrong")
         self.assertEqual(r.returncode, 1, r.stdout)
@@ -4369,8 +4562,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(decide(headers=cookie), 200)
         # The agent API itself is untouched.
         self.assertEqual(self.agent("POST", "/api/status", {"as": "alpha", "task": "t"})[0], 200)
-        # Pages stay readable; signed out, they say how to sign in.
-        self.assertIn("id='signin'", self.call("GET", "/")[1])
+        # Signed out, a page sends the browser to sign in, even on this machine: its agents could read every card.
+        self.assertEqual(self.call("GET", "/")[0], 302)
+        self.assertEqual(self.call("GET", "/", headers={"Authorization": "Bearer secret-abc"})[0], 302)
         self.assertNotIn("id='signin'", self.call("GET", "/", headers=cookie)[1])
         settings = self.call("GET", "/settings/reviewer", headers=cookie)[1]
         self.assertNotIn("Safari on iPhone", settings)  # this browser has its own "This browser" row, not a list entry
@@ -4419,7 +4613,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.login_wait("::1"), 900)  # every address of the server is one sender
         self.s._login_fails.clear()
         self.assertIn("4 wrong passcode tries", self.call("GET", "/settings", headers=self.cookie_for("correct horse"))[1])
-        self.assertEqual(login("correct horse", ip="10.9.9.9"), 403)  # not an allowed device at all
+        self.only_from("10.0.0.0/24")
+        self.assertEqual(login("correct horse", ip="10.9.9.9"), 403)  # outside allowed_ips: not even the login
         self.assertEqual(login("correct horse", ip="10.0.0.5", headers={"Content-Type": "text/plain"}), 403)
 
     def test_files_in_the_drafts_folder_cant_run_scripts_as_the_inbox(self):
@@ -4671,7 +4866,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(save(ref="rule/pr-fixes-first", title="Fix before close", body="Fix PRs before closing them.", **{"from": "decision/pr-7"})[0], 200)
         self.assertEqual(st.get("rule", "pr-fixes-first")["links"][0]["to"], "decision/pr-7")
         # Only allowed devices, and never cross-site or with a paired agent key.
-        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"}, ip="10.9.9.9")[0], 403)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"}, ip="10.9.9.9")[0], 401)
         self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/x", "title": "t"}, headers={"Content-Type": "text/plain"})[0], 403)
         self.assertFalse(self.s.is_agent_path("/api/refui/save"))
         self.assertTrue(self.s.is_agent_path("/api/ref/fact/x"))
@@ -4825,6 +5020,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(b.wait(10), 0)
 
     def test_a_fresh_hub_started_for_real_listens_on_every_address_and_this_machine_reaches_it_by_its_lan_address(self):
+        (self.tmp / ".review" / "settings.json").unlink()  # a fresh hub: nothing saved yet
         import signal as sig
         import socket
         import urllib.request
@@ -4944,22 +5140,8 @@ class HirobaTest(unittest.TestCase):
         self.s.subprocess.run = gone
         self.addCleanup(setattr, self.s.subprocess, "run", real)
         self.s.net._own = (0.0, set())
-        self.s.net.PROC_ARP = self.tmp / "no-proc-arp"
         self.assertEqual(self.call("GET", "/")[0], 200)  # loopback is always this machine
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 200)  # allowed by IP
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.6")[0], 403)
-        self.assertEqual(self.s.mac_of("10.0.0.7"), "")
-
-    def test_mac_comes_from_proc_net_arp_on_linux(self):
-        arp = self.tmp / "arp"
-        arp.write_text("IP address       HW type     Flags       HW address            Mask     Device\n"
-                       "192.0.2.73    0x1         0x2         AA:BB:CC:DD:EE:01     *        eth0\n"
-                       "192.0.2.99    0x1         0x0         00:00:00:00:00:00     *        eth0\n")
-        self.s.net.PROC_ARP = arp
-        self.s.net._macs.clear()
-        self.assertEqual(self.s.mac_of("192.0.2.73"), "aa:bb:cc:dd:ee:01")
-        self.assertEqual(self.s.mac_of("192.0.2.99"), "")  # incomplete entry
-        self.assertEqual(self.s.mac_of("192.0.2.5"), "")
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.5")[0], 302)  # another machine: sent to sign in
 
     def test_serve_help_prints_usage_and_does_not_start_a_hub(self):
         home = Path(tempfile.mkdtemp())
@@ -5446,9 +5628,9 @@ class HirobaTest(unittest.TestCase):
         body = {"from": "alpha", "to": "*", "body": "hi"}
         self.s.config.HOST_NAMES = {"inbox.example.com"}
         for host in ("inbox.example.com", "inbox.example.com:443", "mac.local:8790"):
-            self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 403, host)
-            self.assertIn(self.jcall("POST", "/api/message", body, headers={"Host": host})[0], (401, 403), host)
-        self.assertEqual(self.call("GET", "/", headers={"Host": "inbox.example.com", "X-Forwarded-For": "203.0.113.7"})[0], 403)
+            self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 302, host)  # another machine: sign in first
+            self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Host": host})[0], 401, host)
+        self.assertEqual(self.call("GET", "/", headers={"Host": "inbox.example.com", "X-Forwarded-For": "203.0.113.7"})[0], 302)
         for host in ("127.0.0.1:8790", "localhost:8790", "[::1]:8790", "hiroba.localhost"):
             self.assertEqual(self.call("GET", "/", headers={"Host": host})[0], 200, host)
 
@@ -5467,10 +5649,10 @@ class HirobaTest(unittest.TestCase):
                     self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers=host)[0], 200, (given, name))
                     self.assertEqual(self.jcall("POST", "/api/message", body, ip="192.0.2.10", headers=host)[0], 201, (given, name))
                     # From loopback the name may come from a proxy on this host; from elsewhere it's another device.
-                    self.assertEqual(self.call("GET", "/", headers=host)[0], 403, (given, name))
-                    self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers=host)[0], 403, (given, name))
-                # Another machine's name, or an attacker's domain re-pointed here, is not this machine.
-                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "other.local:8790"})[0], 403)
+                    self.assertEqual(self.call("GET", "/", headers=host)[0], 302, (given, name))
+                    self.assertEqual(self.call("GET", "/", ip="10.0.0.6", headers=host)[0], 302, (given, name))
+                # Another machine's name is not this machine; an attacker's domain re-pointed here isn't answered at all.
+                self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "other.local:8790"})[0], 302)
                 self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "evil.example:8790"})[0], 403)
                 self.assertEqual(self.call("GET", "/", ip="192.0.2.10", headers={"Host": "studio.local.evil.example"})[0], 403)
         with mock.patch("socket.gethostname", return_value="localhost"):
@@ -6291,10 +6473,8 @@ class HirobaTest(unittest.TestCase):
         cookie = self.signed_in()
         self.assertIn("SECRET-BODY &lt;b&gt;x&lt;/b&gt;", self.sp(a, cookie)[1])
         code, html = self.sp(a)
-        self.assertEqual(code, 200)                                          # still readable like /board
+        self.assertEqual(code, 302)                                          # signed out: no page at all, like /board
         self.assertNotIn("SECRET-BODY", html)
-        self.assertIn("#1", html)
-        self.assertIn("shown to the signed-in reviewer only", html)
         self.assertNotIn("SECRET-BODY", self.sp(a, {"Cookie": "di_review=guess"})[1])
 
     def test_session_page_shows_only_the_id_when_the_message_line_is_gone(self):
@@ -6330,7 +6510,7 @@ class HirobaTest(unittest.TestCase):
         reg["sessions"][a]["name"] = e
         (self.tmp / ".review" / "ids.json").write_text(json.dumps(reg))
         self.s.ids._SETTINGS_SIG.clear()
-        for cookie in (None, self.signed_in()):
+        for cookie in (self.signed_in(),):  # signed out there is no page, only the redirect to /login
             code, html = self.sp(a, cookie)
             self.assertEqual(code, 200)
             self.assertNotIn(e, html)
@@ -6471,7 +6651,7 @@ class HirobaTest(unittest.TestCase):
         html = self.sp(a, cookie)[1]
         self.assertIn("m4", html)
         self.assertEqual(calls, [])
-        self.call("GET", "/board/messages")
+        self.call("GET", "/board/messages", headers=cookie)
         self.assertTrue(calls)      # the patch does reach the readers: the board page does scan
 
     def test_history_local_mode_writes_the_same_events_without_a_hub(self):
@@ -7973,8 +8153,8 @@ class HirobaTest(unittest.TestCase):
         for ip in ("10.0.0.9", "10.0.0.50", "127.0.0.1"):
             for what, (code, out) in self.agent_codes(headers=pk, ip=ip).items():
                 self.assertEqual(code, 403, f"{what} from {ip}")
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.50")[0], 403)  # a paired address is no allowlist entry here
-        self.assertEqual(self.call("GET", "/", ip="10.0.0.9")[0], 403)
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.50", headers=pk)[0], 302)  # pages want the dev hub's own sign-in
+        self.assertEqual(self.call("GET", "/", ip="10.0.0.9")[0], 302)
         self.assertEqual(list((self.tmp / "slack").glob("x*.md")), [])  # no draft was written
 
     def test_a_dev_hub_still_serves_the_reviewer_pages(self):
@@ -7990,7 +8170,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
             self.assertIn("name='theme-color' content='#f97316'", out, path)
         self.assertIn("Inbox (", self.call("GET", "/")[1])
-        self.assertEqual(self.call("GET", "/api/board")[0], 200)  # the board page's own poll: no key needed
+        self.assertEqual(self.call("GET", "/api/board", headers=self.PAGE_FETCH)[0], 200)  # the board page's own poll: no key needed
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
 
@@ -8082,7 +8262,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.manifest_of()["name"], "Hiroba")
         self.assertIn("#f4efe6", self.call("GET", "/favicon.ico")[1])
         self.s.config.DEV = True
-        self.assertEqual(self.api("/api/settings")["appearance"], {"logo": "orange"})
+        self.assertEqual(self.api("/api/settings", **self.PAGE_FETCH)["appearance"], {"logo": "orange"})
         self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
         # A dev hub has its own manifest and icons, so it installs apart from the real one.
         m = self.manifest_of()
@@ -8095,7 +8275,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("DEV", self.call("GET", "/")[1])  # the strip stays
         # The user can change either: cream on a dev hub, orange on a normal one.
         self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "cream"}})[0], 200)
-        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "cream")
+        self.assertEqual(self.api("/api/settings", **self.PAGE_FETCH)["appearance"]["logo"], "cream")
         self.assertIn("favicon-cream.svg", self.call("GET", "/")[1])
         self.assertIn("<div id='devstrip'", self.call("GET", "/")[1])
         self.s.config.DEV = False
@@ -8218,7 +8398,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"claims": False}})[0], 200)
         self.assertNotIn("appearance", json.loads((self.tmp / ".review" / "settings.json").read_text()))
         self.s.config.DEV = True
-        self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "orange")
+        self.assertEqual(self.api("/api/settings", **self.PAGE_FETCH)["appearance"]["logo"], "orange")
 
     RO_MSG = "The reference is read-only on this hub."
 
