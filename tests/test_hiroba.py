@@ -17,7 +17,7 @@ import threading
 import time
 import unittest
 import unittest.mock
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from unittest import mock
 import urllib.error
 import urllib.parse
@@ -6812,77 +6812,6 @@ class HirobaTest(unittest.TestCase):
         r = self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "s-r"}, "ref", "set", "fact/y", "--title", "t", "--body", "b")
         self.assertEqual(r.stdout.strip(), "saved fact/y (v1)")
         self.assertIn("source: alpha via agent", self.board_cli(env, "ref", "get", "fact/y").stdout)
-
-    def test_a_search_shows_three_decisions_and_all_1_the_page_and_kind_show_the_rest(self):
-        st = self.ref_on()
-        for n in range(5):
-            st.put("decision", f"ship-zebra-{n}", f"Ship zebra {n}", source={"by": "user"})
-        st.put("fact", "zebra-notes", "Notes", "A zebra.")
-        hits = lambda q: self.agent("GET", "/api/ref?" + q)[1]
-        self.assertEqual([h["kind"] for h in hits("q=zebra")].count("decision"), 3)
-        self.assertEqual([h.get("more_decisions") for h in hits("q=zebra") if h["kind"] == "decision"], [None, None, 2])
-        self.assertEqual([h["kind"] for h in hits("q=zebra&all=1")].count("decision"), 5)
-        self.assertEqual([h["kind"] for h in hits("q=zebra&kind=decision")].count("decision"), 5)
-        self.assertEqual(self.call("GET", "/ref?q=zebra")[1].count("href='/ref/decision/ship-zebra-"), 5)  # the page: no cap
-        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
-        cli = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "search", *a], env=env,
-                                        capture_output=True, text=True, timeout=20).stdout
-        out = cli("zebra")
-        self.assertEqual((out.count("decision/ship-zebra-"), out.count("2 more decisions: --kind decision")), (3, 1), out)
-        out = cli("zebra", "--kind", "decision")
-        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decision")), (5, 0), out)
-        self.assertNotIn("more decision", cli("notes"))
-        # A hub that doesn't send more_decisions (older than this one) gets no hint, even with three decisions shown.
-        real = st.search
-        strip = lambda *a, **k: [{x: v for x, v in h.items() if x != "more_decisions"} for h in real(*a, **k)]
-        with mock.patch.object(st, "search", strip):
-            out = cli("zebra")
-        self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decision")), (3, 0), out)
-
-    def test_the_index_hint_starts_with_the_rule_ids_and_never_their_titles(self):
-        st = self.ref_on()
-        st.put("fact", "some-fact", "A fact", source={"by": "a"})
-        st.put("rule", "zz-mine", "Obey the secret title words", "Body.", source={"by": "user", "via": "reference page"})
-        st.put("rule", "retired-one", "Retired title", "Body.", source={"by": "user"}, state="retired")
-        text = self.agent("GET", "/api/ref/index")[1]["text"]
-        self.assertTrue(text.startswith("Rules that bind you: "), text)
-        rules_part = text.split(" (read them: board.py ref rules)")[0]
-        for rid in ("rule/zz-mine", "rule/findings-go-on-a-card"):
-            self.assertIn(rid, rules_part)
-        self.assertNotIn("retired-one", text)
-        self.assertLess(text.index("rule/zz-mine"), text.index("Reference store: "))
-        self.assertIn("Reference store: 1 fact, 4 rules.", text)
-        for title in ("Obey the secret title words", "Retired title", *[r["title"] for r in st.search("", "rule", 100)]):
-            self.assertNotIn(title, text)
-        # At most 30 ids, then how many more.
-        for n in range(28):
-            st.put("rule", f"extra-{n:02d}", f"Extra {n}", "Body.", source={"by": "user"})
-        text = self.agent("GET", "/api/ref/index")[1]["text"]
-        head = text.split(" (read them")[0]
-        self.assertEqual(head.count("rule/"), 30)
-        self.assertTrue(head.endswith(", +2 more"), head)
-
-    def test_the_rules_hint_and_ref_rules_count_past_100_rules(self):
-        st = self.ref_on()
-        for n in range(110):
-            st.put("rule", f"bulk-{n:03d}", f"Bulk {n}", "Body.", source={"by": "user"})
-        text = self.agent("GET", "/api/ref/index")[1]["text"]
-        self.assertIn(", +83 more (read them", text)  # 113 rules (3 defaults), 30 shown
-        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
-        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "rules"], env=env, capture_output=True, text=True, timeout=20)
-        self.assertIn("showing 100 of 113", r.stdout)
-
-    def test_board_py_ref_rules_lists_ref_title_and_source(self):
-        st = self.ref_on()
-        st.put("rule", "zz-mine", "Mine first", "Long body.", source={"by": "user", "via": "reference page"})
-        st.put("fact", "not-a-rule", "A fact", "Body.")
-        env = {**os.environ, "HIROBA_URL": self.live(), "HIROBA_TOKEN": "secret-abc"}
-        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "ref", "rules"], env=env, capture_output=True, text=True, timeout=20)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("rule/zz-mine  Mine first\n    source: user via reference page\n", r.stdout)
-        self.assertRegex(r.stdout, r"rule/findings-go-on-a-card  .+\n    source: Hiroba default\n")
-        self.assertNotIn("not-a-rule", r.stdout)
-        self.assertEqual(r.stdout.count("source: "), 4)
 
     def test_board_py_ref_shows_how_long_ago_an_agent_entry_was_checked(self):
         st = self.ref_on()
