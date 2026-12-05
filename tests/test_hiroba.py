@@ -2163,11 +2163,11 @@ class HirobaTest(unittest.TestCase):
         from hub.drafts import code_spans, confirm_text, prod_go
         self.assertEqual(code_spans("a `x` b ``y`z`` `w"), [(2, 5), (8, 15)])  # an unclosed run is plain text
         self.assertEqual(code_spans("```"), [])
-        for text in ("Publish: " + "`" * 2000 + "\n", "`go line: xxxxxx` " * 10000 + "\n", "Publish: push" + " --a" * 24 + "\n",  # exponential when the flags can backtrack
+        for text in ("Publish: " + "`" * 2000 + "\n", "`go line: xxxxxx` " * 10000 + "\n", "Publish: push" + " --a" * 27 + "\n",  # exponential when the flags can backtrack
                      "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
             t0 = time.perf_counter()
             prod_go("decisions/[decision] x.md", text), confirm_text(text, "x"), self.s.parse_decision(text)
-            self.assertLess(time.perf_counter() - t0, 0.5, text[:30])
+            self.assertLess(time.perf_counter() - t0, 1.0, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
         # The Inbox works out each card's kind once per render, not once per group it is sorted into.
         today = importlib.import_module("hub.pages.today")
         self.go_card()
