@@ -1585,6 +1585,30 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": upper, "action": "accepted", "note": "",
                                                              "sha": self.sha(upper)})[0], 409)
 
+    def test_a_decision_with_options_takes_only_a_valid_pick_for_every_question(self):
+        rel = "decisions/[decision] pr 8.md"  # MULTI: two questions, (a) and (b) each
+        for note in ("z", "", "1:a", "2:b", "1:z 2:a", "go", "1:a | 2:b"):
+            code, out = self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)})
+            self.assertEqual(code, 400, note)
+            self.assertIn("no valid pick for question", out, note)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())  # nothing logged, nobody woken
+        one = "decisions/[decision] pr 7.md"  # CARD: one question
+        for note in ("z", "", "go"):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": one, "action": "chose", "note": note, "sha": self.sha(one)})[0], 400, note)
+        self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
+        # A valid pick is recorded once; several picks on a pick-one question pass, as Recommended can send them.
+        self.assertEqual(self.approve({"path": rel, "action": "chose", "note": "1:a+b 2:b | after 18:00", "sha": self.sha(rel)})["replay"], False)
+        self.assertEqual(self.approve({"path": one, "action": "chose", "note": "a", "sha": self.sha(one)})["replay"], False)
+        self.assertEqual([(e["path"], e["note"]) for e in self.log()], [(rel, "1:a+b 2:b | after 18:00"), (one, "a")])
+        # A card with no options takes the page's "go", and any note; Accept is unchanged.
+        bare = "decisions/[decision] restart.md"
+        (self.tmp / bare).write_text("**Go = I restart the api.**\n\n## Decision\n\nRestart it.\n")
+        self.assertEqual(self.approve({"path": bare, "action": "chose", "note": "go", "sha": self.sha(bare)})["note"], "go")
+        self.call("POST", "/api/decision", {"path": bare, "action": "reopened", "note": "", "sha": self.sha(bare)})
+        self.approve({"path": bare, "action": "accepted", "note": "", "sha": self.sha(bare)})
+        self.call("POST", "/api/decision", {"path": one, "action": "reopened", "note": "", "sha": self.sha(one)})
+        self.approve({"path": one, "action": "accepted", "note": "", "sha": self.sha(one)})
+
     # A decision card's lead line, and whether it needs the second click (Confirm prod go): a card that publishes
     # to main does, one that publishes elsewhere doesn't.
     PUBLISH_ROWS = (
@@ -4993,7 +5017,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIsNone(st.get("rule", "m4-pro-claim"))
         self.assertTrue(self.s._load_props()[d["card"]]["status"].startswith("stale"))
         # Proposed again and accepted as shown: now it's a rule, credited to the user.
-        self.call("POST", "/api/decision", {"path": "decisions/[decision] pr 8.md", "action": "chose", "note": "1:a", "sha": self.sha("decisions/[decision] pr 8.md")})
+        self.call("POST", "/api/decision", {"path": "decisions/[decision] pr 8.md", "action": "chose", "note": "1:a 2:b", "sha": self.sha("decisions/[decision] pr 8.md")})
         d = self.agent("POST", "/api/ref/propose", {**prop, "from": "decision/pr-8"})[1]
         self.call("POST", "/api/decision", {"path": d["card"], "action": "accepted", "sha": self.sha(d["card"])})
         r = st.get("rule", "m4-pro-claim")
