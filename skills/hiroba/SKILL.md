@@ -327,7 +327,7 @@ board.py ref get machine/build-box                      # body, fields, source, 
 board.py ref set fact/<id> --as <you> --title "<one line>" --body "<details>"   # "-" reads stdin
 board.py ref set fact/<id> --as <you> --version 3 --body "<new details>"       # updates name the version you read
 board.py ref link project/web-app runs-on machine/build-box --as <you>
-board.py ref verify fact/<id> --as <you>             # still true: entries unchecked for 30 days show as unverified
+board.py ref verify fact/<id> --as <you>             # still true: a machine unchecked for 30 days, a fact or project for 90, a term for 180 shows as unverified
 board.py ref propose rule/<id> --as <you> --title "..." --body "..." [--from decision/<id>]
 ```
 

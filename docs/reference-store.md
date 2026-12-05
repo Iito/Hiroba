@@ -71,7 +71,7 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 **Session start**: the hook adds a short index (kinds, counts, the most-used ids, at most about 40 lines) and one line of instruction: check `board.py ref search` before asking another session, and record the answer with `ref set` once a question is settled.
 
-**Staleness**: entries not verified for 30 days show as "unverified" in search results, so agents re-check them instead of trusting them blindly.
+**Staleness**: an entry with no write or verify for a while shows as "unverified" in search results, so agents re-check it instead of trusting it blindly. The limit depends on the kind: a machine 30 days, a fact or a project 90, a term 180. A rule and a decision are never flagged, since they are the user's words. `checked_days` in the API says how many whole days ago the entry was last written or verified.
 
 ## Deployment
 
