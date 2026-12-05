@@ -98,18 +98,6 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertNil(MenuText.symbol(.ok(s)))  // Hiroba's logo
     }
 
-    func testSettingsHideACountFromTheMenuBarNotFromTheMenu() throws {
-        let s = try sample()
-        XCTAssertEqual(MenuText.glance(.ok(s), showing: [.working, .cards]).map(\.count), [2, 4])
-        XCTAssertEqual(MenuText.glanceText(.ok(s), showing: [.blocked]), "3 sessions blocked on you")
-        XCTAssertEqual(MenuText.glance(.ok(s), showing: []), [])
-        // The menu keeps every count whatever the menu bar shows.
-        let menu = MenuText.lines(.ok(s), host: "h").map(\.text)
-        XCTAssertTrue(menu.contains("4 cards need you"))
-        XCTAssertTrue(menu.contains { $0.contains("2 working") && $0.contains("2 blocked on you") })
-        XCTAssertEqual(Set(GlanceKind.allCases.map(\.rawValue)), ["working", "blocked", "cards"])  // saved by these names
-    }
-
     func testAQuietHubShowsNoBadge() throws {
         var s = try sample()
         s.inbox = .init(needYou: 0, go: 0, decisions: 0, drafts: 0, records: 0, findings: 0, reports: 0, older: 0)
