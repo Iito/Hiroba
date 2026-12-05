@@ -1489,26 +1489,8 @@ def cmd_ref(a, root: Path) -> None:
             print(f"{h['ref']}  {h['title']}{flags}{_checked(h)}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
         if not d:
             print("nothing found")
-        more = max([h["more_decisions"] for h in d if isinstance(h.get("more_decisions"), int)] or [0])
-        if more > 0:  # the hub's cap left decisions out (an older hub doesn't say, and gets no hint)
-            print(f"{more} more decision{'s' if more != 1 else ''}: --kind decision")
-        return
-    if op == "rules":
-        code, d = http("GET", "/api/ref?kind=rule&limit=100")
-        if code != 200:
-            _fail(code, d)
-        if a.json:
-            return print(json.dumps(d, ensure_ascii=False))
-        for h in d:
-            src = h.get("source") or {}
-            print(f"{h['ref']}  {h['title']}\n    source: " + ("Hiroba default" if src.get("by") == "hiroba" and src.get("default")
-                                                              else f"{src.get('by', '?')} via {src.get('via', '?')}"))
-        if len(d) >= 100:
-            c2, ix = http("GET", "/api/ref/index")
-            total = (ix.get("counts") or {}).get("rule", len(d)) if c2 == 200 and isinstance(ix, dict) else len(d)
-            if total > len(d):
-                print(f"showing {len(d)} of {total}")
-        print("nothing binds you yet" if not d else "Read one in full: board.py ref get rule/<id>")
+        elif a.query and not a.kind and sum(h.get("kind") == "decision" for h in d) == 3:  # the hub shows at most 3 decisions here
+            print("more decisions: --kind decision")
         return
     if op == "rules":
         code, d = http("GET", "/api/ref?kind=rule&limit=100")
