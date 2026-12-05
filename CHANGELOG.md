@@ -7,6 +7,7 @@ and `hosts/pi/package.json`.
 ## Unreleased
 
 - **The reference store flags an entry as unverified on a clock that fits its kind.** Every kind went `[unverified]` after 30 days, so on 2026-12-25 61 facts and 16 projects would have flipped at once. Now a machine is flagged after 30 days, a fact or a project after 90, a term after 180, and a rule or a decision never. Entries carry `checked_days`, the whole days since they were last written or verified, and `board.py ref search` and `ref get` print "checked 12d ago" for machines, projects, terms and facts. The Reference entry page has a "Still true" button for those kinds (hidden on a read-only hub) that restarts the age, and says "checked N days ago". It posts to `/api/refui/verify`, a reviewer path like the rest of `/api/refui/`; an agent key is refused.
+- **Every session is told which rules bind it.** The session-start reference index now begins with "Rules that bind you: rule/a, rule/b (read them: board.py ref rules)", the ids of the active rules (at most 30, then "+N more"), never their titles. `board.py ref rules` prints each rule's ref, title and source (the user's, or a Hiroba default).
 - The push watcher no longer rewrites `push.json` every 5 seconds once a device is subscribed; it writes only when the set of cards changes.
 - Pages now link `marked.min.js` and `preview.js` with a `?v=` hash like the other scripts, so a browser keeps them for good instead of fetching both on every page.
 
