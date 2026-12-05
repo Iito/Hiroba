@@ -15,4 +15,8 @@ swift test             # the tests (config, the hub's summary, what the menu say
 - `Tests/HirobaMenuCoreTests/summary.json`: a sample of the hub's `GET /api/summary`. `tests/test_hiroba.py` holds the
   hub to the same shape, so neither side changes it alone.
 
+Links (Open Inbox, Open Sessions, Settings → More…) open at `web_url` in the same config file when it is set, say
+`"web_url": "https://inbox.example.com"` for a hub behind an HTTPS proxy, where the browser's sign-in and passkeys
+are; the counts still come from `url`. Without it they open at `url`.
+
 To point a build at another hub while trying it, run the binary with `HIROBA_CONFIG=/path/to/config.json`.

@@ -32,6 +32,18 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(c, HubConfig(url: URL(string: "http://192.168.11.33:8790")!, token: "k", local: false))
     }
 
+    func testPagesOpenAtWebUrlWhileAgentsKeepUrl() throws {
+        let c = try config(#"{"url": "http://192.168.11.33:8790", "web_url": "https://inbox.example.com/", "token": "k"}"#)
+        XCTAssertEqual(c.url, URL(string: "http://192.168.11.33:8790")!)  // the summary, with the key
+        XCTAssertEqual(c.pages, URL(string: "https://inbox.example.com")!)
+        XCTAssertEqual(Client.request(c).url?.host, "192.168.11.33")
+        XCTAssertEqual(try config(#"{"url": "http://h:8790"}"#).pages, URL(string: "http://h:8790")!)  // none: url
+        XCTAssertEqual(try config(#"{"web_url": "https://hub.local"}"#).pages, URL(string: "https://hub.local")!)
+        XCTAssertThrowsError(try config(#"{"url": "http://h", "web_url": "javascript:alert(1)"}"#)) {
+            XCTAssertEqual($0 as? ConfigError, .badURL("web_url", "javascript:alert(1)"))
+        }
+    }
+
     func testNoUsableConfigMeansThisMacsHubLikeBoardPy() throws {
         let here = HubConfig(url: URL(string: "http://127.0.0.1:8790")!, token: "", local: true)
         for text in [nil, "", "{}", "[]", "null", "{not json"] as [String?] {

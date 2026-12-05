@@ -84,12 +84,12 @@ final class Model: ObservableObject {
     }
 
     func open(_ path: String = "") {
-        guard let url = config?.url else { return }
+        guard let url = config?.pages else { return }
         NSWorkspace.shared.open(path.isEmpty ? url : url.appendingPathComponent(path))
     }
 
     func copyURL() {
-        guard let url = config?.url else { return }
+        guard let url = config?.pages else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
