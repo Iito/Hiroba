@@ -77,7 +77,7 @@ Related cards, caveats.
 - A card with no options gets **Go ahead** / **Not now**.
 - The Destination line's link shows as a chip on the card (`GitHub repo#123`, `Linear ABC-1`, `Jira ABC-1`, `Slack`), so the reviewer sees what a decision is about.
 
-**Production changes** get a go card: a file in `decisions/` named `[go] <title>.md`. Give it a line `Go line: "<the exact change, in one line>"`. The page shows it in red at the top of the Inbox, and a pick or Go needs a second click, **Confirm prod go**, which names that line. Without a go line it names the card's title. A `[done] <title>.md` file is a record the reviewer only acknowledges. A card whose lead has `**Outcome:**` / `**Resolved:**` / `**Done:**` is listed as already resolved.
+**Production changes** get a go card: a file in `decisions/` named `[go] <title>.md`. Give it a line `Go line: "<the exact change, in one line>"`: everything after the colon is read, to the end of the line, and the quotes are optional. The page shows it in red at the top of the Inbox, and a pick or Go needs a second click, **Confirm prod go**, which names that line. Without a go line it names the card's title. A `[done] <title>.md` file is a record the reviewer only acknowledges. A card whose lead has `**Outcome:**` / `**Resolved:**` / `**Done:**` is listed as already resolved.
 - The user can add free text in "Changes or conditions". It arrives after `|` in the note.
 
 A card can ask several questions. Open each one with `**1. Question.**` on its own line, followed by its own options and its own Recommendation line:
