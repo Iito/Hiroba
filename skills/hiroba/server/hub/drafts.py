@@ -125,7 +125,10 @@ _LIST_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d+[.)])[ \t]")
 def mask_code(text: str) -> str:
     """`text` with fenced code and indented code blocks turned into spaces (newlines and offsets kept), so a card
     that quotes an example card doesn't grow that card's options. An indented block is 4+ spaces or a tab after a
-    blank line, outside a list (an option's own continuation lines are indented too and stay)."""
+    blank line, outside a list (an option's own continuation lines are indented too and stay). A CRLF or a lone CR
+    ends a line as LF does (CRLF becomes " \n", so offsets stay): a fence closed on a CRLF line closes."""
+    if "\r" in text:
+        text = text.replace("\r\n", " \n").replace("\r", "\n")
     lines, out, prev_blank, in_list, in_code = mask_fences(text).split("\n"), [], True, False, False
     for line in lines:
         indented = line.startswith("\t") or line.startswith("    ")
@@ -154,20 +157,29 @@ _TICKS = re.compile(r"`+")
 
 def code_spans(line: str) -> list:
     """The inline `code spans` of a one-line `line`, as sorted (start, end) offsets, the backticks included. A run
-    of backticks opens a span closed by the next run of the same length; one with no such run is plain text. One
-    pass over the runs, so a line of a thousand backticks costs no more than its length."""
-    runs = [(m.start(), m.end()) for m in _TICKS.finditer(line)]
-    nxt, last = [None] * len(runs), {}
-    for i in range(len(runs) - 1, -1, -1):
-        n = runs[i][1] - runs[i][0]
-        nxt[i], last[n] = last.get(n), i
+    of backticks opens a span closed by the next run of the same length; one with no such run is plain text. A
+    backtick after an odd number of backslashes is a literal one and opens nothing (the run's other backticks
+    still can), as marked renders it; inside a span a backslash escapes nothing, so any run of the length closes.
+    Runs are paired once each, so a line of a thousand backticks costs little more than its length."""
+    runs, closers = [], {}
+    for m in _TICKS.finditer(line):
+        a, b = m.start(), m.end()
+        k = a
+        while k > 0 and line[k - 1] == "\\":
+            k -= 1
+        runs.append((a + (a - k) % 2, b))  # an escaped first backtick is text: the opener starts after it
+        closers.setdefault(b - a, []).append(len(runs) - 1)
     spans, i = [], 0
     while i < len(runs):
-        if nxt[i] is None:
+        a, b = runs[i]
+        same = closers.get(b - a, []) if b > a else []
+        k = bisect.bisect_right(same, i)
+        if k == len(same):
             i += 1
             continue
-        spans.append((runs[i][0], runs[nxt[i]][1]))
-        i = nxt[i] + 1
+        j = same[k]
+        spans.append((a, runs[j][1]))
+        i = j + 1
     return spans
 
 
