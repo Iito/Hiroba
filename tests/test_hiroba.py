@@ -1765,6 +1765,15 @@ class HirobaTest(unittest.TestCase):
         ("Publish: post the comment /security-scan on PR #330", False),
         ("Publish: close PR #12", False),
         ("Publish: retarget PR #12 to main", True),
+        # ... but only a step that is such an action from its first word: one that only mentions it still publishes.
+        ("Publish: PR #12 after review", True),
+        ("Publish: ship it once the comment is answered", True),
+        # A Push or Merge label may carry a few words before its colon; they are read with the value.
+        ("Push to main: 1a2b3c4", True),
+        ("Merge into main: PR #3", True),
+        ("Push to fix/x: 1a2b3c4", False),
+        # A lowercase publish word and a colon mid-line is prose, unless what follows names main.
+        ("Shipped the fix. And then publish: push 1a2b3c4 to main", True),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
