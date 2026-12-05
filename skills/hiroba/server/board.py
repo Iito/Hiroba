@@ -1021,6 +1021,18 @@ def cmd_ref(a, root: Path) -> None:
         if not d:
             print("nothing found")
         return
+    if op == "rules":
+        code, d = http("GET", "/api/ref?kind=rule&limit=100")
+        if code != 200:
+            _fail(code, d)
+        if a.json:
+            return print(json.dumps(d, ensure_ascii=False))
+        for h in d:
+            src = h.get("source") or {}
+            print(f"{h['ref']}  {h['title']}\n    source: " + ("Hiroba default" if src.get("by") == "hiroba" and src.get("default")
+                                                              else f"{src.get('by', '?')} via {src.get('via', '?')}"))
+        print("nothing binds you yet" if not d else "Read one in full: board.py ref get rule/<id>")
+        return
     if op == "index":
         code, d = http("GET", "/api/ref/index")
         if code != 200:
@@ -1156,6 +1168,8 @@ def main() -> None:
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/build-box")
     x.add_argument("ref")
+    x.add_argument("--json", action="store_true")
+    x = rs.add_parser("rules", help="the rules that bind every session: ref, title, source")
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("index", help="counts and recently updated entries")
     x.add_argument("--json", action="store_true")
