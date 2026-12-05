@@ -146,7 +146,7 @@ A hub that updates itself from Settings, on Linux with Docker, is installed with
 
 ### The menu bar app (macOS)
 
-The menu bar shows the hub at a glance: how many sessions are working, how many are blocked on you, and how many cards wait for you, each with its own symbol (a zero is left out, so a quiet hub is just the tray icon). Its menu has the detail: the cards by kind (prod gos, decisions, messages to send, findings), the sessions, whether an agent is listening, and whether a newer release waits. A click on any count opens the Inbox. For a hub on the same Mac it can also start, stop and restart it, and open its log. It reads the hub's address and key from `~/.config/hiroba/config.json`, as `board.py` does, so it works with a hub on another machine too. It needs a hub of 0.23.0 or later.
+The menu bar shows Hiroba's logo and how many cards wait for you, one total (none when nothing waits; Settings in the menu can hide it). Its menu has the detail: the cards by kind (prod gos, decisions, messages to send, findings), the sessions working and blocked on you, whether an agent is listening, and whether a newer release waits. Settings holds Launch at Login and "More…", which opens the hub's Settings page. A click on any count opens the Inbox. For a hub on the same Mac it can also start, stop and restart it, and open its log. It reads the hub's address and key from `~/.config/hiroba/config.json`, as `board.py` does, so it works with a hub on another machine too. It needs a hub of 0.23.0 or later.
 
 Build it from source and install it in `~/Applications` (macOS 13 or later, Swift from Xcode or the Command Line Tools):
 

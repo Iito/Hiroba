@@ -91,10 +91,9 @@ final class HirobaMenuCoreTests: XCTestCase {
             "An agent is listening",
         ])
         XCTAssertEqual(lines.filter(\.opensInbox).count, 5)
-        // The menu bar at a glance: 2 working, 2 blocked + 1 waiting in a tab, 4 cards.
-        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill", "hand.raised.fill", "tray.full.fill"])
-        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.count), [2, 3, 4])
-        XCTAssertEqual(MenuText.glanceText(.ok(s)), "2 sessions working, 3 sessions blocked on you, 4 cards waiting for you")
+        // The menu bar: one total of the cards waiting, not each kind, and no session counts.
+        XCTAssertEqual(MenuText.badge(.ok(s)), 4)
+        XCTAssertEqual(MenuText.badgeText(.ok(s)), "Hiroba: 4 cards waiting for you")
         XCTAssertNil(MenuText.symbol(.ok(s)))  // Hiroba's logo
     }
 
@@ -104,9 +103,9 @@ final class HirobaMenuCoreTests: XCTestCase {
         s.sessions = .init(live: 1, working: 1, idle: 0, waiting: 0, blocked: 0)
         s.listening = false
         s.hub.update = nil
-        XCTAssertEqual(MenuText.glance(.ok(s)).map(\.symbol), ["bolt.fill"])  // zeros left out: one session working
+        XCTAssertNil(MenuText.badge(.ok(s)))  // a quiet hub is the bare logo, whatever the sessions do
+        XCTAssertEqual(MenuText.badgeText(.ok(s)), "Hiroba: nothing waits for you")
         s.sessions.working = 0
-        XCTAssertEqual(MenuText.glance(.ok(s)), [])  // a quiet hub is the bare logo
         XCTAssertNil(MenuText.symbol(.ok(s)))
         XCTAssertEqual(MenuText.lines(.ok(s), host: "h").map(\.text),
                        ["Hiroba v0.23.0 at h", "Nothing needs you", "1 live session", "No agent is listening"])
@@ -116,7 +115,7 @@ final class HirobaMenuCoreTests: XCTestCase {
     func testAHubThatCantBeReadSaysWhy() {
         let lines = MenuText.lines(.failed(.tooOld), host: "jerry:8790")
         XCTAssertEqual(lines.map(\.text), ["Hiroba at jerry:8790", FetchError.tooOld.description])
-        XCTAssertEqual(MenuText.glance(.failed(.tooOld)), [])
+        XCTAssertNil(MenuText.badge(.failed(.tooOld)))
         XCTAssertEqual(MenuText.symbol(.failed(.tooOld)), "exclamationmark.triangle")
     }
 
