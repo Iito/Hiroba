@@ -1148,6 +1148,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, b"no such version", "text/plain")
             return self.ref_call(st.put, kind, id_, old["title"], old["body"], old.get("fields") or {},
                                  {**src, "restored": old["version"]}, cur["version"], old.get("state", "active"))
+        if path == "/api/refui/verify":
+            return self.ref_call(st.verify, kind, id_)  # "still true": the reviewer checked it, so its age restarts
         if path == "/api/refui/unlink":
             (fk, fi), (tk, ti) = ref_parse(body.get("from")), ref_parse(body.get("to"))
             return self.ref_call(lambda: {"removed": st.unlink(f"{fk}/{fi}", str(body.get("rel") or ""), f"{tk}/{ti}")})
