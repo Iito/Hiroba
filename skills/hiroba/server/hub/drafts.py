@@ -348,6 +348,20 @@ def _line_labels(line: str) -> list:
     return out
 
 
+_DELIMS = "`#"  # the characters that make code spans and headings in the line-by-line reading
+
+
+def _plain(masked: str) -> str:
+    """A masked text in its NFKC form for matching, lines kept: a long s reads as s, fullwidth letters as ASCII.
+    Code is masked before this, on the raw text, as the page renders it; and a character whose NFKC form would be
+    a backtick or a "#" (a fullwidth one, say) becomes "'" instead, so it can't make a code span or a heading that
+    the page doesn't show."""
+    if masked.isascii():
+        return masked
+    odd = {c: "'" for c in set(masked) if ord(c) > 127 and any(d in unicodedata.normalize("NFKC", c) for d in _DELIMS)}
+    return unicodedata.normalize("NFKC", masked.translate(str.maketrans(odd)) if odd else masked)
+
+
 def _list_below(lines: list, i: int, seen: dict) -> tuple:
     """The list items from line `i` on, each with its continuation lines (indented, or lazy: right below it, not
     a list item, a heading or a label), the index of the first line after them, and the items that are labelled
@@ -377,12 +391,18 @@ def _list_below(lines: list, i: int, seen: dict) -> tuple:
     return items, i, inner
 
 
+_NOTHING = re.compile(r"""[\s*_`'"“”‘’]+""")
+
+
 def _step(kind: str, label: str, rest: str, line: str):
     """One label's step as (kind, label, shown, raw, line), or None when the label has nothing after it."""
     shown = line.strip() if kind == "option" else line_value(rest)
     if kind == "says":
         shown = shown.split("**", 1)[0].strip()
-    return (kind, label, shown, line if kind == "option" else rest, line) if shown or kind == "option" else None
+    # Whether the label has a step is decided on the raw text, not on what line_value leaves of it: only bold marks,
+    # quotes and blanks count as nothing ("**Publish:**", 'Go line: ""' with its steps in a list below).
+    empty = kind != "option" and not _NOTHING.sub("", rest)
+    return None if empty else (kind, label, shown, line if kind == "option" else rest, line)
 
 
 def _steps(masked: str) -> list:
@@ -416,18 +436,22 @@ def _steps(masked: str) -> list:
 def _hit(kind: str, label: str, raw: str) -> bool:
     """Whether one step makes its card a prod go: a Publish step that might touch main (or names nothing), a go line
     or "Go =" line that names main or moves a branch with no other named, an option that moves main."""
+    if not _NOTHING.sub("", raw):  # a step that names nothing: an empty Publish label, or the one past STEP_CAP
+        return True
     if kind == "publish":
-        return not raw.strip(" *") or bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
+        return bool(_MAIN.search(label) or _TAGS.search(label)) or moves_main(raw, publish=True)
     if kind in ("go", "says"):
         return moves_main(raw, any_main=True)
     return moves_main(raw, strict=False)
 
 
-def _reason(kind: str, label: str, shown: str, line: str) -> str:
+def _reason(kind: str, label: str, shown: str, raw: str, line: str) -> str:
     """How the confirm step names a step that made its card a prod go: the step, with its label, or the label's
     own line when the step is empty, so it never shows a bare title or a label with no step."""
-    if not shown:
+    if not _NOTHING.sub("", raw):
         return line.replace("**", "").strip()
+    if kind != "option" and line_value(raw) != shown:  # shown left part of what triggered it out: show the raw text
+        shown = raw.strip()
     return f"{label}: {shown}" if label and kind == "publish" else shown
 
 
@@ -443,11 +467,11 @@ def _reading(text: str) -> tuple:
         if key in _READ_CACHE:
             _READ_CACHE.move_to_end(key)
             return _READ_CACHE[key]
-    steps = _steps(mask_code(unicodedata.normalize("NFKC", text)))
+    steps = _steps(_plain(mask_code(text)))
     reasons = []
     for kind, label, shown, raw, line in steps:
         if _hit(kind, label, raw):
-            reasons.append(cut_line(_reason(kind, label, shown, line)))
+            reasons.append(cut_line(_reason(kind, label, shown, raw, line)))
             if len(reasons) == REASONS_CAP:
                 break
     go = next((cut_line(v) for kind, _, v, _, _ in steps if kind == "go" and len(v) >= 6), "")
@@ -462,7 +486,7 @@ def _reading(text: str) -> tuple:
 
 def go_lines(text: str, least: int = 6) -> list:
     """Every go line of a card, whole, in order, outside code; a value under `least` characters is left out."""
-    return [v for kind, _, v, _, _ in _steps(mask_code(unicodedata.normalize("NFKC", text))) if kind == "go" and len(v) >= least]
+    return [v for kind, _, v, _, _ in _steps(_plain(mask_code(text))) if kind == "go" and len(v) >= least]
 
 
 def publish_lines(text: str) -> list:
@@ -470,7 +494,7 @@ def publish_lines(text: str) -> list:
     and what follows the colon; a line that starts with a Publish word and has no colon gives ("", the rest of it);
     a label with nothing after it gives one step per item of the list right below it, or ("", "") when there is
     none, which counts as a step that names no branch."""
-    return [(label, v) for kind, label, v, _, _ in _steps(mask_code(unicodedata.normalize("NFKC", text))) if kind == "publish"]
+    return [(label, v) for kind, label, v, _, _ in _steps(_plain(mask_code(text))) if kind == "publish"]
 
 
 def prod_go_reasons(text: str) -> list:
