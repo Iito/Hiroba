@@ -1696,6 +1696,30 @@ class HirobaTest(unittest.TestCase):
         ("**Go = restart the api.**", False),
         ("Options:\n- **(a) Push.** Push 1a2b3c4 to main.\n- **(b) Hold.** Nothing.", True),
         ("Options:\n- **(a) Merge PR #3.** It lands the fix.\n- **(b) Hold.** Nothing.", False),
+        # The check reads the whole text after a label, past a quoted part.
+        ("Publish: `git push origin fix/x` then fast-forward main", True),
+        ("Go line: `git push origin fix/x` && git push origin HEAD:main", True),
+        ('Publish: "push 1a2b3c4 to fix/x" and then merge it into main', True),
+        # A list item's continuation lines, indented or lazy, belong to it; a table or prose is no list.
+        ("**Publish:**\n- push 1a2b3c4 to fix/x,\n  then fast-forward main", True),
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\nthen fast-forward main", True),
+        ("**Publish:**\n\n| step |\n|---|\n| push 1a2b3c4 to fix/x |", True),
+        # Go lines and Go = lines are read as broadly as Publish lines.
+        ("**Go = I land fix/x on main.**", True),
+        ("**Go = restart the api.** Then I merge fix/x into main.", True),  # the text after the bold marks counts
+        ("Go line:\n- push 1a2b3c4 to main", True),
+        ("Go:\n- merge PR #3 into main", True),
+        ("Go:\n- push 1a2b3c4 to fix/x", False),
+        # A list item that is a labelled line is a step of the list and a label of its own; the list goes on past it.
+        ("**Publish:**\n- Merge: PR #3 into main", True),
+        ("**Publish:**\n- Go: deploy v1", True),
+        ("Go:\n- Publish: deploy v1", True),  # read as its own label: a Publish step that names no branch
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n- Go: restart the api\n- push 1a2b3c4 to main", True),
+        ("**Publish:**\n- push 1a2b3c4 to fix/x\n- Merge: PR #3 into `next`\n- push 1a2b3c4 to fix/y", False),
+        # Every spelling is read as its plain ASCII form (NFKC): a long s, a fullwidth main.
+        ("Publiſh: push 1a2b3c4 to main", True),
+        ("Go line: puſh 1a2b3c4 to origin", True),
+        ("Publish: push 1a2b3c4 to ｍａｉｎ", True),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
@@ -1740,6 +1764,11 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-goline='restart the api in prod; push 1a2b3c4 to main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
         (self.tmp / rel).write_text("**Go = merge PR #3 into main.**\n\n## Decision\n")
         self.assertIn("data-goline='merge PR #3 into main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        # It shows the whole step, past a quoted part, and names an empty label's own line rather than the title.
+        (self.tmp / rel).write_text("Publish: `git push origin fix/x` then fast-forward main\n")
+        self.assertIn("data-goline='`git push origin fix/x` then fast-forward main'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
+        (self.tmp / rel).write_text("**Publish (two steps):**\n\nWe push, then we tag.\n")
+        self.assertIn("data-goline='Publish (two steps):'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
 
     def test_reading_a_card_for_prod_go_takes_linear_time(self):
         from hub.drafts import code_spans, confirm_text, prod_go
