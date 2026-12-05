@@ -66,6 +66,12 @@ def _card_kind(d: dict) -> str:
     return "draft"
 
 
+def _full_rec(dec: dict) -> str:
+    """The recommendation as an answer ("b", "1:a 2:b+c"), only when it answers every question: the Recommended
+    button sends it as is, and the hub refuses an answer that leaves a question without a pick."""
+    return fmt_choice(dec["recommended"], dec["multi"]) if dec["groups"] and all(g["rec_ids"] for g in dec["groups"]) else ""
+
+
 def _questions(dec: dict) -> tuple:
     """The question blocks of a decision (or of a report's Questions section) with their option buttons, and
     the question numbers; today.js reads the buttons' data-q / data-l / data-combine."""
@@ -135,7 +141,7 @@ def _card(d: dict, owner: tuple | None = None) -> str:
             attrs += f" data-goline='{esc(gl)}'"
         qhtml, qs = _questions(dec)
         body += qhtml
-        rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
+        rec = _full_rec(dec)
         attrs += f" data-multi='{'1' if dec['multi'] else '0'}' data-qs='{esc(json.dumps(qs))}' data-rec='{esc(rec)}'"
         if dec["options"]:
             acts = (
@@ -243,7 +249,7 @@ def _report_card(d: dict, owner: tuple | None) -> str:
     )
     body = f"<div class='tldr'>{linkify(rep['tldr'])}</div>" if rep["tldr"] else ""
     qhtml, qs = _questions(dec)
-    rec = fmt_choice(dec["recommended"], dec["multi"]) if dec["recommended"] else ""
+    rec = _full_rec(dec)
     attrs = f"data-path='{esc(d['rel'])}' data-sha='{sha(raw)}' data-multi='{'1' if dec['multi'] else '0'}' data-qs='{esc(json.dumps(qs))}' data-rec='{esc(rec)}'"
     done = ((f"<button class='b pri' data-act='rec'>★ Recommended ({esc(rec)})</button>" if rec else "")
             + "<button class='b sendsel' data-act='sendsel' disabled>Pick an option</button>") if nq else "<button class='b pri' data-act='read'>Done</button>"
