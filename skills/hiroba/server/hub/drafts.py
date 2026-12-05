@@ -2,6 +2,7 @@
 Layer: config -> store -> drafts."""
 from __future__ import annotations  # "list | None" hints on Python 3.9
 
+import bisect
 import re
 
 from hub.config import LATE_FOLDERS, ROOT
@@ -144,15 +145,43 @@ def mask_code(text: str) -> str:
     return "\n".join(out)
 
 
+_TICKS = re.compile(r"`+")
+
+
+def code_spans(line: str) -> list:
+    """The inline `code spans` of a one-line `line`, as sorted (start, end) offsets, the backticks included. A run
+    of backticks opens a span closed by the next run of the same length; one with no such run is plain text. One
+    pass over the runs, so a line of a thousand backticks costs no more than its length."""
+    runs = [(m.start(), m.end()) for m in _TICKS.finditer(line)]
+    nxt, last = [None] * len(runs), {}
+    for i in range(len(runs) - 1, -1, -1):
+        n = runs[i][1] - runs[i][0]
+        nxt[i], last[n] = last.get(n), i
+    spans, i = [], 0
+    while i < len(runs):
+        if nxt[i] is None:
+            i += 1
+            continue
+        spans.append((runs[i][0], runs[nxt[i]][1]))
+        i = nxt[i] + 1
+    return spans
+
+
+def in_spans(spans: list, pos: int) -> bool:
+    """True when offset `pos` falls inside one of `spans` (code_spans), after its opening backtick."""
+    k = bisect.bisect_left(spans, (pos,)) - 1
+    return k >= 0 and spans[k][0] < pos < spans[k][1] - 1
+
+
 def _in_code_span(line: str, pos: int) -> bool:
     """True when offset `pos` of a one-line `line` is inside an inline `code span`."""
-    return any(m.start() < pos < m.end() - 1 for m in re.finditer(r"(`+)(?:(?!\1).)+?\1", line))
+    return "`" in line and in_spans(code_spans(line), pos)
 
 
 # A card's go line: "Go line: <the change>", or with a short label before the colon ("Go line to type in my tab:
 # `...`"). The colon is required, so prose such as 'the go line below is "x"' is not one; and only the words
 # "go line" count: a bare "type" also matched kubectl's --type and picked up command fragments.
-GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}:(.*)""", re.I)
+GO_LINE = re.compile(r"""\bgo line\b[^:\n"“”`]{0,40}:""", re.I)
 _CLOSERS = {'"': '"”', "“": '”"', "`": "`"}
 LINE_MAX = 300  # a longer go line is cut, with an ellipsis
 
@@ -172,18 +201,28 @@ def line_value(rest: str) -> str:
     return v.strip()
 
 
+def _first_label(line: str, label: re.Pattern):
+    """The first match of `label` (a pattern for the label alone) on `line` outside an inline code span, or None.
+    The line's code spans are found once, whatever the number of matches."""
+    spans = None
+    for m in label.finditer(line):
+        if spans is None:
+            spans = code_spans(line) if "`" in line else []
+        if not in_spans(spans, m.start()):
+            return m
+    return None
+
+
 def _labelled(masked: str, label: re.Pattern, least: int) -> list:
-    """The value of every `label` line of an already masked text, in order, leaving out one in an inline code span."""
+    """The value of every `label` line of an already masked text (what follows the label on its line), in order,
+    leaving out a label in an inline code span."""
     out = []
     for line in masked.split("\n"):
-        pos = 0
-        while (m := label.search(line, pos)) is not None:
-            if not _in_code_span(line, m.start()):
-                v = line_value(m.group(1))
-                if len(v) >= least:
-                    out.append(v)
-                break
-            pos = m.start() + 1
+        m = _first_label(line, label)
+        if m is not None:
+            v = line_value(line[m.end():])
+            if len(v) >= least:
+                out.append(v)
     return out
 
 
@@ -202,18 +241,18 @@ def cut_line(v: str) -> str:
 # A decision card's "Publish: push <sha> to fix/x": what the agent publishes on Go, read from the card's lead. The
 # label may carry bold marks and up to 40 characters before its colon ("**Publish**:", "Publish (prod):"), and a
 # lead line that starts with the word Publish but has no such colon is a publish step too.
-PUBLISH = re.compile(r"""\bpublish\b([^:\n"“”`]{0,40}):(.*)""", re.I)
+PUBLISH = re.compile(r"""\bpublish\b([^:\n"“”`]{0,40}):""", re.I)
 _PUBLISH_START = re.compile(r"^[\s>*_+-]*(?:\d+[.)]\s*)?[*_]*publish\b", re.I)
 # A step that moves a branch, and the branch main or master.
 _WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
 _MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I)
 _STEPS = re.compile(r"[,;]|&&|\b(?:and|then)\b", re.I)
 # Opening a pull request (into main or anywhere) moves no branch.
-_PR_OPEN = re.compile(r"\b(?:open|create|raise|file)(?:s|ed|ing)?\b(?:\s+(?:a|an|the|draft|new))*\s+(?:PRs?|pull\s+requests?|MRs?)\b", re.I)
+_PR_OPEN = re.compile(r"\b(?:open|create|raise|file)(?:s|ed|ing)?\b(?:\s+(?:an|a|the|draft|new)\b)*+\s+(?:PRs?|pull\s+requests?|MRs?)\b", re.I)
 # Where a step goes, as a name to check with _branch: "to fix/x", "into `next`", "push origin fix/x", "HEAD:fix/x".
 _NAME = r"""([`'"“]?)([^\s`'"”]+)[`'"”]?"""
 _TARGETS = (re.compile(r"\b(?:to|into|onto)\s+(?:the\s+)?(?:branch\s+)?" + _NAME, re.I),
-            re.compile(r"\bpush(?:\s+--?[\w-]+)*\s+[\w.-]+\s+" + _NAME, re.I),
+            re.compile(r"\bpush(?:\s+--?[\w-]+)*+\s+[\w.][\w.-]*\s+" + _NAME, re.I),  # *+: no backtracking into the flags
             re.compile(r"(?<!\S)[\w./^~@-]+:" + _NAME))
 _SHA_WORD = re.compile(r"[0-9a-f]{7,40}", re.I)
 # The tag rule, kept apart so it can be dropped on its own: a line that tags anything needs the second click.
@@ -247,11 +286,9 @@ def publish_lines(text: str) -> list:
     lead = re.split(r"^## ", masked, maxsplit=1, flags=re.M)[0]
     out = []
     for line in (lead if lead.strip() else masked).split("\n"):
-        pos, m = 0, None
-        while (m := PUBLISH.search(line, pos)) is not None and _in_code_span(line, m.start()):
-            pos = m.start() + 1
+        m = _first_label(line, PUBLISH)
         if m is not None:
-            out.append((m.group(1).strip(" *_"), line_value(m.group(2))))
+            out.append((m.group(1).strip(" *_"), line_value(line[m.end():])))
         elif (start := _PUBLISH_START.match(line)) and not _in_code_span(line, start.end() - 1):
             out.append(("", line_value(line[start.end():])))
     return out

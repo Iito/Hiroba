@@ -2120,6 +2120,24 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\nPublish: push tag v1 at 1a2b3c4\n\n## Decision\n")
         self.assertIn("data-goline='push 1a2b3c4 to main; push tag v1 at 1a2b3c4'", self.call("GET", "/" + urllib.parse.quote(rel))[1])
 
+    def test_reading_a_card_for_prod_go_takes_linear_time(self):
+        from hub.drafts import code_spans, confirm_text, prod_go
+        self.assertEqual(code_spans("a `x` b ``y`z`` `w"), [(2, 5), (8, 15)])  # an unclosed run is plain text
+        self.assertEqual(code_spans("```"), [])
+        for text in ("Publish: " + "`" * 2000 + "\n", "`go line: xxxxxx` " * 10000 + "\n", "Publish: push" + " --a" * 24 + "\n",  # exponential when the flags can backtrack
+                     "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
+            t0 = time.perf_counter()
+            prod_go("decisions/[decision] x.md", text), confirm_text(text, "x"), self.s.parse_decision(text)
+            self.assertLess(time.perf_counter() - t0, 0.5, text[:30])
+        # The Inbox works out each card's kind once per render, not once per group it is sorted into.
+        today = importlib.import_module("hub.pages.today")
+        self.go_card()
+        with mock.patch.object(today, "_card_kind", wraps=today._card_kind) as kind:
+            self.call("GET", "/")
+        seen = [c.args[0]["rel"] for c in kind.call_args_list]
+        self.assertTrue(seen)
+        self.assertEqual(len(seen), len(set(seen)))
+
     def test_a_publish_to_main_retry_after_the_card_is_gone_gets_its_receipt_only_confirmed(self):
         rel = "decisions/[decision] ship it.md"
         (self.tmp / rel).write_text("Publish: push 1a2b3c4 to main\n\n## Decision\n\nShip.\n")
