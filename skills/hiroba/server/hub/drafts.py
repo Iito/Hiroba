@@ -226,10 +226,11 @@ def _labelled(masked: str, label: re.Pattern, least: int) -> list:
     return out
 
 
-def go_lines(text: str) -> list:
+def go_lines(text: str, least: int = 6) -> list:
     """Every go line of a card, whole, in order. One in a code block or an inline code span is a quoted example's,
-    not this card's. A value under 6 characters is not a go line."""
-    return _labelled(mask_code(text), GO_LINE, 6)
+    not this card's. A value under `least` characters is not a go line (for the confirm step's text: the prod go
+    check reads them all)."""
+    return _labelled(mask_code(text), GO_LINE, least)
 
 
 def cut_line(v: str) -> str:
@@ -251,7 +252,7 @@ _LIST_STEP = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.*)$")
 # The template's "**Go = what happens on Go**" line, or a "Go: ..." line: a go line too, when it names a verb.
 _GO_SAYS = re.compile(r"\bgo\s*[=:]", re.I)
 # A step that moves a branch, and the branch main or master.
-_WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
+_WRITES = re.compile(r"\b(?:push(?:es|ed|ing)?|(?:auto-?)?merg(?:e|es|ed|ing)|fast[- ]?forward(?:s|ed|ing)?|ff)\b", re.I)
 _MAIN = re.compile(r"(?<![\w.-])(?:main|master)(?![\w-])", re.I)
 _STEPS = re.compile(r"[,;]|&&|\b(?:and|then)\b", re.I)
 # Opening a pull request (into main or anywhere) moves no branch.
@@ -271,6 +272,7 @@ def _branch(quote: str, name: str) -> bool:
     ("fix/x", "release-2"). A plain word ("to land the fix"), a URL, a host path, a PR, a commit sha is not."""
     name = name.rstrip(").,;:!?*") if not quote else name
     if (not re.fullmatch(r"[A-Za-z0-9][\w./-]*", name) or _SHA_WORD.fullmatch(name) or "." in name.split("/")[0] and "/" in name
+            or name.lower() in ("origin", "upstream", "remote", "head")  # a remote or a commit, quoted or not
             or re.search(r"(?:^|/)pulls?/\d", name, re.I) or re.fullmatch(r"PRs?", name, re.I)):
         return False
     return bool(quote) or bool(re.search(r"[/_-]", name))
@@ -326,12 +328,13 @@ def _option_texts(text: str) -> list:
     return [line for line in mask_code(text).split("\n") if OPTION.match(line)]
 
 
-def moves_main(line: str, publish: bool = False, strict: bool = True) -> bool:
+def moves_main(line: str, publish: bool = False, strict: bool = True, any_main: bool = False) -> bool:
     """Whether a Publish or go line might push, merge, fast-forward or tag on main or master. The line is split
     into steps (at commas, "and", "then", "&&"); a step without a verb of its own takes the one before it ("push to
     fix/x, main"), and in a Publish line every step publishes. A publishing step counts unless it positively names
     a branch that isn't main or master (fail closed: "merge PR #145", "push to origin"); with `strict` off only one
-    that names main or master counts. Opening a pull request, into main or not, moves nothing."""
+    that names main or master counts; with `any_main` (a go line) any step that names main or master counts, whatever
+    its verb ("land fix/x on main", "reset main"). Opening a pull request, into main or not, moves nothing."""
     if _TAGS.search(line):  # the tag rule
         return True
     writes = publish
@@ -342,6 +345,8 @@ def moves_main(line: str, publish: bool = False, strict: bool = True) -> bool:
         if _PR_OPEN.search(step) and not own:
             writes = publish
             continue
+        if any_main and _MAIN.search(step):
+            return True
         writes = writes or own
         if not writes or _TAGS.search(step):
             continue
@@ -367,7 +372,8 @@ def prod_go_reasons(text: str) -> list:
     option bullets that do."""
     out = [f"{label}: {v}" if label else v for label, v in publish_lines(text)
            if not v or _MAIN.search(label) or _TAGS.search(label) or moves_main(v, publish=True)]
-    out += [v for v in go_lines(text) + _go_says(text) if moves_main(v)]
+    out += [v for v in go_lines(text, 1) if moves_main(v, any_main=True)]
+    out += [v for v in _go_says(text) if moves_main(v)]
     return out + [v for v in _option_texts(text) if moves_main(v, strict=False)]
 
 

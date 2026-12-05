@@ -2079,6 +2079,18 @@ class HirobaTest(unittest.TestCase):
         ('Go line: "Merge PR #145 (next into main) and tag v0.10.0"', True),
         ('Go line: "Fast-forward parley-dev main to ea705e5"', True),
         ('Go line: "restart api-server in prod"', False),  # a go line that publishes nothing
+        # A go line that names main needs the second click whatever its verb, unless it only opens a PR.
+        ('Go line: "land fix/x on main"', True),
+        ('Go line: "reset main to 1a2b3c4"', True),
+        ('Go line: "commit the fix to main"', True),
+        ('Go line: "open PR fix/x into main"', False),
+        ("Go line: push", True),  # short, but a push that names no branch
+        ("Publish: open PR fix/x into main with auto-merge", True),
+        ("Publish: open PR fix/x into main (automerge)", True),
+        # A remote or HEAD is never a branch, quoted or not.
+        ("Publish: push 1a2b3c4 to `origin`", True),
+        ("Publish: push 1a2b3c4 to `upstream`", True),
+        ("Publish: git push origin `HEAD`", True),
         # An example card quoted in code, or a Publish line after the lead, is not this card's.
         ("Here is the format:\n\n```markdown\nPublish: push 1a2b3c4 to main\n```", False),
         ("Write `Publish: push 1a2b3c4 to main` in the lead.", False),
