@@ -37,28 +37,6 @@ MAX_TITLE = 200
 # and never go stale on a clock, so they have no entry here.
 UNVERIFIED_DAYS = {"machine": 30, "fact": 90, "project": 90, "term": 180}
 
-# Search ranking (_rank), the same on every store. Tuned on a live reference where decisions were half the entries
-# and two thirds of the text, and so crowded out the facts and rules a search was after.
-SEARCH_DECISION_CHARS = 2000  # how much of a decision's body a search reads; the SQL stores fetch no more
-SEARCH_DECISION_LINES = ("Go line", "Publish:")  # the only lines of that body it matches: a decision's prose is the card's
-SEARCH_TITLE_HIT = 3.0  # a query word in the id or the title
-SEARCH_BODY_HIT = 1.0  # each token it matches in the rest of the entry...
-SEARCH_BODY_HITS = 3  # ...counted at most this many times
-SEARCH_EXACT_ID = 3.0  # the whole query, squashed, is the id ("m4pro" for machine/m4-pro)
-SEARCH_LENGTH_PIVOT = 300  # tokens: a score is divided by sqrt(1 + tokens / pivot), so a long entry needs more hits
-SEARCH_KIND_WEIGHT = {"rule": 1.5, "decision": 0.6}  # every other kind 1.0
-SEARCH_DECISION_CAP = 3  # decisions in a search over every kind; kind="decision" or decision_cap=None shows them all
-SEARCH_SUFFIXES = ("ing", "es", "ed", "s")  # stripped from a word and a token alike: "released" finds "release"
-SEARCH_MIN_STEM = 4  # a suffix (or a final "e") comes off only if this much is left: "string" stays "string"
-SEARCH_STEMMED_HIT = 0.25  # a match found only once both sides are stemmed counts this much of one as written:
-# "branching" finds "branch", but an entry that says "branching" comes first
-SEARCH_EVERY_WORD_IN_TITLE = 2.0  # a query of two or more words that all hit the id or the title
-# Left out of the all-words test and the score, unless the query has nothing else: "which machine runs the hub".
-SEARCH_STOP_WORDS = frozenset("a an and for how i in is of on or the to what which who".split())
-# A word with one of these (Chinese, Japanese, Korean) matches a token that contains it anywhere: "手順" finds
-# "リリース手順", since those scripts don't put spaces between words.
-SEARCH_CJK = re.compile(r"[\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff66-\uff9f]")
-
 # Things that look like credentials. The store is readable by every key holder, so a match is
 # refused outright instead of stored. Kept loose on purpose: a false positive costs a reworded fact.
 SECRET_PATTERNS = [
@@ -124,10 +102,9 @@ def public(e: dict) -> dict:
     for k in ("verified_at", "created_at", "updated_at"):
         if isinstance(out.get(k), datetime):
             out[k] = out[k].isoformat(timespec="seconds")
-    # Postgres stamps its own clock, which can run ahead of this one: an age is never negative.
-    stamps = [t for t in (e.get("verified_at"), e.get("updated_at")) if isinstance(t, datetime)]
-    if stamps:
-        days = max(0, (_now() - max(stamps)).days)
+    seen = e.get("verified_at") or e.get("updated_at")
+    if isinstance(seen, datetime):
+        days = (_now() - seen).days
         out["checked_days"] = days
         out["unverified"] = days >= UNVERIFIED_DAYS.get(e.get("kind"), float("inf"))
     return out
