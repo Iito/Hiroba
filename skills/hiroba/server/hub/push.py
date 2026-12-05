@@ -169,8 +169,9 @@ def push_watch_once() -> list:
         d = _json_load(PUSH, {})
         seen = set(d.get("seen", []))
         new = sorted(now - seen)
-        d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
-        _json_save_private(PUSH, d)
+        if sorted(now) != d.get("seen"):  # write only on a change: an idle pass every 5 s must not touch the disk
+            d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
+            _json_save_private(PUSH, d)
     if new:
         push_send(card_notice(new))
     return new

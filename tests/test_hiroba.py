@@ -4954,6 +4954,38 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(sent), 2)
 
     @needs_crypto
+    def test_an_idle_push_pass_does_not_rewrite_the_file(self):
+        self.fake_push()
+        (self.tmp / "slack").mkdir(exist_ok=True)
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.s.push_watch_once()
+        f = self.s.PUSH
+
+        def stamp():
+            st = f.stat()
+            return st.st_ino, st.st_mtime_ns
+
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))  # an old mtime: any rewrite shows
+        before = stamp()
+        self.s.push_watch_once()
+        self.s.push_watch_once()
+        self.assertEqual(stamp(), before)
+        card = self.tmp / "slack" / "new one.md"
+        card.write_text("## Draft\nhi\n")
+        self.s.push_watch_once()
+        added = stamp()
+        self.assertNotEqual(added, before)
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))
+        self.s.push_watch_once()
+        self.assertEqual(f.stat().st_mtime_ns, 1_000_000_000)
+        card.unlink()
+        self.s.push_watch_once()
+        self.assertNotEqual(f.stat().st_mtime_ns, 1_000_000_000)  # a deleted card is written out once
+        os.utime(f, ns=(1_000_000_000, 1_000_000_000))
+        self.s.push_watch_once()
+        self.assertEqual(f.stat().st_mtime_ns, 1_000_000_000)
+
+    @needs_crypto
     def test_a_device_the_push_service_says_is_gone_is_dropped(self):
         self.fake_push(410)
         self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
