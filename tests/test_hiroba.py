@@ -1720,6 +1720,10 @@ class HirobaTest(unittest.TestCase):
         ("Publiſh: push 1a2b3c4 to main", True),
         ("Go line: puſh 1a2b3c4 to origin", True),
         ("Publish: push 1a2b3c4 to ｍａｉｎ", True),
+        # An escaped backtick opens no code span (as marked shows it), and a fence on CRLF lines closes.
+        ("\\`Publish: push 1a2b3c4 to main\\`", True),
+        ("Intro\r\n\r\n```\r\nexample\r\n```\r\n\r\nPublish: push 1a2b3c4 to main", True),
+        ("Intro\r\n\r\n```\r\nPublish: push 1a2b3c4 to main\r\n```\r\n", False),
     )
 
     def test_prod_go_is_a_go_card_or_a_decision_that_publishes_to_main(self):
@@ -1774,6 +1778,9 @@ class HirobaTest(unittest.TestCase):
         from hub.drafts import code_spans, confirm_text, prod_go
         self.assertEqual(code_spans("a `x` b ``y`z`` `w"), [(2, 5), (8, 15)])  # an unclosed run is plain text
         self.assertEqual(code_spans("```"), [])
+        self.assertEqual(code_spans("\\`x`"), [])  # an escaped backtick is text
+        self.assertEqual(code_spans("\\\\`x`"), [(2, 5)])  # an escaped backslash is not an escape
+        self.assertEqual(code_spans("\\``x`` y`"), [(2, 9)])  # the escaped one is text; the run's other opens
         for text in ("Publish: " + "`" * 2000 + "\n", "`go line: xxxxxx` " * 10000 + "\n", "Publish: push" + " --a" * 27 + "\n",  # exponential when the flags can backtrack
                      "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
             t0 = time.perf_counter()
