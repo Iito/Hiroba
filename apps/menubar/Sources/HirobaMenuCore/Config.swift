@@ -1,18 +1,26 @@
 import Foundation
 
 /// Where the hub is and the key to ask it with, from the file `board.py` reads: `~/.config/hiroba/config.json`
-/// (or `HIROBA_CONFIG`). `url` and `token` for a hub on another machine; `port` for one on this Mac.
+/// (or `HIROBA_CONFIG`). `url` and `token` for a hub on another machine; `port` for one on this Mac. `web_url`, which
+/// only this app reads, is where the browser opens the hub's pages, when that isn't `url`: the name behind an HTTPS
+/// proxy, say, where the passkeys and the sign-in are, while agents keep the LAN address.
 public struct HubConfig: Equatable {
     public var url: URL
     public var token: String
     /// A hub on this Mac: the menu may start, stop and restart it.
     public var local: Bool
+    /// `web_url`, if set.
+    public var web: URL?
 
-    public init(url: URL, token: String, local: Bool) {
+    public init(url: URL, token: String, local: Bool, web: URL? = nil) {
         self.url = url
         self.token = token
         self.local = local
+        self.web = web
     }
+
+    /// Where Open Inbox, Open Sessions and More… go: `web_url`, else the agents' `url`. Never sent the token.
+    public var pages: URL { web ?? url }
 
     public static func path(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
         if let p = environment["HIROBA_CONFIG"], !p.isEmpty {
@@ -30,16 +38,23 @@ public struct HubConfig: Equatable {
             obj = parsed
         }
         let token = (obj["token"] as? String) ?? ""
-        if let raw = (obj["url"] as? String)?.trimmingCharacters(in: .whitespaces), !raw.isEmpty {
-            let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-            guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
-                  scheme == "http" || scheme == "https", url.host != nil else {
-                throw ConfigError.badURL(raw)
-            }
-            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""))
+        let web = try httpURL(obj["web_url"], key: "web_url")
+        if let url = try httpURL(obj["url"], key: "url") {
+            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true)
+        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web)
+    }
+
+    /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.
+    static func httpURL(_ value: Any?, key: String) throws -> URL? {
+        guard let raw = (value as? String)?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+        let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        guard let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https", url.host != nil else {
+            throw ConfigError.badURL(key, raw)
+        }
+        return url
     }
 
     static func isLoopback(_ host: String) -> Bool {
@@ -48,11 +63,11 @@ public struct HubConfig: Equatable {
 }
 
 public enum ConfigError: Error, Equatable, CustomStringConvertible {
-    case badURL(String)
+    case badURL(String, String)
 
     public var description: String {
         switch self {
-        case .badURL(let u): return "The hub address in the config isn't an http(s) URL: \(u)"
+        case .badURL(let key, let u): return "\(key) in the config isn't an http(s) URL: \(u)"
         }
     }
 }
