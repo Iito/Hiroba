@@ -375,6 +375,30 @@ How to write and post a findings card: [references/cards.md](references/cards.md
 | Make an HTTP call yourself, or read a refusal | [references/api.md](references/api.md) |
 | Explain the review page to the user | [references/page.md](references/page.md) |
 
-## Installing and running the server
+| Call | Body or query | Replies |
+|---|---|---|
+| `POST /api/status` | `as` (id or name), optional `sid`, `task`, `card`, `points` (list), `blocker`, `clear_blocker` | `200` the saved status, with `id` |
+| `POST /api/claim` | `as`, `card` (root-relative path), optional `ttl` (`30m`, `2h`), `note` | `200 {claimed: true, claim}`, `409 {claimed: false, claim}` with the holder; a claim carries `owner` and `owner_id` |
+| `POST /api/release` | `as`, `card` | `200 {result: released \| not_claimed}`, `409` held by someone else |
+| `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host`, and the details `agent`, `agent_version`, `model`, `effort`, `mode`, `client`, `os`, `via` (`hook` or `self`; a missing or unknown one counts as `self`; `hook` is the client's own label, not proof the value came from a hook) | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
+| `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session; the first two forms also take the details above | `200 {id, name, names, kind, host, state, created, agent, agent_version, model, effort, mode, client}` |
+| `GET /api/session` | `?sid=<host session id>[&host=]` or `?as=<id or name>`; never registers | `200` the same record, `404 {error: "unknown"}` |
+| `POST /api/message` | `from`, `to` (an id, a name or `*`; optional with `re`, which answers that message's sender), `body` (1-8000 chars), optional `re` (an id), `urgent` | `201 {id, to: {id, name, state, listening} or "*", note?}` (`note` is `was <name>` when an old name was used); `404 unknown`, `409 ambiguous`, `410 ended` |
+| `GET /api/inbox` | `?as=<id or name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages, me}`: pass `lines` back as `after` next time; each message has `from_id` and `to_id` |
+| `GET /api/wait` | `?as=<id or name>&after=<click line, -1 = from now>&mafter=<message line>&timeout=<s, max 3000>`, optional `msgs=0`; key | `200 {lines, clicks, msg_lines, messages, msgs}`: `clicks` are log lines for your cards; `messages` come only with a valid key (`msgs` says so). Pass `lines` and `msg_lines` back next time |
+| `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id}`, `409` exists |
+| `POST /api/image` | `data` (the file, base64), optional `alt`; a key | `201 {path, markdown, bytes, type}`: kept once under its sha in `.review/images`, served at `path`; `400` bad base64, `413` over 5 MB, `415` not a PNG, JPEG, GIF or WebP (checked by its bytes) |
+| `GET /api/summary` | a key | `200 {hub: {version, dev, update}, inbox: {need_you, go, decisions, drafts, records, findings, reports, older}, sessions: {live, working, idle, waiting, blocked}, listening}`: counts only, as the Inbox counts them, never a card's text or title; for the macOS menu bar app |
+| `POST /api/finding` | `path` (a card in `findings/`), `item` (`F1`...), `kind` (`fixed` `withdrawn` `tracked`), `ref` (one line, 1-300 characters); a key, not the reviewer's cookie | `200 {path, item, resolution, sha}` with the line written under that finding (replacing its earlier one), `400` bad item, kind or ref or no such finding, `404` not a `findings/` card |
+| `GET /api/board` | none; a key (or the signed-in browser, like the page) | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |
+| `POST /api/pair/start` | `name`; no key needed, from the LAN, a VPN or an address in `allowed_ips` | `201 {id, pin, expires}`, `403` from the internet, `429` too many waiting or asked within 30 s |
+| `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name`, handed over once |
+| `GET /api/ref` | `?q=&kind=&limit=&retired=1` | `200 [{ref, title, snippet, version, unverified, checked_days, source}]`, `503` no database |
+| `GET /api/ref/<kind>/<id>` | `/versions` for its history | `200 {kind, id, title, body, fields, state, source, version, unverified, checked_days, links}`, `404` |
+| `POST /api/ref/<kind>/<id>` | `as` (id or name), `title`, `body`, `fields`, `state`, `version` (required to update) | `200` entry, `409` version, `403` rule/decision, `422` secret |
+| `POST /api/ref/<kind>/<id>/verify` | `as` | `200` entry |
+| `POST /api/ref/link`, `/api/ref/unlink` | `as`, `from`, `rel` (lowercase-with-dashes), `to` | `201` / `200 {removed}`, `404` a missing end |
+| `POST /api/ref/propose` | `as`, `ref` (rule/ or decision/), `title`, `body`, optional `from` | `201 {card}` |
+| `GET /api/ref/index` | none | `200 {counts, entries, text}` |
 
 Installing, the reviewer passcode, HTTPS and passkeys, self-update, the reference store's backend, and pairing machines are in [ADMIN.md](ADMIN.md) in this skill's folder. Read it only when the user asks for one of those. `python3 <skill dir>/server/board.py doctor` checks a machine's setup and says what to fix.
