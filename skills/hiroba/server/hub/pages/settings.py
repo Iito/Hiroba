@@ -453,7 +453,7 @@ def features_html(st: dict) -> str:
         f"<div class='row2'><div class='t'><b>{esc(lbl)}</b><span>{esc(help_)}</span></div>{_switch('features.' + k, st['features'][k])}</div>"
         for k, (lbl, help_, _) in FEATURES.items()
     ) + (
-        "<div class='row2'><div class='t'><b>Prod go confirmation</b><span>A [go] card needs Go, then Confirm prod go. "
+        "<div class='row2'><div class='t'><b>Prod go confirmation</b><span>A [go] card, and a decision whose Publish or go line pushes, merges or tags on main, needs Go, then Confirm prod go. "
         "Always on: agents treat only a confirmed go as authorization.</span></div>"
         + _switch("locked", True, True) + "</div>"
         + "<div class='row2'><div class='t'><b>Forget a session after N days without activity</b>"

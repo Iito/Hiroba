@@ -180,7 +180,7 @@ Nothing in the seed data is real or machine-specific.
 - Behind an HTTPS proxy, the review pages also take passkeys: Face ID or a fingerprint instead of typing the passcode.
 - On that HTTPS name, my phone can get a notification when an agent puts a new card in the inbox (Web Push, encrypted for the device; ADMIN.md, "Notifications").
 - A hub installed in a container (`install.sh --container`, ADMIN.md, "Self-update and channels") can update itself from Settings: check, update (tests run first, except on a dev hub, and it rolls back if the new version doesn't come up), or roll back. It follows one channel: **Releases** (a `vX.Y.Z` tag, the default), **Main** (the tip of `main`, untagged) or **Branch** (a `dev/…` branch), with a warning when a real hub leaves Releases. A small updater on the host does the work; the hub never gets Docker access. A hub installed as a service updates by running `install.sh` again.
-- A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change; the server refuses a go that skipped it, and only a confirmed go authorizes it.
+- A click is my go only for what the draft or card says. An ordinary Accept or decision never authorizes a production change; those go through a dedicated `[go]` card with a mandatory "Confirm prod go" step that names the exact change; the server refuses a go that skipped it, and only a confirmed go authorizes it. A decision card that publishes to main (a push, a merge or a tag) gets the same step.
 
 ## Releases
 
