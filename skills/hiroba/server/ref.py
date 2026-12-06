@@ -104,6 +104,22 @@ class SchemaRefused(RefError):
     database is down", so the hub refuses to start on it (hub/refs.py)."""
 
 
+class LayoutRefused(RefError):
+    """A store whose layout isn't what the config says: a sealed store (ref_sealed.py) configured as plain, a plain one
+    configured as sealed, or a sealed one opened with another space's keys. A configuration error: the hub refuses to
+    start on it, and never reads one layout as the other."""
+
+
+SEALED_LAYOUT = 2  # ref_schema.version of a sealed store (ref_sealed.py); a plain store's is 1
+SEALED_AS_PLAIN = ("this store is sealed (encrypted), but the config doesn't mark its space \"encrypted\": mark it, "
+                   "and give the hub its key")
+
+
+def _refuse_sealed(version) -> None:
+    if version is not None and version >= SEALED_LAYOUT:
+        raise LayoutRefused(500, SEALED_AS_PLAIN)
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -448,6 +464,7 @@ class PgStore:
             # Search doesn't use pg_trgm (see TRGM); a space's schema is made without it, so the extension never lands in
             # the space's schema.
             with self._conn() as c:
+                _refuse_sealed(self._layout(c))
                 if not read_only:
                     for stmt in CROSS_SCHEMA if cross else SCHEMA:
                         c.execute(stmt)
@@ -461,8 +478,10 @@ class PgStore:
             # fuzzy search is available is read from the catalog instead of by trying to create it.
             with self._conn() as c:
                 self.trgm = c.execute("SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm'").fetchone() is not None
+                _refuse_sealed(self._layout(c))
             return
         with self._conn() as c:
+            _refuse_sealed(self._layout(c))
             for stmt in SCHEMA:
                 c.execute(stmt)
             if not c.execute("SELECT 1 FROM ref_schema").fetchone():
@@ -474,6 +493,15 @@ class PgStore:
             self.trgm = True
         except psycopg.Error:
             pass
+
+    @staticmethod
+    def _layout(c):
+        """ref_schema's version where this connection looks, or None before there is one."""
+        r = c.execute("SELECT to_regclass('ref_schema') IS NOT NULL AS x").fetchone()
+        if not r or not r["x"]:
+            return None
+        r = c.execute("SELECT max(version) AS v FROM ref_schema").fetchone()
+        return r["v"] if r else None
 
     def identity(self) -> tuple:
         """What this store is, whatever url reached it: the server (its start time), the database, and the table's oid.
@@ -633,6 +661,7 @@ class SqliteStore:
         self.cross = cross
         if read_only:  # never creates the file, its folder or its schema; a missing file raises, so the store is "unavailable"
             with self._conn() as c:
+                _refuse_sealed(self._layout(c))
                 c.execute("SELECT 1 FROM ref_entries LIMIT 1").fetchall()
             return
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
@@ -644,6 +673,7 @@ class SqliteStore:
         finally:
             c.close()
         with self._conn() as c:
+            _refuse_sealed(self._layout(c))
             for stmt in SQLITE_CROSS_SCHEMA if cross else SQLITE_SCHEMA:
                 c.execute(stmt)
             if not c.execute("SELECT 1 FROM ref_schema").fetchone():
@@ -669,6 +699,14 @@ class SqliteStore:
             raise
         finally:
             c.close()
+
+    @staticmethod
+    def _layout(c):
+        """ref_schema's version in this file, or None before there is one."""
+        if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ref_schema'").fetchone() is None:
+            return None
+        r = c.execute("SELECT max(version) AS v FROM ref_schema").fetchone()
+        return r["v"] if r else None
 
     def identity(self) -> tuple:
         """The file itself (device and inode), however its path was spelled: ../, a symlink, /var or /private/var."""

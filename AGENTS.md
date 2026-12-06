@@ -13,7 +13,8 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
   pairing, reviewer, update, push, refs, drafts, lint, settings, samples, sessions, handler), with `hub/pages/`
   for the page builders.
 - `skills/hiroba/server/static/`: the pages' CSS and JS. `vendor/`: marked and mermaid.
-- `skills/hiroba/server/board.py`: the agent CLI. `ref.py`: the reference store.
+- `skills/hiroba/server/board.py`: the agent CLI. `ref.py`: the reference store. `ref_sealed.py`: its sealed
+  (encrypted) layout; `refcrypt.py`: keys and AEAD, the only module that touches either.
   `webpush.py`: Web Push.
 - `hooks/`: the Claude Code plugin (`wake.ts`, the heartbeat hooks) and `wake-hook.py` for
   Codex, Gemini CLI and Mistral Vibe. `hosts/pi/`: the Pi and oh-my-pi extension.
