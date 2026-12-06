@@ -148,7 +148,15 @@ def _card_label(plat: str, rel: str) -> str:
 
 
 def card_notice(new: list) -> dict:
-    """What the notification says: the card's title for one, a count and the first few for several."""
+    """What goes through the push service: a count and generic words, nothing from a card. Web Push's
+    payload encryption (RFC 8291) is P-256 ECDH, which a quantum attacker could break after the fact, so no
+    title, path or label may ride in it. The service worker fetches the details over the hub's own TLS."""
+    n = len(new)
+    return {"title": "Hiroba", "body": f"{n} new card{'s' if n != 1 else ''}", "url": "/", "tag": "hiroba-card"}
+
+
+def card_detail(new: list) -> dict:
+    """What the notification says once the worker has the details: the card's title for one, a count and the first few for several."""
     names = [Path(r).stem for r in sorted(new)]
     if len(new) == 1:
         plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
@@ -158,6 +166,15 @@ def card_notice(new: list) -> dict:
         return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
     return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
             "url": "/", "tag": "hiroba-card"}
+
+
+def push_latest() -> dict:
+    """What the service worker fetches after a push: the details of the cards last announced, over the hub's own
+    connection. {} when the reviewer chose never to show titles, or when nothing is left to show."""
+    if not load_settings().get("push_titles", True):
+        return {}
+    last = [r for r in _json_load(PUSH, {}).get("last", []) if isinstance(r, str) and (ROOT / r).is_file()]
+    return card_detail(last) if last else {}
 
 
 def push_watch_once() -> list:
@@ -171,6 +188,8 @@ def push_watch_once() -> list:
         new = sorted(now - seen)
         if sorted(now) != d.get("seen"):  # write only on a change: an idle pass every 5 s must not touch the disk
             d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
+            if new:  # what /api/push/latest answers with; saved in the write this pass makes anyway
+                d["last"] = new[:20]
             _json_save_private(PUSH, d)
     if new:
         push_send(card_notice(new))
