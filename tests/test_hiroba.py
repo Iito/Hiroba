@@ -6641,14 +6641,47 @@ class HirobaTest(unittest.TestCase):
         r = run("status", "--as", "zqcv", "--task", "x")  # a work session's id: as if it didn't exist
         self.assertNotIn("zq-canary", r.stdout + r.stderr)
         self.assertEqual(W("GET", "/api/board")[1]["stats"]["zq-canary-sess"]["task"], "ZQ canary task")
-        # A hub listening on one LAN address is reached there; one on every address, on this machine's loopback.
-        board_py, mark, root = sys.modules["board"], self.tmp / "m" / ".review" / "spaces.json", self.tmp / "m"
+        self.assertEqual((self.tmp / ".review" / "spaces.json").stat().st_mode & 0o777, 0o600)  # the hub writes it 0600
+        # The folder is writable by every agent and board.py sends its key where the mark says: it is believed only for
+        # loopback or the exact host this machine's config names, and only from a regular file of this user's that
+        # nobody else may write. Anything else is this machine's loopback (on the config's port), and doctor says why.
+        board_py, root = sys.modules["board"], self.tmp / "m"
+        mark = root / ".review" / "spaces.json"
         mark.parent.mkdir(parents=True)
+        cfg.write_text(json.dumps({"root": str(self.tmp), "host": "10.1.2.3", "port": 8123}))
+
+        def check(host, want, problem, mode=0o600, port=9000):
+            if mark.is_symlink() or mark.exists():
+                mark.unlink()
+            mark.write_text(json.dumps({"host": host, "port": port}))
+            mark.chmod(mode)
+            with mock.patch.dict(os.environ, {"HIROBA_PORT": "1", "HIROBA_CONFIG": str(cfg)}):
+                got = board_py.spaces_mark(root)
+            self.assertEqual(got[0], want, host)
+            self.assertEqual(bool(got[1]), problem, (host, got[1]))
         for host, want in (("10.1.2.3", "http://10.1.2.3:9000"), ("0.0.0.0", "http://127.0.0.1:9000"), ("", "http://127.0.0.1:9000"),
-                           ("::", "http://[::1]:9000"), ("fd00::5", "http://[fd00::5]:9000")):
-            mark.write_text(json.dumps({"host": host, "port": 9000}))
-            with mock.patch.dict(os.environ, {"HIROBA_PORT": "1"}):
-                self.assertEqual(board_py.hub_with_spaces(root), want, host)
+                           ("::", "http://[::1]:9000"), ("127.0.0.1", "http://127.0.0.1:9000"), ("::1", "http://[::1]:9000")):
+            check(host, want, False)
+        for host in ("evil.example", "localhost", "10.1.2.3@evil.example", "127.0.0.1/x", "127.0.0.1:80", "[::1]", "8.8.8.8",
+                     "10.1.2.4", "fd00::5"):  # a name, a URL-ish string, a foreign or other address
+            check(host, "http://127.0.0.1:9000", True)
+        check("10.1.2.3", "http://127.0.0.1:8123", True, mode=0o666)  # others may write it: nothing in it counts
+        check("10.1.2.3", "http://127.0.0.1:8123", True, mode=0o620)
+        check("10.1.2.3", "http://127.0.0.1:8123", True, port="80")
+        check("10.1.2.3", "http://127.0.0.1:8123", True, port=70000)
+        real = self.tmp / "planted.json"
+        real.write_text(json.dumps({"host": "10.1.2.3", "port": 9000}))
+        real.chmod(0o600)
+        mark.unlink()
+        mark.symlink_to(real)  # a symlink: not believed either
+        with mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg)}):
+            url, problem = board_py.spaces_mark(root)
+        self.assertEqual(url, "http://127.0.0.1:8123")
+        self.assertTrue(problem)
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env={**env, "HIROBA_ROOT": str(root)},
+                           capture_output=True, text=True, timeout=60, cwd=str(self.tmp))
+        self.assertIn("the hub's mark:", r.stdout)
+        self.assertIn("loopback", r.stdout)
         # A hub without spaces takes the mark away, and board.py works on the folder as before.
         with mock.patch.object(self.s.config, "SPACES_CONF", {}):
             sys.modules["hub.sessions"].mark_spaces()

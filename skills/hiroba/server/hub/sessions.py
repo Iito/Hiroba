@@ -220,7 +220,13 @@ def mark_spaces() -> None:
     try:
         if config.SPACES_CONF:
             config.REVIEW.mkdir(parents=True, exist_ok=True)
-            SPACES_MARK.write_text(json.dumps({"host": config.HOST, "port": config.PORT}))
+            tmp = SPACES_MARK.with_name(f".spaces.{os.getpid()}.tmp")  # 0600, then renamed over: never a file others wrote
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w") as f:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(f.fileno(), 0o600)
+                f.write(json.dumps({"host": config.HOST, "port": config.PORT}))
+            os.replace(tmp, SPACES_MARK)
         else:
             SPACES_MARK.unlink(missing_ok=True)
     except OSError as e:

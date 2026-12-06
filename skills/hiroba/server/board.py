@@ -25,9 +25,11 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import stat
 import sys
 
 if sys.version_info < (3, 12):  # before anything that needs a newer Python, so an old one gets this and not a traceback
@@ -328,20 +330,67 @@ def hub_with_spaces(root: Path) -> str:
     """The hub's own address when the inbox folder here belongs to a hub with spaces, else "". Such a hub decides what
     each key may see and act as, so board.py on its machine goes through its API like any other machine (with the
     key of its space) and never reads or writes the sessions, claims or logs in the folder itself."""
+    return spaces_mark(root)[0]
+
+
+def spaces_mark(root: Path) -> tuple:
+    """(url, problem) from the mark a hub with spaces leaves in its folder: ("", "") with no mark. The folder is
+    writable by every agent here, and board.py sends its key to this url, so the mark is believed only as far as it
+    can't send the key anywhere else: its address must be a loopback one or the exact address this machine's config
+    names as the hub's `host`, and only a regular file of this user's, written by no one else (the hub writes it
+    0600), names an address or a port at all. Anything else falls back to this machine's loopback and the config's
+    port, and `problem` says why (board.py doctor shows it)."""
+    path = root / SPACES_MARK
     try:
-        mark = json.loads((root / SPACES_MARK).read_text())
-    except (OSError, ValueError):
-        return ""
-    # The address and port the hub itself says it listens on: an agent's HIROBA_PORT is no say in it.
-    port = mark.get("port") if isinstance(mark, dict) else None
-    port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else 8790
-    host = mark.get("host") if isinstance(mark, dict) else None
-    host = host.strip() if isinstance(host, str) else ""
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return "", ""
+    except OSError as e:  # a symlink (O_NOFOLLOW: ELOOP), or unreadable: still a hub with spaces, at loopback
+        return _loopback(), f"{path} can't be read safely ({e.strerror or e}): using this machine's loopback"
+    try:
+        st = os.fstat(fd)
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(4096)
+    except OSError as e:
+        if fd >= 0:
+            os.close(fd)
+        return _loopback(), f"{path} can't be read ({e.strerror or e}): using this machine's loopback"
+    if path.is_symlink() or not stat.S_ISREG(st.st_mode):
+        return _loopback(), f"{path} is not a regular file: using this machine's loopback"
+    if hasattr(os, "getuid") and (st.st_uid != os.getuid() or st.st_mode & 0o022):
+        return _loopback(), (f"{path} belongs to another user or others may write it (mode {st.st_mode & 0o777:o}): "
+                             "using this machine's loopback")
+    try:
+        mark = json.loads(raw)
+    except ValueError:
+        mark = None
+    if not isinstance(mark, dict):
+        return _loopback(), f"{path} isn't a JSON object: using this machine's loopback"
+    port = mark.get("port")
+    if not (isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536):
+        return _loopback(), f"{path} names no valid port: using this machine's loopback"
+    host = mark.get("host") if isinstance(mark.get("host"), str) else ""
     if host in ("", "0.0.0.0"):  # every address: this machine's own
-        host = "127.0.0.1"
-    elif host == "::":
-        host = "::1"
-    return f"http://{f'[{host}]' if ':' in host else host}:{port}"
+        return f"http://127.0.0.1:{port}", ""
+    if host == "::":
+        return f"http://[::1]:{port}", ""
+    try:
+        ip = ipaddress.ip_address(host)  # never a name, a port or a path: nothing a URL could be bent with
+    except ValueError:
+        return f"http://127.0.0.1:{port}", f"{path} names the host {host!r}, which isn't an IP address: using 127.0.0.1"
+    mine = _config().get("host") if isinstance(_config().get("host"), str) else ""
+    if not ip.is_loopback and str(ip) != mine.strip():
+        return f"http://127.0.0.1:{port}", (f"{path} names {ip}, which is neither loopback nor the host in this machine's "
+                                            "config: using 127.0.0.1")
+    return f"http://{f'[{ip}]' if ip.version == 6 else ip}:{port}", ""
+
+
+def _loopback() -> str:
+    """This machine's hub at loopback, on the config's port: where a mark that can't be believed sends board.py."""
+    port = _config().get("port")
+    port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else 8790
+    return f"http://127.0.0.1:{port}"
 
 
 # ---------- spaces: which of this machine's keys a session uses ----------
@@ -594,6 +643,13 @@ def cmd_doctor(a, root: Path) -> None:
         else:
             say("ok", f"config {cfg_path}" + (f" (mode {mode:o})" if secret else ""))
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    if not url:
+        mark_url, mark_problem = spaces_mark(_root())
+        if mark_problem:
+            say("warn", f"the hub's mark: {mark_problem}",
+                "the hub writes .review/spaces.json itself (mode 600) at start: delete the file and restart the hub")
+        elif mark_url:
+            say("ok", f"this machine's hub has spaces: board.py talks to it at {mark_url}")
     try:
         space, token, why = space_key(cfg, sid=os.environ.get("CLAUDE_CODE_SESSION_ID"))
     except SpaceError as e:
