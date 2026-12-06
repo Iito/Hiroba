@@ -255,7 +255,13 @@ def owner_space(owner) -> str:
 
 
 def session_space(rec) -> str:
-    """The space of a session record: its owner's (owner_space). Only on a hub with spaces."""
+    """The space of a session record: the one it was registered in (ids pins "space" at mint; sessions.stamp_spaces
+    pins the older ones once), so revoking or re-pairing its key never moves it. A space the config no longer holds
+    stays as it is: no key sees it. Only an unpinned record (an instant before stamp_spaces) goes by its owner's key
+    now (owner_space). Only on a hub with spaces."""
+    sp = rec.get("space") if isinstance(rec, dict) else None
+    if isinstance(sp, str) and sp:
+        return sp
     return owner_space(rec.get("owner") if isinstance(rec, dict) else None)
 
 

@@ -1121,7 +1121,10 @@ class Handler(BaseHTTPRequestHandler):
         """What this request may see and act as among the sessions, messages, claims and clicks (pairing.Scope), or
         None for no limit: a hub without spaces, or the reviewer (ref_reviewer). The space comes from the key alone,
         as for the reference (ref_ready): never from `as`, a sid or any other field of the request."""
-        if not spaces_on() or self.ref_reviewer():
+        if not spaces_on():
+            return None
+        sessions.stamp_spaces()  # the records from before spaces get their space first (once per process)
+        if self.ref_reviewer():
             return None
         return key_scope(None if config.DEV else device_for_token(self.bearer()))
 
@@ -1532,7 +1535,8 @@ class Handler(BaseHTTPRequestHandler):
         """Why a message from session `rec` (of `space`) may not go to `target`, or "". Up or across to a space that
         reads the sender's goes; down, to one that can't read it, only when down_message_ok says the text may."""
         to_space = session_space(target)
-        if space in config.SPACES_CONF["spaces"][to_space]["closure"] or down_message_ok(text, space, to_space):
+        reads = config.SPACES_CONF["spaces"].get(to_space, {}).get("closure", ())  # (a space the config dropped reads none)
+        if space in reads or down_message_ok(text, space, to_space):
             return ""
         return (f"{ids.label(target)} is a {to_space} session, and {to_space} doesn't read {space}: a message from a "
                 f"{space} session to it must pass the work-vocabulary check, which this hub doesn't have yet. Nothing "
@@ -1646,6 +1650,8 @@ class Handler(BaseHTTPRequestHandler):
         scope = session_scope(rec)
         if scope is None:
             return {}
+        if scope.home is None:  # a session of a space the config dropped: its claims are nobody's to find
+            raise ids.IdError(403, "not-yours", "this session's space isn't on this hub")
         as_file = lambda sp: "" if sp == config.BASE_SPACE else sp
         return {"space": as_file(scope.home), "reads": tuple(as_file(x) for x in sorted(scope.spaces) if x != scope.home)}
 

@@ -91,7 +91,7 @@ def _status_owner(n: str, ts: float, beat_sid: dict, ended_at: dict, now: float,
     session. A name whose heartbeat ended after the status was written is that ended session's: it is
     never turned into a named session of its own."""
     try:
-        return ids.actor(ROOT, n, caller="local", mint=False, forget_days=fd)
+        return ids.actor(ROOT, n, caller="local", mint=False, forget_days=fd, scope=base_scope())
     except ids.IdError as e:
         if e.error == "ambiguous" or e.code == 503:
             raise
@@ -101,7 +101,7 @@ def _status_owner(n: str, ts: float, beat_sid: dict, ended_at: dict, now: float,
         return rec
     if now - ts > win or ended_at.get(hn, 0) >= ts:
         return None
-    return ids.actor(ROOT, n, caller="local", mint=True, born=BORN, forget_days=fd)
+    return ids.actor(ROOT, n, caller="local", mint=True, born=BORN, forget_days=fd, scope=base_scope())
 
 
 def sync_sessions() -> dict:
@@ -111,6 +111,7 @@ def sync_sessions() -> dict:
     board.py still writes them) to by-id/, and adds owner_id to live claims. It is both the one-time
     migration and the compatibility path. Returns how much it did."""
     out = {"sessions": 0, "statuses": 0, "claims": 0, "unresolved": 0}
+    stamp_spaces()
     now, fd = time.time(), forget_days()
     win = fd * 86400
     with BOARD_LOCK:
@@ -139,7 +140,7 @@ def sync_sessions() -> dict:
                 continue
             try:
                 ids.ensure(ROOT, sid, host=host, kind="claude", name=name,
-                           caller="shared" if host else "local", born=BORN, forget_days=fd)
+                           caller="shared" if host else "local", born=BORN, forget_days=fd, scope=base_scope())
             except ids.IdError as e:
                 if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
                     raise
@@ -161,7 +162,7 @@ def sync_sessions() -> dict:
                 rec = ids.by_sid(ROOT, sid) if isinstance(sid, str) and sid else None
                 if rec is not None:  # the status says which session it belongs to: the name is an alias of it
                     ids.ensure(ROOT, rec["sid"], host=rec.get("host", ""), kind=rec["kind"], alias=n,
-                               caller="local", forget_days=fd)
+                               caller="local", forget_days=fd, scope=base_scope())
                     rec = ids.get(ROOT, rec["id"])
                 else:
                     rec = _status_owner(n, ts, beat_sid, ended_at, now, win, fd)
@@ -191,7 +192,7 @@ def sync_sessions() -> dict:
             if c.get("owner_id") or not c.get("owner") or c.get("expires", 0) <= now:
                 continue
             try:
-                rec = ids.actor(ROOT, str(c["owner"]), caller="local", mint=False, forget_days=fd)
+                rec = ids.actor(ROOT, str(c["owner"]), caller="local", mint=False, forget_days=fd, scope=base_scope())
             except ids.IdError as e:
                 if e.code == 503:  # busy or unusable registry: stop, do not half-migrate
                     raise
@@ -207,6 +208,34 @@ def sync_sessions() -> dict:
                 print(f"Session purge skipped: {e.message}", flush=True)
     fold_merged()
     return out
+
+
+def base_scope():
+    """The scope of what this machine writes straight into the folder (a local heartbeat, an old name-keyed status):
+    the base space's, on a hub with spaces; None on one without."""
+    return space_scope(config.BASE_SPACE)
+
+
+_STAMPED: dict = {"conf": None}  # the spaces policy stamp_spaces last ran under (per process)
+
+
+def stamp_spaces() -> None:
+    """Once per process on a hub with spaces: pin every session record that has no space yet (registered before
+    spaces were on, or by an older hub) to the space its key has now, or card_space for a key that is gone. They
+    were readable by every key until now, so their key's present space is no new exposure, and a key that is gone
+    can't say more. Pinned, a record keeps its space when its key is later revoked or re-paired (pairing.session_space).
+    A busy registry is tried again on the next call."""
+    if not config.SPACES_CONF or _STAMPED["conf"] is config.SPACES_CONF:
+        return
+    try:
+        with ids._txn(ROOT) as data:
+            for r in data["sessions"].values():
+                if not r.get("space"):
+                    r["space"] = owner_space(r.get("owner"))
+    except ids.IdError as e:
+        print(f"Session spaces: not pinned yet ({e.message})", flush=True)
+        return
+    _STAMPED["conf"] = config.SPACES_CONF
 
 
 def migrate_ids() -> None:
@@ -349,4 +378,5 @@ def board_api(scope=None) -> dict:
 
 # Upward names (sessions and settings import each other): bound at the end so the import cycle resolves;
 # these are only called at run time, never at import.
+from hub.pairing import owner_space, space_scope  # noqa: E402
 from hub.settings import feature, forget_days  # noqa: E402

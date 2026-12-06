@@ -15,7 +15,7 @@ from pathlib import Path
 import ids
 from hub import config
 from hub.config import LOCK, REVIEW, ROOT
-from hub.pairing import owner_space
+from hub.pairing import owner_space, session_space
 from hub.store import load_owners, sha
 
 
@@ -502,15 +502,15 @@ RULE_IDS_SHOWN = 30
 
 
 def card_space(rel: str) -> str:
-    """The space a card's decision is recorded in: that of the key whose session posted it (owners.json gives the
-    session, the session's owner the device, the device its space). A card with no known poster, or one whose key is
-    gone, goes to card_space (by default the most restricted space), so an unlabelled work card can't land in personal."""
+    """The space a card's decision is recorded in: that of the session that posted it (owners.json gives the session,
+    and the session the space it was registered in: pairing.session_space). A card with no known poster goes to
+    card_space (by default the most restricted space), so an unlabelled work card can't land in personal."""
     if not spaces_on():
         return config.BASE_SPACE
     o = load_owners().get(rel)
     oid = o.get("owner_id") if isinstance(o, dict) else ""
     rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
-    return owner_space(rec.get("owner") if isinstance(rec, dict) else None)  # the session's space (pairing.owner_space)
+    return session_space(rec) if isinstance(rec, dict) else owner_space(None)  # the poster's pinned space, else card_space
 
 
 def ref_index_text(st, limit: int = 15) -> str:

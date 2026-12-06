@@ -6439,10 +6439,11 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, d["error"], d["message"]), (403, "not-yours", f"s-sess · {sid_} belongs to another space"))
         for b in ({"from": sid_, "to": "*", "body": "work words"}, {"as": sid_, "card": "x"}):
             self.assertEqual(W("POST", "/api/message" if "from" in b else "/api/claim", b)[0], 403)
-        # Its host session id, from a work key: the session moves up into work, as a shared one moves to a paired key.
-        self.assertEqual(W("POST", "/api/beat", {"sid": "s-sid", "state": "idle", "name": "s-sess"})[1]["id"], sid_)
-        self.assertNotIn("s-sess", json.dumps(P("GET", "/api/board")[1]))
-        self.assertIn("shared task", json.dumps(W("GET", "/api/board")[1]))
+        # Nor by its host session id: a session stays in the space it was registered in, and a key takes over an
+        # unowned one only in its own space (a personal key re-paired does; work never).
+        code, d = W("POST", "/api/beat", {"sid": "s-sid", "state": "idle", "name": "s-sess"})
+        self.assertEqual((code, d["message"]), (403, f"s-sess · {sid_} belongs to another space"))
+        self.assertIn("shared task", json.dumps(P("GET", "/api/board")[1]))
         self.assertEqual(P("GET", "/api/board")[1]["stats"]["p-sess"]["task"], "personal task")
         # By name it finds only its own sessions, as a name always did: one called p-sess is a new work session.
         self.assertEqual(W("POST", "/api/status", {"as": "p-sess", "task": "work words"})[1]["id"] != pid, True)
@@ -6472,6 +6473,71 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news", "checked words"])
         self.assertEqual([m["body"] for m in W("GET", "/api/inbox?as=zq-canary-two&after=0")[1]["messages"]],
                          ["ZQ canary message", "ZQ canary broadcast", "personal news"])
+
+    def test_spaces_a_session_keeps_its_space_when_its_key_is_revoked_or_re_paired(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        # Work's machine revoked (or re-paired: a new key, the old one gone), and unlabelled cards sent to personal: its
+        # sessions stay work's, not card_space's.
+        self.s.config.SPACES_CONF["card_space"] = "personal"
+        self.s.save_devices([d for d in self.s.load_devices() if d["id"] != "dw"])
+        b = json.dumps(P("GET", "/api/board")[1])
+        self.assertNotIn("zq-canary", b)
+        code, d = P("GET", "/api/inbox?as=zq-canary-two&after=0")
+        self.assertNotIn("ZQ canary message", json.dumps(d))
+        self.assertEqual(sys.modules["hub.refs"].card_space("decisions/zq-canary-card.md"), self.WORK)  # its cards stay work's too
+        # Its new key (same space) takes them back over; a personal key can't, even though the old key is gone.
+        nk = "v" * 64
+        self.s.save_devices(self.s.load_devices() + [{"id": "dw2", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(nk.encode()),
+                                                       "space": self.WORK}])
+        W2 = lambda m, p, b=None: self.agent(m, p, b, token=nk, ip="10.0.0.9")
+        code, d = P("POST", "/api/beat", {"sid": "zq-canary-sid", "state": "idle", "name": "x"})
+        self.assertEqual((code, d["message"]), (403, "that session id belongs to another machine"))
+        self.assertEqual(W2("POST", "/api/beat", {"sid": "zq-canary-sid", "state": "idle", "name": "zq-canary-sess"})[1]["id"], "zqcv")
+        self.assertEqual([m["body"] for m in W2("GET", "/api/inbox?as=zq-canary-two&after=0")[1]["messages"]][:1], ["ZQ canary message"])
+        # The personal machine re-paired the same way keeps its live sessions, and work still can't take them.
+        pk2 = "q" * 64
+        self.s.save_devices([d for d in self.s.load_devices() if d["id"] != "dp"]
+                            + [{"id": "dp2", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk2.encode()), "space": "personal"}])
+        P2 = lambda m, p, b=None: self.agent(m, p, b, token=pk2, ip="10.0.0.9")
+        self.assertEqual(P2("POST", "/api/beat", {"sid": "p-sid", "state": "working", "name": "p-sess"})[0], 200)
+        self.assertEqual(sorted(x["name"] for x in P2("GET", "/api/board")[1]["sessions"]), ["p-sess", "p2-sess"])
+        code, d = W2("POST", "/api/beat", {"sid": "p2-sid", "state": "working", "name": "p2-sess"})
+        self.assertEqual((code, d["error"]), (403, "not-yours"))
+        self.assertIn("belongs to another space", d["message"])
+
+    def test_spaces_sibling_spaces_never_inherit_each_others_sessions(self):
+        self.ref_on()
+        self.spaces({"personal": {}, "acme-work": {"reads": ["personal"]}, "client": {"reads": ["personal"]}}, card_space="acme-work")
+        wk, ck = "w" * 64, "c" * 64
+        self.s.save_devices([{"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": "acme-work"},
+                             {"id": "dc", "name": "mac2", "ip": "10.0.0.7", "token_sha": self.s.sha(ck.encode()), "space": "client"}])
+        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9")
+        C = lambda m, p, b=None: self.agent(m, p, b, token=ck, ip="10.0.0.7")
+        for sid, name in (("c1", "client-a"), ("c2", "client-b")):
+            self.assertEqual(C("POST", "/api/beat", {"sid": sid, "state": "working", "name": name, "cwd": "/client/secret"})[0], 200)
+        self.assertEqual(C("POST", "/api/message", {"from": "client-a", "to": "client-b", "body": "CLIENT secret"})[0], 201)
+        self.s.save_devices([d for d in self.s.load_devices() if d["id"] != "dc"])  # the client machine revoked
+        self.assertEqual(W("GET", "/api/board")[1]["sessions"], [])
+        self.assertNotIn("CLIENT secret", json.dumps(W("GET", "/api/inbox?as=client-b&after=0")[1]))
+
+    def test_spaces_sessions_from_before_spaces_are_pinned_once(self):
+        # Registered on a hub without spaces, by a paired key and the shared token: then spaces come on.
+        self.s.config.TOKEN = "secret-abc"
+        pk, gk = "p" * 64, "g" * 64
+        self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode())},
+                             {"id": "dg", "name": "old", "ip": "10.0.0.8", "token_sha": self.s.sha(gk.encode())}])
+        old = self.agent("POST", "/api/beat", {"sid": "o-sid", "state": "idle", "name": "old-one"}, token=gk, ip="10.0.0.8")[1]["id"]
+        mine = self.agent("POST", "/api/beat", {"sid": "m-sid", "state": "idle", "name": "mine"}, token=pk, ip="10.0.0.9")[1]["id"]
+        self.assertNotIn("space", json.dumps(self.s.ids.load(self.tmp)["sessions"]))  # no space without spaces
+        self.s.save_devices([d for d in self.s.load_devices() if d["id"] != "dg"])  # a key gone before spaces came on
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"]}})
+        self.agent("GET", "/api/board", token=pk, ip="10.0.0.9")
+        recs = self.s.ids.load(self.tmp)["sessions"]
+        self.assertEqual((recs[mine]["space"], recs[old]["space"]), ("personal", self.WORK))  # its key's now, else card_space
+        # Pinned: revoking the personal key later moves nothing.
+        self.s.save_devices([])
+        self.assertEqual(sys.modules["hub.pairing"].session_space(self.s.ids.get(self.tmp, mine)), "personal")
 
     def test_spaces_claims_are_seen_and_contested_only_within_the_view(self):
         P, W = self.sessions_hub()
