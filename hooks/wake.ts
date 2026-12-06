@@ -2,7 +2,8 @@
  * hiroba wake module for Claude Code: this loop, not the model, waits on the hub.
  *
  * - Asks the hub for this session's id (GET /api/session?sid=...), then long-polls
- *   GET /api/wait?as=ID&wake=1 through $.http.fetch, or /usr/bin/curl when the host is cut off from the LAN.
+ *   GET /api/wait?as=ID&wake=1 through $.http.fetch, or /usr/bin/curl when the host is cut off from the LAN
+ *   (never with a key of a space other than personal, which goes only over HTTPS or to loopback).
  * - Queued clicks and messages arrive as ONE prompt once the session is idle ($.prompt.submit).
  * - An urgent message goes into the running turn ($.session.append, read after the current tool call).
  * - After FAILS_BEFORE_NOTICE failed checks in a row it says so (status line + a notice), never silently.
@@ -68,6 +69,10 @@ interface Config {
   readonly token: string;
   /** Nothing was configured: this is the default local address, tried quietly. */
   readonly isGuess: boolean;
+  /** The key is of a space other than personal: it goes only over HTTPS or to loopback, and never through curl. */
+  readonly isOwnKey: boolean;
+  /** Why nothing is sent ("" when the key may go): such a key and a plain http:// url on another machine. */
+  readonly blocked: string;
 }
 interface Live {
   sid: string;
@@ -124,9 +129,14 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
  * <state>/hiroba/space/<sid>, so this module waits with the key the hub bound the session to. The same rules as
  * space_key: only personal (or no space) may use the top-level token, any other space needs a key of its own, and
  * with no pin (the heartbeat found no safe choice, or hasn't run yet) no key is sent. null: config.json sets no spaces,
- * so the top-level token, as before.
+ * so the top-level token, as before. `space` is the pinned space ("" when none).
  */
-const spaceToken = async ($: EngineInterface, home: string, parsed: Record<string, unknown>, top: string): Promise<string | null> => {
+const spaceToken = async (
+  $: EngineInterface,
+  home: string,
+  parsed: Record<string, unknown>,
+  top: string,
+): Promise<{ space: string; token: string } | null> => {
   const keys = parsed["space_keys"];
   const def = parsed["default_space"];
   if ((typeof keys !== "object" || keys === null) && (typeof def !== "string" || def === "")) return null;
@@ -138,19 +148,37 @@ const spaceToken = async ($: EngineInterface, home: string, parsed: Record<strin
   } catch {
     sid = "";
   }
-  if (!/^[\w.-]{1,128}$/.test(sid)) return "";
+  const none = { space: "", token: "" };
+  if (!/^[\w.-]{1,128}$/.test(sid)) return none;
   let pinned: string;
   try {
     const text = await $.fs.read(`${state}/hiroba/space/${sid}`);
-    if (typeof text !== "string") return "";
+    if (typeof text !== "string") return none;
     pinned = text.trim();
   } catch {
-    return "";
+    return none;
   }
   const entry: unknown = pinned !== "" && Object.hasOwn(map, pinned) ? map[pinned] : undefined;
   const own = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
-  if (typeof own === "string" && own !== "") return own;
-  return pinned === "" || pinned === "personal" ? top : "";
+  if (typeof own === "string" && own !== "") return { space: pinned, token: own };
+  return { space: pinned, token: pinned === "" || pinned === "personal" ? top : "" };
+};
+
+/**
+ * Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback. A port
+ * of board.py's clear_url: a key of a space other than personal never goes to such a url.
+ */
+export const isClear = (url: string): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return true;
+  }
+  if (u.protocol === "https:") return false;
+  if (u.protocol !== "http:") return true;
+  const host = u.hostname.toLowerCase();
+  return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 };
 
 const configOf = async ($: EngineInterface): Promise<Config> => {
@@ -167,10 +195,16 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
   const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
   const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
-  const token = (await $.env.get("HIROBA_TOKEN")) ?? (await spaceToken($, home, parsed, top)) ?? top;
+  const fromEnv = await $.env.get("HIROBA_TOKEN");
+  const chosen = fromEnv === undefined ? await spaceToken($, home, parsed, top) : null;
+  const isOwnKey = chosen !== null && chosen.token !== "" && chosen.space !== "" && chosen.space !== "personal";
+  const blocked = isOwnKey && isClear(url)
+    ? `the key of the space ${chosen.space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
+    : "";
+  const token = blocked !== "" ? "" : (fromEnv ?? chosen?.token ?? top);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
-  const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
-  return { url, token, isGuess };
+  const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "" && blocked === "";
+  return { url, token, isGuess, isOwnKey, blocked };
 };
 
 /** The session title the heartbeat reports (or the title file the hook wrote). */
@@ -407,18 +441,21 @@ const recovered = async ($: EngineInterface, live: Live): Promise<void> => {
  * started its server quits: herdrdev/herdr#808)
  * gets EHOSTUNREACH on every LAN request the host makes. Apple's own binaries get through anyway.
  * Once curl worked where the host didn't, later checks go straight to curl. The key reaches curl on
- * stdin, never in its argument list, so it doesn't show in the process table.
+ * stdin, never in its argument list, so it doesn't show in the process table. A key of a space other than personal
+ * (`isOwnKey`) never goes through curl, whose TLS may lack the hybrid key exchange the hub's proxy prefers.
  */
 const getHub = async (
   $: EngineInterface,
   live: Live,
   url: string,
   token: string,
+  isOwnKey = false,
 ): Promise<{ status: number; ok: boolean; text: string }> => {
-  if (!live.viaCurl) {
+  if (!live.viaCurl || isOwnKey) {
     try {
       return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     } catch (first) {
+      if (isOwnKey) throw first;
       const got = await viaCurl($, live, url, token).catch(() => null);
       if (got === null) throw first;
       live.viaCurl = true;
@@ -456,13 +493,15 @@ const postHub = async (
   url: string,
   token: string,
   body: Record<string, string>,
+  isOwnKey = false,
 ): Promise<void> => {
   const text = JSON.stringify(body);
-  if (!live.viaCurl) {
+  if (!live.viaCurl || isOwnKey) {
     try {
       await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
       return;
-    } catch {
+    } catch (first) {
+      if (isOwnKey) throw first; // never through curl (getHub)
       // fall through to curl
     }
   }
@@ -484,7 +523,7 @@ const reportVersion = async ($: EngineInterface, live: Live, config: Config): Pr
     const v = await $.session.version();
     const shown = (v.base ?? v.version ?? "").slice(0, 32);
     if (shown === "" || live.id === "") return;
-    await postHub($, live, `${config.url}/api/session`, config.token, { as: live.id, sid: live.sid, agent_version: shown, via: "hook" });
+    await postHub($, live, `${config.url}/api/session`, config.token, { as: live.id, sid: live.sid, agent_version: shown, via: "hook" }, config.isOwnKey);
   } catch {
     live.isVersionSent = false;
   }
@@ -497,7 +536,8 @@ type Lookup = { kind: "id"; id: string; name: string } | { kind: "unknown" } | {
 
 /** GET /api/session?<query>. A hub with no ids answers a 404 page or a 400, which is not JSON with an `error` key. */
 const lookup = async ($: EngineInterface, live: Live, config: Config, query: string): Promise<Lookup> => {
-  const got = await getHub($, live, `${config.url}/api/session?${query}`, config.token);
+  if (config.blocked !== "") throw new HubRefusal(config.blocked); // nothing is sent
+  const got = await getHub($, live, `${config.url}/api/session?${query}`, config.token, config.isOwnKey);
   let body: unknown = null;
   try {
     body = JSON.parse(got.text);
@@ -556,6 +596,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
     return Math.min(60_000, 5_000 * live.fails);
   };
   const why = (cause: unknown) => (cause instanceof HubRefusal ? cause.message : "the inbox can't be reached");
+  if (config.blocked !== "") return fail(config.blocked); // nothing is sent
   const chosen = await $.store.get(`follow:${live.sid}`);
   const wanted = typeof chosen === "string" ? chosen : "";
   if (live.mode === "unknown" || (live.mode === "id" && live.resolvedFor !== wanted)) {
@@ -574,7 +615,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
     // A session never followed here starts at the end of both logs: replaying every past broadcast to a
     // new session would wake it with old news. (The hub reads a cursor past the end as "from the top".)
     try {
-      const got = await getHub($, live, `${config.url}/api/signal?as=${as}`, config.token);
+      const got = await getHub($, live, `${config.url}/api/signal?as=${as}`, config.token, config.isOwnKey);
       const cur = (JSON.parse(got.text) as { cursor?: { click?: unknown; msg?: unknown } }).cursor;
       if (!got.ok || typeof cur?.click !== "number" || typeof cur.msg !== "number") throw new Error("no cursor");
       live.saved.click = cur.click;
@@ -587,7 +628,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
   const query = `as=${as}&after=${live.saved.click}&mafter=${live.saved.msg}&timeout=${live.waitSeconds}&wake=1`;
   let answer: { status: number; ok: boolean; text: string };
   try {
-    answer = await getHub($, live, `${config.url}/api/wait?${query}`, config.token);
+    answer = await getHub($, live, `${config.url}/api/wait?${query}`, config.token, config.isOwnKey);
   } catch {
     return fail("the inbox can't be reached");
   }

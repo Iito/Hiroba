@@ -300,6 +300,43 @@ class Handler(BaseHTTPRequestHandler):
         return (peer in config.TRUSTED_PROXIES and getattr(self, "headers", None) is not None
                 and str(self.headers.get("X-Forwarded-Proto", "")).lower() == "https")
 
+    def tls_or_loopback(self) -> bool:
+        """Whether this request's bytes never crossed a network in the clear: HTTPS as a trusted proxy reports it
+        (via_https), or a direct connection from this machine's loopback (no proxy, no forwarding header). What a
+        sealed space is served over; plain HTTP from the LAN, even from this machine's own LAN address, is not."""
+        if self.via_https():
+            return True
+        try:
+            return self.direct_from_here() and ipaddress.ip_address(self.client_ip()).is_loopback
+        except ValueError:
+            return False
+
+    SEALED_KEY_MSG = b"this key's space is HTTPS only: set url to the https name"
+
+    def sealed_in_clear(self) -> bool:
+        """Answer 403 and return True for a request whose key works in a sealed space, or reads one, when it came over
+        plain HTTP from another machine: every route, not only the reference, since the key, the session's task line,
+        its messages and its cards would cross the LAN in the clear as well. A key of an unsealed space, a request with
+        no key, and a hub with no sealed space are let through unchanged."""
+        if config.DEV or not config.SPACES_CONF:
+            return False
+        sent = self.bearer()
+        if not sent:
+            return False
+        dev = device_for_token(sent)
+        if dev:
+            space = device_space(dev)
+        else:
+            try:
+                shared = bool(config.TOKEN) and hmac.compare_digest(sent, config.TOKEN)
+            except TypeError:  # a non-ASCII bearer: no key of this hub
+                shared = False
+            space = config.BASE_SPACE if shared else None
+        if space is None or not config.view_sealed(space) or self.tls_or_loopback():
+            return False
+        self.send(403, self.SEALED_KEY_MSG, "text/plain")
+        return True
+
     def bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
         return auth[7:] if auth.startswith("Bearer ") else ""
@@ -470,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.allowed():
                 return
             return self.pair_poll_req(url.query)
-        if not self.allowed() or not self.admit(url.path, True, url.query):
+        if not self.allowed() or not self.admit(url.path, True, url.query) or self.sealed_in_clear():
             return
         _req.required = reviewer_required()
         _sess = reviewer_session(self.headers.get("Cookie", "")) if _req.required else None
@@ -570,11 +607,13 @@ class Handler(BaseHTTPRequestHandler):
             if not feature("reference"):
                 return self.send(404, page("Not found", "<div class='empty'>The Reference page is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
             q = urllib.parse.parse_qs(url.query)
-            st, down = self.ref_page_view()
+            st, down, hidden = self.ref_page_view()
+            if st is None and hidden:
+                return self.send(403, page("HTTPS only", f"<div class='empty'>{esc(self.sealed_page_msg())}</div>"))
             space = q.get("space", [""])[0]
             if url.path.strip("/") == "ref":
                 return self.send(200, ref_page(st, q.get("q", [""])[0][:300], q.get("kind", [""])[0], q.get("retired", [""])[0] == "1",
-                                               space, down))
+                                               space, down, hidden))
             return self.send(200, ref_entry_page(st, urllib.parse.unquote(url.path[len("/ref/"):]), space))
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
@@ -656,7 +695,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.allowed():
                 return
             return self.pair_start_req()
-        if not self.allowed() or not self.admit(path, False):
+        if not self.allowed() or not self.admit(path, False) or self.sealed_in_clear():
             return
         if path == "/api/image" and self.body_size() > IMAGE_JSON_MAX:
             return self.send(413, b"image too large: at most 5 MB", "text/plain")
@@ -1084,7 +1123,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request: space is a space id (lowercase letters, digits and dashes)", "text/plain")
         if space and not config.SPACES_CONF and space != config.BASE_SPACE:
             return self.send(400, b"this hub has no spaces: pair without --space", "text/plain")
-        r = pair_start(name, self.client_ip(), space)
+        r = pair_start(name, self.client_ip(), space, clear=not self.tls_or_loopback())
         if isinstance(r, int):  # this address asked a moment ago
             return self.send(429, f"pairing asked from this address a moment ago; try again in {r} s".encode(),
                              "text/plain", headers={"Retry-After": str(r)})
@@ -1113,6 +1152,9 @@ class Handler(BaseHTTPRequestHandler):
         if space is None and ref_on():
             self.send(403, b"this key's space isn't on this hub: pair the machine again", "text/plain")
             return None
+        if config.view_sealed(space) and not self.tls_or_loopback():  # (a keyed request was turned away already)
+            self.send(403, self.SEALED_KEY_MSG, "text/plain")
+            return None
         st = refs.view(space)
         if st is None:
             self.ref_down()
@@ -1133,11 +1175,20 @@ class Handler(BaseHTTPRequestHandler):
         return self.direct_from_here() and not self.is_local()
 
     def ref_page_view(self):
-        """(view, spaces that didn't open) for the Reference page and /api/refui: every space for the reviewer, the base
-        space for anyone else the page lets in. A hub without spaces: its one store, as before."""
+        """(view, spaces that didn't open, sealed spaces left out) for the Reference page and /api/refui: every space
+        for the reviewer, the base space for anyone else the page lets in. A sealed space is left out (never opened)
+        unless the page came over HTTPS or loopback (tls_or_loopback). A hub without spaces: its one store, as before."""
+        hidden = [] if self.tls_or_loopback() else [s for s in config.SPACES_CONF.get("spaces", {}) if config.sealed(s)]
         if not spaces_on() or self.ref_reviewer():
-            return refs.view_all()
-        return refs.view(config.BASE_SPACE), []
+            return (*refs.view_all(skip=hidden), hidden)
+        if hidden and config.view_sealed(config.BASE_SPACE):
+            return None, [], hidden
+        return refs.view(config.BASE_SPACE), [], hidden
+
+    def sealed_page_msg(self) -> str:
+        """What a browser is told when the Reference page would show only sealed spaces over plain HTTP."""
+        names = ", ".join(f"https://{h}" for h in sorted(config.HOST_NAMES)) or "the hub's https name"
+        return f"This hub's reference is sealed: it is shown only over HTTPS. Open {names}."
 
     # ----- sessions by space (G1) -----
 
@@ -1308,7 +1359,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/refui/search":  # the page's search box: a read, so a read-only hub answers it too
             if not feature("reference"):
                 return self.send(404, b"the Reference page is off", "text/plain")
-            st = self.ref_page_view()[0]
+            st, _down, hidden = self.ref_page_view()
+            if st is None and hidden:
+                return self.send(403, self.sealed_page_msg().encode(), "text/plain")
             if st is None:
                 self.ref_down()
             q, kind = body.get("q", ""), body.get("kind") or ""
@@ -1330,6 +1383,8 @@ class Handler(BaseHTTPRequestHandler):
             sp = body.get("space") if isinstance(body.get("space"), str) and body["space"] else config.BASE_SPACE
             if sp not in config.SPACES_CONF["spaces"] or (sp != config.BASE_SPACE and not self.ref_reviewer()):
                 return self.send(404, b"no such entry", "text/plain")
+            if config.view_sealed(sp) and not self.tls_or_loopback():  # its view reads a sealed space: HTTPS only
+                return self.send(403, self.sealed_page_msg().encode(), "text/plain")
         st = refs.view(sp)
         if st is None:
             return self.ref_down()

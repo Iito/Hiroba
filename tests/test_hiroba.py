@@ -3686,6 +3686,7 @@ class HirobaTest(unittest.TestCase):
     def spaces(self, raw=None, **kw):
         """Turn spaces on (personal, and work reading it) for the rest of the test; returns the parsed policy."""
         raw = raw if raw is not None else {"personal": {}, "work": {"name": "Work", "reads": ["personal"]}}
+        self._spaces_args = (raw, kw)  # for seal()
         self.s.config.SPACES_CONF = self.s.config.parse_spaces(raw, hub_url=self.s.config.DATABASE_URL, **kw)
         return self.s.config.SPACES_CONF
 
@@ -5405,6 +5406,93 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("rename `spaces` to `space_keys`", r.stdout)
         self.assertNotIn("w" * 64, r.stdout + r.stderr)
 
+    def test_board_py_and_the_hooks_send_a_space_key_only_over_https_or_loopback(self):
+        import argparse
+        import contextlib
+        import importlib.util
+        import io
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import board
+        mods = [board]
+        for name in ("session-heartbeat.py", "wake-hook.py"):
+            spec = importlib.util.spec_from_file_location("hook_" + name.split("-")[0], ROOT / "hooks" / name)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mods.append(mod)
+        table = {"https://hub.example.jp": False, "HTTPS://hub.example.jp:8443/x": False, "http://127.0.0.1:8790": False,
+                 "http://127.9.9.9": False, "http://localhost:8790": False, "http://[::1]:8790": False,
+                 "http://10.0.0.5:8790": True, "http://192.168.11.33:8790": True, "http://hub.local:8790": True,
+                 "http://localhost.evil.example": True, "http://127.0.0.1.nip.io": True, "ftp://127.0.0.1": True,
+                 "nonsense": True, "http://[::1": True, "": True}
+        for url, clear in table.items():
+            for mod in mods:  # the copies agree
+                self.assertEqual(mod.clear_url(url), clear, (mod.__name__, url))
+        self.assertEqual(board.clear_key_problem("http://10.0.0.5:8790", "personal"), "")
+        self.assertEqual(board.clear_key_problem("http://10.0.0.5:8790", ""), "")
+        self.assertEqual(board.clear_key_problem("https://hub.example.jp", "work"), "")
+        self.assertIn("not sending the key of the space work to http://10.0.0.5:8790", board.clear_key_problem("http://10.0.0.5:8790", "work"))
+        # board.py: a work session with a plain url sends nothing at all; a personal one goes where it always went.
+        cfg = self.tmp / "agent.json"
+        conf = {"url": "http://10.0.0.5:8790", "token": "p" * 64, "default_space": "work", "space_keys": {"work": {"token": "w" * 64}}}
+        cfg.write_text(json.dumps(conf))
+        sent = []
+        opened = lambda req, timeout=None: sent.append((req.full_url, req.get_header("Authorization"))) or (_ for _ in ()).throw(OSError("no"))
+        env = {"HIROBA_CONFIG": str(cfg)}
+        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", opened):
+            for call in (lambda: board.http("GET", "/api/ref/index"), lambda: board.http("POST", "/api/status", {"as": "x"}, fatal=False)):
+                with self.assertRaises(SystemExit) as cm:
+                    call()
+                self.assertIn("not sending the key of the space work to http://10.0.0.5:8790", str(cm.exception))
+            self.assertEqual(sent, [])
+            with self.assertRaises(SystemExit) as cm:  # pairing for work: its key would come back in the clear
+                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space="work"), self.tmp)
+            self.assertIn("pairing for the space work goes only over HTTPS", str(cm.exception))
+            self.assertEqual(sent, [])
+            # wake-hook.py (Codex, Gemini CLI, Vibe): nothing goes out, and its status says why.
+            wake = mods[2]
+            self.assertEqual(wake._hub()[:2], ("http://10.0.0.5:8790", ""))
+            self.assertIn("the key of the space work goes only over HTTPS or to this machine", wake.ask("k7q2", 1.0))
+            self.assertIsNone(wake.register("codex", "s1"))
+            self.assertEqual(sent, [])
+            cfg.write_text(json.dumps({**conf, "url": "https://hub.example.jp"}))
+            self.assertEqual(wake._hub(), ("https://hub.example.jp", "w" * 64, ""))
+            cfg.write_text(json.dumps({**conf, "default_space": "personal"}))
+            self.assertEqual(wake._hub(), ("http://10.0.0.5:8790", "p" * 64, ""))
+            self.assertEqual(board.http("GET", "/api/ref/index", fatal=False)[0], None)
+            self.assertEqual(sent, [("http://10.0.0.5:8790/api/ref/index", "Bearer " + "p" * 64)])
+        # doctor: the TLS line, and no probe with the work key to a plain url.
+        cfg.write_text(json.dumps(conf))
+        probes = []
+        fake = lambda url, path, token, timeout=5: probes.append((path, token)) or (200, b"{}")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), mock.patch.object(board, "_probe", fake), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                board.cmd_doctor(argparse.Namespace(), self.tmp)
+        self.assertIn("fail  TLS: none, plain HTTP to 10.0.0.5: the key of work is never sent there", out.getvalue())
+        self.assertEqual(probes, [("/login", "")])
+        self.assertNotIn("w" * 64, out.getvalue())
+        # A personal session on a machine that holds a work key: its own checks run, the work key's are failed unsent.
+        cfg.write_text(json.dumps({**conf, "default_space": "personal"}))
+        probes.clear()
+        out = io.StringIO()
+        idx = lambda url, path, token, timeout=5: probes.append((path, token)) or (200, b'{"space": "personal", "counts": {}}')
+        with mock.patch.dict(os.environ, env), mock.patch.object(board, "_probe", idx), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                board.cmd_doctor(argparse.Namespace(), self.tmp)
+        self.assertNotIn("w" * 64, {t for _, t in probes})
+        self.assertIn("fail  the key of work isn't sent to http://10.0.0.5:8790: plain HTTP to another machine", out.getvalue())
+        # Loopback is fine; an https url gets a real handshake (here one that fails: a plain HTTP server behind it).
+        lines = []
+        say = lambda level, what, fix="": lines.append(f"{level} {what}")
+        board._doctor_tls(say, "http://127.0.0.1:8790", conf, "work")
+        board._doctor_tls(say, "http://10.0.0.5:8790", {"token": "p"}, "")  # no space key: nothing to say, as before
+        port = urllib.parse.urlsplit(self.live()).port
+        board._doctor_tls(say, f"https://127.0.0.1:{port}", {"token": "p"}, "")
+        self.assertEqual(lines[0], "ok TLS: none needed, the hub is on this machine's loopback")
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(lines[1].startswith("fail TLS to 127.0.0.1 failed"), lines)
+
     def test_doctor_tells_a_default_config_from_a_broken_one(self):
         # "{}" was reported as invalid JSON, and "[]" crashed every command.
         port = urllib.parse.urlsplit(self.live()).port
@@ -5742,7 +5830,8 @@ class HirobaTest(unittest.TestCase):
         self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
                              {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
         P = lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9")
-        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9")
+        # A sealed space's key is served only over HTTPS or loopback (X1): the work agent then runs on the hub's machine.
+        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="127.0.0.1" if sealed else "10.0.0.9")
         return P, W
 
     def personal_battery(self, token=None, ip="10.0.0.9"):
@@ -5890,7 +5979,12 @@ class HirobaTest(unittest.TestCase):
                     self.assertNotIn(word, b, label)
         # A browser signed in as the reviewer reads every space on the page, and a key never reaches the page.
         cookie = self.signed_in()
-        self.assertIn("ZQ canary title", self.call("GET", "/ref", ip="10.0.0.6", headers=cookie)[1])
+        page = self.call("GET", "/ref", ip="10.0.0.6", headers=cookie)[1]
+        if sealed:  # a sealed space shows over HTTPS or loopback only (X1): plain HTTP from the LAN leaves it out
+            self.assertNotIn("ZQ canary title", page)
+            self.proxied()
+            page = self.call("GET", "/ref", ip="172.17.0.2", headers={**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})[1]
+        self.assertIn("ZQ canary title", page)
         self.assertEqual(self.call("GET", "/ref", ip="10.0.0.9", headers={"Authorization": "Bearer " + "p" * 64})[0], 302)
         self.assertEqual(self.call("GET", "/api/ref/fact/zq-canary-id", ip="10.0.0.6", headers=cookie)[0], 401)  # the API wants a key
         # With a passcode set, this machine's agent no longer reaches the page at all.
@@ -6158,8 +6252,8 @@ class HirobaTest(unittest.TestCase):
         pk, wk = "p" * 64, "w" * 64
         self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
                              {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
-        return (lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9"),
-                lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9"), vault)
+        return (lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9"),  # (a sealed space's key: loopback, X1)
+                lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="127.0.0.1"), vault)
 
     @needs_crypto
     def test_sealed_a_sealed_space_works_through_the_api_and_its_file_holds_no_plaintext(self):
@@ -6578,6 +6672,201 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("pair-space", self.call("GET", "/settings/machines")[1])
         # The stores of a hub without spaces: the one it always had, and no other file.
         self.assertEqual(sys.modules["hub.refs"]._spaces_ref, {})
+
+    # ---------- sealed spaces (X1): served only over HTTPS or loopback ----------
+
+    SEALED_MSG = "this key's space is HTTPS only: set url to the https name"
+
+    def seal(self, *names):
+        """Mark spaces sealed, as a config with "encrypted": true and the "encryption" block it needs says: the last
+        spaces() config parsed again with those spaces (and the ones already sealed) encrypted. No cryptography: these
+        tests are about the transport gate, which decides from the config alone before any store opens, and the stores
+        a test opened before stay open as they were. test_sealed_the_https_gate_on_a_real_sealed_store_* covers a real
+        sealed store, locked and open."""
+        raw, kw = self._spaces_args
+        cfg = self.s.config
+        raw = {sid: {**(sp or {}), "encrypted": sid in names or cfg.sealed(sid)} for sid, sp in raw.items()}
+        cfg.ENCRYPTION = cfg.parse_encryption({"key": "socket:/nonexistent"})
+        cfg.SPACES_CONF = cfg.parse_spaces(raw, hub_url=cfg.DATABASE_URL, **{**kw, "encryption": cfg.ENCRYPTION})
+
+    def test_sealed_the_flag_is_parsed_and_one_helper_answers_for_a_space_and_its_view(self):
+        parse, cfg = self.s.config.parse_spaces, self.s.config
+        conf = parse({"personal": {"encrypted": False}, "work": {"reads": ["personal"]}})
+        self.assertEqual([conf["spaces"][k]["encrypted"] for k in ("personal", "work")], [False, False])
+        for bad in ("yes", 1, 0, [], {}):
+            with self.assertRaises(ValueError) as cm:
+                parse({"personal": {}, "work": {"encrypted": bad}})
+            self.assertIn("space work: \"encrypted\" is true or false", str(cm.exception))
+        self.assertFalse(cfg.sealed("personal"))  # a hub without spaces: nothing is sealed
+        self.assertFalse(cfg.view_sealed("personal"))
+        self.spaces({"personal": {}, "work": {"reads": ["personal"]}, "side": {}}, card_space="work")
+        self.assertEqual([cfg.view_sealed(s) for s in ("personal", "work", "side")], [False, False, False])
+        self.seal("personal")
+        self.assertEqual([cfg.sealed(s) for s in ("personal", "work", "side", "nope", None)], [True, False, False, False, False])
+        self.assertEqual([cfg.view_sealed(s) for s in ("personal", "work", "side", "nope", None)], [True, True, False, False, False])
+
+    def test_sealed_a_key_that_reads_a_sealed_space_is_refused_on_every_route_over_plain_http(self):
+        P, W = self.spaces_hub()
+        wk = {"Authorization": "Bearer " + "w" * 64}
+        routes = [("GET", "/api/ref/index", None), ("POST", "/api/ref/search", {"q": "x"}), ("GET", "/api/board", None),
+                  ("POST", "/api/beat", {"sid": "w-sid", "state": "working", "name": "w-sess"}),
+                  ("POST", "/api/status", {"as": "w-sess", "task": "t"}), ("GET", "/api/inbox?as=w-sess", None),
+                  ("POST", "/api/message", {"from": "w-sess", "to": "*", "body": "hi"}), ("GET", "/api/session?sid=w-sid", None),
+                  ("GET", "/api/wait?after=0&timeout=0", None), ("GET", "/api/summary", None), ("GET", "/api/settings", None),
+                  ("POST", "/api/draft", {"platform": "decisions", "title": "w card", "content": CARD, "as": "w-sess"})]
+        # Nothing sealed: a work key over plain HTTP from the LAN works as before.
+        self.assertEqual(W("GET", "/api/ref/index")[0], 200)
+        self.seal(self.WORK)
+        for m, p, b in routes:
+            self.assertEqual(self.call(m, p, b, ip="10.0.0.9", headers=wk)[1].split("\r\n\r\n", 1)[1], self.SEALED_MSG, p)
+        self.assertEqual(W("GET", "/api/ref/index"), (403, self.SEALED_MSG))
+        self.assertEqual(self.call("GET", "/api/session?sid=w-sid", headers=wk)[0], 404)  # the refused beat registered nothing
+        self.assertNotIn("w card", " ".join(p.name for p in (self.tmp / "decisions").iterdir()))
+        # A key of an unsealed space that doesn't read it, and the shared token (personal's key), are untouched.
+        self.assertEqual(P("GET", "/api/ref/index")[0], 200)
+        self.assertEqual(self.agent("GET", "/api/ref/index", ip="10.0.0.9")[0], 200)
+        # Loopback on this machine, directly: served. The same address relayed by something that forwards: not.
+        self.assertEqual(self.call("GET", "/api/ref/index", headers=wk)[0], 200)
+        self.assertEqual(self.call("GET", "/api/ref/index", headers={**wk, "X-Forwarded-For": "10.0.0.9"})[1].split("\r\n\r\n", 1)[1],
+                         self.SEALED_MSG)
+        # This machine's own LAN address is plain HTTP on the LAN, not loopback.
+        self.s.net._own = (1e18, {"127.0.0.1", "::1", "10.0.0.1"})
+        self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.1", headers=wk)[0], 403)
+        # Over HTTPS as the trusted proxy reports it: served. The proxy saying plain http, or an untrusted one: refused.
+        self.proxied()
+        via = lambda proto, peer="172.17.0.2": self.call("GET", "/api/ref/index", ip=peer, headers={
+            **wk, "Host": "inbox.example.jp", "X-Real-IP": "10.0.0.9", **({"X-Forwarded-Proto": proto} if proto else {})})[0]
+        self.assertEqual([via("https"), via("http"), via(""), via("https", peer="10.0.0.7")], [200, 403, 403, 403])
+        # personal sealed: its own keys, the shared token, and a work key (work reads personal) are all HTTPS only.
+        self.s.config.SPACES_CONF["spaces"][self.WORK]["encrypted"] = False
+        self.seal("personal")
+        self.assertEqual(P("GET", "/api/ref/index"), (403, self.SEALED_MSG))
+        self.assertEqual(self.agent("POST", "/api/status", {"as": "x", "task": "t"}, ip="10.0.0.9"), (403, self.SEALED_MSG))
+        self.assertEqual(W("GET", "/api/board"), (403, self.SEALED_MSG))
+        self.assertEqual(via("https"), 200)
+        # A wrong key is still just a wrong key, and a request with none is still asked to sign in.
+        self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.9", headers={"Authorization": "Bearer nope"})[0], 401)
+        self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.9")[0], 401)
+
+    def test_sealed_the_reference_page_over_plain_http_leaves_the_sealed_spaces_out(self):
+        P, W = self.spaces_hub()
+        P("POST", "/api/ref/fact/p1", {"as": "p-sess", "title": "Personal fact"})
+        W("POST", "/api/ref/fact/w1", {"as": "w-sess", "title": "Work fact"})
+        cookie = self.signed_in()
+        lan = lambda m, p, b=None: self.call(m, p, b, ip="10.0.0.6", headers={**cookie, **self.PAGE_FETCH})
+        self.assertIn("Work fact", lan("GET", "/ref")[1])  # nothing sealed: every space, as before
+        self.seal(self.WORK)
+        refs_opened = []
+        real = sys.modules["hub.refs"]._store
+        with mock.patch.object(sys.modules["hub.refs"], "_store", lambda sp: refs_opened.append(sp) or real(sp)):
+            page = lan("GET", "/ref")[1]
+        self.assertNotIn(self.WORK, refs_opened)  # the sealed store isn't even opened
+        self.assertIn("Personal fact", page)
+        self.assertNotIn("Work fact", page)
+        self.assertIn("Sealed, shown only over HTTPS: acme-work.", page)
+        self.assertIn("No <code>fact/w1</code> in the reference", lan("GET", f"/ref/fact/w1?space={self.WORK}")[1])
+        html_ = json.loads(lan("POST", "/api/refui/search", {"q": "fact", "space": self.WORK})[1].split("\r\n\r\n", 1)[1])["html"]
+        self.assertNotIn("Work fact", html_)
+        code, out = lan("POST", "/api/refui/save", {"ref": "fact/w2", "title": "W2", "space": self.WORK})
+        self.assertEqual(code, 403)
+        self.assertIn("shown only over HTTPS", out)
+        self.assertEqual(lan("POST", "/api/refui/save", {"ref": "fact/p2", "title": "P2", "space": "personal"})[0], 200)
+        # The same browser on loopback, or through the proxy over HTTPS: every space.
+        self.assertIn("Work fact", self.call("GET", "/ref", headers={**cookie, **self.PAGE_FETCH})[1])
+        self.proxied()
+        proxied = {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"}
+        page = self.call("GET", "/ref", ip="172.17.0.2", headers=proxied)[1]
+        self.assertIn("Work fact", page)
+        self.assertNotIn("Sealed, shown only", page)
+        # Every space sealed: over plain HTTP the page says where to open it.
+        self.seal("personal")
+        code, out = lan("GET", "/ref")
+        self.assertEqual(code, 403)
+        self.assertIn("This hub&#x27;s reference is sealed: it is shown only over HTTPS. Open https://inbox.example.jp.", out)
+        self.assertNotIn("Personal fact", out)
+        self.assertEqual(lan("POST", "/api/refui/search", {"q": "fact"})[0], 403)
+        self.assertIn("Personal fact", self.call("GET", "/ref", ip="172.17.0.2", headers=proxied)[1])
+
+    def test_sealed_this_machine_without_a_key_reads_a_sealed_base_only_on_loopback(self):
+        self.ref_on()
+        self.s.config.TOKEN = ""  # one machine, no key: this machine's own agent is keyed by its address
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"]}})
+        self.s.net._own = (1e18, {"127.0.0.1", "::1", "10.0.0.1"})
+        self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.1")[0], 200)
+        self.seal("personal")
+        self.assertEqual(self.call("GET", "/api/ref/index")[0], 200)
+        code, out = self.call("GET", "/api/ref/index", ip="10.0.0.1")  # its own LAN address: plain HTTP on the LAN
+        self.assertEqual((code, out.split("\r\n\r\n", 1)[1]), (403, self.SEALED_MSG))
+
+    def test_sealed_a_key_for_a_sealed_space_is_never_handed_out_over_plain_http(self):
+        self.s.config.TOKEN = "secret-abc"
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"]}})
+        self.seal(self.WORK)
+        pairing = sys.modules["hub.pairing"]
+        start = lambda space, ip="10.0.0.9", **kw: self.jcall("POST", "/api/pair/start", {"name": "mac", "space": space}, ip=ip, **kw)[1]
+        d = start(self.WORK)
+        code, msg = self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        self.assertEqual(code, 400)
+        self.assertIn("Not paired: the machine asked over plain HTTP, and a key of acme-work goes only over HTTPS", msg)
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.9")[1], {"status": "pending"})
+        self.assertEqual(self.s.load_devices(), [])
+        # The reviewer may still give that request a key of an unsealed space it can carry in the clear.
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": "personal"})[1]["space"], "personal")
+        # Asked over HTTPS through the proxy, or on this machine's loopback: approved.
+        self.proxied()
+        pairing._pair_asked.clear()
+        d = start(self.WORK, ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
+        d = start(self.WORK, ip="127.0.0.1")
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
+        # A personal request over plain HTTP that the reviewer turns into a sealed space's key: refused too.
+        pairing._pair_asked.clear()
+        d = start("personal", ip="10.0.0.11")
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": self.WORK})[0], 400)
+
+    @needs_crypto
+    def test_sealed_the_https_gate_on_a_real_sealed_store_never_opens_it_and_a_locked_one_still_503s(self):
+        import refcrypt
+        P, W, vault = self.sealed_sqlite_hub()
+        refs = sys.modules["hub.refs"]
+        asked = []
+
+        class Source(refcrypt.StaticSource):
+            def fetch(src):
+                asked.append(1)
+                return super().fetch()
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p", "title": "Personal fact"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work fact"})[0], 200)
+        # Locked, and the store closed: nothing that comes over plain HTTP opens it or asks the key source.
+        vault.lock()
+        vault.source = Source(None)
+        refs.ref_reset()
+        wk = {"Authorization": "Bearer " + "w" * 64}
+        lan = lambda m, p, b=None, **h: self.call(m, p, b, ip="10.0.0.9", headers={**wk, **h})
+        for m, p, b in (("GET", "/api/ref/index", None), ("GET", "/api/ref/fact/w1", None), ("POST", "/api/ref/search", {"q": "w"})):
+            code, out = lan(m, p, b)
+            self.assertEqual((code, out.split("\r\n\r\n", 1)[1]), (403, self.SEALED_MSG), p)
+        cookie = self.signed_in()
+        page = self.call("GET", "/ref", ip="10.0.0.6", headers={**cookie, **self.PAGE_FETCH})[1]
+        self.assertIn("Personal fact", page)
+        self.assertIn("Sealed, shown only over HTTPS: acme-work.", page)
+        self.assertNotIn("Not open right now", page)  # left out on purpose, not "down"
+        self.assertEqual((asked, refs._spaces_ref.get(self.WORK, {}).get("store")), ([], None))
+        # Over HTTPS (or loopback) the gate lets it through, and the locked space answers 503 as before, never the plain
+        # part of the view alone; the reviewer's page lists it as not open.
+        self.proxied()
+        https = {"Host": "inbox.example.jp", "X-Forwarded-Proto": "https", "X-Real-IP": "10.0.0.9"}
+        self.assertEqual(self.call("GET", "/api/ref?q=personal", ip="172.17.0.2", headers={**wk, **https})[0], 503)
+        self.assertEqual(W("GET", "/api/ref?q=personal")[0], 503)
+        self.assertTrue(asked)
+        page = self.call("GET", "/ref", ip="172.17.0.2", headers={**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})[1]
+        self.assertIn("Not open right now: acme-work.", page)
+        self.assertNotIn("Work fact", page)
+        # The key comes back: served over HTTPS, still refused over plain HTTP.
+        vault.source = Source(self.mk)
+        refs._spaces_ref[self.WORK]["tried"] = 0.0
+        self.assertEqual(self.call("GET", "/api/ref/fact/w1", ip="172.17.0.2", headers={**wk, **https})[0], 200)
+        self.assertEqual(lan("GET", "/api/ref/fact/w1")[0], 403)
 
     # ---------- spaces (G1): sessions, claims, messages and clicks by space ----------
 

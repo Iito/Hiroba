@@ -327,21 +327,50 @@ def space_key(cfg: dict, cwd: str | None = None, env=None, sid: str | None = Non
     return key(mapped, why) if mapped else ("", top, "")
 
 
+def clear_url(url: str) -> bool:
+    """Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback.
+    A copy of board.py's (the test suite checks the two agree)."""
+    import ipaddress
+    try:
+        u = urllib.parse.urlsplit(url)
+        scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+    except ValueError:
+        return True
+    if scheme == "https":
+        return False
+    if scheme != "http":
+        return True
+    if host == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
 def _hub() -> tuple:
-    """(url, key). The key is that of the space this folder works in, as board.py chooses it, so the session and its
-    board.py commands use one key. A spaces map the hook can't follow sends no key at all, never the wrong one."""
+    """(url, key, why not). The key is that of the space this folder works in, as board.py chooses it, so the session
+    and its board.py commands use one key. A spaces map the hook can't follow sends no key at all, never the wrong one.
+    A key of a space other than personal goes only over HTTPS or to this machine's loopback: to any other url nothing
+    is sent, and `why not` says so."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "http://127.0.0.1:%s" % cfg.get("port", 8790)).rstrip("/")
     try:
-        return url, space_key(cfg)[1]
+        space, token, _why = space_key(cfg)
     except SpaceError:
-        return url, ""
+        return url, "", ""
+    if space not in ("", "personal") and clear_url(url):
+        return url, "", ("the key of the space %s goes only over HTTPS or to this machine, and the hub's url is %s: "
+                         "set \"url\" in config.json to the hub's https name" % (space, url))
+    return url, token, ""
 
 
 def _post_session(body: dict, timeout: float = 3.0):
     """POST /api/session: the hub's record for the session, or None (unreachable, refused, or a hub
     without ids). The key goes in a header only."""
-    url, token = _hub()
+    url, token, why_not = _hub()
+    if why_not:
+        return None
     req = urllib.request.Request(url + "/api/session", data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
@@ -365,7 +394,9 @@ def register(host: str, sid: str, name: str = "", alias: str = "", extra: dict |
 def ask(name: str, timeout: float, alts=()):
     """The hub's counts for `name` (an id, or a name on a hub without ids), or a short reason it can't be
     asked. The key goes in a header only."""
-    url, token = _hub()
+    url, token, why_not = _hub()
+    if why_not:
+        return why_not
     q = urllib.parse.urlencode({"as": name, "after": _cursor(name, "clicks", -1, alts),
                                 "mafter": _cursor(name, "inbox", 0, alts)})
     req = urllib.request.Request(url + "/api/signal?" + q, headers={"Authorization": "Bearer " + token})
@@ -558,7 +589,10 @@ def install(host: str, remove: bool = False) -> str:
 def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str = "") -> None:
     """Wait on the hub for `name` and run `cmd` once for each new batch worth a turn. Runs until killed."""
     import subprocess
-    url, token = _hub()
+    url, token, why_not = _hub()
+    if why_not:
+        print("hiroba watch: NOT delivering to \"%s\": %s" % (name, why_not), file=sys.stderr, flush=True)
+        return
     # `name` may be an id or a name: ask the hub once who that is. An old hub can't say, and keeps the name.
     rec = _post_session({"as": name})
     who = rec["id"] if rec else name

@@ -295,6 +295,8 @@ A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Co
 
 `board.py` and the hooks use the key of the space whose path holds the real working folder (the deepest one), else of `default_space`, else the top-level `token`. Only `personal` may use the top-level token: any other space needs its own key, or nothing is sent. `HIROBA_TOKEN`, when set, overrides all of this with its one key. `HIROBA_SPACE` may narrow that choice (a personal folder to work), never widen it: in a work folder, `HIROBA_SPACE=personal` is refused. The session-start note says which space you are in, or that the session has no key and why; never work around that with another key. The hook exports `HIROBA_SPACE` for your own `board.py` commands, bound to your session, so you can run them from another folder; a process you start doesn't inherit it.
 
+A key of any space but `personal` goes only over HTTPS or to this machine's loopback. With a plain `http://` url to another machine, `board.py` and the hooks send nothing and say so (the session-start note too), and a hub with a sealed space answers such a key over plain HTTP with 403 `this key's space is HTTPS only: set url to the https name`. Ask the user to set `url` to the hub's https name; never switch keys, and never send it with curl.
+
 ### Presence and claims
 
 The same `board.py status / claim / release / list` commands as above; see "Session board and claims". The board shows the machine name next to a remote session.
