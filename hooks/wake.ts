@@ -135,7 +135,7 @@ const spaceToken = async ($: EngineInterface, home: string, parsed: Record<strin
   }
   const pinned = /^[\w.-]{1,128}$/.test(sid) ? (await readText($, `${state}/hiroba/space/${sid}`)).trim() : "";
   const name = pinned || ((await $.env.get("HIROBA_SPACE")) ?? "").trim();
-  const entry: unknown = name === "" ? undefined : (spaces as Record<string, unknown>)[name];
+  const entry: unknown = name === "" || !Object.hasOwn(spaces, name) ? undefined : (spaces as Record<string, unknown>)[name];
   const token = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
   return typeof token === "string" ? token : "";
 };

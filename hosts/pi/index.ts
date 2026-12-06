@@ -102,7 +102,7 @@ export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Pro
   if (typeof spaces !== "object" || spaces === null || Object.keys(spaces).length === 0) return top;
   const map = spaces as Record<string, unknown>;
   const keyOf = (name: string): string | null => {
-    const sp = map[name];
+    const sp = Object.hasOwn(map, name) ? map[name] : undefined;
     if (typeof sp !== "object" || sp === null) return name === "personal" && sp === undefined ? top : null;
     const t = (sp as Record<string, unknown>).token;
     return typeof t === "string" && t !== "" ? t : top;
