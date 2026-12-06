@@ -16,3 +16,16 @@ async function refSave(formId, extra){
 async function refRestore(ref, v){ if(await refPost('/api/refui/restore', {ref:ref, version:v})) location.reload() }
 async function refVerify(ref){ if(await refPost('/api/refui/verify', {ref:ref})) location.reload() }
 async function refUnlink(f, rel, t){ if(await refPost('/api/refui/unlink', {ref:f, from:f, rel:rel, to:t})) location.reload() }
+// Search runs by POST so the words never reach a URL, the address bar or the hub's log. Trade-off: a search is not a
+// page in the browser's history, so Back leaves the Reference instead of undoing a search.
+async function refSearch(){
+  const f = refForm('rf-search');
+  const res = await refPost('/api/refui/search', {q:f.q, kind:f.kind, retired:f.retired==='1'});
+  if(res && typeof res.html==='string') document.getElementById('rf-rows').innerHTML = res.html;
+}
+function refTab(a){
+  document.querySelector('#rf-search [name=kind]').value = a.dataset.kind;
+  for(const t of document.querySelectorAll('.rf .tabs a')) t.classList.toggle('on', t===a);
+  refSearch();
+  return false;
+}

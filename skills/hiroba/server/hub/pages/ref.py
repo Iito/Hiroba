@@ -38,6 +38,18 @@ def _ref_unavailable() -> bytes:
     return page("Reference", f"<h1>Reference</h1><div class='empty'>{msg}</div>", active="ref")
 
 
+def ref_rows(hits: list, q: str = "") -> str:
+    return "".join(
+        f"<div class='hit'><div><a href='/ref/{esc(h['ref'])}'><b>{esc(h['title'])}</b></a>"
+        + ("<span class='tag'>retired</span>" if h["state"] != "active" else "")
+        + ("<span class='tag warn'>unverified</span>" if h.get("unverified") else "")
+        + _ref_source(h.get("source") or {})
+        + f"</div><div class='r'>{esc(h['ref'])} · v{h['version']}</div>"
+        + (f"<div class='s'>{esc(h['snippet'])}</div>" if h["snippet"] else "") + "</div>"
+        for h in hits
+    ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
+
+
 def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
     import ref as refmod
     st = ref_store()
@@ -50,18 +62,13 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         print(f"reference store error: {e}", flush=True)
         return _ref_unavailable()
     counts = ix["counts"]
-    qs = lambda k: "/ref?" + urllib.parse.urlencode({k2: v for k2, v in (("q", q), ("kind", k)) if v})
-    tabs = f"<a class='{'on' if not kind else ''}' href='{qs('')}'>all {sum(counts.values())}</a>" + "".join(
-        f"<a class='{'on' if kind == k else ''}' href='{qs(k)}'>{k} {counts.get(k, 0)}</a>" for k in refmod.KINDS)
-    rows = "".join(
-        f"<div class='hit'><div><a href='/ref/{esc(h['ref'])}'><b>{esc(h['title'])}</b></a>"
-        + ("<span class='tag'>retired</span>" if h["state"] != "active" else "")
-        + ("<span class='tag warn'>unverified</span>" if h.get("unverified") else "")
-        + _ref_source(h.get("source") or {})
-        + f"</div><div class='r'>{esc(h['ref'])} · v{h['version']}</div>"
-        + (f"<div class='s'>{esc(h['snippet'])}</div>" if h["snippet"] else "") + "</div>"
-        for h in hits
-    ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
+    # A tab is a link to /ref?kind=<kind> (a kind is no secret); the words typed in the box are never put in a URL:
+    # the script runs the search by POST (refSearch) and keeps them out of the address bar and the hub's log.
+    qs = lambda k: "/ref" + (f"?kind={k}" if k else "")
+    tabs = f"<a class='{'on' if not kind else ''}' href='{qs('')}' data-kind='' onclick='return refTab(this)'>all {sum(counts.values())}</a>" + "".join(
+        f"<a class='{'on' if kind == k else ''}' href='{qs(k)}' data-kind='{k}' onclick='return refTab(this)'>{k} {counts.get(k, 0)}</a>"
+        for k in refmod.KINDS)
+    rows = ref_rows(hits, q)
     opts = "".join(f"<option>{k}</option>" for k in refmod.KINDS)
     ro = config.read_only()
     new = "" if ro else (
@@ -78,10 +85,10 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
         "rules and decisions only from you.</div>"
         + (READ_ONLY_NOTE if ro else "")
-        + f"<form class='rf-search' action='/ref'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
-        + (f"<input type='hidden' name='kind' value='{esc(kind)}'>" if kind else "")
+        + f"<form id='rf-search' class='rf-search' onsubmit='refSearch();return false'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
+        f"<input type='hidden' name='kind' value='{esc(kind)}'><input type='hidden' name='retired' value='{'1' if retired else ''}'>"
         + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
-        f"{rows}{new}</div>{_js('ref.js')}"
+        f"<div id='rf-rows'>{rows}</div>{new}</div>{_js('ref.js')}"
     )
     return page("Reference", body, active="ref")
 

@@ -51,7 +51,7 @@ from hub.pages.cards import findings_view
 from hub.lint import lint_card
 from hub.pages.today import (go_line, summary, today_page, urgency_context, _kind as card_kind)
 from hub.pages import search as card_search
-from hub.pages.ref import (ref_entry_page, ref_page)
+from hub.pages.ref import (ref_entry_page, ref_page, ref_rows)
 from hub.pages.board import (board_page)
 from hub.pages.session import route as session_route
 from hub.pages.settings import SET_NAMES, settings_page
@@ -1185,6 +1185,18 @@ class Handler(BaseHTTPRequestHandler):
     def ref_ui(self, path: str, body: dict) -> None:
         """The Reference page's writes: the user's own, so any kind, rules included."""
         import ref as refmod
+        if path == "/api/refui/search":  # the page's search box: a read, so a read-only hub answers it too
+            st = self.ref_ready()
+            q, kind = body.get("q", ""), body.get("kind") or ""
+            if st is None or not isinstance(q, str) or not isinstance(kind, str):
+                return None if st is None else self.send(400, b"bad request", "text/plain")
+            try:
+                hits = st.search(q[:300], kind if kind in refmod.KINDS else None, 60, include_retired=body.get("retired") is True,
+                                 decision_cap=None)
+            except Exception as e:
+                print(f"reference store error: {e}", flush=True)
+                return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
+            return self.send_json(200, {"html": ref_rows(hits, q)})
         if config.read_only():
             return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")
         st = self.ref_ready()
