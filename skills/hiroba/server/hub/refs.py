@@ -46,12 +46,26 @@ def ref_store():
     return _store(config.BASE_SPACE)
 
 
-_spaces_ref: dict = {}  # the other spaces' stores, as _ref is the base's: space -> {"store", "err", "tried"}
+_spaces_ref: dict = {}  # the other spaces' stores, as _ref is the base's: space -> {"store", "err", "tried", "same"}
+_space_locks: dict = {}  # one lock per space: a store that hangs or fails while opening holds up only its own space
+_locks_lock = threading.Lock()
+_failed = threading.local()  # the space whose store last failed on this thread, for ref_reset_failed
 
 
 def spaces_on() -> bool:
     """Whether the config sets "spaces": until it does, one store, and every reply as before spaces existed."""
     return bool(config.SPACES_CONF)
+
+
+def _lock(space: str):
+    if space == config.BASE_SPACE:
+        return _ref_lock
+    with _locks_lock:
+        return _space_locks.setdefault(space, threading.Lock())
+
+
+class SameStore(RuntimeError):
+    """A space's store turned out to be another space's: same file, same table. Never opened as the space's."""
 
 
 def _store(space: str):
@@ -61,43 +75,112 @@ def _store(space: str):
     base = space == config.BASE_SPACE
     if not base and not (spaces_on() and space in config.SPACES_CONF["spaces"]):
         return None
-    with _ref_lock:
-        slot = _ref if base else _spaces_ref.setdefault(space, {"store": None, "err": "", "tried": 0.0})
+    with _lock(space):
+        slot = _ref if base else _spaces_ref.setdefault(space, {"store": None, "err": "", "tried": 0.0, "same": False})
         if slot["store"] is None and time.time() - slot["tried"] > 30:
             slot["tried"] = time.time()
             try:
                 import ref as refmod
                 ro = config.read_only()
-                st = refmod.open_store(config.DATABASE_URL, ROOT, read_only=ro) if base else _open_space(refmod, space, ro)
+                st = _open_base(refmod, ro) if base else _open_space(refmod, space, ro)
                 if not ro and base:  # a read-only hub never writes, the default rules included; they bind in the base only
                     _seed_default_rules(st, refmod)
                 slot["store"], slot["err"] = st, ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
                 slot["err"] = f"{type(e).__name__}: {e}"[:300]
+                if not base:
+                    slot["same"] = isinstance(e, SameStore)
                 print(f"reference store{'' if base else ' of a space'} unavailable: {slot['err']}", flush=True)
         return slot["store"]
 
 
+def _open_base(refmod, ro: bool):
+    """The base space's store, as it always opened. With spaces on, a Postgres one is pinned to the public schema, so
+    Postgres never finds its tables in another schema first (by default it searches one named like the role)."""
+    url = config.DATABASE_URL
+    if spaces_on() and url.startswith(("postgres://", "postgresql://")):
+        return refmod.PgStore(url, ro, schema="public")
+    return refmod.open_store(url, ROOT, read_only=ro)
+
+
 def _open_space(refmod, space: str, ro: bool):
     """The store of a space other than the base: a file beside the base's, a schema of its own, or its own url
-    (config._space_loc). Never the base's own store: the config check refuses that, and this checks again."""
+    (config._space_loc). The config check refuses two spaces named onto one store; this checks what the store turns
+    out to be (the same file, the same table), against the base's and every other open space's, and refuses it."""
     loc = config._space_loc(space, config.SPACES_CONF["spaces"][space], config.DATABASE_URL)
-    if loc == config._space_loc(config.BASE_SPACE, {}, config.DATABASE_URL):
-        raise RuntimeError("this space would share the base space's store")
+    if config._same_loc(loc, config._space_loc(config.BASE_SPACE, {}, config.DATABASE_URL)):
+        raise SameStore("this space would share the base space's store")
     if loc[0] == "memory":
-        return refmod.MemoryStore(ro, cross=True)
-    if loc[0] == "sqlite":
-        return refmod.SqliteStore(Path(loc[1]), ro, cross=True)
-    if loc[0] == "pg":
-        return refmod.PgStore(loc[1], ro, schema=loc[2] or None, cross=True)
-    raise RuntimeError("no store for this space")
+        st = refmod.MemoryStore(ro, cross=True)
+    elif loc[0] == "sqlite":
+        st = refmod.SqliteStore(Path(loc[1]), ro, cross=True)
+    elif loc[0] == "pg":
+        st = refmod.PgStore(loc[1], ro, schema=loc[2] or "public", cross=True)
+    else:
+        raise RuntimeError("no store for this space")
+    base = _store(config.BASE_SPACE)  # its own lock: never one a space's opening holds
+    if base is None:
+        raise RuntimeError("the base space's store isn't open, so this one can't be checked against it")
+    mine = st.identity()
+    others = [(config.BASE_SPACE, base)] + [(k, v["store"]) for k, v in list(_spaces_ref.items()) if k != space and v["store"] is not None]
+    for name, other in others:
+        if other.identity() == mine:
+            raise SameStore(f"this space's store is the store of {name}: give it its own database_url or schema")
+    return st
 
 
-def ref_reset() -> None:
-    """Forget every open store, so the next call reconnects (after the database went away mid-request)."""
-    with _ref_lock:
-        for slot in (_ref, *_spaces_ref.values()):
-            slot["store"], slot["tried"] = None, 0.0
+def check_spaces() -> str:
+    """At start: open every space's store and say which turned out to be another's ("" when none). One that can't be
+    reached now is not an error here; it is retried on use, and checked again when it opens."""
+    if not spaces_on() or not ref_on():
+        return ""
+    bad = []
+    for sp in config.SPACES_CONF["spaces"]:
+        if sp != config.BASE_SPACE and _store(sp) is None:
+            slot = _spaces_ref.get(sp, {})
+            if slot.get("same"):
+                bad.append(f"{sp}: {slot['err']}")
+            else:
+                slot["tried"] = 0.0  # down now (Postgres still starting): the first request tries again at once
+    if _ref["store"] is None:
+        _ref["tried"] = 0.0
+    return "; ".join(bad)
+
+
+def ref_reset(space: str | None = None) -> None:
+    """Forget an open store (every one, when no space is named), so the next call reconnects."""
+    for name, slot in [(config.BASE_SPACE, _ref), *_spaces_ref.items()]:
+        if space is None or name == space:
+            with _lock(name):
+                slot["store"], slot["tried"] = None, 0.0
+
+
+def ref_reset_failed() -> None:
+    """After a database error mid-request: forget only the store that failed (SpaceView records it), so a failing
+    work store never drops personal's. Unknown: every store, as before spaces."""
+    space, _failed.space = getattr(_failed, "space", None), None
+    ref_reset(space)
+
+
+class _Tracked:
+    """A store as a SpaceView holds it: the same calls, and a database failure records which space's store it was."""
+
+    def __init__(self, space: str, st):
+        self._space, self._st = space, st
+
+    def __getattr__(self, name):
+        attr = getattr(self._st, name)
+        if not callable(attr):
+            return attr
+
+        def call(*a, **kw):
+            try:
+                return attr(*a, **kw)
+            except Exception as e:
+                if type(e).__name__ != "RefError":  # a refusal (404, 409) is an answer, not a failure
+                    _failed.space = self._space
+                raise
+        return call
 
 
 # ---------- the gate: what one request may read and write ----------
@@ -124,7 +207,8 @@ class SpaceView:
     byte what it was before spaces."""
 
     def __init__(self, home: str, spaces: tuple, stores: dict, labelled: bool):
-        self.home, self.spaces, self._stores, self.labelled = home, tuple(spaces), stores, labelled
+        self.home, self.spaces, self.labelled = home, tuple(spaces), labelled
+        self._stores = {sp: _Tracked(sp, st) for sp, st in stores.items()} if labelled else stores
 
     def _ordered(self, space: str | None = None) -> list:
         if space is not None:  # one space of the view; one outside it is as empty as one that doesn't exist
