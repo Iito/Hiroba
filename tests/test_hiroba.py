@@ -6193,6 +6193,18 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(cp, "decisions/GO - rule same.md")  # the base keeps its paths
         self.assertNotEqual(cw, cp)
         self.assertNotIn(self.WORK, cw)  # a tag, not the space's name, in a file name anyone listing the folder sees
+        # Nor a hash anyone could compute from a guessed name: an HMAC under this hub's own secret, made on first use.
+        refs = sys.modules["hub.refs"]
+        key = self.tmp / ".review" / "space_tag.key"
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        unsalted = hashlib.sha256(f"hiroba-space:{self.WORK}".encode()).hexdigest()
+        self.assertNotIn(unsalted[:8], cw)
+        self.assertEqual(cw, f"decisions/GO - rule same ({refs.space_tag(self.WORK)}).md")
+        self.assertEqual(refs.space_tag(self.WORK), refs.space_tag(self.WORK))
+        key.write_text("garbled")  # replaced, not a crash; another hub's secret gives other tags
+        other = refs.space_tag(self.WORK)
+        self.assertNotIn(other, cw)
+        self.assertEqual(len(bytes.fromhex(key.read_text())), 32)
         props = self.s._load_props()
         self.assertEqual((props[cw]["space"], props[cp]["space"], props[cw]["title"]), (self.WORK, "personal", "Work same"))
         self.assertEqual(click(cw), 200)
