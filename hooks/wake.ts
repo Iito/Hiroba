@@ -71,7 +71,8 @@ interface Config {
   readonly isGuess: boolean;
   /** The key is of a space other than personal: it goes only over HTTPS or to loopback, and never through curl. */
   readonly isOwnKey: boolean;
-  /** Why nothing is sent ("" when the key may go): such a key and a plain http:// url on another machine. */
+  /** Why nothing is sent ("" when the key may go): such a key and a plain http:// url on another machine, or one a
+   * proxy in the environment would carry (viaProxy). */
   readonly blocked: string;
 }
 interface Live {
@@ -178,7 +179,34 @@ export const isClear = (url: string): boolean => {
   if (u.protocol === "https:") return false;
   if (u.protocol !== "http:") return true;
   const host = u.hostname.toLowerCase();
+  // The host as written, not only as the URL parser normalised it (127.1, 0x7f.1, 127.0.0.1., a "\\" or "@" in it):
+  // anything but the plain spelling counts as clear, as board.py's clear_url reads it, so the port is never laxer.
+  const written = (/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(url)?.[1] ?? "").toLowerCase();
+  const name = written.startsWith("[") ? written.slice(0, written.indexOf("]") + 1) : written.split(":")[0];
+  if (/[@\\]/.test(written) || name !== host) return true;
   return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
+};
+
+/**
+ * Whether a request to `url` would go through a proxy the environment names (http_proxy, HTTP_PROXY, all_proxy,
+ * ALL_PROXY) in the clear: a plain http:// url whose host no_proxy / NO_PROXY doesn't list exactly (or "*"). The host's
+ * fetch may honour those variables (Bun's does), and a module can't turn that off for one request, so a key of a space
+ * other than personal is not sent then: board.py and the hooks send it past any proxy instead (key_urlopen).
+ */
+export const viaProxy = (url: string, env: Readonly<Record<string, string | undefined>>): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:") return false;
+  const proxy = env["http_proxy"] || env["HTTP_PROXY"] || env["all_proxy"] || env["ALL_PROXY"] || "";
+  if (proxy === "") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = u.port || "80";
+  const skip = (env["no_proxy"] ?? env["NO_PROXY"] ?? "").split(",").map((x) => x.trim().toLowerCase().replace(/^\[|\]$/g, ""));
+  return !skip.some((x) => x === "*" || x === host || x === `${host}:${port}`);
 };
 
 const configOf = async ($: EngineInterface): Promise<Config> => {
@@ -198,9 +226,16 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const fromEnv = await $.env.get("HIROBA_TOKEN");
   const chosen = fromEnv === undefined ? await spaceToken($, home, parsed, top) : null;
   const isOwnKey = chosen !== null && chosen.token !== "" && chosen.space !== "" && chosen.space !== "personal";
+  const env: Record<string, string | undefined> = {
+    http_proxy: await $.env.get("http_proxy"), HTTP_PROXY: await $.env.get("HTTP_PROXY"),
+    all_proxy: await $.env.get("all_proxy"), ALL_PROXY: await $.env.get("ALL_PROXY"),
+    no_proxy: await $.env.get("no_proxy"), NO_PROXY: await $.env.get("NO_PROXY"),
+  };
   const blocked = isOwnKey && isClear(url)
     ? `the key of the space ${chosen.space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
-    : "";
+    : isOwnKey && viaProxy(url, env)
+      ? `the key of the space ${chosen.space} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name`
+      : "";
   const token = blocked !== "" ? "" : (fromEnv ?? chosen?.token ?? top);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "" && blocked === "";
@@ -453,7 +488,8 @@ const getHub = async (
 ): Promise<{ status: number; ok: boolean; text: string }> => {
   if (!live.viaCurl || isOwnKey) {
     try {
-      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      // Such a key never follows a redirect: the hub's API doesn't redirect, and the key would go along.
+      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` }, ...(isOwnKey ? { redirect: "manual" as const } : {}) });
     } catch (first) {
       if (isOwnKey) throw first;
       const got = await viaCurl($, live, url, token).catch(() => null);
@@ -498,7 +534,8 @@ const postHub = async (
   const text = JSON.stringify(body);
   if (!live.viaCurl || isOwnKey) {
     try {
-      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
+      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text,
+                                ...(isOwnKey ? { redirect: "manual" as const } : {}) });
       return;
     } catch (first) {
       if (isOwnKey) throw first; // never through curl (getHub)

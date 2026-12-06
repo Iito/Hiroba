@@ -48,7 +48,31 @@ const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
 
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba", "wake");
 
-const configOf = async (): Promise<{ url: string; token: string; blocked: string }> => {
+/**
+ * Whether a request to `url` would go through a proxy the environment names (http_proxy, HTTP_PROXY, all_proxy,
+ * ALL_PROXY) in the clear: a plain http:// url whose host no_proxy / NO_PROXY doesn't list exactly (or "*"). The host's
+ * fetch may honour those variables (Bun's does; Node's with NODE_USE_ENV_PROXY), and a module can't turn that off for one request, so a key of a space
+ * other than personal is not sent then. A port of hooks/wake.ts's viaProxy (a test checks the two agree): board.py and the hooks send it past any proxy instead (key_urlopen).
+ */
+export const viaProxy = (url: string, env: Readonly<Record<string, string | undefined>>): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "http:") return false;
+  const proxy = env["http_proxy"] || env["HTTP_PROXY"] || env["all_proxy"] || env["ALL_PROXY"] || "";
+  if (proxy === "") return false;
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const port = u.port || "80";
+  const skip = (env["no_proxy"] ?? env["NO_PROXY"] ?? "").split(",").map((x) => x.trim().toLowerCase().replace(/^\[|\]$/g, ""));
+  return !skip.some((x) => x === "*" || x === host || x === `${host}:${port}`);
+};
+
+/** The hub's url, the key this folder's session uses, whether it is a space's own key (not personal's), and why
+ * nothing may be sent ("" when it may). */
+export const configOf = async (): Promise<{ url: string; token: string; blocked: string; isOwnKey: boolean }> => {
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(await readFile(process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json"), "utf8"));
@@ -56,11 +80,14 @@ const configOf = async (): Promise<{ url: string; token: string; blocked: string
     cfg = {};
   }
   const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN, blocked: "" };
+  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN, blocked: "", isOwnKey: false };
   const { space, token } = await spaceKey(cfg, process.cwd());
-  if (token !== "" && space !== "" && space !== "personal" && isClear(url))
-    return { url, token: "", blocked: `the key of the space ${space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
-  return { url, token, blocked: "" };
+  const isOwnKey = token !== "" && space !== "" && space !== "personal";
+  if (isOwnKey && isClear(url))
+    return { url, token: "", isOwnKey, blocked: `the key of the space ${space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
+  if (isOwnKey && viaProxy(url, process.env))
+    return { url, token: "", isOwnKey, blocked: `the key of the space ${space} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name` };
+  return { url, token, blocked: "", isOwnKey };
 };
 
 /**
@@ -77,6 +104,11 @@ export const isClear = (url: string): boolean => {
   if (u.protocol === "https:") return false;
   if (u.protocol !== "http:") return true;
   const host = u.hostname.toLowerCase();
+  // The host as written, not only as the URL parser normalised it (127.1, 0x7f.1, 127.0.0.1., a "\\" or "@" in it):
+  // anything but the plain spelling counts as clear, as board.py's clear_url reads it, so the port is never laxer.
+  const written = (/^[a-z][a-z0-9+.-]*:\/\/([^/?#]*)/i.exec(url)?.[1] ?? "").toLowerCase();
+  const name = written.startsWith("[") ? written.slice(0, written.indexOf("]") + 1) : written.split(":")[0];
+  if (/[@\\]/.test(written) || name !== host) return true;
   return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 };
 
@@ -218,7 +250,7 @@ export default function hirobaWake(pi: any): void {
 
   /** Registers (or returns) this session on the hub; a hub with no ids puts the extension in legacy mode. */
   const register = async (alias = ""): Promise<void> => {
-    const { url, token, blocked } = await configOf();
+    const { url, token, blocked, isOwnKey } = await configOf();
     if (blocked !== "") {
       say(`hiroba: not delivering (${blocked})`); // nothing is sent
       return;
@@ -229,6 +261,7 @@ export default function hirobaWake(pi: any): void {
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ sid: hostSid, kind: "pi", host: hostname().split(".")[0], name: norm(process.env.HIROBA_AS || ""), alias }),
         signal: AbortSignal.timeout(5_000),
+        redirect: isOwnKey ? "manual" : "follow", // a space's key never follows a redirect: the key would go along
       });
       let body: any = null;
       try {
@@ -292,7 +325,7 @@ export default function hirobaWake(pi: any): void {
     if (mode === "unknown") return 5_000;
     if (ident() === "") return 5_000;
     await load();
-    const { url, token, blocked } = await configOf();
+    const { url, token, blocked, isOwnKey } = await configOf();
     if (blocked !== "") return 60_000; // nothing is sent; register() said why
     const query = `as=${encodeURIComponent(ident())}&after=${saved.click}&mafter=${saved.msg}&timeout=${WAIT_SECONDS}&wake=1`;
     let page: any;
@@ -300,6 +333,7 @@ export default function hirobaWake(pi: any): void {
       const answer = await fetch(`${url}/api/wait?${query}`, {
         headers: { Authorization: `Bearer ${token}` },
         signal: AbortSignal.timeout((WAIT_SECONDS + 60) * 1000),
+        redirect: isOwnKey ? "manual" : "follow",
       });
       if (mode === "id" && (answer.status === 409 || answer.status === 403 || answer.status === 410)) {
         mode = "unknown"; // the id is no longer ours to wait as: register again
@@ -353,11 +387,12 @@ export default function hirobaWake(pi: any): void {
           label = "";
         } else {
           try {
-            const { url, token, blocked } = await configOf();
+            const { url, token, blocked, isOwnKey } = await configOf();
             if (blocked !== "") throw new Error(blocked);
             const answer = await fetch(`${url}/api/session?as=${encodeURIComponent(arg)}`, {
               headers: { Authorization: `Bearer ${token}` },
               signal: AbortSignal.timeout(5_000),
+              redirect: isOwnKey ? "manual" : "follow",
             });
             const body: any = answer.ok ? await answer.json() : null;
             if (typeof body?.id === "string" && ID_RE.test(body.id)) {

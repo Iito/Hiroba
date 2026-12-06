@@ -348,6 +348,42 @@ def clear_url(url: str) -> bool:
         return True
 
 
+def key_urlopen(url: str, space: str):
+    """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
+    of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
+    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
+    any host). A copy of board.py's (the test suite checks the copies agree)."""
+    import urllib.parse
+    import urllib.request
+    if space in ("", "personal"):
+        return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
+
+    def origin(u):
+        p = urllib.parse.urlsplit(u)
+        return p.scheme.lower(), (p.hostname or "").lower(), p.port or {"http": 80, "https": 443}.get(p.scheme.lower())
+
+    class SameOrigin(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            try:
+                ok = origin(newurl) == origin(req.full_url) and not clear_url(newurl)
+            except ValueError:
+                ok = False
+            return super().redirect_request(req, fp, code, msg, headers, newurl) if ok else None
+
+    plain = urllib.parse.urlsplit(url).scheme.lower() != "https"
+    return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
+
+
+def _urlopen(url: str):
+    """key_urlopen for the key _hub() sends to `url`: of the space this folder works in."""
+    try:
+        space = space_key(_config())[0]
+    except SpaceError:
+        space = ""
+    return key_urlopen(url, space)
+
+
 def _hub() -> tuple:
     """(url, key, why not). The key is that of the space this folder works in, as board.py chooses it, so the session
     and its board.py commands use one key. A spaces map the hook can't follow sends no key at all, never the wrong one.
@@ -374,7 +410,7 @@ def _post_session(body: dict, timeout: float = 3.0):
     req = urllib.request.Request(url + "/api/session", data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _urlopen(url)(req, timeout=timeout) as r:
             d = json.loads(r.read())
         # The id and name go into the agent's prompt and into commands it is told to run, so only
         # what the hub could have issued is taken: an id of ids.py's shape, a name as agent_name makes it.
@@ -401,7 +437,7 @@ def ask(name: str, timeout: float, alts=()):
                                 "mafter": _cursor(name, "inbox", 0, alts)})
     req = urllib.request.Request(url + "/api/signal?" + q, headers={"Authorization": "Bearer " + token})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _urlopen(url)(req, timeout=timeout) as r:
             d = json.loads(r.read())
         return d if isinstance(d, dict) and isinstance(d.get("cursor"), dict) else "the inbox sent an answer I can't read"
     except urllib.error.HTTPError as e:
@@ -593,6 +629,7 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
     if why_not:
         print("hiroba watch: NOT delivering to \"%s\": %s" % (name, why_not), file=sys.stderr, flush=True)
         return
+    urlopen = _urlopen(url)
     # `name` may be an id or a name: ask the hub once who that is. An old hub can't say, and keeps the name.
     rec = _post_session({"as": name})
     who = rec["id"] if rec else name
@@ -607,7 +644,7 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
         q = urllib.parse.urlencode({"as": who, "after": after, "mafter": mafter, "timeout": 25, "wake": 1, "msgs": 1})
         req = urllib.request.Request(url + "/api/wait?" + q, headers={"Authorization": "Bearer " + token})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with urlopen(req, timeout=60) as r:
                 d = json.loads(r.read())
             if fails >= FAILS_BEFORE_NOTICE:
                 print("hiroba watch: the inbox answers again", file=sys.stderr, flush=True)
