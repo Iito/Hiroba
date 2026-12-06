@@ -5,7 +5,7 @@
                                       one-shot container of the hub's own image (no network, keys.json read-only,
                                       passphrase on stdin, key on stdout), and put it in your kernel keyring
   hiroba-key lock [--hub NAME]        take it out of the keyring: the hub forgets it within a minute, and after a
-                                      restart starts locked
+                                      restart starts locked (refused while a TPM credential serves it: tpm-remove)
   hiroba-key status [--hub NAME]      what the keyring, the socket and a TPM credential hold (never the key)
   hiroba-key tpm-seal [--hub NAME]    a host with a TPM 2.0: seal the key into a systemd credential, so the hub opens
                                       by itself after a reboot; the socket serves it from there
@@ -27,6 +27,7 @@ import getpass
 import hmac
 import importlib.util
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -39,7 +40,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 KEY_LEN = 32
 RUN = subprocess.run  # tests put a fake here
-TIMEOUT = 300  # Argon2id over 256 MiB takes about 1.5 s on a Pi 4; an image pull may take longer
+TIMEOUT = 300  # Argon2id over 256 MiB takes about 1.5 s on a Pi 4; a busy host may take longer
 
 
 class Fail(Exception):
@@ -95,6 +96,23 @@ def ask_secret(prompt: str, stdin=None) -> str:
     return stdin.readline().rstrip("\r\n")
 
 
+IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def image_id(cfg: dict) -> str:
+    """The id of the image the hub's container runs right now, else (the container is stopped or gone) of the image
+    its tag names here. An id, not the tag: a self-update moves the tag to a newly built image before the container
+    runs it, and derive must be the code that reads this keys.json. Never a registry's image."""
+    for argv in (["docker", "inspect", "--type", "container", "--format", "{{.Image}}", cfg["container"]],
+                 ["docker", "image", "inspect", "--format", "{{.Id}}", cfg["image"]]):
+        r = run(argv)
+        out = r.stdout.decode(errors="replace").strip()
+        if r.returncode == 0 and IMAGE_ID.match(out):
+            return out
+    raise Fail(f"neither the container {cfg['container']} nor the image {cfg['image']} is on this host: start the hub "
+               "first (install.sh --container, or the updater), so the key is worked out by its own image")
+
+
 def derive(cfg: dict, secret: str) -> bytes:
     """The master key from keys.json and a passphrase or recovery key, worked out in a one-shot container of the hub's
     own image: no network, read-only, no capabilities, as this user, keys.json mounted read-only. The secret goes in on
@@ -103,9 +121,12 @@ def derive(cfg: dict, secret: str) -> bytes:
     if not keys.is_file():
         raise Fail(f"{keys} doesn't exist: make it first, in the hub: docker exec -it {cfg['container']} "
                    "python3 /app/serve.py keys init")
-    argv = ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
-            "-v", f"{keys}:/keys.json:ro", "--entrypoint", "python3", cfg["image"], "/app/refcrypt.py", "derive", "/keys.json"]
+    # --log-driver none: the container's stdout is the master key, and Docker's log driver (json-file on the SD card,
+    # or journald) would otherwise keep a copy of it. --pull never and an image id: the passphrase only ever goes to
+    # the image this host already runs, never to one fetched from a registry because a tag was missing.
+    argv = ["docker", "run", "--rm", "-i", "--log-driver", "none", "--pull", "never", "--network", "none", "--read-only",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{keys}:/keys.json:ro", "--entrypoint", "python3", image_id(cfg), "/app/refcrypt.py", "derive", "/keys.json"]
     r = run(argv, (secret + "\n").encode(), timeout=TIMEOUT)
     mk = bytes(r.stdout)
     if r.returncode != 0 or len(mk) != KEY_LEN:
@@ -163,8 +184,13 @@ def cmd_unlock(cfg: dict, cfgdir: Path, out) -> int:
     if r.returncode or not kid.isdigit():
         raise Fail("keyctl padd failed: " + r.stderr.decode(errors="replace").strip()[:200])
     # Readable by this user's processes, not only by those that possess the user keyring: the socket's service runs
-    # in the user manager, and anything running as this user could ask that socket anyway.
-    run(["keyctl", "setperm", kid, "0x3f030000"])
+    # in the user manager, whose session keyring may not link @u, and anything running as this user could ask that
+    # socket anyway, so this widens nothing that matters. Its result is checked, but the socket check below is what
+    # decides: a key the service can't read shows there as "error: keyctl pipe failed".
+    r = run(["keyctl", "setperm", kid, "0x3f030000"])
+    if r.returncode:
+        out.write("warning: keyctl setperm failed (" + r.stderr.decode(errors="replace").strip()[:200] + "); the socket "
+                  "check below says whether the hub can still read the key.\n")
     out.write(f"The key is in your user keyring as {key_desc(name)}.\n")
     if cred.exists():
         out.write(f"Note: {cred} exists, so the socket serves the TPM credential, not the keyring; "
@@ -178,7 +204,15 @@ def cmd_unlock(cfg: dict, cfgdir: Path, out) -> int:
     return 0
 
 
-def cmd_lock(cfg: dict, out) -> int:
+def cmd_lock(cfg: dict, cfgdir: Path, out) -> int:
+    # A TPM credential keeps serving the key whatever the keyring holds: "locked" would be false. Refuse, and change
+    # nothing; deleting the credential here would quietly turn a host that opens by itself after a reboot into one
+    # that waits for the passphrase, which is tpm-remove's job, asked for by name.
+    cred = cred_path(cfgdir, cfg["name"])
+    if cred.exists():
+        hub = "" if cfg["name"] == "default" else f" --hub {cfg['name']}"
+        raise Fail(f"not locked: the TPM credential {cred} keeps serving the key to the hub. Run hiroba-key tpm-remove"
+                   f"{hub} first, then hiroba-key lock{hub}")
     kid = find_key(cfg["name"])
     if not kid:
         out.write("No key in the keyring: nothing to lock.\n")
@@ -280,7 +314,7 @@ def main(argv: list, out=None) -> int:
         if a.command == "unlock":
             return cmd_unlock(cfg, cfgdir, out)
         if a.command == "lock":
-            return cmd_lock(cfg, out)
+            return cmd_lock(cfg, cfgdir, out)
         if a.command == "status":
             return cmd_status(cfg, cfgdir, out)
         if a.command == "tpm-seal":

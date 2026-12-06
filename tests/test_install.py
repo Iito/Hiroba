@@ -343,10 +343,27 @@ class InstallContainerTest(unittest.TestCase):
         self.assertIn("systemctl --user enable --now hiroba-key.socket", self.calls())
         self.container("--name", "nope", "--key-units", expect=1)
         self.container("--key-units", "--remove", expect=2)
-        self.container("--remove", "--yes")
+        # A removed hub leaves no master key behind: its TPM credential goes, and its key leaves the user keyring.
+        cred = self.cfgdir / "default.mk.cred"
+        cred.write_bytes(b"sealed")
+        (self.cfgdir / "dev.mk.cred").write_bytes(b"another hub's")
+        held = self.bin / "held"
+        held.touch()
+        (self.bin / "keyctl").write_text(f'#!/bin/sh\necho "keyctl $*" >> "$FAKE_LOG"\ncase "$1" in\n'
+                                         f' search) [ "$4" = hiroba:mk:default ] && [ -f {held} ] && echo 55 || exit 1 ;;\n'
+                                         f' unlink) rm -f {held} ;;\nesac\nexit 0\n')
+        (self.bin / "keyctl").chmod(0o755)
+        r = self.container("--remove", "--yes")
         self.assertFalse((self.units / "hiroba-key.socket").exists())
         self.assertFalse((self.units / "hiroba-key@.service").exists())
         self.assertIn("systemctl --user disable --now hiroba-key.socket", self.calls())
+        self.assertFalse(cred.exists())
+        self.assertTrue((self.cfgdir / "dev.mk.cred").exists())
+        self.assertIn(f"remove {cred}", r.stdout)
+        self.assertIn("keyctl revoke 55", self.calls())
+        self.assertIn("keyctl unlink 55 @u", self.calls())
+        self.assertIn("hiroba:mk:default is out of your user keyring", r.stdout)
+        self.assertFalse(held.exists())
 
     def test_the_key_service_script_serves_the_keyring_or_the_credential_never_both(self):
         """The service's sh line, run with a fake keyctl and systemd-creds: what one connection would receive."""
@@ -400,9 +417,14 @@ class InstallContainerTest(unittest.TestCase):
                "container": "hiroba"}
         (d / "drafts" / ".review").mkdir(parents=True)
         mk, calls, served = os.urandom(32), [], [b""]
+        running = "sha256:" + "a" * 64  # the image the hub's container runs; the tag already names a newer build
+        images = {"container": running, "image": "sha256:" + "b" * 64}
 
         def fake(argv, input=None, capture_output=True, timeout=None):
             calls.append((argv, input))
+            if argv[:2] == ["docker", "inspect"] or argv[:3] == ["docker", "image", "inspect"]:
+                got = images["container" if argv[1] == "inspect" else "image"]
+                return subprocess.CompletedProcess(argv, 0 if got else 1, (got + "\n").encode() if got else b"", b"" if got else b"No such object\n")
             if argv[0] == "docker":
                 ok = input == b"the passphrase\n"
                 return subprocess.CompletedProcess(argv, 0 if ok else 1, mk if ok else b"", b"" if ok else b"derive: that opens no slot of keys.json\n")
@@ -433,11 +455,14 @@ class InstallContainerTest(unittest.TestCase):
         threading.Thread(target=loop, daemon=True).start()
         self.assertEqual(K.cmd_unlock(cfg, d, out), 0, out.getvalue())
         self.assertIn("The hub's socket serves: this key.", out.getvalue())
-        docker = next(a for a, _ in calls if a[0] == "docker")
-        self.assertEqual(docker[:12], ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
-                                       "--security-opt", "no-new-privileges", "--user"])
+        docker = next(a for a, _ in calls if a[:2] == ["docker", "run"])
+        # The key comes out on the container's stdout: no log driver may keep a copy (json-file on the SD card, or
+        # journald), and the passphrase goes only to an image already here, never to one a registry hands out.
+        self.assertEqual(docker[:16], ["docker", "run", "--rm", "-i", "--log-driver", "none", "--pull", "never", "--network", "none",
+                                       "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user"])
         self.assertIn(f"{d}/drafts/.review/keys.json:/keys.json:ro", docker)
-        self.assertEqual(docker[-4:], ["hiroba:latest", "/app/refcrypt.py", "derive", "/keys.json"])
+        self.assertEqual(docker[-4:], [running, "/app/refcrypt.py", "derive", "/keys.json"])  # the running hub's image, by id
+        self.assertIn(["docker", "inspect", "--type", "container", "--format", "{{.Image}}", "hiroba"], [a for a, _ in calls])
         self.assertIn(["keyctl", "padd", "user", "hiroba:mk:default", "@u"], [a for a, _ in calls])
         self.assertIn(["keyctl", "setperm", "123", "0x3f030000"], [a for a, _ in calls])
         for argv, _ in calls:  # neither the passphrase nor the key in an argument list
@@ -460,6 +485,26 @@ class InstallContainerTest(unittest.TestCase):
             K.cmd_unlock(cfg, d, io.StringIO())
         self.assertIn("opens no slot", str(cm.exception))
         self.assertNotIn("padd", " ".join(" ".join(a) for a, _ in calls))
+        # The container is stopped: the image its tag names here, by id. Neither there: nothing runs, nothing pulled.
+        K.ask_secret = lambda prompt, stdin=None: "the passphrase"
+        images["container"] = ""
+        calls.clear()
+        served[0] = b""
+        K.cmd_unlock(cfg, d, io.StringIO())
+        self.assertEqual(next(a for a, _ in calls if a[:2] == ["docker", "run"])[-4], "sha256:" + "b" * 64)
+        images["image"] = ""
+        calls.clear()
+        with self.assertRaises(K.Fail) as cm:
+            K.cmd_unlock(cfg, d, io.StringIO())
+        self.assertIn("start the hub first", str(cm.exception))
+        self.assertFalse([a for a, _ in calls if a[:2] == ["docker", "run"]])
+        # keyctl setperm failing is said, and the socket check still decides.
+        images["container"] = running
+        K.RUN = lambda argv, input=None, **kw: (subprocess.CompletedProcess(argv, 1, b"", b"Permission denied\n")
+                                               if argv[:2] == ["keyctl", "setperm"] else fake(argv, input))
+        out = io.StringIO()
+        self.assertEqual(K.cmd_unlock(cfg, d, out), 0, out.getvalue())
+        self.assertIn("warning: keyctl setperm failed (Permission denied)", out.getvalue())
 
     def test_hiroba_key_lock_takes_the_key_out_and_status_never_prints_it(self):
         import io
@@ -482,10 +527,21 @@ class InstallContainerTest(unittest.TestCase):
         self.assertIn("keyring: hiroba:mk:dev is there", out.getvalue())
         self.assertIn("socket unit hiroba-dev-key.socket: active", out.getvalue())
         self.assertIn("unreachable", out.getvalue())
-        self.assertEqual(K.cmd_lock(cfg, out), 0)
+        # A TPM credential serves the key whatever the keyring holds: lock refuses, says what to run, changes nothing.
+        cred = d / "dev.mk.cred"
+        cred.write_bytes(b"sealed")
+        calls.clear()
+        with self.assertRaises(K.Fail) as cm:
+            K.cmd_lock(cfg, d, out)
+        self.assertIn(f"not locked: the TPM credential {cred} keeps serving the key", str(cm.exception))
+        self.assertIn("hiroba-key tpm-remove --hub dev first, then hiroba-key lock --hub dev", str(cm.exception))
+        self.assertEqual(calls, [])
+        self.assertTrue(cred.exists())
+        self.assertEqual(K.cmd_tpm_remove(cfg, d, io.StringIO()), 0)
+        self.assertEqual(K.cmd_lock(cfg, d, out), 0)
         self.assertIn(["keyctl", "revoke", "77"], calls)
         self.assertIn(["keyctl", "unlink", "77", "@u"], calls)
-        self.assertEqual(K.cmd_lock(cfg, io.StringIO()), 0)  # nothing left: says so
+        self.assertEqual(K.cmd_lock(cfg, d, io.StringIO()), 0)  # nothing left: says so
         self.assertNotIn("pipe", " ".join(" ".join(a) for a in calls))  # status and lock never read the key out
         sw = d / "swaps"
         sw.write_text("Filename Type Size Used Priority\n/dev/zram0 partition 1 0 5\n/swapfile file 9 0 -2\n")

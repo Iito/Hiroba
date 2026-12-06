@@ -513,6 +513,7 @@ def remove(a, S: Steps) -> None:
             paths += [Path(cfg["data"]), Path(cfg["data"] + ".before-main"), Path(cfg["data"] + ".before-branch")]
         for p in paths:
             S.remove(p)
+        forget_key_steps(S, name)  # before the host config: a refusal here leaves a hub that --remove can finish
         S.remove(CFGDIR / f"{name}.json")
         if not a.purge_data:
             S.do(f"keep {cfg['data']} (the cards): pass --purge-data to delete it too")
@@ -520,6 +521,34 @@ def remove(a, S: Steps) -> None:
         if lock is not None:
             os.close(lock)
     S.say(f"done: hub {name} removed")
+
+
+def forget_key(name: str) -> None:
+    """Take hiroba:mk:NAME out of the user keyring (revoked, then unlinked), as hiroba-key lock does. Says what is left
+    and how to remove it when it can't."""
+    desc = f"hiroba:mk:{name}"
+    if not shutil.which("keyctl"):
+        print(f"  no keyctl on this host, so no {desc} in a keyring to take out", flush=True)
+        return
+    run = lambda *a: subprocess.run(["keyctl", *a], capture_output=True, text=True, timeout=30)
+    kid = run("search", "@u", "user", desc).stdout.strip()
+    if not kid.isdigit():
+        print(f"  {desc} isn't in your user keyring", flush=True)
+        return
+    run("revoke", kid)
+    run("unlink", kid, "@u")
+    if run("search", "@u", "user", desc).stdout.strip().isdigit():
+        print(f"  {desc} is still in your user keyring: take it out with keyctl unlink $(keyctl search @u user {desc}) @u",
+              flush=True)
+    else:
+        print(f"  {desc} is out of your user keyring", flush=True)
+
+
+def forget_key_steps(S: Steps, name: str) -> None:
+    """A removed hub leaves no master key behind: its TPM credential (the file named by the hub's own name in this
+    installer's config folder, never a link) and its key in the user keyring."""
+    S.remove(CFGDIR / f"{name}.mk.cred")
+    S.do(f"take hiroba:mk:{name} out of the user keyring (keyctl revoke, unlink), if it is there", lambda: forget_key(name))
 
 
 def reload_units_remove(S: Steps) -> None:
