@@ -509,13 +509,14 @@ class BranchTrackTest(UpdaterTest):
                            ".review/polls.json": "PROD-POLLS", ".review/reference.sqlite3": "PROD-DB",
                            ".review/reference.sqlite3-wal": "PROD-WAL", ".review/update/request.json": "PROD-REQUEST",
                            ".review/update/status.json": "PROD-STATUS", ".watch_cursor": "9", "half.tmp": "x",
-                           ".review/local-agent/key": "PROD-LOCAL-KEY"}.items():
+                           ".review/keys.json": "PROD-KEYS", ".review/ref_pending.jsonl": "PROD-PENDING",
+                           ".review/space_sort.json": "PROD-SORT"}.items():
             (prod / name).write_text(text)
         (prod / "outside-link").symlink_to("/etc/hosts")
         dev = self.t / "drafts"
         (dev / ".review" / "update").mkdir(parents=True)
         for name, text in {".review/reviewer.json": "DEV-PASSCODE", ".review/devices.json": "DEV-DEVICES",
-                           "old.md": "stale dev card\n"}.items():
+                           ".review/keys.json": "DEV-THROWAWAY-KEYS", "old.md": "stale dev card\n"}.items():
             (dev / name).write_text(text)
         self.prod = prod
 
@@ -817,8 +818,11 @@ class BranchTrackTest(UpdaterTest):
         # Nothing secret or device-bound came across, and the dev files of those names survived --delete.
         self.assertEqual((dev / ".review" / "reviewer.json").read_text(), "DEV-PASSCODE")
         self.assertEqual((dev / ".review" / "devices.json").read_text(), "DEV-DEVICES")
-        for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal", "local-agent"):
+        for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal",
+                     "ref_pending.jsonl", "space_sort.json"):
             self.assertFalse((dev / ".review" / name).exists(), name)
+        # No production key material (design 8.6): the dev hub's own throwaway keys.json stays as it was.
+        self.assertEqual((dev / ".review" / "keys.json").read_text(), "DEV-THROWAWAY-KEYS")
         for name in (".watch_cursor", "half.tmp", "outside-link"):
             self.assertFalse((dev / name).exists(), name)
         self.assertNotIn("PROD-REQUEST", "".join(p.read_text() for p in (dev / ".review" / "update").iterdir() if p.is_file()))

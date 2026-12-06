@@ -134,6 +134,7 @@ td,th{vertical-align:top}
 }
 
 #signin{background:#6639ba;color:#fff;font-size:13px;padding:8px 14px;border-radius:8px;margin:0 0 12px}#signin a{color:#fff;font-weight:600}
+#lockstrip{background:#9a6700;color:#fff;font-size:13px;padding:7px 16px;text-align:left}
 #deaf{background:#bc4c00;color:#fff;font-size:13px;padding:7px 16px;text-align:left}
 .goconfirm{display:none;align-items:center;gap:8px;flex-wrap:wrap;background:#7a2e00;color:#fff;padding:10px 14px;border-radius:9px;margin:10px 0;font-size:14px}
 .goconfirm code,.confirmgo code{background:rgba(255,255,255,.18);padding:2px 7px;border-radius:5px;color:#fff}

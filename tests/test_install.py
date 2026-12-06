@@ -291,11 +291,205 @@ class InstallContainerTest(unittest.TestCase):
         self.log.unlink()
         before = self.tree()
         for args in (["--remove", "--yes"], ["--name", "dev", "--remove", "--purge-data"], ["--name", "dev", "--allow-channels", "releases"],
-                     ["--adopt"], ["--unadopt"], ["--name", "dev", "--unadopt"]):
+                     ["--adopt"], ["--unadopt"], ["--name", "dev", "--unadopt"], ["--key-units"], ["--name", "dev", "--key-units"]):
             self.container(*args, "--dry-run", expect=1 if args[-1] in ("--adopt", "--unadopt") else 0)
         self.install("--updater-rollback", "--dry-run", expect=1)
         self.assertEqual(self.tree(), before)
         self.assertEqual(self.calls(), [])
+
+    # -- the key socket (design 8.4, decision 16.4 b): no key file anywhere
+
+    def key_units(self, name="default"):
+        base = "hiroba-key" if name == "default" else f"hiroba-{name}-key"
+        return (self.units / f"{base}.socket").read_text(), (self.units / f"{base}@.service").read_text()
+
+    def test_create_puts_the_key_socket_hiroba_key_and_its_link_in_place(self):
+        self.create_default()
+        self.create_dev("dev", self.serve_health())
+        h = self.home
+        sock, svc = self.key_units()
+        self.assertIn(f"ListenStream={h}/.config/hiroba/key/mk.sock\nSocketMode=0600\nDirectoryMode=0700\nAccept=yes\n", sock)
+        self.assertIn("StandardInput=socket\nStandardOutput=socket\n", svc)
+        self.assertIn("keyctl search @u user hiroba:mk:default", svc)
+        self.assertIn(f"c={h}/.config/hiroba-updater/default.mk.cred;", svc)
+        self.assertFalse([l for l in svc.splitlines() if l.startswith("KeyringMode")])  # private: keyctl gets EACCES
+        self.assertEqual(oct((h / ".config" / "hiroba" / "key").stat().st_mode & 0o777), "0o700")
+        # Each hub its own folder, key name and units: the dev hub never reaches the real hub's key.
+        dsock, dsvc = self.key_units("dev")
+        self.assertIn(f"ListenStream={h}/.config/hiroba-dev/key/mk.sock\n", dsock)
+        self.assertIn("hiroba:mk:dev", dsvc)
+        self.assertNotIn("hiroba:mk:default", dsvc)
+        self.assertNotIn("default.mk.cred", dsvc)
+        share = h / ".local" / "share" / "hiroba-updater"
+        self.assertEqual((share / "hiroba-key").read_bytes(), (SERVER / "updater" / "hiroba_key.py").read_bytes())
+        self.assertEqual(oct((share / "hiroba-key").stat().st_mode & 0o777), "0o755")
+        self.assertEqual(os.readlink(h / ".local" / "bin" / "hiroba-key"), str(share / "hiroba-key"))
+        calls = self.calls()
+        self.assertIn("systemctl --user enable --now hiroba-key.socket", calls)
+        self.assertIn("systemctl --user enable --now hiroba-dev-key.socket", calls)
+        # No key file was made anywhere: only units, the script and its link name the key.
+        self.assertFalse([p for p in h.rglob("*") if p.name in ("mk", "mk.key", "master.key")])
+        # The hub's container mounts its config folder read-only at /config: compose.yml needs no new mount.
+        self.assertNotIn("hiroba-key", (SERVER / "container" / "compose.yml").read_text())
+
+    def test_key_units_on_a_hub_that_exists_and_remove_takes_them_away(self):
+        self.create_default()
+        for p in self.units.glob("hiroba-key*"):
+            p.unlink()
+        self.log.unlink()
+        r = self.container("--key-units")
+        self.assertIn("hiroba-key unlock", r.stdout)
+        self.assertTrue((self.units / "hiroba-key.socket").is_file())
+        self.assertIn("systemctl --user enable --now hiroba-key.socket", self.calls())
+        self.container("--name", "nope", "--key-units", expect=1)
+        self.container("--key-units", "--remove", expect=2)
+        self.container("--remove", "--yes")
+        self.assertFalse((self.units / "hiroba-key.socket").exists())
+        self.assertFalse((self.units / "hiroba-key@.service").exists())
+        self.assertIn("systemctl --user disable --now hiroba-key.socket", self.calls())
+
+    def test_the_key_service_script_serves_the_keyring_or_the_credential_never_both(self):
+        """The service's sh line, run with a fake keyctl and systemd-creds: what one connection would receive."""
+        self.create_default()
+        svc = self.key_units()[1]
+        line = next(l for l in svc.splitlines() if l.startswith("ExecStart=/bin/sh -c '"))
+        script = line[len("ExecStart=/bin/sh -c '"):-1].replace("$$", "$")  # systemd's $$ is a literal $
+        self.assertNotIn("'", script)
+        fake = self.home.parent / (self.home.name + "-kbin")
+        fake.mkdir()
+        self.addCleanup(shutil.rmtree, fake, ignore_errors=True)
+        (fake / "keyctl").write_text('#!/bin/sh\ncase "$1" in\n search) [ -f "$KEYDIR/key" ] && echo 42 || { echo "not found" >&2; exit 1; } ;;\n'
+                                     ' pipe) [ "$2" = 42 ] && [ ! -f "$KEYDIR/broken" ] && cat "$KEYDIR/key" || exit 1 ;;\nesac\n')
+        (fake / "systemd-creds").write_text('#!/bin/sh\n[ -f "$KEYDIR/tpm-ok" ] && printf TPMKEY || exit 1\n')
+        for f in ("keyctl", "systemd-creds"):
+            (fake / f).chmod(0o755)
+        kd = self.home / "k"
+        kd.mkdir()
+        cred = self.cfgdir / "default.mk.cred"
+
+        def serve():
+            env = {"PATH": f"{fake}:/usr/bin:/bin", "KEYDIR": str(kd)}
+            return subprocess.run(["/bin/sh", "-c", script], env=env, capture_output=True, timeout=10).stdout
+
+        self.assertEqual(serve(), b"")  # no key: nothing (the hub stays locked)
+        (kd / "key").write_bytes(b"K" * 32)
+        self.assertEqual(serve(), b"K" * 32)
+        (kd / "broken").touch()  # the key is there but can't be read: said on the socket, never 0 bytes
+        self.assertTrue(serve().startswith(b"error: keyctl pipe failed"))
+        (kd / "broken").unlink()
+        cred.write_bytes(b"sealed")  # a TPM credential: it is served, never the keyring
+        (kd / "tpm-ok").touch()
+        self.assertEqual(serve(), b"TPMKEY")
+        (kd / "tpm-ok").unlink()
+        self.assertEqual(serve(), b"error: the TPM credential did not decrypt\n")  # no fallback to the keyring's key
+
+    def hiroba_key(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("hiroba_key_under_test", SERVER / "updater" / "hiroba_key.py")
+        K = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(K)
+        return K
+
+    def test_hiroba_key_unlock_derives_in_a_sealed_container_and_checks_the_socket(self):
+        import io
+        import socket as so
+        K = self.hiroba_key()
+        d = Path(tempfile.mkdtemp(dir="/tmp"))  # a short path: unix socket names are limited
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cfg = {"name": "default", "data": str(d / "drafts"), "config_dir": str(d / "cfg"), "image": "hiroba:latest",
+               "container": "hiroba"}
+        (d / "drafts" / ".review").mkdir(parents=True)
+        mk, calls, served = os.urandom(32), [], [b""]
+
+        def fake(argv, input=None, capture_output=True, timeout=None):
+            calls.append((argv, input))
+            if argv[0] == "docker":
+                ok = input == b"the passphrase\n"
+                return subprocess.CompletedProcess(argv, 0 if ok else 1, mk if ok else b"", b"" if ok else b"derive: that opens no slot of keys.json\n")
+            if argv[:2] == ["keyctl", "padd"]:
+                served[0] = input
+                return subprocess.CompletedProcess(argv, 0, b"123\n", b"")
+            return subprocess.CompletedProcess(argv, 0, b"", b"")
+        K.RUN = fake
+        K.ask_secret = lambda prompt, stdin=None: "the passphrase"
+        out = io.StringIO()
+        with self.assertRaises(K.Fail):  # no keys.json: nothing to derive from
+            K.cmd_unlock(cfg, d, out)
+        (d / "drafts" / ".review" / "keys.json").write_text("{}")
+        (d / "cfg" / "key").mkdir(parents=True)
+        srv = so.socket(so.AF_UNIX, so.SOCK_STREAM)
+        srv.bind(str(d / "cfg" / "key" / "mk.sock"))
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    c.sendall(served[0])
+        threading.Thread(target=loop, daemon=True).start()
+        self.assertEqual(K.cmd_unlock(cfg, d, out), 0, out.getvalue())
+        self.assertIn("The hub's socket serves: this key.", out.getvalue())
+        docker = next(a for a, _ in calls if a[0] == "docker")
+        self.assertEqual(docker[:12], ["docker", "run", "--rm", "-i", "--network", "none", "--read-only", "--cap-drop", "ALL",
+                                       "--security-opt", "no-new-privileges", "--user"])
+        self.assertIn(f"{d}/drafts/.review/keys.json:/keys.json:ro", docker)
+        self.assertEqual(docker[-4:], ["hiroba:latest", "/app/refcrypt.py", "derive", "/keys.json"])
+        self.assertIn(["keyctl", "padd", "user", "hiroba:mk:default", "@u"], [a for a, _ in calls])
+        self.assertIn(["keyctl", "setperm", "123", "0x3f030000"], [a for a, _ in calls])
+        for argv, _ in calls:  # neither the passphrase nor the key in an argument list
+            self.assertNotIn("the passphrase", " ".join(argv))
+            self.assertNotIn(mk.hex(), " ".join(argv))
+        self.assertNotIn(mk.hex(), out.getvalue())
+        # The socket serves something else (a TPM credential with an old key, say): unlock says so and fails.
+        served_wrong = os.urandom(32)
+        K.RUN = lambda argv, input=None, **kw: (subprocess.CompletedProcess(argv, 0, b"123\n", b"") if argv[:2] == ["keyctl", "padd"]
+                                               else fake(argv, input))
+        served[0] = served_wrong
+        out = io.StringIO()
+        self.assertEqual(K.cmd_unlock(cfg, d, out), 1)
+        self.assertIn("ANOTHER key", out.getvalue())
+        # A wrong passphrase: nothing reaches the keyring.
+        K.RUN = fake
+        K.ask_secret = lambda prompt, stdin=None: "wrong"
+        calls.clear()
+        with self.assertRaises(K.Fail) as cm:
+            K.cmd_unlock(cfg, d, io.StringIO())
+        self.assertIn("opens no slot", str(cm.exception))
+        self.assertNotIn("padd", " ".join(" ".join(a) for a, _ in calls))
+
+    def test_hiroba_key_lock_takes_the_key_out_and_status_never_prints_it(self):
+        import io
+        K = self.hiroba_key()
+        calls, have = [], [True]
+
+        def fake(argv, input=None, capture_output=True, timeout=None):
+            calls.append(argv)
+            if argv[:2] == ["keyctl", "search"]:
+                return subprocess.CompletedProcess(argv, 0 if have[0] else 1, b"77\n" if have[0] else b"", b"")
+            if argv[:2] == ["keyctl", "unlink"]:
+                have[0] = False
+            return subprocess.CompletedProcess(argv, 0, b"active\n", b"")
+        K.RUN = fake
+        d = Path(tempfile.mkdtemp(dir="/tmp"))
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        cfg = {"name": "dev", "data": str(d), "config_dir": str(d / "cfg"), "image": "x", "container": "x"}
+        out = io.StringIO()
+        K.cmd_status(cfg, d, out)
+        self.assertIn("keyring: hiroba:mk:dev is there", out.getvalue())
+        self.assertIn("socket unit hiroba-dev-key.socket: active", out.getvalue())
+        self.assertIn("unreachable", out.getvalue())
+        self.assertEqual(K.cmd_lock(cfg, out), 0)
+        self.assertIn(["keyctl", "revoke", "77"], calls)
+        self.assertIn(["keyctl", "unlink", "77", "@u"], calls)
+        self.assertEqual(K.cmd_lock(cfg, io.StringIO()), 0)  # nothing left: says so
+        self.assertNotIn("pipe", " ".join(" ".join(a) for a in calls))  # status and lock never read the key out
+        sw = d / "swaps"
+        sw.write_text("Filename Type Size Used Priority\n/dev/zram0 partition 1 0 5\n/swapfile file 9 0 -2\n")
+        self.assertEqual(K.disk_swap(str(sw)), ["/swapfile"])
 
     # -- remove
     def test_remove_deletes_only_what_the_config_lists_and_keeps_the_cards(self):

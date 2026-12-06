@@ -200,8 +200,9 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
     if webpush.available() and not config.DEV:
         threading.Thread(target=push_watcher, daemon=True).start()
-    metrics.log("hub.start")
-    threading.Thread(target=metrics.watcher, daemon=True).start()  # card gone, claims run out, no agent listening
+    if config.encryption_on():  # the locked hub opens when the key comes, and forgets it when the host does (8.5)
+        watch_stop = threading.Event()
+        threading.Thread(target=refs.key_watch, args=(watch_stop,), daemon=True).start()
     srv.serve_forever()
     end = time.time() + 3
     while ACTIVE[0] and time.time() < end:

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import threading
 import time
 from datetime import datetime
@@ -154,9 +155,9 @@ def _open_space(refmod, space: str, ro: bool):
 # ---------- sealed spaces: the hub's keys (refcrypt.py) ----------
 # A space marked "encrypted" opens as a ref_sealed.SealedStore, whose keys come from the vault: keys.json (wrapped keys)
 # and the key source the "encryption" block names. While the source has no key (locked), a sealed store doesn't open,
-# so every view holding it is down (503), as a database that isn't up yet; it is retried like one. E3 turns that into
-# the locked hub (its own 503 text, the strip, clicks queued for the unlock): the seams are vault().lock() / unlock()
-# and the Locked error a sealed store raises.
+# so every view holding it is down (503), as a database that isn't up yet. That is the locked hub (design 8.5): its own
+# 503 text, a strip on every page, clicks queued for the unlock, and key_watch, which asks the source every few seconds
+# and opens the sealed spaces the moment the key comes, without a restart.
 
 _vault: dict = {"v": None}
 _vault_lock = threading.Lock()
@@ -204,6 +205,223 @@ def check_sealed() -> tuple:
         return "", ("the reference's sealed spaces are locked: the hub waits for its key from "
                     f"{v.source.describe()} and opens them when it comes")
     return "", ""
+
+
+# ---------- the locked hub (design 8.5) ----------
+
+LOCKED_POLL = 5.0  # seconds between asks of the key source while locked (each ask is one short-lived unit on the host)
+OPEN_POLL = 60.0  # while open: whether the host still has the key (`hiroba-key lock` makes the running hub forget it)
+REF_PENDING = REVIEW / "ref_pending.jsonl"
+PENDING_TRIES = 10
+_pending_lock = threading.Lock()
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+LOCKED_MSG = {
+    "locked": "the reference is locked: the hub restarted and waits for its key",
+    "wrong": "the reference is locked: the key the host serves isn't this hub's master key (keys.json has a new one); "
+             "the hub waits for the new key",
+    "error": "the reference is locked: the hub can't get its key from its key source",
+}
+
+
+def key_state() -> str:
+    """"" when the reference isn't locked (no encryption, or the key is in), else why: "locked" (no key yet), "wrong"
+    (the source serves a key that isn't this hub's, as after `serve.py keys rotate --master`) or "error"."""
+    if not config.encryption_on():
+        return ""
+    v = _vault["v"]
+    return v.state if v is not None and v.state in LOCKED_MSG else ""
+
+
+def locked_view(space) -> str:
+    """The 503 text for a caller in `space` whose view holds a sealed space while the hub has no key, else ""."""
+    st = key_state()
+    return LOCKED_MSG[st] if st and config.view_sealed(space) else ""
+
+
+def unlock_hint() -> str:
+    """What the admin runs to give the hub its key: on the host, for a socket source; on the Mac, for the Keychain."""
+    import refcrypt
+    v = _vault["v"]
+    if v is not None and isinstance(v.source, refcrypt.KeychainSource):
+        return "On this Mac: serve.py keys store"
+    host = socket.gethostname().split(".")[0]  # a container with host networking has the host's name
+    host = host if HOST_RE.match(host) else "the hub's host"
+    hub = config.ENCRYPTION.get("hub", "")
+    cmd = "hiroba-key status" if key_state() == "error" else "hiroba-key unlock"
+    return f"On {host}: {cmd}" + (f" --hub {hub}" if hub and hub != "default" else "")
+
+
+def lock_line() -> str:
+    """The strip every page shows while the reference is locked, or ""."""
+    st = key_state()
+    if not st:
+        return ""
+    v = _vault["v"]
+    if st == "locked":
+        since = "the restart" if not v.was_open else datetime.fromtimestamp(v.locked_at).strftime("%H:%M")
+        head = f"Reference locked since {since}."
+    elif st == "wrong":
+        head = "Reference locked: the key the host serves isn't this hub's (keys.json has a new master key)."
+    else:
+        head = "Reference locked: the hub can't get its key."
+    return f"{head} {unlock_hint()}"
+
+
+def lock_status() -> dict | None:
+    """For board.py doctor (/api/settings): the key source and its state, never a key. None without encryption."""
+    if not config.encryption_on():
+        return None
+    import refcrypt
+    v = _vault["v"]
+    try:
+        import cryptography
+        crypto = cryptography.__version__
+    except ImportError:
+        crypto = ""
+    return {"source": v.source.describe() if v is not None else config.ENCRYPTION.get("key", ""),
+            "state": "unknown" if v is None else v.state, "reachable": v is not None and v.state in ("open", "locked", "wrong"),
+            **({"error": v.last_error} if v is not None and v.state == "error" and v.last_error else {}),
+            "cryptography": crypto, "cryptography_ok": refcrypt.available() == "", "swap": disk_swap(),
+            **({"line": lock_line(), "pending": pending_count()} if key_state() else {})}
+
+
+def disk_swap(path: str = "/proc/swaps") -> list:
+    """The disk-backed swap areas the kernel reports (a container sees the host's): where memory holding a key could
+    be written. zram (compressed RAM) isn't disk."""
+    try:
+        lines = Path(path).read_text().splitlines()[1:]
+    except OSError:
+        return []
+    return [ln.split()[0] for ln in lines if ln.split() and not ln.split()[0].startswith("/dev/zram")]
+
+
+def _sealed_reset() -> None:
+    for sp in config.sealed_spaces():
+        ref_reset(sp)
+
+
+def _opened() -> None:
+    """The key came: open every sealed space now (no 30 s wait), then write the clicks that waited for it."""
+    _sealed_reset()
+    for sp in config.sealed_spaces():
+        _store(sp)
+    print("reference: the key came; the sealed spaces are open", flush=True)
+    replay_pending()
+
+
+def watch_once(now: float | None = None, _last=[0.0]) -> str:
+    """One round of key_watch: ask the vault (which asks the source only while it has no key, or when keys.json
+    changed), every OPEN_POLL seconds ask the source whether the host still has the key, and act on a change."""
+    import refcrypt
+    v = vault()
+    before = v.state
+    now = time.monotonic() if now is None else now
+    try:
+        v.unlock()
+    except (refcrypt.CryptoError, ValueError):
+        pass
+    if v.state == "open" and before == "open" and now - _last[0] >= OPEN_POLL:
+        _last[0] = now
+        v.recheck()
+    if v.state == "open" and before != "open":
+        _last[0] = now
+        _opened()
+    elif v.state != "open" and before == "open":
+        print(f"reference: locked ({v.state}): {LOCKED_MSG.get(v.state, '')}", flush=True)
+        _sealed_reset()
+    elif v.state == "open" and REF_PENDING.exists():
+        replay_pending()
+    return v.state
+
+
+def key_watch(stop: threading.Event) -> None:
+    """The hub's thread while encryption is on: watch_once every LOCKED_POLL seconds, until stop."""
+    while not stop.wait(LOCKED_POLL):
+        try:
+            watch_once()
+        except Exception as e:  # never let the watcher die: a locked hub would then stay locked
+            print(f"reference: key watch: {type(e).__name__}: {e}"[:300], flush=True)
+
+
+def _pending_read() -> list:
+    try:
+        lines = REF_PENDING.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for ln in lines:
+        try:
+            e = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(e, dict) and all(isinstance(e.get(k), str) for k in ("path", "action", "picks", "sha", "space")):
+            out.append(e)
+    return out
+
+
+def _pending_write(entries: list) -> None:
+    if not entries:
+        REF_PENDING.unlink(missing_ok=True)
+        return
+    REVIEW.mkdir(exist_ok=True)
+    tmp = REF_PENDING.with_name(f".{REF_PENDING.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    os.replace(tmp, REF_PENDING)
+
+
+def pending_count() -> int:
+    return len(_pending_read())
+
+
+def queue_click(rel: str, action: str, note: str, data: bytes, space: str) -> None:
+    """A click whose reference entry would go to a locked space: (path, action, picks, sha, space) waits in
+    .review/ref_pending.jsonl and is written at unlock from the card's snapshot, kept by sha. The click itself is in
+    decisions.jsonl already, as always."""
+    from hub.store import snapshot
+    snapshot(rel, data)  # the card as it was clicked, by sha (kept already, unless written straight into the folder)
+    with _pending_lock:
+        entries = _pending_read()
+        entries.append({"ts": int(time.time()), "path": rel, "action": action, "picks": note, "sha": sha(data), "space": space})
+        _pending_write(entries)
+    print(f"reference store: {rel} was {action}; its space is locked: written when the key comes", flush=True)
+
+
+def replay_pending() -> int:
+    """At unlock: write the queued clicks' entries, in click order, each from its card's snapshot. One whose space is
+    still not open stays; one that fails is tried again later, PENDING_TRIES times at most. Returns how many were written."""
+    from hub.store import VERSIONS
+    done = 0
+    with _pending_lock:
+        entries = _pending_read()
+        while entries:
+            e = entries[0]
+            if view(e["space"]) is None:
+                break  # still locked or down: keep the order, try at the next unlock
+            try:
+                data = (VERSIONS / f"{e['sha']}.md").read_bytes() if re.fullmatch(r"[0-9a-f]{64}", e["sha"]) else None
+            except OSError:
+                data = None
+            if data is None or sha(data) != e["sha"]:
+                print(f"reference store: {e['path']}: the card's snapshot is gone; its click stays in decisions.jsonl "
+                      "but isn't written to the reference", flush=True)
+                entries.pop(0)
+            else:
+                got = ref_on_click(e["path"], e["action"], e["picks"], data, space=e["space"], replay=True)
+                if got == "retry":
+                    e["tries"] = int(e.get("tries", 0)) + 1
+                    if e["tries"] < PENDING_TRIES:
+                        _pending_write(entries)
+                        break
+                    print(f"reference store: {e['path']}: gave up writing it after {PENDING_TRIES} tries", flush=True)
+                else:
+                    done += got == "written"
+                entries.pop(0)
+            _pending_write(entries)
+    if done:
+        print(f"reference store: wrote {done} click(s) that waited for the key", flush=True)
+    return done
 
 
 def check_spaces() -> str:
@@ -554,9 +772,11 @@ def is_proposal(rel: str) -> bool:
 RECORD_CARD = re.compile(r"^\s*(?:\[(?:done|fyi)\]|(?:done|fyi)\b)", re.I)
 
 
-def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
+def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | None = None, replay: bool = False):
     """After the user accepts a card in decisions/ (or answers a report's questions): write the proposal it
-    carries, or record the card itself as a decision. Runs off the request thread; a failure is logged, never raised."""
+    carries, or record the card itself as a decision. Runs off the request thread; a failure is logged, never raised.
+    A click whose space is locked waits in the queue (queue_click); replay_pending passes the space recorded then.
+    Returns "written", "queued", "retry" (replay: it failed, try again) or None (nothing to write)."""
     report = rel.startswith("reports/")
     if report and action != "chose":
         return  # a report is recorded for the answers to its questions only
@@ -573,9 +793,15 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
             p = props.get(rel)
         # The space it is written to: a proposal's own (pinned when it was proposed; one from before spaces is the
         # base's), else the space of the session that posted the card.
-        space = (p.get("space") or config.BASE_SPACE) if p else card_space(rel)
+        if space is None:
+            space = (p.get("space") or config.BASE_SPACE) if p else card_space(rel)
         st = view(space)
         if st is None:
+            if replay:
+                return "retry"
+            if locked_view(space):
+                queue_click(rel, action, note, data, space)
+                return "queued"
             if ref_on() and (spaces_on() or (p and p.get("space"))):
                 print(f"reference store: {rel} was {action}; not written: its space isn't open", flush=True)
             return
@@ -595,11 +821,11 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
                 props = _load_props()
                 props[rel] = p
                 _save_props(props)
-            return
+            return "written"
         text = data.decode("utf-8", errors="replace")
         stem = Path(rel).stem
         if not report and (RECORD_CARD.match(stem) or resolved_line(text)):
-            return  # a heads-up or a done record: acknowledging it decides nothing
+            return None  # a heads-up or a done record: acknowledging it decides nothing
         title = re.sub(r"^(?:\[(?:go|decision)\]\s*|GO\s*-\s*)", "", stem, flags=re.I).strip() or stem
         dest = next((l.split(":", 1)[1].strip() for l in text.splitlines()[:5] if l.lower().startswith("destination:")), "")
         picked = f"Picked: {note}" if action == "chose" else "Accepted" + (f": {note}" if note else "")
@@ -624,8 +850,13 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
                {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300],
                 **({"truncated": True} if cut else {})},
                source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True, max_body=refmod.MAX_CARD_BODY)
+        return "written"
     except Exception as e:
         print(f"reference store: couldn't record {rel}: {e}", flush=True)
+        if not replay and locked_view(space or ""):  # the key went between the view and the write: wait for it
+            queue_click(rel, action, note, data, space)
+            return "queued"
+        return "retry" if replay else None
 
 
 RULE_IDS_SHOWN = 30
