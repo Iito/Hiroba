@@ -48,139 +48,7 @@ const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
 
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba", "wake");
 
-/** keystore.py's SERVICE and account(): where board.py pair keeps this machine's key for a hub. */
-const KEY_SERVICE = "dev.hiroba.agent-key";
-export const accountOf = (url: string): string => {
-  const u = url.trim().replace(/\/+$/, "");
-  const at = u.indexOf("://");
-  if (at < 0) return u;
-  const rest = u.slice(at + 3);
-  const cut = rest.indexOf("/");
-  const host = cut < 0 ? rest : rest.slice(0, cut);
-  return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
-};
-const storeKeys = new Map<string, { key: string; at: number }>();
-/** A loopback url with its host made 127.0.0.1, where the hub listens, never ::1 (keystore.py's pin()). */
-export const pinLoopback = (url: string): string =>
-  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
-
-/** keystore.py's proof(): HMAC-SHA256 under the local agent key of the nonce and the port the hub was asked at. */
-export const localProof = (key: string, nonce: string, port: number): string =>
-  createHmac("sha256", key).update(`hiroba local-agent proof v2\n${nonce}\n${port}`).digest("hex");
-
-/** The port a url targets. */
-export const portOf = (url: string): number => {
-  const u = new URL(url);
-  return u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
-};
-
-const proofs = new Map<string, { ok: boolean; at: number }>();
-
-/** Whether whatever answers at `url` holds the local key, asked (with no key) before it is sent. */
-type HubAnswer = { ok: boolean; status: number; json: () => Promise<any> };
-
-/**
- * A request to the hub. To this machine's hub (127.0.0.1) over a plain TCP socket: Bun's fetch and node:http follow
- * HTTP(S)_PROXY even to 127.0.0.1, and a proxy must never see the local key. Elsewhere, fetch. A connection error
- * forgets every proven listener: the hub may have stopped and something else taken its port.
- */
-export const hubFetch = async (url: string, init: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs: number }): Promise<HubAnswer> => {
-  try {
-    if (!/^http:\/\/127\.0\.0\.1[:/]/.test(url)) {
-      const answer = await fetch(url, { method: init.method ?? "GET", headers: init.headers, body: init.body, signal: AbortSignal.timeout(init.timeoutMs) });
-      return { ok: answer.ok, status: answer.status, json: () => answer.json() };
-    }
-    const u = new URL(url);
-    const raw = await new Promise<Buffer>((done, fail) => {
-      const sock = connect({ host: "127.0.0.1", port: Number(u.port || 80) });
-      const chunks: Buffer[] = [];
-      sock.setTimeout(init.timeoutMs, () => sock.destroy(new Error("timed out")));
-      sock.on("data", (c: Buffer) => chunks.push(c));
-      sock.on("end", () => done(Buffer.concat(chunks)));
-      sock.on("error", fail);
-      const body = init.body ?? "";
-      const head = [`${init.method ?? "GET"} ${u.pathname}${u.search} HTTP/1.0`, `Host: 127.0.0.1:${u.port}`, "Connection: close",
-        ...Object.entries(init.headers ?? {}).map(([k, v]) => `${k}: ${v}`), `Content-Length: ${Buffer.byteLength(body)}`];
-      // write, not end: a half-closed socket is an aborted request to some servers (Bun's); HTTP/1.0 and
-      // Connection: close make the hub close it when it has answered
-      sock.on("connect", () => sock.write(`${head.join("\r\n")}\r\n\r\n${body}`));
-    });
-    const text = raw.toString("utf8");
-    const cut = text.indexOf("\r\n\r\n");
-    const status = Number(/^HTTP\/1\.[01] (\d{3})/.exec(text)?.[1] ?? 0);
-    if (cut < 0 || status === 0) throw new Error("the hub's answer couldn't be read");
-    const payload = text.slice(cut + 4);
-    return { ok: status >= 200 && status < 300, status, json: async () => JSON.parse(payload) };
-  } catch (cause) {
-    proofs.clear();
-    throw cause;
-  }
-};
-
-export const proven = async (url: string, key: string): Promise<boolean> => {
-  const id = `${url} ${key}`;
-  const known = proofs.get(id);
-  // a no stands for a minute; a yes is never reused (the hub may have stopped and a squatter taken its port since)
-  if (known !== undefined && !known.ok && Date.now() - known.at < 60_000) return false;
-  const nonce = randomBytes(16).toString("hex");
-  let ok = false;
-  try {
-    const answer = await hubFetch(`${url}/api/local-proof?nonce=${nonce}`, { timeoutMs: 2_000 });
-    const got = answer.ok ? (await answer.json())?.proof : undefined;
-    // bound to the port asked: a proof a squatter relayed from the hub on another port doesn't match. (hubFetch's
-    // socket follows no redirect.)
-    const want = Buffer.from(localProof(key, nonce, portOf(url)));
-    ok = typeof got === "string" && got.length === want.length && timingSafeEqual(Buffer.from(got), want);
-  } catch {
-    ok = false;
-  }
-  proofs.set(id, { ok, at: Date.now() });
-  return ok;
-};
-
-/** A url naming this machine by loopback (keystore.py's here()). */
-export const isLoopback = (url: string): boolean => {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
-  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
-};
-
-/** stdout of a store's own tool, or "" when it isn't there, finds nothing or fails. The key comes back on stdout only. */
-const ask = (argv: string[]): Promise<string> =>
-  new Promise((done) => {
-    try {
-      execFile(argv[0]!, argv.slice(1), { timeout: 2_000 }, (err, stdout) => done(err ? "" : String(stdout).trim()));
-    } catch {
-      done("");
-    }
-  });
-
-/**
- * This machine's key for the hub at `url`, as keystore.py finds it: the macOS Keychain (/usr/bin/security) or the
- * Secret Service (secret-tool), else agent-keys.json beside the config. At most one store read a minute per hub.
- */
-export const storedKey = async (url: string, file: string): Promise<string> => {
-  const account = accountOf(url);
-  const known = storeKeys.get(account);
-  if (known !== undefined && Date.now() - known.at < 60_000) return known.key;
-  let key = "";
-  if ((process.env.HIROBA_KEYSTORE || "").trim().toLowerCase() !== "off") {
-    key = await ask(["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-a", account, "-w"]);
-    if (key === "") key = await ask(["secret-tool", "lookup", "service", KEY_SERVICE, "account", account]);
-  }
-  if (key === "") {
-    try {
-      const found = JSON.parse(await readFile(join(dirname(file), "agent-keys.json"), "utf8"))?.keys?.[account];
-      if (typeof found === "string") key = found;
-    } catch {
-      key = "";
-    }
-  }
-  storeKeys.set(account, { key, at: Date.now() });
-  return key;
-};
-
-const configOf = async (): Promise<{ url: string; token: string }> => {
+const configOf = async (): Promise<{ url: string; token: string; blocked: string }> => {
   let cfg: Record<string, unknown> = {};
   const file = process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json");
   try {
@@ -189,8 +57,28 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
     cfg = {};
   }
   const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN };
-  return { url, token: await spaceToken(cfg, process.cwd()) };
+  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN, blocked: "" };
+  const { space, token } = await spaceKey(cfg, process.cwd());
+  if (token !== "" && space !== "" && space !== "personal" && isClear(url))
+    return { url, token: "", blocked: `the key of the space ${space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
+  return { url, token, blocked: "" };
+};
+
+/**
+ * Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback. A port
+ * of board.py's clear_url: a key of a space other than personal never goes to such a url.
+ */
+export const isClear = (url: string): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return true;
+  }
+  if (u.protocol === "https:") return false;
+  if (u.protocol !== "http:") return true;
+  const host = u.hostname.toLowerCase();
+  return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 };
 
 /** A folder's parts: ["/", "Users", "me", "work"]. */
@@ -231,7 +119,10 @@ const realOr = async (p: string): Promise<string> => {
  * Only personal may use the top-level token; any other space needs its own key. A choice it can't make sends no key,
  * so the session this extension registers and the agent's board.py commands carry one key or none.
  */
-export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => {
+export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => (await spaceKey(cfg, cwd)).token;
+
+/** spaceToken with the space it chose ("" for the top-level token, or when it can't choose). */
+export const spaceKey = async (cfg: Record<string, unknown>, cwd: string): Promise<{ space: string; token: string }> => {
   const top = typeof cfg.token === "string" ? cfg.token : "";
   const map = (typeof cfg.space_keys === "object" && cfg.space_keys !== null ? cfg.space_keys : {}) as Record<string, unknown>;
   const def = typeof cfg.default_space === "string" ? cfg.default_space : "";
@@ -262,14 +153,14 @@ export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Pro
     const names = [...new Set(hits.filter((h) => h.depth === deepest).map((h) => h.name))];
     if (names.length > 1) {
       mapped = names.includes(want) ? want : names.includes(def) ? def : "";
-      if (mapped === "") return "";
+      if (mapped === "") return { space: "", token: "" };
     } else mapped = names[0] as string;
   } else mapped = def;
   if (want !== "" && want !== mapped) {
-    if (mapped !== "" && mapped !== "personal") return "";  // never leave a space for another
+    if (mapped !== "" && mapped !== "personal") return { space: "", token: "" };  // never leave a space for another
     mapped = want;
   }
-  return mapped === "" ? top : keyOf(mapped);
+  return mapped === "" ? { space: "", token: top } : { space: mapped, token: keyOf(mapped) };
 };
 
 export default function hirobaWake(pi: any): void {
@@ -328,7 +219,11 @@ export default function hirobaWake(pi: any): void {
 
   /** Registers (or returns) this session on the hub; a hub with no ids puts the extension in legacy mode. */
   const register = async (alias = ""): Promise<void> => {
-    const { url, token } = await configOf();
+    const { url, token, blocked } = await configOf();
+    if (blocked !== "") {
+      say(`hiroba: not delivering (${blocked})`); // nothing is sent
+      return;
+    }
     try {
       const answer = await hubFetch(`${url}/api/session`, {
         method: "POST",
@@ -398,7 +293,8 @@ export default function hirobaWake(pi: any): void {
     if (mode === "unknown") return 5_000;
     if (ident() === "") return 5_000;
     await load();
-    const { url, token } = await configOf();
+    const { url, token, blocked } = await configOf();
+    if (blocked !== "") return 60_000; // nothing is sent; register() said why
     const query = `as=${encodeURIComponent(ident())}&after=${saved.click}&mafter=${saved.msg}&timeout=${WAIT_SECONDS}&wake=1`;
     let page: any;
     try {
@@ -458,8 +354,9 @@ export default function hirobaWake(pi: any): void {
           label = "";
         } else {
           try {
-            const { url, token } = await configOf();
-            const answer = await hubFetch(`${url}/api/session?as=${encodeURIComponent(arg)}`, {
+            const { url, token, blocked } = await configOf();
+            if (blocked !== "") throw new Error(blocked);
+            const answer = await fetch(`${url}/api/session?as=${encodeURIComponent(arg)}`, {
               headers: { Authorization: `Bearer ${token}` },
               timeoutMs: 5_000,
             });

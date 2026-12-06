@@ -421,13 +421,16 @@ def review_order() -> list:
     return sorted(spaces, key=lambda k: (-len(spaces[k]["closure"]), list(spaces).index(k)))
 
 
-def view_all() -> tuple:
+def view_all(skip=()) -> tuple:
     """(the reviewer's view of every space whose store opens, the spaces that didn't). Only the signed-in reviewer's
-    pages get it. On a hub without spaces: the one store's view, as view() gives it."""
+    pages get it. The spaces in `skip` are left out and never opened: the sealed ones, when the page came over plain
+    HTTP. On a hub without spaces: the one store's view, as view() gives it."""
     if not spaces_on():
         return view(config.BASE_SPACE), []
     stores, down = {}, []
     for sp in review_order():
+        if sp in skip:
+            continue
         st = _store(sp)
         if st is None:
             down.append(sp)

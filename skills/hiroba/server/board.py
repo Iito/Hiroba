@@ -325,14 +325,56 @@ def remote() -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
     another machine: every command goes over HTTP instead of touching local files. The token is the key of the
     space this session works in (space_key)."""
+    url, _space, token = remote_key()
+    return url, token
+
+
+def remote_key() -> tuple:
+    """(url, space, token): remote() with the space the token is the key of ("" for the top-level token)."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
     if not url:
         url = hub_with_spaces(_root())
     try:
-        return url, space_key(cfg, sid=os.environ.get("CLAUDE_CODE_SESSION_ID"))[1]
+        space, token, _why = space_key(cfg, sid=os.environ.get("CLAUDE_CODE_SESSION_ID"))
     except SpaceError as e:
         sys.exit(f"hiroba: {e}")
+    return url, space, token
+
+
+# ---------- a key of a space other than personal goes only over HTTPS, or to this machine ----------
+# A hub serves a sealed space only over HTTPS or loopback, and refuses its key over plain HTTP from the LAN: by then
+# the key has crossed the LAN in the clear. So board.py never sends such a key to a plain http:// url on another
+# machine, whatever the hub's config. The personal key (the top-level token, HIROBA_TOKEN) goes where it always went.
+# The hooks (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy of clear_url and hosts/pi and hooks/wake.ts
+# a port: keep them the same (a test checks the copies).
+
+def clear_url(url: str) -> bool:
+    """Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback."""
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(url)
+        scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+    except ValueError:
+        return True
+    if scheme == "https":
+        return False
+    if scheme != "http":
+        return True
+    if host == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+def clear_key_problem(url: str, space: str) -> str:
+    """Why the key of `space` may not go to `url`, or "": only a key of a space other than personal is held back."""
+    if space in ("", "personal") or not clear_url(url):
+        return ""
+    return (f"not sending the key of the space {space} to {url}: a key of any space but personal goes only over HTTPS "
+            f"or to this machine. Set \"url\" in {_config_path()} (or HIROBA_URL) to the hub's https name")
 
 
 SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"host", "port"}
@@ -507,22 +549,15 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
     import urllib.request
+    cfg_url, space, cfg_token = remote_key()
+    url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
     if token is None:
-        # Every request proves the listener anew: the hub can stop and something else take its port between two
-        # requests without this process seeing any error (a long poll that ended normally, then a new connection).
-        keystore.forget_proof()
-    cfg = _config()
-    cfg_url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    given_url, looked_up = url, token is None
-    # A loopback url goes to 127.0.0.1, where the hub listens: never to whatever answers on ::1 for "localhost".
-    url = keystore.pin(url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}")
-
-    def key_for_this_request() -> str:
-        # proven at exactly the host and port the request goes to
-        return keystore.lookup(cfg_url, _config(), _config_path(), base=url)[0]
-    token = key_for_this_request() if token is None else token
-    from http.client import HTTPException  # a reply cut short (the hub stopped mid-answer): a connection error too
-    opener = keystore.no_proxy_opener(url)  # a hub on this machine: straight there, never through HTTP(S)_PROXY
+        token = cfg_token
+        problem = clear_key_problem(url, space)
+        if problem:  # nothing is sent, not even a retry without the key
+            sys.exit(f"hiroba: {problem}")
+    req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
     deadline, delay = time.time() + (RETRY_FOR if fatal else 0), 0.25
     while True:
@@ -557,21 +592,10 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         sys.exit("the inbox on this machine has spaces, so board.py talks to it with a key, as any machine does: "
                  "pair this machine (board.py pair --space <space>) or set the shared token in the config")
     if code == 401:
-        cfg_url = remote()[0]
-        where = keystore.lookup(cfg_url, _config(), _config_path(), base=url)[1]
-        if looked_up and where == "unproven":
-            sys.exit(f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
-                     "agent key). Is the hub running? Another program may hold its port.")
-        if looked_up and where == "local-key":
-            # The hub may have rotated its local key since this process read it: read it again, once. A 401 comes
-            # before the hub does anything, so sending the request again is safe.
-            keystore.drop_local()
-            fresh = key_for_this_request()
-            if fresh and fresh != token:
-                return http(method, path, body, timeout, fatal, url=given_url, token=fresh)
-        sys.exit(f"the hub refused this machine's key ({keystore.describe(where, _config_path())}): "
-                 "`board.py key status` says where it lives; if the machine was revoked, the user pairs it again" if where
-                 else "the hub wants a key from this machine and it has none: the user pairs it with board.py pair")
+        sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
+    if code == 403 and isinstance(data, str) and data.startswith("this key's space is HTTPS only"):
+        sys.exit(f"the inbox serves this key's space only over HTTPS: set \"url\" in {_config_path()} (or HIROBA_URL) "
+                 "to the hub's https name")
     if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
         sys.exit("the inbox refused this machine's address: turn on Settings -> Machines -> Other machines, "
                  "and if the hub's config has allowed_ips, add this machine's address to it")
@@ -639,6 +663,10 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
     for label, tok in keys:
         if not tok:
             continue
+        if label.startswith("key of ") and clear_key_problem(url, label[7:]):
+            say("fail", f"the {label} isn't sent to {url}: plain HTTP to another machine",
+                f"set \"url\" in the config to the hub's https name")
+            continue
         code, body = _probe(url, "/api/ref/index", tok)
         try:
             got = json.loads(body).get("space") if code == 200 else None
@@ -650,6 +678,39 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
             say("fail", f"the {label} is a {got} key on the hub", f"pair again: board.py pair --space {label[7:]}")
         else:
             say("ok", f"the {label} works in the space {got}")
+
+
+def _doctor_tls(say, url: str, cfg: dict, space: str) -> None:
+    """The transport line: what a key sent to the hub's url crosses. Said for an https url, and for any url on a
+    machine holding a key of a space other than personal (which goes only over HTTPS or to loopback); else nothing."""
+    import socket
+    import ssl
+    import urllib.parse
+    keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+    own = sorted({n for n, sp in keys.items() if n != "personal" and isinstance(sp, dict) and sp.get("token")}
+                 | ({space} if space not in ("", "personal") else set()))
+    u = urllib.parse.urlsplit(url)
+    if u.scheme.lower() != "https":
+        if not own:
+            return
+        if clear_url(url):
+            say("fail", f"TLS: none, plain HTTP to {u.hostname}: the key of {', '.join(own)} is never sent there",
+                "set \"url\" in the config to the hub's https name")
+        else:
+            say("ok", "TLS: none needed, the hub is on this machine's loopback")
+        return
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((u.hostname, u.port or 443), timeout=5) as raw:
+            with ctx.wrap_socket(raw, server_hostname=u.hostname) as tls:
+                version, cipher = tls.version(), (tls.cipher() or ("?",))[0]
+                group = tls.group() if hasattr(tls, "group") else None  # Python 3.15+: the key exchange group
+    except (OSError, ssl.SSLError, ValueError) as e:
+        say("fail", f"TLS to {u.hostname} failed: {getattr(e, 'reason', None) or e}",
+            "check the hub's https name and its certificate")
+        return
+    pq = "" if not group else (f", key exchange {group}" + ("" if "MLKEM" in str(group).upper() else " (not post-quantum)"))
+    say("ok", f"TLS: {version}, {cipher}{pq}, to {u.hostname}")
 
 
 def cmd_doctor(a, root: Path) -> None:
@@ -780,10 +841,14 @@ def cmd_doctor(a, root: Path) -> None:
         print(f"\n{fails} problem(s)")
         sys.exit(1)
     say("ok" if code == 200 else "warn", f"hub answers ({code})")
+    _doctor_tls(say, url, cfg, space)
+    if clear_key_problem(url, space):  # _doctor_tls failed it: the checks below would send that key
+        print(f"\n{fails} problem(s)")
+        sys.exit(1)
     # /api/session checks the key and never writes; an unknown sid is a 404 behind a good key.
     code, body = _probe(url, "/api/session?sid=hiroba-doctor-probe", token)
-    if code == 401 and keyless:
-        pass
+    if code == 403 and body.startswith(b"this key's space is HTTPS only"):
+        say("fail", "the hub serves this key's space only over HTTPS", "set \"url\" in the config to the hub's https name")
     elif code in (401,):
         say("fail", "the hub refused this machine's key" if token else "no key for the hub",
             f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
@@ -1500,6 +1565,9 @@ def cmd_pair(a, root: Path) -> None:
     space = (a.space or "").strip()
     if space and not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", space):
         sys.exit("--space is a space id: lowercase letters, digits and dashes, starting with a letter")
+    if clear_key_problem(url, space):  # the new key would come back in the clear
+        sys.exit(f"pairing for the space {space} goes only over HTTPS or on this machine: pass --url with the hub's "
+                 "https name")
     code, d = http("POST", "/api/pair/start", {"name": name, **({"space": space} if space else {})}, url=url, token="")
     if code != 201:
         _fail(code, d)
@@ -1525,6 +1593,9 @@ def cmd_pair(a, root: Path) -> None:
         # A hub that gives keys no space would hand back a base key: filed under "work", it would put work in personal.
         sys.exit(f"the inbox approved a key without a space, so it isn't saved as the key of {space}: "
                  "the hub has no spaces (or is older). Pair without --space for its one key.")
+    if clear_key_problem(url, got):  # (a hub that checks refuses this approval itself)
+        sys.exit(f"the inbox gave this machine a key of {got} over plain HTTP, so it isn't saved: revoke it in "
+                 "Settings -> Machines and pair again with --url set to the hub's https name")
     cfgp = _config_path()
     if keystore.backend() is None and not a.key_file:  # Windows, as before 0.24.0: the key in config.json
         _config_edit(lambda cfg: cfg.update(url=url, token=r["token"]))

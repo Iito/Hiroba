@@ -62,7 +62,7 @@ def ref_rows(hits: list, q: str = "") -> str:
     ) or "<div class='empty'>" + ("Nothing matches." if q else "Nothing here yet. Agents add facts with <code>board.py ref set</code>.") + "</div>"
 
 
-def ref_page(st, q: str = "", kind: str = "", retired: bool = False, space: str = "", down=()) -> bytes:
+def ref_page(st, q: str = "", kind: str = "", retired: bool = False, space: str = "", down=(), hidden=()) -> bytes:
     """The Reference page, from the view the handler gives (refs.view_all for the reviewer). On a hub with spaces each
     entry has its space's chip, and ?space= keeps the page to one space."""
     import ref as refmod
@@ -95,6 +95,7 @@ def ref_page(st, q: str = "", kind: str = "", retired: bool = False, space: str 
         spaces_box = ("<div class='tabs spaces'>" + f"<a class='{'on' if not space else ''}' href='{allsp()}'>every space</a>"
                       + "".join(f"<a class='{'on' if space == sp else ''}' href='{one(sp)}'>{esc(sp)}</a>" for sp in st.spaces) + "</div>"
                       + (f"<div class='meta'>Not open right now: {esc(', '.join(down))}.</div>" if down else "")
+                      + (f"<div class='meta'>Sealed, shown only over HTTPS: {esc(', '.join(hidden))}.</div>" if hidden else "")
                       + f"<input type='hidden' id='rf-space' value='{esc(space)}'>")
         dflt = space or config.SPACES_CONF["card_space"]
         space_opt = ("<select name='space' aria-label='Space'>" + "".join(
