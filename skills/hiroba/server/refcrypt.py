@@ -944,6 +944,7 @@ def _master_key(kf: KeyFile, source: KeySource | None, prompt: _Prompt, out) -> 
     """MK for a command that changes keys.json: from the key source when it has it, else a passphrase or recovery key."""
     if source is not None:
         try:
+            source.bind(kf.hub)
             mk = source.fetch()
         except KeySourceError:
             mk = None
@@ -1066,6 +1067,7 @@ def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, 
                 out.write("key source: none configured (encryption.key)\n")
             else:
                 try:
+                    source.bind(kf.hub)
                     mk = source.fetch()
                     state = "locked: no key yet" if mk is None else ("has the key" if kf.check(mk) else "WRONG KEY: not this hub's")
                 except KeySourceError as e:

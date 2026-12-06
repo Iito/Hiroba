@@ -703,7 +703,7 @@ def _doctor_encryption(say, enc: dict) -> None:
         say("ok", f"encryption: the key source is reachable ({src})")
     else:
         say("fail", f"encryption: the hub can't get its key from {src}" + (f": {text('error')}" if enc.get("error") else ""),
-            "on the hub's host: hiroba-key status (ADMIN.md, \"Sealed spaces\")")
+            "on the hub's host: hiroba-key status (ADMIN.md, \"Encrypted spaces\")")
     if state == "open":
         say("ok", "encryption: unlocked, the sealed spaces are open")
     elif state in ("locked", "wrong"):

@@ -1350,7 +1350,24 @@ class RefcryptTest(unittest.TestCase):
         self.assertEqual(hold.stdout.readline().strip(), "held")
         with mock.patch.object(refcrypt, "LOCK_WAIT", 0.2):
             self.assertEqual(self.keys("rotate", "--space", "work", source=refcrypt.StaticSource(mk))[0], 1)
+            # keys store, rotate --master and init wait for it too.
+            fake = self.FakeSecurity()
+            code, _, err = self.keys("store", stdin=f"{pw}\n", source=refcrypt.KeychainSource(run=fake))
+            self.assertEqual((code, fake.items), (1, {}))
+            self.assertIn("another `serve.py keys` command", err)
+            code, _, err = self.keys("rotate", "--master", source=refcrypt.StaticSource(mk), stdin="new passphrase!\nnew passphrase!\n")
+            self.assertEqual(code, 1)
+            self.assertIn("another `serve.py keys` command", err)
+            moved = path.with_name("keys.moved")
+            path.rename(moved)
+            stdin, err = io.StringIO(f"{pw}\n{pw}\n"), io.StringIO()
+            code = refcrypt.cli(["init", "--kdf-memory", "8"], path, ["work"], None, stdin, io.StringIO(), err)
+            self.assertEqual((code, stdin.tell()), (1, 0))  # it waits for the lock before it asks for a passphrase
+            self.assertIn("another `serve.py keys` command", err.getvalue())
+            self.assertFalse(path.exists())
+            moved.rename(path)
         self.assertEqual(refcrypt.KeyFile.load(path).spaces["work"]["current"], 2)
+        self.assertTrue(refcrypt.KeyFile.load(path).check(mk))
         hold.stdin.close()
         hold.wait(10)
         self.assertEqual(self.keys("rotate", "--space", "work", source=refcrypt.StaticSource(mk))[0], 0)
@@ -1667,6 +1684,13 @@ class RefcryptTest(unittest.TestCase):
         code, out, err = self.keys("store", stdin=f"{pw}\n", source=src)
         self.assertEqual(code, 0, err)
         self.assertEqual(fake.items[kf.hub], bytes(mk).hex().encode())
+        # A command run afresh (serve.py makes a new, unbound source each time) finds the key in the Keychain under
+        # keys.json's hub id: status says so, and a change needs no passphrase.
+        fresh = lambda: refcrypt.KeychainSource(run=fake)
+        self.assertIn("has the key", self.keys("status", source=fresh())[1])
+        code, out, err = self.keys("add-space", "client", source=fresh())
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Passphrase", err)
         # rotate --master: the source serves the current key, so it says what happens, and the Keychain gets the new one.
         code, out, err = self.keys("rotate", "--master", source=src, stdin="third passphrase\nthird passphrase\n")
         self.assertEqual(code, 0, err)
