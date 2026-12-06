@@ -231,5 +231,24 @@ def listening(who: str | None = None) -> bool:
     return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
 
 
+# ---------- the space of what a key registered ----------
+# A session record's owner ("dev:<id>", "local" or "shared") is the key that registered it; on a hub with spaces that
+# key's space is the session's, and the space of the cards it posts (refs.card_space).
+
+def owner_space(owner) -> str:
+    """The space of what a key registered (a session, and so the cards it posts): the paired key's space; this
+    machine without a key and the shared token: the base. A key that is gone or whose space the hub no longer holds,
+    and an owner nobody recorded: card_space (by default the most restricted space), so work never lands in personal
+    by default. Only on a hub with spaces."""
+    if owner in ("local", "shared"):
+        return config.BASE_SPACE
+    if isinstance(owner, str) and owner.startswith("dev:"):
+        dev = next((d for d in load_devices() if d.get("id") == owner[4:]), None)
+        sp = device_space(dev) if dev else None
+        if sp:
+            return sp
+    return config.SPACES_CONF["card_space"]
+
+
 # Upward name (pairing is below sessions): bound at the end so the import cycle resolves, only called at run time.
 from hub.sessions import _read_json  # noqa: E402

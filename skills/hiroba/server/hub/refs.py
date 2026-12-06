@@ -15,7 +15,7 @@ from pathlib import Path
 import ids
 from hub import config
 from hub.config import LOCK, REVIEW, ROOT
-from hub.pairing import device_space, load_devices
+from hub.pairing import owner_space
 from hub.store import load_owners, sha
 
 
@@ -510,15 +510,7 @@ def card_space(rel: str) -> str:
     o = load_owners().get(rel)
     oid = o.get("owner_id") if isinstance(o, dict) else ""
     rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
-    owner = rec.get("owner") if isinstance(rec, dict) else None
-    if isinstance(owner, str) and owner.startswith("dev:"):
-        dev = next((d for d in load_devices() if d.get("id") == owner[4:]), None)
-        sp = device_space(dev) if dev else None
-        if sp:
-            return sp
-    elif owner in ("local", "shared"):  # this machine without a key, or the shared token: the base, as their reads are
-        return config.BASE_SPACE
-    return config.SPACES_CONF["card_space"]
+    return owner_space(rec.get("owner") if isinstance(rec, dict) else None)  # the session's space (pairing.owner_space)
 
 
 def ref_index_text(st, limit: int = 15) -> str:
