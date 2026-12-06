@@ -6455,6 +6455,24 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(post(P, "p-sess", "on-disk", overwrite=True), busy)  # card_space is acme-work here
         self.assertEqual(post(W, "zqcv", "on-disk", overwrite=True)[0], 201)
         self.assertEqual(self.s.load_owners()["decisions/on-disk.md"]["space"], self.WORK)
+        # A race: work's card appears between the start of personal's overwrite and its write. The decision is taken
+        # under the lock on the file as it is then, so it is an existing work card, not a free path.
+        handler, rel = sys.modules["hub.handler"], "decisions/raced.md"
+        real = handler.LOCK
+
+        class Racing:
+            def __enter__(lk):
+                if not (self.tmp / rel).exists():  # the other request lands just before this one takes the lock
+                    (self.tmp / rel).write_text("work's words")
+                    self.s.set_owner(rel, "zq-canary-sess", "", "zqcv", self.WORK)
+                return real.__enter__()
+
+            def __exit__(lk, *a):
+                return real.__exit__(*a)
+        with mock.patch.object(handler, "LOCK", Racing()):
+            self.assertEqual(post(P, "p-sess", "raced", overwrite=True), busy)
+        self.assertEqual((self.tmp / rel).read_text(), "work's words")
+        self.assertEqual((self.s.load_owners()[rel]["owner_id"], self.s.load_owners()[rel]["space"]), ("zqcv", self.WORK))
         # A post that names no session still records its key's space: it is personal's, not card_space's.
         self.assertEqual(P("POST", "/api/draft", {"platform": "decisions", "title": "anon", "content": CARD}), (201, {"path": "decisions/anon.md"}))
         self.assertEqual(sys.modules["hub.refs"].card_space("decisions/anon.md"), "personal")

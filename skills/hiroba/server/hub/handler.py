@@ -1752,39 +1752,43 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
             return self.send(400, b"bad request", "text/plain")
         scope = self.session_scope()
-        if scope is not None and body.get("overwrite") and target.exists() and not self.may_overwrite(rel.as_posix(), scope, rec):
-            # On a hub with spaces only the card's own space overwrites it (may_overwrite): anyone else gets the answer a
-            # title that exists gets, which it already knows, and nothing more.
-            return self.send(409, b"a draft with that title already exists", "text/plain")
+        spaced = spaces_on() and scope is not None
+        relp, owned = rel.as_posix(), None
         with LOCK:  # an overwrite is a read-modify-write of a card /api/finding may be writing to
             existed = target.exists()
             if existed and not body.get("overwrite"):
                 return self.send(409, b"a draft with that title already exists", "text/plain")
+            # On a hub with spaces only the card's own space overwrites it (may_overwrite): anyone else gets the answer a
+            # title that exists gets, which it already knows, and nothing more. Decided here, under the lock, on the
+            # file as it is now: a card another request creates meanwhile is an existing card, not a free path.
+            if existed and spaced and not self.may_overwrite(relp, scope, rec):
+                return self.send(409, b"a draft with that title already exists", "text/plain")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content.replace("\r\n", "\n").encode())
+            if spaced:
+                # The card is its poster's space's for good (owners.json keeps the space; refs.card_space), recorded
+                # under the same lock as the write it describes. A new card records its poster, whatever claims exist
+                # (so the reply never depends on one it can't see); an overwrite, which may_overwrite allowed in the
+                # card's own space, keeps a poster already recorded.
+                o = load_owners().get(relp) if existed else None
+                prec = ids.get(ROOT, o["owner_id"]) if isinstance(o, dict) and o.get("owner_id") else None
+                if prec is not None:
+                    owned = (prec.get("name") or prec["id"], prec["id"])
+                else:
+                    set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
+                    owned = (owner, rec["id"]) if rec else None
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
-        reply = {"path": rel.as_posix()}
+        reply = {"path": relp}
         try:
             warnings = lint_card(platform, title, content)  # advice only: the file is already written as sent
         except Exception:  # a lint bug must never turn a saved card into a 500 (a retry would then 409)
             warnings = []
         if warnings:
             reply["warnings"] = warnings
-        if spaces_on() and scope is not None:
-            # A hub with spaces: the card is its poster's space's for good (owners.json keeps the space; refs.card_space).
-            # A new card records its poster, whatever claims exist (so the reply never depends on one it can't see); an
-            # overwrite, which may_overwrite allowed in the card's own space, keeps a poster already recorded.
-            relp = rel.as_posix()
-            o = load_owners().get(relp) if existed else None
-            if isinstance(o, dict) and o.get("owner_id") and ids.get(ROOT, o["owner_id"]) is not None:
-                prec = ids.get(ROOT, o["owner_id"])
-                if rec:
-                    reply["owner"], reply["owner_id"] = prec.get("name") or prec["id"], prec["id"]
-            else:
-                set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
-                if rec:
-                    reply["owner"], reply["owner_id"] = owner, rec["id"]
+        if spaced:
+            if rec and owned:
+                reply["owner"], reply["owner_id"] = owned
         elif rec:
             # Don't let a re-post hand another session's card to a new owner (clicks route to the
             # owner): if a different session already holds it by a live claim or an earlier post,
