@@ -20,7 +20,7 @@ import json
 import os
 import re
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import ref
@@ -39,6 +39,15 @@ def _ts(v):
     if v is None or isinstance(v, datetime):
         return v
     return datetime.fromisoformat(v)
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _us(v) -> int:
+    """A timestamp as whole microseconds since 1970 (UTC), as associated data binds it: the same for SQLite's ISO text,
+    Postgres's timestamptz in any session time zone, and memory's datetime."""
+    return (_ts(v) - _EPOCH) // timedelta(microseconds=1)
 
 
 # ---------- the row backends ----------
@@ -100,7 +109,7 @@ class MemoryRows:
         for k in keys:
             r = self.entries.get(k)
             if r:
-                out[k] = (r["head"], r["body"] if k in with_body else None)
+                out[k] = {**r, "body": r["body"] if k in with_body else None}
         return out
 
     def counts(self):
@@ -188,10 +197,17 @@ class _SqlTx:
 
     # -- layout --
     def layout(self):
+        """2 sealed, 1 plain, None when there is no store yet. An empty ref_schema beside existing tables (a store cut
+        short while it was made, or emptied by hand) is never "no store": create() would write a layout over the rows."""
+        plain = self.r.has_table(self, "ref_entries")
         if not self.r.has_table(self, "ref_schema"):
-            return 1 if self.r.has_table(self, "ref_entries") else None
-        r = self._x("SELECT version FROM ref_schema").fetchone()
-        return dict(r)["version"] if r else None
+            return 1 if plain else None
+        r = self._x("SELECT max(version) AS version FROM ref_schema").fetchone()
+        v = dict(r)["version"] if r else None
+        if v is None and (plain or self.r.has_table(self, "ref_links") or self.r.has_table(self, "ref_history")):
+            raise LayoutRefused(500, "this store has tables but no layout version in ref_schema: it is neither a "
+                                     "sealed store nor a plain one as far as the hub can tell; restore it from a backup")
+        return v
 
     def create(self):
         for s in self.r.ddl:
@@ -245,12 +261,14 @@ class _SqlTx:
             tags = [t for _, t in part]
             # The body of a decision (up to 64 KB) is never fetched for a search: its head carries the excerpt.
             body_tags = [t for k, t in part if (k, t) in with_body]
-            sql = (f"SELECT kind, tag, head, CASE WHEN tag IN ({','.join('?' * len(body_tags)) or 'NULL'}) THEN body END AS body "
+            # The clear columns come in the same row read as the ciphertexts: a row another writer changed after the
+            # search's first SELECT is opened with its own new values, never with the old ones (design 7.3).
+            sql = (f"SELECT {ENTRY_CLEAR}, head, CASE WHEN tag IN ({','.join('?' * len(body_tags)) or 'NULL'}) THEN body END AS body "
                    f"FROM ref_entries WHERE tag IN ({','.join('?' * len(tags))})")
             for r in self._x(sql, (*body_tags, *tags)).fetchall():
                 d = self._row(r)
                 if (d["kind"], d["tag"]) in part:
-                    out[(d["kind"], d["tag"])] = (d["head"], d["body"])
+                    out[(d["kind"], d["tag"])] = d
         return out
 
     def counts(self):
@@ -443,9 +461,10 @@ class SealedStore:
 
     def _ckey(self, r) -> tuple:
         """A decrypted row's cache key: every clear column its associated data covers (space, kind, tag, version, state,
-        DEK number). A row whose state or DEK number was changed in the database is a miss, so it is opened again and
-        fails authentication, rather than served from the cache under clear values it was never sealed with."""
-        return (self.space, r["kind"], r["tag"], r["version"], r["state"], r["dek"])
+        DEK number, created_at, updated_at). A row whose state, DEK number or times were changed in the database is a
+        miss, so it is opened again and fails authentication, rather than served from the cache under clear values it
+        was never sealed with."""
+        return (self.space, r["kind"], r["tag"], r["version"], r["state"], r["dek"], _us(r["created_at"]), _us(r["updated_at"]))
 
     def _cached(self, key):
         with self._cache_lock:
@@ -463,23 +482,32 @@ class SealedStore:
 
     # -- sealing a row and opening it --
 
+    @staticmethod
+    def _times(r) -> tuple:
+        """What an entry's associated data binds beyond design 7.3's list: created_at and updated_at, both fixed for a
+        version. verified_at is not: a verify changes it without a new version."""
+        return (_us(r["created_at"]), _us(r["updated_at"]))
+
     def _seal_entry(self, sk, kind, tag, version, state, e) -> tuple:
         head = {"id": e["id"], "title": e["title"], "fields": e["fields"], "source": e["source"]}
         if kind == "decision":
             head["excerpt"] = e["body"][:SEARCH_DECISION_CHARS]
-        dek, h = sk.seal(json.dumps(head, ensure_ascii=False).encode(), "ref_entries", "head", kind, tag, version, state)
-        dek2, b = sk.seal(e["body"].encode(), "ref_entries", "body", kind, tag, version, state)
+        times = self._times(e)
+        dek, h = sk.seal(json.dumps(head, ensure_ascii=False).encode(), "ref_entries", "head", kind, tag, version, state, times)
+        dek2, b = sk.seal(e["body"].encode(), "ref_entries", "body", kind, tag, version, state, times)
         assert dek == dek2
         return dek, h, b
 
     def _head(self, sk, r) -> dict:
-        h = json.loads(sk.unseal(r["head"], r["dek"], "ref_entries", "head", r["kind"], r["tag"], r["version"], r["state"]))
+        h = json.loads(sk.unseal(r["head"], r["dek"], "ref_entries", "head", r["kind"], r["tag"], r["version"], r["state"],
+                                 self._times(r)))
         if sk.tag("entry", r["kind"], h["id"]) != r["tag"]:
             raise ref_crypt().CryptoError("a sealed row's id doesn't match its tag")
         return h
 
     def _body(self, sk, r) -> str:
-        return sk.unseal(r["body"], r["dek"], "ref_entries", "body", r["kind"], r["tag"], r["version"], r["state"]).decode()
+        return sk.unseal(r["body"], r["dek"], "ref_entries", "body", r["kind"], r["tag"], r["version"], r["state"],
+                         self._times(r)).decode()
 
     @staticmethod
     def _entry(r, head, body) -> dict:
@@ -497,7 +525,8 @@ class SealedStore:
         return self._entry(r, head, body)
 
     def _link_extra(self, l) -> tuple:
-        return (l["from_tag"], l["to_space"], l["to_kind"], l["to_tag"])
+        """A link's clear columns its sealed part depends on: its two ends, the far end's space, and when it was made."""
+        return (l["from_tag"], l["to_space"], l["to_kind"], l["to_tag"], _us(l["created_at"]))
 
     def _link(self, sk, l) -> dict:
         d = json.loads(sk.unseal(l["sealed"], l["dek"], "ref_links", "sealed", l["from_kind"], l["tag"], 0, "", self._link_extra(l)))
@@ -544,7 +573,7 @@ class SealedStore:
                  "updated_at": now, "version": cur["version"] + 1 if cur else 1}
             if cur:
                 old = json.dumps(ref.public(self._full(sk, cur)), ensure_ascii=False, default=str).encode()
-                hd, sealed = sk.seal(old, "ref_history", "sealed", kind, tag, cur["version"], "")
+                hd, sealed = sk.seal(old, "ref_history", "sealed", kind, tag, cur["version"], "", (_us(now),))
                 t.add_history({"kind": kind, "tag": tag, "version": cur["version"], "dek": hd, "sealed": sealed, "changed_at": now})
             dek, h, b = self._seal_entry(sk, kind, tag, e["version"], state, e)
             row = {"kind": kind, "tag": tag, "state": state, "version": e["version"], "verified_at": now,
@@ -583,8 +612,10 @@ class SealedStore:
             ends = [(fk, ftag)] if self.cross else [(fk, ftag), (tk, ttag)]
             if any(t.entry(k, g) is None for k, g in ends):
                 raise RefError(404, f"both ends must exist: {frm}, {to}")
+            # Linked again: the row keeps the created_at it was made with (upsert_link), which the seal binds.
+            cur = next((x for x in t.links_of(fk, ftag) if x["tag"] == ltag), None)
             l = {"tag": ltag, "from_kind": fk, "from_tag": ftag, "to_space": to_space, "to_kind": tk, "to_tag": ttag,
-                 "created_at": ref._now()}
+                 "created_at": _ts(cur["created_at"]) if cur else ref._now()}
             l["dek"], l["sealed"] = sk.seal(json.dumps({"from": frm, "rel": rel, "to": to, "source": source or {}},
                                                        ensure_ascii=False).encode(),
                                             "ref_links", "sealed", fk, ltag, 0, "", self._link_extra(l))
@@ -605,7 +636,8 @@ class SealedStore:
             rows = t.history_of(kind, tag)
         out = []
         for h in rows:
-            d = json.loads(sk.unseal(h["sealed"], h["dek"], "ref_history", "sealed", kind, tag, h["version"], ""))
+            d = json.loads(sk.unseal(h["sealed"], h["dek"], "ref_history", "sealed", kind, tag, h["version"], "",
+                                     (_us(h["changed_at"]),)))
             if (d.get("kind"), d.get("id"), d.get("version")) != (kind, id_, h["version"]):
                 raise ref_crypt().CryptoError("a sealed history row doesn't match its place")
             out.append(d)
@@ -625,11 +657,15 @@ class SealedStore:
             got = t.blobs([(r["kind"], r["tag"]) for r in missing], want)
             for r in missing:
                 k = (r["kind"], r["tag"])
-                if k not in got:  # changed between the two reads: it will be there next time
+                full = got.get(k)
+                # Gone, or changed state, between the two reads (another writer, at READ COMMITTED): left out of this
+                # answer, as the first read's filter would now leave it out. Otherwise it is opened with the clear
+                # columns read with its ciphertexts (a newer version, perhaps), never the first read's.
+                if full is None or full["state"] != r["state"]:
                     continue
-                full = {**r, "head": got[k][0], "body": got[k][1]}
                 head = self._head(sk, full)
                 c = {"head": head, "body": self._body(sk, full) if r["kind"] != "decision" else None}
+                r = {k2: v for k2, v in full.items() if k2 not in ("head", "body")}
                 self._remember(self._ckey(r), c)
                 out[k] = (r, c)
         res = []

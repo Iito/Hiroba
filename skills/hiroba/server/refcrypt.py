@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
@@ -231,12 +232,73 @@ class SpaceKeys:
 
 # ---------- keys.json ----------
 
+LOCK_WAIT = 10.0  # seconds a `serve.py keys` command waits for another one to finish before it gives up
+_locks: dict = {}  # lock file -> [threading.RLock, depth, fd]: re-entrant in this process, exclusive across processes
+_locks_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def keyfile_lock(path, wait: float | None = None):
+    """keys.json's lock: an exclusive flock on keys.json.lock beside it, held from read to save by every command that
+    changes keys.json. Re-entrant within a thread (save() takes it again inside a command). KeyFileError when another
+    process holds it longer than `wait` seconds."""
+    import fcntl
+    wait = LOCK_WAIT if wait is None else wait
+    lp = Path(path).with_name(Path(path).name + ".lock")
+    with _locks_guard:
+        slot = _locks.setdefault(str(lp.absolute()), [threading.RLock(), 0, None])
+    busy = KeyFileError(f"another `serve.py keys` command is changing {Path(path).name} (it holds {lp.name}): let it "
+                        "finish, then run this again; nothing changed")
+    deadline = time.monotonic() + wait
+    if not slot[0].acquire(timeout=max(wait, 0.001)):
+        raise busy
+    try:
+        if slot[1] == 0:
+            lp.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o600)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        raise busy from None
+                    time.sleep(0.05)
+            slot[2] = fd
+        slot[1] += 1
+        try:
+            yield
+        finally:
+            slot[1] -= 1
+            if slot[1] == 0:
+                fd, slot[2] = slot[2], None
+                os.close(fd)  # closing the descriptor releases the flock
+    finally:
+        slot[0].release()
+
+
+def _fsync_dir(d) -> None:
+    try:
+        fd = os.open(d, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass  # a file system that can't sync a folder
+    finally:
+        os.close(fd)
+
+
 class KeyFile:
     """keys.json: {"format": 1, "hub": id, "check": b64, "spaces": {space: {"dek": {"1": b64, ...}, "current": n,
     "ik": b64}}, "slots": [{"id", "type": "passphrase" | "recovery", ...}]}. Every key in it is wrapped under MK."""
 
     def __init__(self, path, data: dict):
         self.path, self.data = Path(path), data
+        self._read = None  # sha256 of the bytes this was loaded from; None: a new file, which must not exist yet
+        self._rewrapped = False  # rewrap() ran: every wrapped key changes its bytes, never its number
 
     @property
     def hub(self) -> str:
@@ -268,6 +330,7 @@ class KeyFile:
             raise KeyFileError(f"{path} is damaged: not JSON") from None
         kf = cls(path, data)
         kf._validate()
+        kf._read = hashlib.sha256(raw).digest()
         return kf
 
     def _validate(self) -> None:
@@ -301,19 +364,52 @@ class KeyFile:
                         raise bad(f"slot {s['id']}: {k} out of range")
 
     def save(self) -> None:
-        """Atomically, private (0600) from the first byte: a temporary file beside it, then a rename."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "w") as f:
-                f.write(json.dumps(self.data, indent=1, sort_keys=True) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.path)
-        finally:
-            if tmp.exists():
-                tmp.unlink()
+        """Atomically, private (0600) from the first byte: a temporary file beside it, a rename, then the folder synced.
+        Under keys.json's lock, and only over the very file this was loaded from (a new one only where none exists):
+        two `serve.py keys` commands never overwrite each other's change. It also refuses to drop or replace any data
+        key or index key keys.json holds: a row sealed under it would be unreadable for good."""
+        with keyfile_lock(self.path):
+            try:
+                raw = self.path.read_bytes()
+            except FileNotFoundError:
+                raw = None
+            if raw is None and self._read is not None:
+                raise KeyFileError(f"{self.path} went away while this ran; nothing saved")
+            if raw is not None and self._read is None:
+                raise KeyFileError(f"{self.path} exists already; nothing saved (rotate keys with `serve.py keys rotate`)")
+            if raw is not None and hashlib.sha256(raw).digest() != self._read:
+                raise KeyFileError(f"{self.path} changed since this read it (another `serve.py keys` command?): nothing "
+                                   "saved; run it again")
+            if raw is not None:
+                self._refuse_drop(json.loads(raw))
+            new = (json.dumps(self.data, indent=1, sort_keys=True) + "\n").encode()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(new)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, self.path)
+            finally:
+                if tmp.exists():
+                    tmp.unlink()
+            _fsync_dir(self.path.parent)  # the rename itself survives a power cut
+            self._read, self._rewrapped = hashlib.sha256(new).digest(), False
+
+    def _refuse_drop(self, old: dict) -> None:
+        """Every data key and index key on disk is still here, wrapped the same (after rewrap(): under the same numbers)."""
+        for sp, v in (old.get("spaces") or {}).items():
+            mine = self.spaces.get(sp)
+            if not isinstance(mine, dict):
+                raise KeyFileError(f"refusing to save: it would drop space {sp}'s keys, and its rows with them")
+            for n, w in (v.get("dek") or {}).items():
+                if n not in mine.get("dek", {}) or (not self._rewrapped and mine["dek"][n] != w):
+                    raise KeyFileError(f"refusing to save: it would drop or replace space {sp}'s data key {n}, and "
+                                       "every row sealed under it")
+            if not mine.get("ik") or (not self._rewrapped and mine["ik"] != v.get("ik")):
+                raise KeyFileError(f"refusing to save: it would drop or replace space {sp}'s index key")
 
     @classmethod
     def create(cls, path, mk: bytes, hub: str | None = None) -> "KeyFile":
@@ -379,6 +475,7 @@ class KeyFile:
             plain = unseal(old_mk, _unb64(sp["ik"], "an index key"), wrap_ad(self.hub, space, "ik", 1))
             sp["ik"] = _b64(seal(new_mk, plain, wrap_ad(self.hub, space, "ik", 1)))
         self.data["check"] = _b64(seal(new_mk, CHECK_TEXT, check_ad(self.hub)))
+        self._rewrapped = True
         dropped = len(self.slots)
         self.data["slots"] = []
         return dropped
@@ -492,21 +589,39 @@ class SocketSource(KeySource):
         return f"socket {self.path}"
 
     def fetch(self):
+        # Only a socket this uid owns, reached by its own name: never one a symlink points at, never another user's.
+        try:
+            st = os.lstat(self.path)
+        except OSError as e:
+            raise KeySourceError(f"can't reach the key socket {self.path}: {e.strerror or type(e).__name__}") from None
+        if not stat.S_ISSOCK(st.st_mode):
+            raise KeySourceError(f"the key socket {self.path} isn't a socket" + (" (it is a symlink)" if stat.S_ISLNK(st.st_mode) else ""))
+        if st.st_uid != os.getuid():
+            raise KeySourceError(f"the key socket {self.path} belongs to another user (uid {st.st_uid}), not this hub's")
+        deadline = time.monotonic() + self.timeout  # for the whole exchange, so a slow trickle can't hold the hub
+
+        def left():
+            t = deadline - time.monotonic()
+            if t <= 0:
+                raise socket.timeout("timed out")
+            return t
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
         try:
             try:
+                s.settimeout(left())
                 s.connect(self.path)
             except OSError as e:
                 raise KeySourceError(f"can't reach the key socket {self.path}: {e.strerror or type(e).__name__}") from None
             buf = bytearray()
             try:
                 while len(buf) <= self.MAX:
+                    s.settimeout(left())
                     chunk = s.recv(self.MAX + 1 - len(buf))
                     if not chunk:
                         break
                     buf += chunk
             except OSError as e:
+                buf[:] = b"\0" * len(buf)
                 raise KeySourceError(f"the key socket {self.path} failed mid-read: {e.strerror or type(e).__name__}") from None
         finally:
             s.close()
@@ -714,6 +829,17 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
         return 1
     cmd, rest = args[0], args[1:]
     prompt, out, path = _Prompt(stdin, stderr), stdout, Path(path)
+    # A command that changes keys.json holds its lock from the read to the save, prompts included: a second one waits
+    # (LOCK_WAIT) or gives up, and never works from a copy the first is about to replace.
+    try:
+        with contextlib.nullcontext() if cmd == "status" else keyfile_lock(path):
+            return _cli(cmd, rest, path, sealed_spaces, source, prompt, out, stderr)
+    except KeyFileError as e:
+        stderr.write(f"keys: {e}\n")
+        return 1
+
+
+def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, out, stderr) -> int:
     try:
         if cmd == "init":
             params = _kdf_params(rest)
