@@ -6420,44 +6420,44 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, out), (403, "forbidden: another session owns this card; only its session marks its findings"))
         self.assertIn("zq-canary-sess owns", W("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x",
                                                                          "as": "zq-canary-two"})[1])
-        # Work's card can't be overwritten from personal: the answer a title that exists gets, naming nobody.
-        code, out = P("POST", "/api/draft", {"platform": "findings", "title": "zq findings", "as": "p-sess", "overwrite": True,
-                                             "content": "Destination: x\n\n## F1. Something\n\nDetail.\n"})
-        self.assertEqual((code, out), (409, "a draft with that title already exists"))
+        # A card is its poster's space's for good, and only that space overwrites it.
+        busy = (409, "a draft with that title already exists")
+        post = lambda key, who, t, **kw: key("POST", "/api/draft", {"platform": "decisions", "title": t, "content": CARD, "as": who, **kw})
+        self.assertEqual(P("POST", "/api/draft", {"platform": "findings", "title": "zq findings", "as": "p-sess", "overwrite": True,
+                                                  "content": "x"}), busy)  # work's card, from personal: as a title that exists
         self.assertEqual(self.s.card_owners()[d["path"]][2], "zqcv")  # and it stays work's
-        # A path work claimed: personal's post is answered exactly as on a free path, and saved, but it doesn't take the
-        # card from work's claim (squatting a work name would pull its clicks and decision down into personal).
         pid = P("GET", "/api/board")[1]["beats"]["p-sess"]["id"]
+        # Squatting a name work claimed: personal's post is a post like any other, recorded in personal (its decision
+        # and clicks are personal's); work then meets a title that exists, as anyone would, and picks another.
         self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "decisions/acme-secret.md"})[0], 200)
-        self.s.config.SPACES_CONF["card_space"] = "personal"  # (even where unlabelled cards go to personal)
-        for title in ("acme-secret", "nobody-claims"):
-            code, out = P("POST", "/api/draft", {"platform": "decisions", "title": title, "content": CARD, "as": "p-sess"})
-            self.assertEqual((code, out), (201, {"path": f"decisions/{title}.md", "owner": "p-sess", "owner_id": pid}), title)
-        self.assertNotIn("decisions/acme-secret.md", self.s.load_owners())
-        self.assertEqual(self.s.card_owners()["decisions/acme-secret.md"][:2], ("zq-canary-sess", "claimed"))
-        self.assertEqual(sys.modules["hub.refs"].card_space("decisions/acme-secret.md"), self.WORK)
-        self.call("POST", "/api/decision", {"path": "decisions/acme-secret.md", "action": "chose", "note": "a ZQ squat pick",
+        for t in ("acme-secret", "nobody-claims"):
+            self.assertEqual(post(P, "p-sess", t), (201, {"path": f"decisions/{t}.md", "owner": "p-sess", "owner_id": pid}), t)
+        self.assertEqual(self.s.load_owners()["decisions/acme-secret.md"]["space"], "personal")
+        self.assertEqual(sys.modules["hub.refs"].card_space("decisions/acme-secret.md"), "personal")
+        self.assertEqual(post(W, "zqcv", "acme-secret"), busy)
+        self.assertEqual(post(W, "zqcv", "acme-secret", overwrite=True), busy)  # its claim is of another space
+        self.call("POST", "/api/decision", {"path": "decisions/acme-secret.md", "action": "chose", "note": "a personal words",
                                             "sha": self.sha("decisions/acme-secret.md")}, headers=self.PAGE_FETCH)
-        self.assertEqual((self.log()[-1]["space"], self.log()[-1]["owner_id"]), (self.WORK, "zqcv"))
-        for q in ("/api/wait?as=p-sess&after=0&timeout=0", "/api/wait?who=x&after=0&timeout=0"):
-            self.assertNotIn("ZQ squat", json.dumps(P("GET", q)[1]), q)
-        # The other way round work sees personal's claim, so its post leaves the card to the claimant (as before spaces).
-        self.assertEqual(P("POST", "/api/claim", {"as": "p-sess", "card": "decisions/p-claimed.md"})[0], 200)
-        code, out = W("POST", "/api/draft", {"platform": "decisions", "title": "p-claimed", "content": CARD, "as": "zqcv"})
-        self.assertEqual((code, out["owner"]), (201, "p-sess"))
-        # Overwriting, a key needs a poster it knows and sees, and no live claim or status of another session on the card.
-        (self.tmp / "decisions" / "on-disk.md").write_text(CARD)  # written straight into the folder: no known poster
-        mk = lambda t, **kw: P("POST", "/api/draft", {"platform": "decisions", "title": t, "content": CARD + "v2", "as": "p-sess", **kw})
-        self.assertEqual(mk("on-disk", overwrite=True), (409, "a draft with that title already exists"))
-        self.assertEqual(mk("mine")[0], 201)
-        self.assertEqual(mk("mine", overwrite=True)[0], 201)  # its own card
-        for who, key in (("p2-sess", P), ("zq-canary-two", W)):  # a claim by another session, seen or not, holds it
-            self.assertEqual(key("POST", "/api/claim", {"as": who, "card": "decisions/mine.md"})[0], 200)
-            self.assertEqual(mk("mine", overwrite=True), (409, "a draft with that title already exists"), who)
-            self.assertEqual(key("POST", "/api/release", {"as": who, "card": "decisions/mine.md"})[0], 200)
+        self.assertEqual((self.log()[-1]["space"], self.log()[-1].get("owner_id")), ("personal", pid))
+        # Its own card: overwritten whatever claims it can't see (no oracle); another personal session only with a claim
+        # of its own; a work session never.
+        self.assertEqual(post(P, "p-sess", "mine")[0], 201)
+        self.assertEqual(W("POST", "/api/claim", {"as": "zq-canary-two", "card": "decisions/mine.md"})[0], 200)
         self.assertEqual(W("POST", "/api/status", {"as": "zq-canary-two", "card": "decisions/mine.md"})[0], 200)
-        self.assertEqual(mk("mine", overwrite=True), (409, "a draft with that title already exists"))  # and a status
-        self.assertEqual(self.s.card_owners()["decisions/mine.md"][0], "p-sess")
+        self.assertEqual(post(P, "p-sess", "mine", overwrite=True)[0], 201)
+        self.assertEqual(post(P, "p2-sess", "mine", overwrite=True), busy)
+        self.assertEqual(P("POST", "/api/claim", {"as": "p2-sess", "card": "decisions/mine.md"})[0], 200)
+        code, out = post(P, "p2-sess", "mine", overwrite=True)
+        self.assertEqual((code, out["owner"]), (201, "p-sess"))  # the poster stays
+        self.assertEqual(post(W, "zq-canary-two", "mine", overwrite=True), busy)
+        # A card written straight into the folder (no recorded poster) belongs to card_space: only that space overwrites.
+        (self.tmp / "decisions" / "on-disk.md").write_text(CARD)
+        self.assertEqual(post(P, "p-sess", "on-disk", overwrite=True), busy)  # card_space is acme-work here
+        self.assertEqual(post(W, "zqcv", "on-disk", overwrite=True)[0], 201)
+        self.assertEqual(self.s.load_owners()["decisions/on-disk.md"]["space"], self.WORK)
+        # A post that names no session still records its key's space: it is personal's, not card_space's.
+        self.assertEqual(P("POST", "/api/draft", {"platform": "decisions", "title": "anon", "content": CARD}), (201, {"path": "decisions/anon.md"}))
+        self.assertEqual(sys.modules["hub.refs"].card_space("decisions/anon.md"), "personal")
 
     def test_spaces_a_work_key_sees_personal_sessions_acts_only_as_its_own_and_messages_go_up_not_down(self):
         P, W = self.sessions_hub()

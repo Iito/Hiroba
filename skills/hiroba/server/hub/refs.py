@@ -502,18 +502,20 @@ RULE_IDS_SHOWN = 30
 
 
 def card_space(rel: str) -> str:
-    """The space a card's decision is recorded in: that of the session that posted it (owners.json gives the session,
-    and the session the space it was registered in: pairing.session_space). A card with no known poster goes to
-    card_space (by default the most restricted space), so an unlabelled work card can't land in personal."""
+    """The space of a card, where its clicks go and its decision is recorded: the one recorded when it was posted
+    (owners.json: the poster's space). A card with no recorded poster goes to card_space (by default the most
+    restricted space), so an unlabelled work card can't land in personal."""
     if not spaces_on():
         return config.BASE_SPACE
     o = load_owners().get(rel)
+    if isinstance(o, dict) and isinstance(o.get("space"), str) and o["space"]:
+        return o["space"]  # recorded when it was posted: the poster's space, which no claim changes
     oid = o.get("owner_id") if isinstance(o, dict) else ""
     rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
     if isinstance(rec, dict):
-        return session_space(rec)  # the poster's pinned space
-    # No poster: card_space, or a space that claims the card if it reads card_space and every other claimant's (a
-    # session that can't see a claimant may post the card without owning it, and it never takes the card down).
+        return session_space(rec)  # posted before the space was recorded: its poster's pinned space
+    # No recorded poster (written straight into the folder): card_space, or a space that claims the card if it reads
+    # card_space and every other claimant's, so a claim never takes such a card down.
     spaces, dflt = config.SPACES_CONF["spaces"], owner_space(None)
     cands = list(dict.fromkeys([*(claim_space(c) for c in live_claims(rel)), dflt]))
     top = [c for c in cands if c in spaces and all(o in spaces[c]["closure"] for o in cands)]

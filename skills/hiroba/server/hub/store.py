@@ -129,12 +129,14 @@ def load_owners() -> dict:
         return {}
 
 
-def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "") -> None:
-    """Record `name` (and its hub id) as the session that posted the card, and drop entries whose card is gone."""
+def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "", space: str = "") -> None:
+    """Record `name` (and its hub id) as the session that posted the card, and drop entries whose card is gone. On a
+    hub with spaces `space` is the poster's (its key's home): the card's space for good (refs.card_space)."""
     with OWNERS_LOCK:
         REVIEW.mkdir(exist_ok=True)
         d = {k: v for k, v in load_owners().items() if (ROOT / k).is_file()}
-        d[rel] = {"owner": name, "owner_id": owner_id, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds")}
+        d[rel] = {"owner": name, "owner_id": owner_id, "sid": sid, "ts": datetime.now().isoformat(timespec="seconds"),
+                  **({"space": space} if space else {})}
         tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
         os.replace(tmp, OWNERS)

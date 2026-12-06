@@ -48,8 +48,7 @@ from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_W
 from hub import logo
 from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, lan_open, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
-from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, board_data, claim_space, live_claims,
-                           sender_name)
+from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
 from hub.pages.cards import findings_view
 from hub.lint import lint_card
 from hub.pages.today import (go_line, summary, today_page, urgency_context, _kind as card_kind)
@@ -963,17 +962,21 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def may_overwrite(rel: str, scope, rec) -> bool:
-        """Whether a caller of `scope` (posting as `rec`, or None) may overwrite card `rel` on a hub with spaces: its
-        poster (owners.json) is a session it knows and sees, and no other session, seen or not, holds a live claim on
-        it or names it in its status."""
+        """Whether a caller of `scope` (posting as `rec`, or None) may overwrite card `rel` on a hub with spaces: only in
+        the card's own space (refs.card_space), and then as the session that posted it, as one holding a live claim on
+        it in that space, or when no session of that space is recorded as its poster. Only the caller's own space is
+        consulted, so the answer depends on nothing it can't see."""
+        if scope.home is None or refs.card_space(rel) != scope.home:
+            return False
         o = load_owners().get(rel)
-        poster = ids.get(ROOT, o.get("owner_id")) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None
-        if poster is None or not scope.sees(poster):
-            return False
+        poster = ids.get(ROOT, o["owner_id"]) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None
+        if poster is None:
+            return True
         mine = ids.ids_of(ROOT, rec) if rec else set()
-        if any(c.get("owner_id") not in mine for c in live_claims(rel)):
-            return False
-        return not any(s["stat"].get("card") == rel and i not in mine for i, s in board_data()["sessions"].items())
+        if poster["id"] in mine:
+            return True
+        c = board.read(board.claim_file(ROOT, rel, "" if scope.home == config.BASE_SPACE else scope.home))
+        return bool(c) and c.get("owner_id") in mine and c.get("expires", 0) > time.time()
 
     def owner_label(self, held: tuple) -> str:
         """The name of a card's owner (a card_owners() entry) as this caller may read it: on a hub with spaces, an owner
@@ -1750,11 +1753,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         scope = self.session_scope()
         if scope is not None and body.get("overwrite") and target.exists() and not self.may_overwrite(rel.as_posix(), scope, rec):
-            # On a hub with spaces a key overwrites only a card whose poster it knows and sees, and that no other session
-            # claims or works on: else the answer a title that exists gets, which it already knows, and nothing more.
+            # On a hub with spaces only the card's own space overwrites it (may_overwrite): anyone else gets the answer a
+            # title that exists gets, which it already knows, and nothing more.
             return self.send(409, b"a draft with that title already exists", "text/plain")
         with LOCK:  # an overwrite is a read-modify-write of a card /api/finding may be writing to
-            if target.exists() and not body.get("overwrite"):
+            existed = target.exists()
+            if existed and not body.get("overwrite"):
                 return self.send(409, b"a draft with that title already exists", "text/plain")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content.replace("\r\n", "\n").encode())
@@ -1767,28 +1771,32 @@ class Handler(BaseHTTPRequestHandler):
             warnings = []
         if warnings:
             reply["warnings"] = warnings
-        if rec:
+        if spaces_on() and scope is not None:
+            # A hub with spaces: the card is its poster's space's for good (owners.json keeps the space; refs.card_space).
+            # A new card records its poster, whatever claims exist (so the reply never depends on one it can't see); an
+            # overwrite, which may_overwrite allowed in the card's own space, keeps a poster already recorded.
+            relp = rel.as_posix()
+            o = load_owners().get(relp) if existed else None
+            if isinstance(o, dict) and o.get("owner_id") and ids.get(ROOT, o["owner_id"]) is not None:
+                prec = ids.get(ROOT, o["owner_id"])
+                if rec:
+                    reply["owner"], reply["owner_id"] = prec.get("name") or prec["id"], prec["id"]
+            else:
+                set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
+                if rec:
+                    reply["owner"], reply["owner_id"] = owner, rec["id"]
+        elif rec:
             # Don't let a re-post hand another session's card to a new owner (clicks route to the
             # owner): if a different session already holds it by a live claim or an earlier post,
             # keep that owner. A weak "working" link (just a status --card mention) doesn't block a
             # real post. Names aren't authenticated, so this is integrity for distinct names, not
             # proof of identity.
-            # Only a claim or status of a session this caller sees counts against its post: one it can't see is not
-            # there for it, so its post wins (and nothing says that someone else had the path).
-            def seen(_rel, oid):
-                r = ids.get(ROOT, oid) if oid else None
-                return r is not None and scope.sees(r)
-            held = card_owners(keep=None if scope is None else seen).get(rel.as_posix())
+            held = card_owners().get(rel.as_posix())
             mine = ids.ids_of(ROOT, rec)
             if held and (held[2] not in mine if held[2] else held[0] not in ids.names_of(rec)) and held[1] in ("posted", "claimed"):
-                label = self.owner_label(held)
-                reply["owner"], reply["owner_id"] = label, held[2] if label == held[0] else ""
+                reply["owner"], reply["owner_id"] = held[0], held[2]
             else:
-                # A live claim of a space this caller can't see: its post is saved, and answered as on a free path, but
-                # it doesn't take the card from the claimant (no owner is recorded, so the card's space is the
-                # claimant's or card_space, never the poster's lower one: refs.card_space).
-                if scope is None or not any(claim_space(c) not in scope.spaces for c in live_claims(rel.as_posix())):
-                    set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
+                set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
                 reply["owner"], reply["owner_id"] = owner, rec["id"]
         self.send(201, json.dumps(reply).encode(), "application/json")
 
