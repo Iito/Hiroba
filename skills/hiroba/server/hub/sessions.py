@@ -338,6 +338,17 @@ def claim_space(c: dict) -> str:
     return sp if isinstance(sp, str) and sp else config.BASE_SPACE
 
 
+def live_claims(rel: str) -> list:
+    """The live claims on card `rel`, of every space (on a hub without spaces, its one claim file)."""
+    now = time.time()
+    out = []
+    for sp in ["", *(s for s in (config.SPACES_CONF or {}).get("spaces", {}) if s != config.BASE_SPACE)]:
+        c = _read_json(board.claim_file(ROOT, rel, sp))
+        if c and c.get("expires", 0) > now:
+            out.append(c)
+    return out
+
+
 def board_data(scope=None) -> dict:
     """The sessions on the board, keyed by id: {"sessions": {id: public() + beat + stat}, "claims", "now"}.
     A session is on it with a heartbeat from the last session_forget_days that did not end over an hour

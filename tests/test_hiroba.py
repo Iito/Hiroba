@@ -6425,13 +6425,39 @@ class HirobaTest(unittest.TestCase):
                                              "content": "Destination: x\n\n## F1. Something\n\nDetail.\n"})
         self.assertEqual((code, out), (409, "a draft with that title already exists"))
         self.assertEqual(self.s.card_owners()[d["path"]][2], "zqcv")  # and it stays work's
-        # A path work only claimed is not there for personal: its post owns the card, as on a path nobody claims.
+        # A path work claimed: personal's post is answered exactly as on a free path, and saved, but it doesn't take the
+        # card from work's claim (squatting a work name would pull its clicks and decision down into personal).
+        pid = P("GET", "/api/board")[1]["beats"]["p-sess"]["id"]
         self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "decisions/acme-secret.md"})[0], 200)
+        self.s.config.SPACES_CONF["card_space"] = "personal"  # (even where unlabelled cards go to personal)
         for title in ("acme-secret", "nobody-claims"):
             code, out = P("POST", "/api/draft", {"platform": "decisions", "title": title, "content": CARD, "as": "p-sess"})
-            self.assertEqual((code, out["owner"]), (201, "p-sess"), title)
-        # The card is personal's now: a post outranks a claim, for everyone.
-        self.assertEqual(self.s.card_owners()["decisions/acme-secret.md"][0], "p-sess")
+            self.assertEqual((code, out), (201, {"path": f"decisions/{title}.md", "owner": "p-sess", "owner_id": pid}), title)
+        self.assertNotIn("decisions/acme-secret.md", self.s.load_owners())
+        self.assertEqual(self.s.card_owners()["decisions/acme-secret.md"][:2], ("zq-canary-sess", "claimed"))
+        self.assertEqual(sys.modules["hub.refs"].card_space("decisions/acme-secret.md"), self.WORK)
+        self.call("POST", "/api/decision", {"path": "decisions/acme-secret.md", "action": "chose", "note": "a ZQ squat pick",
+                                            "sha": self.sha("decisions/acme-secret.md")}, headers=self.PAGE_FETCH)
+        self.assertEqual((self.log()[-1]["space"], self.log()[-1]["owner_id"]), (self.WORK, "zqcv"))
+        for q in ("/api/wait?as=p-sess&after=0&timeout=0", "/api/wait?who=x&after=0&timeout=0"):
+            self.assertNotIn("ZQ squat", json.dumps(P("GET", q)[1]), q)
+        # The other way round work sees personal's claim, so its post leaves the card to the claimant (as before spaces).
+        self.assertEqual(P("POST", "/api/claim", {"as": "p-sess", "card": "decisions/p-claimed.md"})[0], 200)
+        code, out = W("POST", "/api/draft", {"platform": "decisions", "title": "p-claimed", "content": CARD, "as": "zqcv"})
+        self.assertEqual((code, out["owner"]), (201, "p-sess"))
+        # Overwriting, a key needs a poster it knows and sees, and no live claim or status of another session on the card.
+        (self.tmp / "decisions" / "on-disk.md").write_text(CARD)  # written straight into the folder: no known poster
+        mk = lambda t, **kw: P("POST", "/api/draft", {"platform": "decisions", "title": t, "content": CARD + "v2", "as": "p-sess", **kw})
+        self.assertEqual(mk("on-disk", overwrite=True), (409, "a draft with that title already exists"))
+        self.assertEqual(mk("mine")[0], 201)
+        self.assertEqual(mk("mine", overwrite=True)[0], 201)  # its own card
+        for who, key in (("p2-sess", P), ("zq-canary-two", W)):  # a claim by another session, seen or not, holds it
+            self.assertEqual(key("POST", "/api/claim", {"as": who, "card": "decisions/mine.md"})[0], 200)
+            self.assertEqual(mk("mine", overwrite=True), (409, "a draft with that title already exists"), who)
+            self.assertEqual(key("POST", "/api/release", {"as": who, "card": "decisions/mine.md"})[0], 200)
+        self.assertEqual(W("POST", "/api/status", {"as": "zq-canary-two", "card": "decisions/mine.md"})[0], 200)
+        self.assertEqual(mk("mine", overwrite=True), (409, "a draft with that title already exists"))  # and a status
+        self.assertEqual(self.s.card_owners()["decisions/mine.md"][0], "p-sess")
 
     def test_spaces_a_work_key_sees_personal_sessions_acts_only_as_its_own_and_messages_go_up_not_down(self):
         P, W = self.sessions_hub()

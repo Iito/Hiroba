@@ -48,7 +48,8 @@ from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_W
 from hub import logo
 from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, lan_open, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
-from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
+from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, board_data, claim_space, live_claims,
+                           sender_name)
 from hub.pages.cards import findings_view
 from hub.lint import lint_card
 from hub.pages.today import (go_line, summary, today_page, urgency_context, _kind as card_kind)
@@ -961,12 +962,18 @@ class Handler(BaseHTTPRequestHandler):
                              "by": rec.get("name") or rec["id"]})
 
     @staticmethod
-    def sees_poster(rel: str, scope) -> bool:
-        """Whether the session that posted card `rel` (owners.json) is one `scope` sees; True for a card with no known
-        poster session."""
+    def may_overwrite(rel: str, scope, rec) -> bool:
+        """Whether a caller of `scope` (posting as `rec`, or None) may overwrite card `rel` on a hub with spaces: its
+        poster (owners.json) is a session it knows and sees, and no other session, seen or not, holds a live claim on
+        it or names it in its status."""
         o = load_owners().get(rel)
-        rec = ids.get(ROOT, o.get("owner_id")) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None
-        return rec is None or scope.sees(rec)
+        poster = ids.get(ROOT, o.get("owner_id")) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None
+        if poster is None or not scope.sees(poster):
+            return False
+        mine = ids.ids_of(ROOT, rec) if rec else set()
+        if any(c.get("owner_id") not in mine for c in live_claims(rel)):
+            return False
+        return not any(s["stat"].get("card") == rel and i not in mine for i, s in board_data()["sessions"].items())
 
     def owner_label(self, held: tuple) -> str:
         """The name of a card's owner (a card_owners() entry) as this caller may read it: on a hub with spaces, an owner
@@ -1742,9 +1749,9 @@ class Handler(BaseHTTPRequestHandler):
         if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
             return self.send(400, b"bad request", "text/plain")
         scope = self.session_scope()
-        if scope is not None and body.get("overwrite") and target.exists() and not self.sees_poster(rel.as_posix(), scope):
-            # A card posted by a session this caller can't see is not its to take over: the same answer as a title that
-            # exists, which it already knows, and nothing about who posted it.
+        if scope is not None and body.get("overwrite") and target.exists() and not self.may_overwrite(rel.as_posix(), scope, rec):
+            # On a hub with spaces a key overwrites only a card whose poster it knows and sees, and that no other session
+            # claims or works on: else the answer a title that exists gets, which it already knows, and nothing more.
             return self.send(409, b"a draft with that title already exists", "text/plain")
         with LOCK:  # an overwrite is a read-modify-write of a card /api/finding may be writing to
             if target.exists() and not body.get("overwrite"):
@@ -1777,7 +1784,11 @@ class Handler(BaseHTTPRequestHandler):
                 label = self.owner_label(held)
                 reply["owner"], reply["owner_id"] = label, held[2] if label == held[0] else ""
             else:
-                set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
+                # A live claim of a space this caller can't see: its post is saved, and answered as on a free path, but
+                # it doesn't take the card from the claimant (no owner is recorded, so the card's space is the
+                # claimant's or card_space, never the poster's lower one: refs.card_space).
+                if scope is None or not any(claim_space(c) not in scope.spaces for c in live_claims(rel.as_posix())):
+                    set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
                 reply["owner"], reply["owner_id"] = owner, rec["id"]
         self.send(201, json.dumps(reply).encode(), "application/json")
 
