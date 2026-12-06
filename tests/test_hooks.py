@@ -183,14 +183,15 @@ class HeartbeatNoJqTest(unittest.TestCase):
         home.mkdir()
         cfgfile = self.tmp / "spaces.json"
         cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key",
-                                       "spaces": {"work": {"token": "work-key", "paths": [str(work)]},
+                                       "space_keys": {"work": {"token": "work-key", "paths": [str(work)]},
                                                   "personal": {"paths": [str(home)]}}}))
         envfile = self.tmp / "claude-env"
         self.env.update(HIROBA_CONFIG=str(cfgfile), CLAUDE_ENV_FILE=str(envfile))
         (self.bin / "curl").symlink_to(shutil.which("curl"))  # the heartbeat reports to a hub with curl
         ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(work)}))
         self.assertIn("Hiroba space: this session works in the space work (chosen by the path %s)" % work, ctx)
-        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=work\n")  # its board.py commands use the same key
+        # Its board.py commands use the same key; bound to this session, so a process it starts doesn't inherit the choice.
+        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=work\nexport HIROBA_SPACE_SID=a1\n")
         self.assertEqual((self.tmp / ".local" / "state" / "hiroba" / "space" / "a1").read_text(), "work")
         # The hub's own machine with a work key reports over HTTP, so the hub binds the session to that key.
         self.assertEqual({a for _, a in seen}, {"Bearer work-key"})
@@ -209,19 +210,47 @@ class HeartbeatNoJqTest(unittest.TestCase):
         envfile.unlink()
         ctx = self.ctx_of(self.run_hook({"session_id": "b2", "hook_event_name": "SessionStart", "cwd": str(home)}))
         self.assertIn("works in the space personal", ctx)
-        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=personal\n")
+        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=personal\nexport HIROBA_SPACE_SID=b2\n")
         self.assertEqual(self.state("b2")["sid"], "b2")
         self.assertEqual({a for _, a in seen}, {"Bearer top-key"})
         # A map it can't follow: no key goes anywhere, and the session is told why.
         seen.clear()
         envfile.unlink()
         cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key", "default_space": "gone",
-                                       "spaces": {"work": {"token": "work-key", "paths": [str(work)]}}}))
+                                       "space_keys": {"work": {"token": "work-key", "paths": [str(work)]}}}))
         ctx = self.ctx_of(self.run_hook({"session_id": "c3", "hook_event_name": "SessionStart", "cwd": str(self.tmp)}))
-        self.assertIn('Hiroba spaces: default_space names the space "gone"', ctx)
+        self.assertIn("Hiroba: this session has no key for the hub", ctx)
+        self.assertIn('default_space puts this session in the space "gone"', ctx)
+        self.assertNotIn("works in the space", ctx)
         self.assertFalse(envfile.exists())
         self.assertFalse((self.tmp / ".local" / "state" / "hiroba" / "space" / "c3").exists())
         self.assertNotIn("Bearer top-key", {a for _, a in seen})
+        # A session started from a personal one inherits its HIROBA_SPACE, bound to the parent: its own folder decides.
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key", "default_space": "work",
+                                       "space_keys": {"work": {"token": "work-key", "paths": [str(work)]},
+                                                      "personal": {"paths": [str(home)]}}}))
+        seen.clear()
+        self.env.update(HIROBA_SPACE="personal", HIROBA_SPACE_SID="b2")
+        ctx = self.ctx_of(self.run_hook({"session_id": "e5", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("works in the space work", ctx)
+        self.assertEqual({a for _, a in seen}, {"Bearer work-key"})
+        # Set by hand, it may still only narrow: personal in a work folder sends no key at all.
+        seen.clear()
+        del self.env["HIROBA_SPACE_SID"]
+        ctx = self.ctx_of(self.run_hook({"session_id": "f6", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("Hiroba: this session has no key for the hub", ctx)
+        self.assertIn("may only narrow", ctx)
+        self.assertNotIn("Bearer top-key", {a for _, a in seen})
+        del self.env["HIROBA_SPACE"]
+        # A work space with no key of its own never borrows the personal one; the note says how to pair.
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key",
+                                       "space_keys": {"work": {"paths": [str(work)]}}}))
+        seen.clear()
+        ctx = self.ctx_of(self.run_hook({"session_id": "g7", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("board.py pair --space work", ctx)
+        self.assertNotIn("works in the space", ctx)
+        self.assertNotIn("Bearer top-key", {a for _, a in seen})
+        envfile.unlink(missing_ok=True)
         # No spaces in the config: the note and the key are what they were.
         cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key"}))
         ctx = self.ctx_of(self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(work)}))

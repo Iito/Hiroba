@@ -172,8 +172,7 @@ BASE_SPACE = "personal"
 SPACE_ID = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 PG_SCHEMA = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
 SPACE_FIELDS = {"name", "reads", "encrypted", "database_url", "schema"}
-# board.py's own keys for a space (its key and the project folders it covers): one config.json serves a machine that
-# runs the hub and agents, so the hub reads past them.
+# board.py's own keys for a space (its key and the folders it covers) belong in "space_keys", never in the policy.
 CLIENT_SPACE_FIELDS = {"token", "paths"}
 
 
@@ -216,7 +215,10 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
             sp = {}
         if not isinstance(sp, dict):
             raise ValueError(f"space {sid}: must be an object")
-        extra = set(sp) - SPACE_FIELDS - CLIENT_SPACE_FIELDS
+        if set(sp) & CLIENT_SPACE_FIELDS:
+            raise ValueError(f"space {sid}: {' and '.join(sorted(set(sp) & CLIENT_SPACE_FIELDS))} belong to an agent "
+                             "machine's \"space_keys\", not to the hub's \"spaces\" policy")
+        extra = set(sp) - SPACE_FIELDS
         if extra:
             raise ValueError(f"space {sid}: unknown setting {', '.join(sorted(extra))} "
                              f"(a space takes {', '.join(sorted(SPACE_FIELDS))})")

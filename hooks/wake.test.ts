@@ -489,7 +489,7 @@ test("with spaces, the module waits with the key of the space the heartbeat chos
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
   const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123",
-    spaces: { work: { token: "k-work", paths: ["/w"] }, personal: { paths: ["/p"] } } });
+    space_keys: { work: { token: "k-work", paths: ["/w"] }, personal: { paths: ["/p"] } } });
   const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "work\n" } });
   await $.session.start(start);
   await clock.advance(1_000);
@@ -499,9 +499,38 @@ test("with spaces, the module waits with the key of the space the heartbeat chos
 test("with spaces but no space chosen for the session, the module keeps the top-level key", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
-  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", spaces: { work: { token: "k-work" } } });
+  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", space_keys: { work: { token: "k-work" } } });
   const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "personal" } });
   await $.session.start(start);
   await clock.advance(1_000);
   expect(rig.auth[0]).toBe("Bearer k-123");
+});
+
+for (const [why, files] of [
+  ["no space pinned for the session", {}],
+  ["a pinned space with no key of its own", { "/home/t/.local/state/hiroba/space/s1": "work" }],
+  ["a pinned space space_keys doesn't list", { "/home/t/.local/state/hiroba/space/s1": "acme" }],
+] as const) {
+  test(`with spaces and ${why}, no key goes out, never the top-level one`, async ($, on) => {
+    const clock = mock.clock(on, { now: 1_000_000 });
+    mock.env(on, { HOME: "/home/t" });
+    const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", default_space: "work",
+      space_keys: { work: { paths: ["/w"] } } });
+    const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { ...files } });
+    await $.session.start(start);
+    await clock.advance(1_000);
+    expect(rig.auth.length + rig.lookups.length).toBeGreaterThan(0);
+    expect(rig.auth.every((a) => !a.includes("k-123"))).toBe(true);
+    expect(rig.reports.every((r) => !r.auth.includes("k-123"))).toBe(true);
+  });
+}
+
+test("a default_space with no space_keys at all still means no key without a pin, never the top-level one", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", default_space: "work" });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth.every((a) => !a.includes("k-123"))).toBe(true);
 });

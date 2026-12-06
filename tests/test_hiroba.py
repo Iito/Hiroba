@@ -3698,8 +3698,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}})["card_space"], "work")
         self.assertEqual(parse({"personal": None})["card_space"], "personal")
         self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}}, card_space="personal")["card_space"], "personal")
-        # board.py's own keys for a space (its key, its folders) may sit in the same file: the hub reads past them.
-        self.assertIn("work", parse({"personal": {"paths": ["~/p"]}, "work": {"token": "x", "paths": ["~/w"], "reads": ["personal"]}})["spaces"])
+        # board.py's own keys (a key, its folders) live in "space_keys": in the hub's policy they are refused, so one file
+        # serving hub and agent can't turn an agent's map into policy, nor a policy into keys.
+        for extra in ({"token": "x"}, {"paths": ["~/w"]}):
+            with self.assertRaises(ValueError) as cm:
+                parse({"personal": {}, "work": {"reads": ["personal"], **extra}})
+            self.assertIn("space_keys", str(cm.exception))
         bad = {
             "a list": ["personal"],
             "empty": {},
@@ -3876,7 +3880,7 @@ class HirobaTest(unittest.TestCase):
         url = self.live()
         cfg = self.tmp / "client" / "config.json"
         cfg.parent.mkdir()
-        cfg.write_text(json.dumps({"token": "base-key", "spaces": {"personal": {"paths": ["~/p"]}}}))
+        cfg.write_text(json.dumps({"token": "base-key", "space_keys": {"personal": {"paths": ["~/p"]}}}))
         env = {k: v for k, v in os.environ.items() if k not in ("HIROBA_TOKEN", "HIROBA_URL", "HIROBA_SPACE")}
         env["HIROBA_CONFIG"] = str(cfg)
 
@@ -3899,15 +3903,16 @@ class HirobaTest(unittest.TestCase):
 
         self.assertIn("(the key of the space work)", pair("work"))
         saved = json.loads(cfg.read_text())
-        self.assertEqual((saved["token"], saved["spaces"]["personal"], len(saved["spaces"]["work"]["token"])),
+        self.assertEqual((saved["token"], saved["space_keys"]["personal"], len(saved["space_keys"]["work"]["token"])),
                          ("base-key", {"paths": ["~/p"]}, 64))
-        self.assertEqual(self.s.device_space(self.s.device_for_token(saved["spaces"]["work"]["token"])), "work")
+        self.assertEqual(self.s.device_space(self.s.device_for_token(saved["space_keys"]["work"]["token"])), "work")
+        self.assertNotIn("spaces", saved)  # the agent's map never lands where the hub reads its policy
         # The reviewer gave it another space: it is filed under the space it got, and the note says so.
         out = pair("work", pick="personal")
         self.assertIn("the reviewer gave the key the space personal", out)
         saved2 = json.loads(cfg.read_text())
-        self.assertEqual(saved2["spaces"]["work"], saved["spaces"]["work"])
-        self.assertEqual((saved2["spaces"]["personal"]["paths"], len(saved2["spaces"]["personal"]["token"])), (["~/p"], 64))
+        self.assertEqual(saved2["space_keys"]["work"], saved["space_keys"]["work"])
+        self.assertEqual((saved2["space_keys"]["personal"]["paths"], len(saved2["space_keys"]["personal"]["token"])), (["~/p"], 64))
         # A hub that hands back a key with no space (one older than spaces): never filed as the work key.
         before = cfg.read_text()
         with mock.patch.object(sys.modules["hub.pairing"], "approved_space", lambda asked, chosen: ""):
@@ -3938,19 +3943,26 @@ class HirobaTest(unittest.TestCase):
             d.mkdir(parents=True)
         (self.tmp / "link").symlink_to(self.tmp / "w")  # a symlinked folder is the folder it points at
         cfg = {"token": "top", "default_space": "work",
-               "spaces": {"work": {"token": "kw", "paths": [str(self.tmp / "w" / "work"), str(self.tmp / "w" / "acme-*")]},
+               "space_keys": {"work": {"token": "kw", "paths": [str(self.tmp / "w" / "work"), str(self.tmp / "w" / "acme-*")]},
                           "personal": {"paths": [str(self.tmp / "p"), str(self.tmp / "w")]}}}
-        cases = [  # (cwd, env, expected (space, token) or an error)
+        E = board.SpaceError
+        cases = [  # (cwd, env, sid, expected (space, token) or an error)
             (work, {}, ("work", "kw")),
             (acme, {}, ("work", "kw")),  # a wildcard covers one folder name, and what is under it
             (self.tmp / "link" / "work", {}, ("work", "kw")),
             (self.tmp / "w", {}, ("personal", "top")),  # the deepest path wins: ~/w is personal, ~/w/work is work
             (proj, {}, ("personal", "top")),
             (other, {}, ("work", "kw")),  # in no path: default_space, the safe default
-            (proj, {"HIROBA_SPACE": "work"}, ("work", "kw")),
-            (work, {"HIROBA_SPACE": "personal"}, ("personal", "top")),
+            (proj, {"HIROBA_SPACE": "work"}, ("work", "kw")),  # HIROBA_SPACE may narrow personal to work...
+            (work, {"HIROBA_SPACE": "personal"}, E),  # ...never widen: a work folder never gets the personal key
+            (other, {"HIROBA_SPACE": "personal"}, E),  # (default_space work counts as the folder's space)
+            (work, {"HIROBA_SPACE": "work"}, ("work", "kw")),
             (work, {"HIROBA_TOKEN": "env-key"}, ("", "env-key")),
-            (work, {"HIROBA_SPACE": "nope"}, board.SpaceError),
+            (work, {"HIROBA_SPACE": "nope"}, E),
+            (proj, {"HIROBA_SPACE": "nope"}, E),
+            # Exported for one session (HIROBA_SPACE_SID): any other process, a `claude -p` it started included, ignores it.
+            (proj, {"HIROBA_SPACE": "work", "HIROBA_SPACE_SID": "other-session"}, ("personal", "top")),
+            (work, {"HIROBA_SPACE": "personal", "HIROBA_SPACE_SID": "other-session"}, ("work", "kw")),
         ]
         hooks = []
         for name in ("session-heartbeat.py", "wake-hook.py"):
@@ -3960,15 +3972,39 @@ class HirobaTest(unittest.TestCase):
             hooks.append(mod)
         for cwd, env, want in cases:
             for mod in (board, *hooks):
-                if want is board.SpaceError:
+                if want is E:
                     with self.assertRaises(mod.SpaceError, msg=(mod.__name__, cwd, env)):
                         mod.space_key(cfg, str(cwd), env)
                 else:
                     self.assertEqual(mod.space_key(cfg, str(cwd), env)[:2], want, (mod.__name__, cwd, env))
+        # The session that exported it keeps it.
+        self.assertEqual(board.space_key(cfg, str(proj), {"HIROBA_SPACE": "work", "HIROBA_SPACE_SID": "s1"}, "s1")[:2], ("work", "kw"))
+        # The reported repro: a personal session's HIROBA_SPACE in a work folder used to give the personal key.
+        home = self.tmp / "home"
+        (home / "work" / "proj").mkdir(parents=True)
+        (home / "Projects").mkdir()
+        repro = {"token": "P", "default_space": "work", "space_keys": {"work": {"token": "W", "paths": [str(home / "work")]},
+                                                                      "personal": {"paths": [str(home / "Projects")]}}}
+        with self.assertRaises(board.SpaceError) as cm:
+            board.space_key(repro, str(home / "work" / "proj"), {"HIROBA_SPACE": "personal"})
+        self.assertIn("may only narrow", str(cm.exception))
+        # Only personal may use the top-level token: another space without a key of its own sends nothing.
+        for bad in ({"token": "top", "space_keys": {"work": {"paths": [str(work)]}}},  # mapped, but no key
+                    {"token": "top", "default_space": "work"},  # a default with no space_keys at all
+                    {"token": "top", "default_space": "work", "space_keys": "garbled"},
+                    {"token": "top", "default_space": "work", "space_keys": {}}):
+            for mod in (board, *hooks):
+                with self.assertRaises(mod.SpaceError, msg=(mod.__name__, bad)) as cm:
+                    mod.space_key(bad, str(work), {})
+                self.assertIn("board.py pair --space work", str(cm.exception))
+        for mod in (board, *hooks):
+            with self.assertRaises(mod.SpaceError):
+                mod.space_key({"token": "top"}, str(work), {"HIROBA_SPACE": "work"})
+            self.assertEqual(mod.space_key({"token": "top", "default_space": "personal"}, str(work), {})[:2], ("personal", "top"))
         no_default = {**cfg, "default_space": None}
         self.assertEqual(board.space_key(no_default, str(other), {})[:2], ("", "top"))  # nothing applies: the top-level key
         self.assertEqual(board.space_key({"token": "top"}, str(work), {})[:2], ("", "top"))  # no spaces: as before
-        clash = {"token": "top", "spaces": {"a": {"token": "ka", "paths": [str(self.tmp / "p")]}, "b": {"paths": [str(self.tmp / "p")]}}}
+        clash = {"token": "top", "space_keys": {"a": {"token": "ka", "paths": [str(self.tmp / "p")]}, "b": {"token": "kb", "paths": [str(self.tmp / "p")]}}}
         with self.assertRaises(board.SpaceError):
             board.space_key(clash, str(proj), {})  # two spaces claim one folder: no guess
         self.assertEqual(board.space_key({**clash, "default_space": "a"}, str(proj), {})[:2], ("a", "ka"))
@@ -3982,7 +4018,7 @@ class HirobaTest(unittest.TestCase):
                     mock.patch.object(os, "getcwd", return_value=str(cwd)):
                 self.assertEqual(hooks[1]._hub()[1], want, (cwd, extra))
         # The copies in the hooks are the same function as board.py's.
-        src = lambda text: re.search(r"class SpaceError\(Exception\):.*?\n    return \"\", top, \"\"\n", text, re.S).group(0)
+        src = lambda text: re.search(r"class SpaceError\(Exception\):.*?\n    return key\(mapped, why\) if mapped else \(\"\", top, \"\"\)\n", text, re.S).group(0)
         mine = src((SERVER / "board.py").read_text())
         for name in ("session-heartbeat.py", "wake-hook.py"):
             self.assertEqual(src((ROOT / "hooks" / name).read_text()), mine, name)
@@ -3992,7 +4028,7 @@ class HirobaTest(unittest.TestCase):
         env.update(HIROBA_CONFIG=str(self.tmp / "client.json"), HIROBA_SPACE="nope")
         r = subprocess.run([sys.executable, str(SERVER / "board.py"), "list"], cwd=work, env=env, capture_output=True, text=True, timeout=20)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn('names the space "nope"', r.stderr)
+        self.assertIn('HIROBA_SPACE is "nope"', r.stderr)
 
     def test_task_statuses_go_away_with_their_session(self):
         now = int(time.time())
@@ -5307,7 +5343,7 @@ class HirobaTest(unittest.TestCase):
         work.mkdir()
         home.mkdir()
         cfg = self.tmp / "doc.json"
-        conf = {"url": url, "token": "p" * 64, "spaces": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}, "default_space": self.WORK}
+        conf = {"url": url, "token": "p" * 64, "space_keys": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}, "default_space": self.WORK}
         cfg.write_text(json.dumps(conf))
         os.chmod(cfg, 0o600)
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
@@ -5317,7 +5353,10 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("fact/shared-x  v1  Shared work", r.stdout)
         self.assertIn("[space acme-work; also in personal]", r.stdout)
         self.assertIn("Shared personal", run(work, "ref", "get", "fact/shared-x", "--space", "personal").stdout)
-        self.assertIn("[space personal]", run(work, "ref", "get", "fact/shared-x", HIROBA_SPACE="personal").stdout)
+        r = run(work, "ref", "get", "fact/shared-x", HIROBA_SPACE="personal")  # widening from the folder's space: refused
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("may only narrow", r.stderr)
+        self.assertEqual(r.stdout, "")
         self.assertIn("fact/shared-x  Shared work [acme-work]", run(work, "ref", "search", "shared").stdout)
         r = run(work, "doctor")
         self.assertEqual(r.returncode, 0, r.stdout)
@@ -5327,7 +5366,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("p" * 64, r.stdout + r.stderr)
         self.assertNotIn("w" * 64, r.stdout + r.stderr)
         # A key filed under the wrong space: doctor fails it, and says how to fix it.
-        cfg.write_text(json.dumps({**conf, "spaces": {self.WORK: {"token": "p" * 64, "paths": [str(work)]}}}))
+        cfg.write_text(json.dumps({**conf, "space_keys": {self.WORK: {"token": "p" * 64, "paths": [str(work)]}}}))
         r = run(work, "doctor")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn("this folder maps to the space acme-work, but its key is a personal key", r.stdout)
@@ -5336,7 +5375,7 @@ class HirobaTest(unittest.TestCase):
         cfg.write_text(json.dumps({**conf, "default_space": "gone"}))
         r = run(self.tmp, "doctor")
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn('default_space names the space "gone"', r.stdout)
+        self.assertIn('default_space puts this session in the space "gone", and config.json has no key for it', r.stdout)
 
     def test_doctor_tells_a_default_config_from_a_broken_one(self):
         # "{}" was reported as invalid JSON, and "[]" crashed every command.

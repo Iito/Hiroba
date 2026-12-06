@@ -92,23 +92,23 @@ const realOr = async (p: string): Promise<string> => {
 };
 
 /**
- * The key of the space this session works in, chosen as board.py's space_key does (HIROBA_SPACE, else the deepest
- * of the spaces' paths the real working folder is in, else default_space, else the top-level token), so the session
- * this extension registers and the agent's board.py commands carry one key. A choice it can't make sends no key.
+ * The key of the space this session works in, chosen as board.py's space_key does: the deepest of space_keys' paths the
+ * real working folder is in, else default_space, else the top-level token. HIROBA_SPACE may only narrow that (from
+ * personal or no space to another space), and one exported with HIROBA_SPACE_SID is another session's, so ignored here.
+ * Only personal may use the top-level token; any other space needs its own key. A choice it can't make sends no key,
+ * so the session this extension registers and the agent's board.py commands carry one key or none.
  */
 export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => {
   const top = typeof cfg.token === "string" ? cfg.token : "";
-  const spaces = cfg.spaces;
-  if (typeof spaces !== "object" || spaces === null || Object.keys(spaces).length === 0) return top;
-  const map = spaces as Record<string, unknown>;
-  const keyOf = (name: string): string | null => {
+  const map = (typeof cfg.space_keys === "object" && cfg.space_keys !== null ? cfg.space_keys : {}) as Record<string, unknown>;
+  const def = typeof cfg.default_space === "string" ? cfg.default_space : "";
+  const want = process.env.HIROBA_SPACE_SID ? "" : (process.env.HIROBA_SPACE || "").trim();
+  const keyOf = (name: string): string => {
     const sp = Object.hasOwn(map, name) ? map[name] : undefined;
-    if (typeof sp !== "object" || sp === null) return name === "personal" && sp === undefined ? top : null;
-    const t = (sp as Record<string, unknown>).token;
-    return typeof t === "string" && t !== "" ? t : top;
+    const t = typeof sp === "object" && sp !== null ? (sp as Record<string, unknown>).token : undefined;
+    if (typeof t === "string" && t !== "") return t;
+    return name === "personal" && (sp === undefined || (typeof sp === "object" && sp !== null)) ? top : "";
   };
-  const want = (process.env.HIROBA_SPACE || "").trim();
-  if (want) return keyOf(want) ?? "";
   const here = partsOf(await realOr(cwd));
   const hits: { depth: number; name: string }[] = [];
   for (const [name, sp] of Object.entries(map)) {
@@ -123,14 +123,20 @@ export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Pro
         hits.push({ depth: pat.length, name });
     }
   }
-  const def = typeof cfg.default_space === "string" ? cfg.default_space : "";
+  let mapped = "";
   if (hits.length > 0) {
     const deepest = Math.max(...hits.map((h) => h.depth));
     const names = [...new Set(hits.filter((h) => h.depth === deepest).map((h) => h.name))];
-    if (names.length > 1) return names.includes(def) ? (keyOf(def) ?? "") : "";
-    return keyOf(names[0] as string) ?? "";
+    if (names.length > 1) {
+      mapped = names.includes(want) ? want : names.includes(def) ? def : "";
+      if (mapped === "") return "";
+    } else mapped = names[0] as string;
+  } else mapped = def;
+  if (want !== "" && want !== mapped) {
+    if (mapped !== "" && mapped !== "personal") return "";  // never leave a space for another
+    mapped = want;
   }
-  return def ? (keyOf(def) ?? "") : top;
+  return mapped === "" ? top : keyOf(mapped);
 };
 
 export default function hirobaWake(pi: any): void {

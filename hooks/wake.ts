@@ -119,13 +119,18 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
 };
 
 /**
- * The key of the space this session works in, when config.json lists spaces: the heartbeat hook chose it from the
- * session's folder at its start (board.py's space_key) and wrote its name to <state>/hiroba/space/<sid>, so this
- * module waits with the key the hub bound the session to. "" means the top-level token.
+ * The key of the space this session works in, when config.json has space_keys or a default_space: the heartbeat hook
+ * chose it from the session's folder at its start (board.py's space_key) and wrote its name to
+ * <state>/hiroba/space/<sid>, so this module waits with the key the hub bound the session to. The same rules as
+ * space_key: only personal (or no space) may use the top-level token, any other space needs a key of its own, and
+ * with no pin (the heartbeat found no safe choice, or hasn't run yet) no key is sent. null: config.json sets no spaces,
+ * so the top-level token, as before.
  */
-const spaceToken = async ($: EngineInterface, home: string, parsed: Record<string, unknown>): Promise<string> => {
-  const spaces = parsed["spaces"];
-  if (typeof spaces !== "object" || spaces === null) return "";
+const spaceToken = async ($: EngineInterface, home: string, parsed: Record<string, unknown>, top: string): Promise<string | null> => {
+  const keys = parsed["space_keys"];
+  const def = parsed["default_space"];
+  if ((typeof keys !== "object" || keys === null) && (typeof def !== "string" || def === "")) return null;
+  const map = typeof keys === "object" && keys !== null ? (keys as Record<string, unknown>) : {};
   const state = (await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`;
   let sid = "";
   try {
@@ -133,11 +138,19 @@ const spaceToken = async ($: EngineInterface, home: string, parsed: Record<strin
   } catch {
     sid = "";
   }
-  const pinned = /^[\w.-]{1,128}$/.test(sid) ? (await readText($, `${state}/hiroba/space/${sid}`)).trim() : "";
-  const name = pinned || ((await $.env.get("HIROBA_SPACE")) ?? "").trim();
-  const entry: unknown = name === "" || !Object.hasOwn(spaces, name) ? undefined : (spaces as Record<string, unknown>)[name];
-  const token = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
-  return typeof token === "string" ? token : "";
+  if (!/^[\w.-]{1,128}$/.test(sid)) return "";
+  let pinned: string;
+  try {
+    const text = await $.fs.read(`${state}/hiroba/space/${sid}`);
+    if (typeof text !== "string") return "";
+    pinned = text.trim();
+  } catch {
+    return "";
+  }
+  const entry: unknown = pinned !== "" && Object.hasOwn(map, pinned) ? map[pinned] : undefined;
+  const own = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
+  if (typeof own === "string" && own !== "") return own;
+  return pinned === "" || pinned === "personal" ? top : "";
 };
 
 const configOf = async ($: EngineInterface): Promise<Config> => {
@@ -154,7 +167,7 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
   const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
   const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
-  const token = (await $.env.get("HIROBA_TOKEN")) ?? ((await spaceToken($, home, parsed)) || top);
+  const token = (await $.env.get("HIROBA_TOKEN")) ?? (await spaceToken($, home, parsed, top)) ?? top;
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };
