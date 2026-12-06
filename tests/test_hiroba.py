@@ -6539,6 +6539,46 @@ class HirobaTest(unittest.TestCase):
         self.s.save_devices([])
         self.assertEqual(sys.modules["hub.pairing"].session_space(self.s.ids.get(self.tmp, mine)), "personal")
 
+    def test_spaces_board_py_on_the_hubs_machine_goes_through_the_hub(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        url = self.live()
+        with mock.patch.object(self.s.config, "PORT", int(url.rsplit(":", 1)[1])):
+            sys.modules["hub.sessions"].mark_spaces()  # what the hub writes at start
+        cfg = self.tmp / "client.json"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("HIROBA_", "CLAUDE_"))}
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(cfg), XDG_STATE_HOME=str(self.tmp / "state"))
+        run = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), *a], env=env, capture_output=True, text=True,
+                                        timeout=60, cwd=str(self.tmp))
+        claims = lambda: sorted(p.name for p in (self.tmp / ".claims").glob("*.json"))
+        # No key: the folder is not read instead. The board is this machine's (personal) view; a write wants a key,
+        # and board.py says how to get one.
+        cfg.write_text(json.dumps({"root": str(self.tmp)}))
+        before = claims()
+        r = run("list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("p-sess", r.stdout)
+        self.assertNotIn("zq-canary", r.stdout + r.stderr)
+        r = run("claim", "acme-local-card", "--as", "zqcv", "--note", "ZQ local note")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("talks to it with a key", r.stderr)
+        self.assertEqual(claims(), before)  # nothing written in the folder
+        # With the personal key: the hub answers, by the key's space.
+        cfg.write_text(json.dumps({"root": str(self.tmp), "token": "p" * 64}))
+        r = run("list")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("p-sess", r.stdout)
+        self.assertNotIn("zq-canary", r.stdout)
+        self.assertEqual(run("claim", "acme-local-card", "--as", "p-sess").returncode, 0)
+        self.assertEqual(sorted(c["card"] for c in P("GET", "/api/board")[1]["claims"]), ["acme-local-card", "p-claim"])
+        r = run("status", "--as", "zqcv", "--task", "x")  # a work session's id: as if it didn't exist
+        self.assertNotIn("zq-canary", r.stdout + r.stderr)
+        self.assertEqual(W("GET", "/api/board")[1]["stats"]["zq-canary-sess"]["task"], "ZQ canary task")
+        # A hub without spaces takes the mark away, and board.py works on the folder as before.
+        with mock.patch.object(self.s.config, "SPACES_CONF", {}):
+            sys.modules["hub.sessions"].mark_spaces()
+        self.assertFalse((self.tmp / ".review" / "spaces.json").exists())
+
     def test_spaces_claims_are_seen_and_contested_only_within_the_view(self):
         P, W = self.sessions_hub()
         self.seed_work_sessions(W)

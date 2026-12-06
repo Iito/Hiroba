@@ -85,7 +85,7 @@ from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platfo
         migrate_lan, pinfo, platform_table, save_settings, settings_api, SPACES_OPEN)
 from hub.sessions import (BEAT_STATES, CLAIMS, RESERVED_NAMES, SESSIONS, SID_RE, _read_json, _status_file,  # noqa: F401
         _status_owner, _SWEEP_AT, agent_name, board_api, board_data, migrate_ids, purge_sessions, sender_name,
-        stamp_spaces, start_migration, sync_sessions)
+        mark_spaces, stamp_spaces, start_migration, sync_sessions)
 from pathlib import Path
 from hub.handler import Handler  # the request handler: main() serves it
 # Tests reach these page names as serve.X; everything else of the pages is reached as hub.pages.<page>.X.
@@ -152,6 +152,7 @@ def main() -> None:
     _load_versions()
     start_migration()
     stamp_spaces()  # a hub with spaces: every session from before has its space pinned, once
+    mark_spaces()  # and board.py on this machine goes through the API, not the folder
     migrate_lan()  # write down whether other machines are let in, once, before the first request
     seed_dev_samples()  # a dev hub only: its sample cards are back to their shipped text
     sock = handed_socket()

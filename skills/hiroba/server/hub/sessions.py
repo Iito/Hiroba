@@ -210,6 +210,23 @@ def sync_sessions() -> dict:
     return out
 
 
+SPACES_MARK = config.REVIEW / "spaces.json"
+
+
+def mark_spaces() -> None:
+    """Tell board.py on this machine whether this hub has spaces (board.hub_with_spaces): with spaces it must come
+    through the API, where the hub holds it to its key's space, instead of the folder. Written at start, removed on a
+    hub without spaces."""
+    try:
+        if config.SPACES_CONF:
+            config.REVIEW.mkdir(parents=True, exist_ok=True)
+            SPACES_MARK.write_text(json.dumps({"port": config.PORT}))
+        else:
+            SPACES_MARK.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"could not mark this folder's hub as one with spaces: {e}", flush=True)
+
+
 def base_scope():
     """The scope of what this machine writes straight into the folder (a local heartbeat, an old name-keyed status):
     the base space's, on a hub with spaces; None on one without."""

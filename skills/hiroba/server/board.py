@@ -313,10 +313,28 @@ def remote() -> tuple:
     space this session works in (space_key)."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    if not url:
+        url = hub_with_spaces(_root())
     try:
         return url, space_key(cfg, sid=os.environ.get("CLAUDE_CODE_SESSION_ID"))[1]
     except SpaceError as e:
         sys.exit(f"hiroba: {e}")
+
+
+SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"port": n}
+
+
+def hub_with_spaces(root: Path) -> str:
+    """The hub's own address when the inbox folder here belongs to a hub with spaces, else "". Such a hub decides what
+    each key may see and act as, so board.py on its machine goes through its API like any other machine (with the
+    key of its space) and never reads or writes the sessions, claims or logs in the folder itself."""
+    try:
+        mark = json.loads((root / SPACES_MARK).read_text())
+    except (OSError, ValueError):
+        return ""
+    port = mark.get("port") if isinstance(mark, dict) else None
+    port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else 8790
+    return f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or port}"
 
 
 # ---------- spaces: which of this machine's keys a session uses ----------
@@ -449,6 +467,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         data = json.loads(raw)
     except ValueError:
         data = raw.decode(errors="replace")
+    if code == 401 and not token and url == hub_with_spaces(_root()):
+        sys.exit("the inbox on this machine has spaces, so board.py talks to it with a key, as any machine does: "
+                 "pair this machine (board.py pair --space <space>) or set the shared token in the config")
     if code == 401:
         sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
     if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
