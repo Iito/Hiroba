@@ -9,8 +9,9 @@ import secrets
 import threading
 import time
 
+import ids
 from hub import config
-from hub.config import LISTENERS, REVIEW, STOPPING
+from hub.config import LISTENERS, REVIEW, ROOT, STOPPING
 from hub.store import sha
 
 
@@ -223,17 +224,20 @@ def single_machine() -> bool:
     return not config.TOKEN and not load_devices()
 
 
-def listening(who: str | None = None) -> bool:
-    # Waiting now, or seen in the last minute (board.py wait re-arms between long-polls).
+def listening(who: str | None = None, scope=None) -> bool:
+    # Waiting now, or seen in the last minute (board.py wait re-arms between long-polls). With a scope (a hub with
+    # spaces), any of the listeners that scope sees.
     if who is None:
-        return any(listening(k) for k in list(LISTENERS))
+        return any(listening(k) for k in (list(LISTENERS) if scope is None else listeners_seen(scope)))
     l = LISTENERS.get(who)
     return bool(l and (l["active"] > 0 or time.time() - l["ts"] < 60))
 
 
-# ---------- the space of what a key registered ----------
-# A session record's owner ("dev:<id>", "local" or "shared") is the key that registered it; on a hub with spaces that
-# key's space is the session's, and the space of the cards it posts (refs.card_space).
+# ---------- the space of a session (G1) ----------
+# On a hub with spaces a session belongs to the space of the key that registered it (its record's owner: "dev:<id>",
+# "local" or "shared"). A caller sees the sessions of its own space and of the spaces it reads, and acts only as
+# sessions of its own space. A session outside its view is absent, never hidden: every reply is the one a session
+# that doesn't exist gets. Without "spaces" in the config none of this runs (a scope is None).
 
 def owner_space(owner) -> str:
     """The space of what a key registered (a session, and so the cards it posts): the paired key's space; this
@@ -248,6 +252,71 @@ def owner_space(owner) -> str:
         if sp:
             return sp
     return config.SPACES_CONF["card_space"]
+
+
+def session_space(rec) -> str:
+    """The space of a session record: its owner's (owner_space). Only on a hub with spaces."""
+    return owner_space(rec.get("owner") if isinstance(rec, dict) else None)
+
+
+class Scope:
+    """What one caller may see and do among the sessions on a hub with spaces. `home` is the space it acts in (None
+    for a key whose space the hub no longer holds: it sees and acts as nothing), `spaces` that space and every space
+    it reads. ids.py takes it as `scope`: sees() decides what a lookup finds, owns() what a caller may act as. None in
+    place of a Scope means no limit: a hub without spaces, or the signed-in reviewer."""
+    __slots__ = ("home", "spaces")
+
+    def __init__(self, home, spaces):
+        self.home, self.spaces = home, frozenset(spaces)
+
+    def sees(self, rec) -> bool:
+        return session_space(rec) in self.spaces
+
+    def owns(self, rec) -> bool:
+        return self.home is not None and session_space(rec) == self.home
+
+
+def space_scope(space) -> Scope | None:
+    """The Scope of a caller in `space`; None on a hub without spaces."""
+    if not config.SPACES_CONF:
+        return None
+    sp = config.SPACES_CONF["spaces"].get(space) if isinstance(space, str) else None
+    return Scope(space, sp["closure"]) if sp else Scope(None, ())
+
+
+def key_scope(dev) -> Scope | None:
+    """The Scope of a request's key (the device it belongs to; None for the shared token or this machine)."""
+    return space_scope(device_space(dev)) if config.SPACES_CONF else None
+
+
+def session_scope(rec) -> Scope | None:
+    """The Scope of a session: what it may receive (a broadcast, a click) is what its own space sees."""
+    return space_scope(session_space(rec)) if config.SPACES_CONF else None
+
+
+def listener_key(who: str, scope) -> str:
+    """The LISTENERS key of an anonymous waiter (board.py wait with no session): its label, or on a hub with spaces
+    "<space>:<label>", so a label never names a waiter of a space another key can't see. A session's own key is its
+    id, which has no ":"."""
+    return who if scope is None else f"{scope.home or ''}:{who}"
+
+
+def listeners_seen(scope) -> list:
+    """The LISTENERS keys a caller may see: every one without a scope; else the sessions it sees and the anonymous
+    waiters of the spaces it sees."""
+    keys = list(LISTENERS)
+    if scope is None:
+        return keys
+    out = []
+    for k in keys:
+        if ":" in k:
+            if k.split(":", 1)[0] in scope.spaces:
+                out.append(k)
+            continue
+        rec = ids.get(ROOT, k)
+        if rec is not None and rec["id"] == k and scope.sees(rec):
+            out.append(k)
+    return out
 
 
 # Upward name (pairing is below sessions): bound at the end so the import cycle resolves, only called at run time.

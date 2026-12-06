@@ -496,10 +496,11 @@ def today_page(qs: dict | None = None) -> bytes:
     ).encode()
 
 
-def summary() -> dict:
+def summary(scope=None) -> dict:
     """What the macOS menu bar app shows, in one call (GET /api/summary): the hub's version and whether a newer one
     waits, what needs you, counted as the Inbox counts it, the sessions, and whether any agent listens. Counts only,
-    never a card's text or title."""
+    never a card's text or title. With a scope (a key's, on a hub with spaces) the sessions and listeners counted are
+    those it sees."""
     from hub import config
     from hub.pages.base import HUB_VERSION
     from hub.pages.settings import _ver_label
@@ -513,7 +514,7 @@ def summary() -> dict:
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     today = [d for d in pend if d["mtime"] >= midnight]
     asks = sum(1 for d in reps if d["report"]["questions"])
-    bd = board_data()
+    bd = board_data(scope)
     now = bd["now"]
     live = []
     for id_, sx in bd["sessions"].items():
@@ -538,5 +539,5 @@ def summary() -> dict:
         "sessions": {"live": len(live), "working": sum(1 for x in live if x[3] == "working"),
                      "idle": sum(1 for x in live if x[3] == "idle"), "waiting": sum(1 for x in live if x[3] == "waiting"),
                      "blocked": len(blocked)},
-        "listening": listening(),
+        "listening": listening(scope=scope),
     }

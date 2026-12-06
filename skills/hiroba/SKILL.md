@@ -299,6 +299,8 @@ A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Co
 
 The same `board.py status / claim / release / list` commands as above; see "Session board and claims". The board shows the machine name next to a remote session.
 
+On a hub with spaces, you see the sessions of your space and of the spaces it reads (a work session sees personal ones), and no other: `list`, `whoami`, `send` and the rest answer for any other session as if it didn't exist. Claims work the same way. You act only as a session of your own space. A message to a session whose space can't read yours (work to personal) is refused with `"error": "down"`, replies included: nothing goes down for now, so ask the user to pass it on. A broadcast reaches only sessions that can read your space.
+
 ### Messages
 
 ```bash
@@ -389,7 +391,7 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host`, and the details `agent`, `agent_version`, `model`, `effort`, `mode`, `client`, `os`, `via` (`hook` or `self`; a missing or unknown one counts as `self`; `hook` is the client's own label, not proof the value came from a hook) | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
 | `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session; the first two forms also take the details above | `200 {id, name, names, kind, host, state, created, agent, agent_version, model, effort, mode, client}` |
 | `GET /api/session` | `?sid=<host session id>[&host=]` or `?as=<id or name>`; never registers | `200` the same record, `404 {error: "unknown"}` |
-| `POST /api/message` | `from`, `to` (an id, a name or `*`; optional with `re`, which answers that message's sender), `body` (1-8000 chars), optional `re` (an id), `urgent` | `201 {id, to: {id, name, state, listening} or "*", note?}` (`note` is `was <name>` when an old name was used); `404 unknown`, `409 ambiguous`, `410 ended` |
+| `POST /api/message` | `from`, `to` (an id, a name or `*`; optional with `re`, which answers that message's sender), `body` (1-8000 chars), optional `re` (an id), `urgent` | `201 {id, to: {id, name, state, listening} or "*", note?}` (`note` is `was <name>` when an old name was used); `404 unknown`, `409 ambiguous`, `410 ended`, `403 down` (a hub with spaces: to a space that can't read yours) |
 | `GET /api/inbox` | `?as=<id or name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages, me}`: pass `lines` back as `after` next time; each message has `from_id` and `to_id` |
 | `GET /api/wait` | `?as=<id or name>&after=<click line, -1 = from now>&mafter=<message line>&timeout=<s, max 3000>`, optional `msgs=0`; key | `200 {lines, clicks, msg_lines, messages, msgs}`: `clicks` are log lines for your cards; `messages` come only with a valid key (`msgs` says so). Pass `lines` and `msg_lines` back next time |
 | `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id, warnings?}`, `409` exists |

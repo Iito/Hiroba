@@ -372,6 +372,46 @@ class IdsTest(unittest.TestCase):
         self.assertEqual(ids.load(self.tmp)["sessions"], {})
         self.assertFalse((self.tmp / ".review" / "ids.json").exists())
 
+    def test_a_scope_hides_the_sessions_outside_it_and_keeps_a_caller_to_its_own(self):
+        # The hub's pairing.Scope on a hub with spaces: here a stand-in where a session's space is its owner.
+        ids = self.ids
+
+        class Scope:
+            def __init__(s, home, spaces):
+                s.home, s.spaces = home, spaces
+
+            def sees(s, rec):
+                return rec.get("owner") in s.spaces
+
+            def owns(s, rec):
+                return rec.get("owner") == s.home
+        work = self.live("w1", "acme", caller="dev:w")
+        base = self.live("b1", "basic", caller="local")
+        mine = Scope("local", {"local"})  # local sees and owns its own; dev:w's sessions are not there
+        for raw in (work["id"], "acme"):
+            with self.assertRaises(ids.IdError) as cm:
+                ids.recipient(self.tmp, raw, scope=mine)
+            self.assertEqual(cm.exception.code, 404)
+            self.assertNotIn("acme" if raw != "acme" else work["id"], json.dumps(cm.exception.body()))
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, "acm", scope=mine)  # no close match from outside the view
+        self.assertEqual(cm.exception.candidates, [])
+        self.assertNotEqual(ids.actor(self.tmp, "acme", caller="local", scope=mine)["id"], work["id"])  # a new named one
+        self.assertNotEqual(ids.actor(self.tmp, "x", sid="w1", caller="local", scope=mine)["id"], work["id"])
+        with self.assertRaises(ids.IdError) as cm:  # its sid: taken, by whom it doesn't say
+            ids.ensure(self.tmp, "w1", caller="local", scope=mine)
+        self.assertEqual((cm.exception.code, cm.exception.message), (403, "that session id belongs to another machine"))
+        # Seen but of another space: found, never acted as (local may act as anyone, so only the scope stops it).
+        reads = Scope("dev:w", {"dev:w", "local"})
+        self.assertEqual(ids.recipient(self.tmp, "basic", scope=reads)[0]["id"], base["id"])
+        for call in (lambda: ids.actor(self.tmp, base["id"], caller="local", scope=Scope("x", {"x", "local"})),
+                     lambda: ids.ensure(self.tmp, "b1", caller="local", scope=Scope("x", {"x", "local"}))):
+            with self.assertRaises(ids.IdError) as cm:
+                call()
+            self.assertEqual(cm.exception.message, f"basic · {base['id']} belongs to another space")
+        # Without a scope, everything as before.
+        self.assertEqual(ids.recipient(self.tmp, work["id"])[0]["id"], work["id"])
+
     def test_leave_ends_a_hand_registered_session(self):
         ids = self.ids
         rec, _ = ids.ensure(self.tmp, "cli-1", kind="cli")

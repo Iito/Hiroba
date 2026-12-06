@@ -338,6 +338,9 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
     label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
     owner_live = owner_rec is not None and ids.is_live(ROOT, owner_rec, forget_days=forget_days())
+    # On a hub with spaces the click carries its space, fixed now: who may wait for it (clicks_for) never depends on
+    # files that change later. Its owner session's space, else its card's (refs.card_space).
+    space = (session_space(owner_rec) if owner_rec is not None else card_space(rel)) if config.SPACES_CONF else ""
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
@@ -362,6 +365,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             entry["owner_was"] = label
         elif label:  # an owner that never resolved to a session (written before ids): by name, as before
             entry["owner"] = label
+        if space:
+            entry["space"] = space
         if action in CLICKS:
             state[key] = {"status": _status(action, note), "note": note, "sha": entry["sha"], "ts": entry["ts"]}
         elif action == "reopened":
@@ -395,7 +400,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
     return entry
 
 
-def new_clicks(after: int) -> tuple:
+def new_clicks(after: int, scope=None) -> tuple:
+    """(log line count, click lines past `after`); with a scope (a hub with spaces), only those of the spaces it sees."""
     try:
         lines = jsonl_lines(DECISIONS)
     except OSError:
@@ -403,11 +409,23 @@ def new_clicks(after: int) -> tuple:
     out = []
     for line in lines[after:]:
         try:
-            if json.loads(line).get("action") in SIGNAL:
+            e = json.loads(line)
+            if e.get("action") in SIGNAL and (scope is None or click_space(e) in scope.spaces):
                 out.append(line)
         except ValueError:
             pass
     return len(lines), out
+
+
+def click_space(e: dict) -> str:
+    """The space of a click, on a hub with spaces: the one recorded with it, else (a line from before spaces) its
+    owner session's, else its card's (refs.card_space, by default the most restricted space)."""
+    sp = e.get("space") if isinstance(e, dict) else None
+    if isinstance(sp, str) and sp:
+        return sp
+    oid = e.get("owner_id") if isinstance(e, dict) else None
+    rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
+    return session_space(rec) if rec is not None else card_space(str(e.get("path") or "") if isinstance(e, dict) else "")
 
 
 def _from_end(after: int) -> int:
@@ -452,30 +470,33 @@ def clicks_for(who, after: int) -> tuple:
         lines = jsonl_lines(DECISIONS)
     except OSError:
         return 0, []
-    _rec_, mine, names, _m0, c0 = _scope(who)
+    rec, mine, names, _m0, c0 = _scope(who)
     if c0 > len(lines):  # the click log was cleared: this session's start is "from the top" again
         c0 = 0
+    seen = session_scope(rec)  # a hub with spaces: only clicks of the spaces this session's own space sees
     out = []
     for line in lines[max(after, c0):]:
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("action") in SIGNAL and click_is_for(e, mine, names):
+        if e.get("action") in SIGNAL and click_is_for(e, mine, names) and (seen is None or click_space(e) in seen.spaces):
             out.append(line)
     return len(lines), out
 
 
-def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an anonymous waiter's label, not a session
-    """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks."""
+def wait_clicks(who: str, after: int, timeout: float, scope=None) -> dict:  # `who` is an anonymous waiter's label, not a session
+    """Block until a click lands past line `after`, or timeout. Returns the new line count and clicks. With a scope
+    (the waiter's key on a hub with spaces), only clicks of the spaces it sees, and it listens as "<space>:<who>"."""
     after = _from_end(after)
     end = time.time() + timeout
+    who = listener_key(who, scope)
     with CLICK:
         LISTENERS.setdefault(who, {"active": 0, "ts": 0})["active"] += 1
     try:
         while True:
             LISTENERS[who]["ts"] = time.time()
-            n, out = new_clicks(after)
+            n, out = new_clicks(after, scope)
             left = end - time.time()
             if out or left <= 0 or STOPPING.is_set():
                 return {"lines": n, "clicks": out}
@@ -489,6 +510,7 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an an
 
 # Upward names (store is below refs/sessions/settings): bound at the end so the import cycle resolves,
 # these are only called at run time, never at import.
-from hub.refs import _load_props, _save_props, ref_on, ref_on_click  # noqa: E402
+from hub.pairing import listener_key, session_scope, session_space  # noqa: E402
+from hub.refs import _load_props, _save_props, card_space, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402

@@ -29,8 +29,9 @@ from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, H
 from hub.net import (local_host, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
-from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
-from hub.pairing import (device_for_token, device_space, is_agent_path, listening, load_devices, pair_approve,
+from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
+from hub.pairing import (device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
+                         session_scope, session_space,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
@@ -519,6 +520,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"key": push_keys()["public"]})
         if url.path == "/favicon.ico":  # browsers that ignore <link rel=icon> still get the mark
             return self.send(200, logo.asset("favicon.svg", logo_colour()), "image/svg+xml")
+        if self.page_off_limits(url.path):
+            return self.send(403, b"On a hub with spaces the pages are the reviewer's: open them in a browser. "
+                                  b"Agents read the board with board.py list.", "text/plain")
         if url.path in ("/today", "/today/"):  # the old Today page: it is the Inbox now
             return self.send(302, b"", "text/plain", {"Location": "/" + ("?" + url.query if url.query else "")})
         if url.path == "/":
@@ -550,11 +554,11 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
             if not self.token_ok():
                 return
-            return self.send_json(200, summary())
+            return self.send_json(200, summary(self.session_scope()))
         if url.path == "/api/board":
             if not feature("board"):
                 return self.send(404, b"board is off", "text/plain")
-            return self.send(200, json.dumps(board_api(), default=str).encode(), "application/json")
+            return self.send(200, json.dumps(board_api(self.session_scope()), default=str).encode(), "application/json")
         if url.path == "/api/session":
             return self.session_get(url.query)
         if url.path == "/api/inbox":
@@ -588,12 +592,12 @@ class Handler(BaseHTTPRequestHandler):
                 msgs = q.get("msgs", ["1"])[0] != "0" and keyed
                 d = wait_both(rec, after, mafter, max(0.0, timeout), msgs, wake=q.get("wake", ["0"])[0] == "1")
                 return self.send_json(200, {**d, "me": self.me(rec)})
-            d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout)
+            d = wait_clicks(q.get("who", ["agent"])[0][:64], after, timeout, self.session_scope())
             return self.send(200, json.dumps(d).encode(), "application/json")
         if url.path == "/api/signal":
             return self.signal_req(url.query)
         if url.path == "/api/listening":
-            return self.send(200, json.dumps({k: listening(k) for k in list(LISTENERS)}).encode(), "application/json")
+            return self.send(200, json.dumps({k: listening(k) for k in listeners_seen(self.session_scope())}).encode(), "application/json")
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
@@ -941,7 +945,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         held = card_owners().get(rel.as_posix())
         if held and not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
-            return self.send(403, f"forbidden: {held[0]} owns this card; only its session marks its findings".encode(), "text/plain")
+            return self.send(403, f"forbidden: {self.owner_label(held)} owns this card; only its session marks its findings".encode(), "text/plain")
         with LOCK:
             text = target.read_bytes().decode("utf-8", errors="replace")
             new = set_resolution(text, item, kind, ref)
@@ -954,6 +958,15 @@ class Handler(BaseHTTPRequestHandler):
         fin = find_finding(new, item)
         self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"],
                              "by": rec.get("name") or rec["id"]})
+
+    def owner_label(self, held: tuple) -> str:
+        """The name of a card's owner (a card_owners() entry) as this caller may read it: on a hub with spaces, an owner
+        session it can't see (or one that never resolved to a session, whose space is unknown) is "another session"."""
+        scope = self.session_scope()
+        if scope is None:
+            return held[0]
+        rec = ids.get(ROOT, held[2]) if held[2] else None
+        return held[0] if rec is not None and scope.sees(rec) else "another session"
 
     def has_key(self) -> bool:
         """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
@@ -1101,6 +1114,36 @@ class Handler(BaseHTTPRequestHandler):
         if not spaces_on() or self.ref_reviewer():
             return refs.view_all()
         return refs.view(config.BASE_SPACE), []
+
+    # ----- sessions by space (G1) -----
+
+    def session_scope(self):
+        """What this request may see and act as among the sessions, messages, claims and clicks (pairing.Scope), or
+        None for no limit: a hub without spaces, or the reviewer (ref_reviewer). The space comes from the key alone,
+        as for the reference (ref_ready): never from `as`, a sid or any other field of the request."""
+        if not spaces_on() or self.ref_reviewer():
+            return None
+        return key_scope(None if config.DEV else device_for_token(self.bearer()))
+
+    def space_gone(self) -> bool:
+        """Answer 403 and return True for a key whose space the hub no longer holds: it sees no session, and it
+        registers or acts as none (one it made would land in card_space, a space it was never given)."""
+        scope = self.session_scope()
+        if scope is None or scope.home is not None:
+            return False
+        self.send(403, b"this key's space isn't on this hub: pair the machine again", "text/plain")
+        return True
+
+    def page_off_limits(self, path: str) -> bool:
+        """A page asked on a hub with spaces by anyone but the reviewer: with no passcode set that is an agent on this
+        machine, which would otherwise read every space's sessions on the board, the session pages, the Inbox's rail
+        and the owners on the cards. Not the API (it answers by the key's space), the Reference page (the base space
+        for them: ref_page_view), Settings (machines, not sessions), images or what signing in needs."""
+        if not spaces_on() or path.startswith(("/api/", "/_static/", "/images/")) or path in self.OPEN_PATHS:
+            return False
+        if path in ("/ref", "/ref/", "/settings", "/settings/") or path.startswith(("/ref/", "/settings/")):
+            return False
+        return not self.ref_reviewer()
 
     def ref_call(self, fn, *a, code: int = 200, **kw):
         import ref as refmod
@@ -1312,12 +1355,15 @@ class Handler(BaseHTTPRequestHandler):
         `standin`, a name no session answers to gets a stand-in record instead of a 404: a caller with
         no key may still read its clicks as before, but never registers anything."""
         sid = sid if isinstance(sid, str) and SID_RE.fullmatch(sid) else None
+        if self.space_gone():
+            return None
         try:
             rec = ids.actor(ROOT, raw, sid=sid, host=host or None, caller=self.caller(), devices=self.devices(),
-                            mint=mint, born=sessions.BORN, forget_days=forget_days(), touch=touch)
+                            mint=mint, born=sessions.BORN, forget_days=forget_days(), touch=touch, scope=self.session_scope())
         except ids.IdError as e:
             if standin and e.error == "unknown":
-                return {"id": ids.norm(raw), "name": ids.norm(raw)}
+                # On a hub with spaces a stand-in is of its caller's space, which then decides what it waits for.
+                return {"id": ids.norm(raw), "name": ids.norm(raw), **({"owner": self.caller()} if spaces_on() else {})}
             self.id_error(e)
             return None
         fold_merged()
@@ -1326,7 +1372,7 @@ class Handler(BaseHTTPRequestHandler):
     def recipient(self, raw):
         """(record, via) for `to`, or None after answering 404, 409 or 410. Never mints or writes."""
         try:
-            return ids.recipient(ROOT, raw, forget_days=forget_days())
+            return ids.recipient(ROOT, raw, forget_days=forget_days(), scope=self.session_scope())
         except ids.IdError as e:
             self.id_error(e)
             return None
@@ -1342,13 +1388,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         q = urllib.parse.parse_qs(query)
         rec, err = None, None
+        scope = self.session_scope()  # a session outside the caller's view is as unknown as one that never existed
         if q.get("sid"):
-            rec = ids.by_sid(ROOT, q["sid"][0])  # the sid alone: a host is only a label
+            rec = ids._seen(scope, ids.by_sid(ROOT, q["sid"][0]))  # the sid alone: a host is only a label
             if rec is not None and not ids.may_act(rec, self.caller(), self.devices()):
                 return self.id_error(ids.IdError(403, "not-yours", f"{ids.label(rec)} belongs to another machine"))
         elif q.get("as"):
             raw = q["as"][0]
-            rec = ids.get(ROOT, raw)  # reading who an id is stays open to every keyed caller
+            rec = ids._seen(scope, ids.get(ROOT, raw))  # reading who an id is stays open to every keyed caller that sees it
             if rec is None:
                 try:
                     rec = self.peek(raw)
@@ -1368,9 +1415,10 @@ class Handler(BaseHTTPRequestHandler):
         n = ids.norm(raw)
         if not n or n in ids.RESERVED:
             raise ids.IdError(400, "bad", "'as' must be a session id or name")
-        caller, devs, fd = self.caller(), self.devices(), forget_days()
+        caller, devs, fd, scope = self.caller(), self.devices(), forget_days(), self.session_scope()
         mine = [r for r in ids.load(ROOT)["sessions"].values()
-                if not r.get("merged") and ids.is_live(ROOT, r, forget_days=fd) and ids.may_act(r, caller, devs)]
+                if not r.get("merged") and ids.is_live(ROOT, r, forget_days=fd) and ids.may_act(r, caller, devs)
+                and ids._owns(scope, r)]
         for hits in ([r for r in mine if r.get("kind") != "name" and r.get("name") == n],
                      [r for r in mine if r.get("kind") != "name" and n in ids.names_of(r)],
                      [r for r in mine if r.get("kind") == "name" and r.get("sid") == n]):
@@ -1406,11 +1454,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
             return self.send_json(200, ids.public(ROOT, rec, forget_days=fd))
+        if self.space_gone():
+            return
         try:
             rec, events = ids.ensure(ROOT, str(body.get("sid") or ""), host=str(body.get("host") or "")[:200],
                                      kind=str(body.get("kind") or "cli"), name=sender_name(body.get("name")),
                                      caller=self.caller(), devices=self.devices(), alias=sender_name(body.get("alias")),
-                                     born=sessions.BORN, forget_days=fd)
+                                     born=sessions.BORN, forget_days=fd, scope=self.session_scope())
         except ids.IdError as e:
             return self.id_error(e)
         sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
@@ -1426,6 +1476,7 @@ class Handler(BaseHTTPRequestHandler):
                 or (re_ is not None and (isinstance(re_, bool) or not isinstance(re_, int) or re_ < 1)) \
                 or (not to and re_ is None) or (to and to != "*" and not ids.norm(to)):
             return self.send(400, b"bad request: needs from, to (a session id, name or *), body (1-8000 chars)", "text/plain")
+        derived = not to
         if not to:  # a reply with no `to` goes to whoever sent the message it answers
             try:
                 answered = json.loads(jsonl_lines(MSGLOG)[re_ - 1])  # a message's id is its line number
@@ -1441,15 +1492,31 @@ class Handler(BaseHTTPRequestHandler):
                 to = answered["from"]  # a line from before ids: its sender's name, resolved like any recipient
             else:
                 return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
-        got = self.recipient(to)  # first, and read only: a refused message registers nobody
-        if got is None:
-            return
+        scope = self.session_scope()
+        if derived and scope is not None:
+            # A reply to a message whose sender the caller can't see: as if there were no such message, so the
+            # number names no session (the 404 of a lookup would echo the sender's id or name).
+            try:
+                got = ids.recipient(ROOT, to, forget_days=forget_days(), scope=scope)
+            except ids.IdError as e:
+                if e.code == 404:
+                    return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
+                return self.id_error(e)
+        else:
+            got = self.recipient(to)  # first, and read only: a refused message registers nobody
+            if got is None:
+                return
         rec = self.actor(body.get("from"), body.get("sid"), body.get("host"))
         if rec is None:
             return
         target, via = got
+        space = session_space(rec) if spaces_on() else ""
+        if space and target["id"] not in ("*", "user"):
+            down = self.message_down(rec, target, space, text)
+            if down:
+                return self.send_json(403, {"error": "down", "message": down, "candidates": []})
         mid = post_message({"id": rec["id"], "name": rec.get("name", "")}, target, text, re_,
-                           urgent=body.get("urgent") is True)
+                           urgent=body.get("urgent") is True, space=space)
         out = {"id": mid, "to": "*"}
         if target["id"] != "*":
             direct = ids.get(ROOT, target["id"])
@@ -1459,6 +1526,17 @@ class Handler(BaseHTTPRequestHandler):
             if via == "was":
                 out["note"] = f"was {ids.norm(to)}"
         self.send_json(201, out)
+
+    @staticmethod
+    def message_down(rec, target, space: str, text: str) -> str:
+        """Why a message from session `rec` (of `space`) may not go to `target`, or "". Up or across to a space that
+        reads the sender's goes; down, to one that can't read it, only when down_message_ok says the text may."""
+        to_space = session_space(target)
+        if space in config.SPACES_CONF["spaces"][to_space]["closure"] or down_message_ok(text, space, to_space):
+            return ""
+        return (f"{ids.label(target)} is a {to_space} session, and {to_space} doesn't read {space}: a message from a "
+                f"{space} session to it must pass the work-vocabulary check, which this hub doesn't have yet. Nothing "
+                "was sent. Ask the reviewer to pass it on.")
 
     def signal_req(self, query: str) -> None:
         if not self.token_ok():
@@ -1471,7 +1549,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         try:  # asking writes nothing: a name nobody answers to is not registered
             rec = ids.actor(ROOT, q.get("as", [""])[0], sid=q.get("sid", [""])[0] or None, caller=self.caller(),
-                            devices=self.devices(), mint=False, forget_days=forget_days())
+                            devices=self.devices(), mint=False, forget_days=forget_days(), scope=self.session_scope())
         except ids.IdError as e:
             if e.error != "unknown":
                 return self.id_error(e)
@@ -1510,9 +1588,12 @@ class Handler(BaseHTTPRequestHandler):
                 beat["last_prompt"] = str(body["last_prompt"])[:200]
             # Registered before anything is written: a heartbeat for an id that belongs to another
             # machine is refused, and leaves nothing behind.
+            if self.space_gone():
+                return
             try:
                 rec, events = ids.ensure(ROOT, sid, host=beat["host"], kind="claude", name=name, caller=self.caller(),
-                                          devices=self.devices(), born=sessions.BORN, forget_days=forget_days())
+                                          devices=self.devices(), born=sessions.BORN, forget_days=forget_days(),
+                                          scope=self.session_scope())
             except ids.IdError as e:
                 return self.id_error(e)
             SESSIONS.mkdir(parents=True, exist_ok=True)
@@ -1547,13 +1628,26 @@ class Handler(BaseHTTPRequestHandler):
                                  summary=opt("summary"))
             return self.send_json(200, d)
         # Serialized: taking over an expired claim is read-then-write, not atomic on its own.
+        # On a hub with spaces a claim is kept in the session's space and holds the card for that space and every space
+        # that reads it: a session finds the claims of the spaces it sees, and a claim it can't see is not there at all.
+        sp = self.claim_spaces(rec)
         with BOARD_LOCK:
             if path == "/api/claim":
                 ok, c = board.claim(ROOT, card, rec["id"], ttl, str(body.get("note") or "")[:300], from_cwd=False,
-                                    label=label, aka=tuple(ids.names_of(rec)))
+                                    label=label, aka=tuple(ids.names_of(rec)), **sp)
                 return self.send_json(200 if ok else 409, {"claimed": ok, "claim": c})
-            res, c = board.release(ROOT, card, rec["id"], from_cwd=False, aka=tuple(ids.names_of(rec)))
+            res, c = board.release(ROOT, card, rec["id"], from_cwd=False, aka=tuple(ids.names_of(rec)), **sp)
             return self.send_json(409 if res == "held" else 200, {"result": res, "claim": c})
+
+    @staticmethod
+    def claim_spaces(rec) -> dict:
+        """board.claim's space and reads for a session, {} on a hub without spaces. The base is "" there: its claims
+        keep the file names they always had."""
+        scope = session_scope(rec)
+        if scope is None:
+            return {}
+        as_file = lambda sp: "" if sp == config.BASE_SPACE else sp
+        return {"space": as_file(scope.home), "reads": tuple(as_file(x) for x in sorted(scope.spaces) if x != scope.home)}
 
     def upload_image(self, body: dict) -> None:
         """An agent's image for its cards (board.py image): `data`, the file base64-encoded, and an optional `alt`.
@@ -1651,7 +1745,8 @@ class Handler(BaseHTTPRequestHandler):
             held = card_owners().get(rel.as_posix())
             mine = ids.ids_of(ROOT, rec)
             if held and (held[2] not in mine if held[2] else held[0] not in ids.names_of(rec)) and held[1] in ("posted", "claimed"):
-                reply["owner"], reply["owner_id"] = held[0], held[2]
+                label = self.owner_label(held)
+                reply["owner"], reply["owner_id"] = label, held[2] if label == held[0] else ""
             else:
                 set_owner(rel.as_posix(), owner, sid if SID_RE.fullmatch(sid) else "", rec["id"])
                 reply["owner"], reply["owner_id"] = owner, rec["id"]

@@ -43,9 +43,10 @@ def _end(who) -> dict:
 
 
 def post_message(frm, to, body: str, re_: int | None = None, verified: bool = False,
-                 urgent: bool = False) -> int:
+                 urgent: bool = False, space: str = "") -> int:
     """Append a message. `frm` and `to` are {"id", "name"} ({"id": "user", ...} for the reviewer,
-    {"id": "*", ...} for everyone). A bare name is stored as a line with no id, as before 0.14."""
+    {"id": "*", ...} for everyone). A bare name is stored as a line with no id, as before 0.14.
+    `space`, on a hub with spaces, is the sender's: a broadcast reaches only sessions that see it."""
     frm, to = _end(frm), _end(to)
     with MSG:
         MSGLOG.parent.mkdir(parents=True, exist_ok=True)
@@ -68,6 +69,8 @@ def post_message(frm, to, body: str, re_: int | None = None, verified: bool = Fa
         # verified reviewer may still mark a message to everyone urgent.
         if urgent and (m["to"] != "*" or verified):
             m["urgent"] = True
+        if space:
+            m["space"] = space
         with MSGLOG.open("a") as f:
             at = os.fstat(f.fileno()).st_size   # where this line starts: the session page seeks here
             f.write(json.dumps(m, ensure_ascii=False) + "\n")
@@ -105,9 +108,10 @@ def messages_for(who, after: int) -> tuple:
         return 0, []
     if after > len(lines):  # the log was cleared or rotated: everything in it is new
         after = 0
-    _rec_, mine, names, m0, _c0 = _scope(who)
+    rec, mine, names, m0, _c0 = _scope(who)
     if m0 > len(lines):  # the log was cleared: this session's start is "from the top" again
         m0 = 0
+    seen = session_scope(rec)  # a hub with spaces: a broadcast reaches the sessions that see its sender's space
     out = []
     for raw in lines[max(after, m0):]:
         try:
@@ -115,11 +119,31 @@ def messages_for(who, after: int) -> tuple:
         except ValueError:
             continue
         if m.get("to") == "*":
-            if not msg_from(m, mine, names):
+            if not msg_from(m, mine, names) and (seen is None or msg_space(m) in (None, *seen.spaces)):
                 out.append(m)
         elif msg_to(m, mine, names):
             out.append(m)
     return len(lines), out
+
+
+def msg_space(m: dict) -> str | None:
+    """The space a message was sent from, on a hub with spaces: None for the reviewer's own (every session may read
+    those); else the one recorded with it, else (a line from before spaces) its sender session's, else card_space."""
+    if m.get("from_id") == "user" or (not m.get("from_id") and m.get("from") == "user"):
+        return None
+    sp = m.get("space")
+    if isinstance(sp, str) and sp:
+        return sp
+    rec = ids.get(ROOT, m["from_id"]) if isinstance(m.get("from_id"), str) and m["from_id"] else None
+    return session_space(rec) if rec is not None else owner_space(None)
+
+
+def down_message_ok(text: str, frm_space: str, to_space: str) -> bool:
+    """Whether a message may go down: from a session of `frm_space` to one of `to_space`, a space that can't read
+    `frm_space` (work to personal). The owner's rule (design 16.7 b): only when the text passes the work-vocabulary
+    check. That check comes with the carry (S3), which replaces this function; until then nothing goes down, so a
+    hub can't be talked into carrying work words into personal by a message."""
+    return False
 
 
 def recent_messages(n: int = 30) -> list:
@@ -343,3 +367,7 @@ def wait_both(who, after: int, mafter: int, timeout: float, msgs: bool, wake: bo
             LISTENERS[key]["ts"] = time.time()
         if msgs:
             _listen(key, -1)
+
+
+# Upward names (pairing is above messages): bound at the end so the import cycle resolves, only called at run time.
+from hub.pairing import owner_space, session_scope, session_space  # noqa: E402

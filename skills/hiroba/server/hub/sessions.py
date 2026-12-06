@@ -12,6 +12,7 @@ from pathlib import Path
 import board
 import ids
 import sessionlog
+from hub import config
 from hub.config import BOARD_LOCK, LISTENERS, ROOT
 from hub.messages import MSG_LISTENERS, POLLS, POLLS_LOCK, _higher, _save_polls, fold_merged, msg_state, polls
 from hub.store import OWNERS, OWNERS_LOCK, load_owners
@@ -285,16 +286,23 @@ def start_migration(tries: int = 5, wait: float = 0.5) -> None:
             time.sleep(wait)
 
 
-def board_data() -> dict:
+def claim_space(c: dict) -> str:
+    """The space a claim was made in (board.claim keeps it with the claim); one without is the base's."""
+    sp = c.get("space")
+    return sp if isinstance(sp, str) and sp else config.BASE_SPACE
+
+
+def board_data(scope=None) -> dict:
     """The sessions on the board, keyed by id: {"sessions": {id: public() + beat + stat}, "claims", "now"}.
     A session is on it with a heartbeat from the last session_forget_days that did not end over an hour
-    ago, or a status in the same window whose session did not end over an hour after the status."""
+    ago, or a status in the same window whose session did not end over an hour after the status.
+    With a scope (a key's, on a hub with spaces) only the sessions and claims of the spaces it sees."""
     sync_sessions()
     now, fd = time.time(), forget_days()
     win = fd * 86400
     sessions = {}
     for rec in list(ids.load(ROOT)["sessions"].values()):
-        if rec.get("merged"):
+        if rec.get("merged") or (scope is not None and not scope.sees(rec)):
             continue
         b, s = ids.beat_of(ROOT, rec), _read_json(_status_file(rec["id"]))
         if not b.get("ts"):
@@ -310,14 +318,16 @@ def board_data() -> dict:
             s = {}
         if beat or s:
             sessions[rec["id"]] = {**ids.public(ROOT, rec, now, fd), "beat": beat, "stat": s}
-    claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now]
+    claims = [c for c in (_read_json(f) for f in CLAIMS.glob("*.json")) if c.get("expires", 0) > now
+              and (scope is None or claim_space(c) in scope.spaces)]
     return {"sessions": sessions, "claims": claims, "now": now}
 
 
-def board_api() -> dict:
+def board_api(scope=None) -> dict:
     """What /api/board answers: `beats` and `stats` still keyed by session name (its id when it has
-    none) for older clients, each entry with its `id`, plus `sessions`, a flat list with the ids."""
-    d = board_data()
+    none) for older clients, each entry with its `id`, plus `sessions`, a flat list with the ids.
+    `scope` as for board_data."""
+    d = board_data(scope)
     beats, stats, flat = {}, {}, []
     for id_, s in d["sessions"].items():
         key, b, st = s["name"] or id_, s["beat"], s["stat"]

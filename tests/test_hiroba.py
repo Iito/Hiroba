@@ -1,4 +1,5 @@
 import base64
+import copy
 import hashlib
 import html
 import http.server
@@ -6,6 +7,7 @@ import importlib
 import io
 import json
 import os
+import random
 import re
 import shutil
 import socket
@@ -6229,6 +6231,344 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("pair-space", self.call("GET", "/settings/machines")[1])
         # The stores of a hub without spaces: the one it always had, and no other file.
         self.assertEqual(sys.modules["hub.refs"]._spaces_ref, {})
+
+    # ---------- spaces (G1): sessions, claims, messages and clicks by space ----------
+
+    # A work session's every trace. "zqcv" is the id it is given (ids.new_id is pinned while it registers).
+    SESS_CANARY = ("zqcv", "zq-canary-sess", "zq-canary-sid", "zq-canary-host", "zq-canary-cwd", "zq-canary-branch",
+                   "zq canary prompt", "zq canary task", "zq-canary-card", "zq canary blocker", "zq canary point",
+                   "zq-canary-claim", "zq canary note", "zq canary message", "zq canary broadcast", "zq canary click",
+                   "zq canary unowned", "zq-canary-two", "acme-work")
+
+    def sessions_hub(self):
+        """spaces_hub, with prompts kept, a key whose space the config no longer has, and a personal world: two
+        personal sessions, a status, a claim, a message between them and a clicked card of theirs."""
+        P, W = self.spaces_hub()
+        self.call("POST", "/api/settings", {"features": {"prompts": True}})
+        self.s.save_devices(self.s.load_devices() + [{"id": "dg", "name": "old", "ip": "10.0.0.8",
+                                                       "token_sha": self.s.sha(("g" * 64).encode()), "space": "old-team"}])
+        for sid, name in (("p-sid", "p-sess"), ("p2-sid", "p2-sess")):
+            self.assertEqual(P("POST", "/api/beat", {"sid": sid, "state": "working", "name": name, "cwd": "/p/home",
+                                                    "branch": "main", "last_prompt": "personal prompt"})[0], 200)
+        self.assertEqual(P("POST", "/api/status", {"as": "p-sess", "task": "personal task", "card": "p-card.md"})[0], 200)
+        self.assertEqual(P("POST", "/api/claim", {"as": "p-sess", "card": "p-claim", "note": "personal note"})[0], 200)
+        self.assertEqual(P("POST", "/api/message", {"from": "p2-sess", "to": "p-sess", "body": "personal hello"})[0], 201)
+        code, d = P("POST", "/api/draft", {"platform": "decisions", "title": "p card", "content": CARD, "as": "p-sess"})
+        self.assertEqual(code, 201, d)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": d["path"], "action": "chose", "note": "a personal pick",
+                                                             "sha": self.sha(d["path"])}, headers=self.PAGE_FETCH)[0], 200)
+        return P, W
+
+    def seed_work_sessions(self, W):
+        """The work session and all it leaves: heartbeat (cwd, branch, host, prompt), status, claim, a message to another
+        work session and a broadcast, a card it posted and one nobody did, both clicked, and listeners."""
+        ids_mod = sys.modules["ids"]
+        with mock.patch.object(ids_mod, "new_id", lambda taken, names, pick=None: "zqcv"):
+            code, d = W("POST", "/api/beat", {"sid": "zq-canary-sid", "state": "working", "name": "zq-canary-sess",
+                                              "cwd": "/w/zq-canary-cwd", "branch": "zq-canary-branch", "host": "zq-canary-host",
+                                              "last_prompt": "ZQ canary prompt"})
+        self.assertEqual((code, d["id"]), (200, "zqcv"))
+        self.assertEqual(W("POST", "/api/beat", {"sid": "zq-canary-sid2", "state": "idle", "name": "zq-canary-two"})[0], 200)
+        self.assertEqual(W("POST", "/api/status", {"as": "zqcv", "task": "ZQ canary task", "card": "zq-canary-card.md",
+                                                   "blocker": "ZQ canary blocker", "points": ["ZQ canary point"]})[0], 200)
+        self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "zq-canary-claim", "note": "ZQ canary note"})[0], 200)
+        self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "zq-canary-two", "body": "ZQ canary message"})[0], 201)
+        self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "*", "body": "ZQ canary broadcast"})[0], 201)
+        code, d = W("POST", "/api/message", {"from": "zqcv", "to": "p-sess", "body": "ZQ canary down"})
+        self.assertEqual((code, d["error"]), (403, "down"))  # nothing goes down until S3's vocabulary check
+        code, d = W("POST", "/api/draft", {"platform": "decisions", "title": "zq-canary-card", "content": CARD, "as": "zqcv"})
+        self.assertEqual(code, 201, d)
+        (self.tmp / "decisions" / "zq-canary-unowned.md").write_text(CARD)
+        for rel, note in ((d["path"], "a ZQ canary click"), ("decisions/zq-canary-unowned.md", "a ZQ canary unowned")):
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)},
+                                       headers=self.PAGE_FETCH)[0], 200)
+        W("GET", "/api/wait?who=agent&after=-1&timeout=0")
+        W("GET", "/api/wait?as=zqcv&after=-1&mafter=99&timeout=0")
+
+    def sessions_battery(self, token, ip, n_work_msg):
+        """Every session route as one caller outside acme-work, in an order that runs the same on any hub: the raw
+        replies, status line and headers included, with the request each answers."""
+        hdr = {"Authorization": f"Bearer {token}"} if token is not None else {}
+        out = []
+
+        def ask(m, p, b=None):
+            out.append((f"{m} {p} {json.dumps(b) if b is not None else ''}", self.call(m, p, b, ip=ip, headers=hdr)[1]))
+        ask("POST", "/api/message", {"from": "p-sess", "re": n_work_msg, "body": "a reply"})  # the work message's number
+        for p in ("/api/board", "/api/summary", "/api/listening", "/api/session?as=zq-canary-sess", "/api/session?as=zqcv",
+                  "/api/session?sid=zq-canary-sid", "/api/session?sid=p-sid", "/api/session?as=zq-canary-two"):
+            ask("GET", p)
+        for b in ({"as": "zqcv"}, {"as": "p-sess", "sid": "zq-canary-sid"}, {"as": "zq-canary-sess"}, {"as": "zqcv", "end": True}):
+            ask("POST", "/api/session", b)
+        for who in ("p-sess", "zqcv", "zq-canary-two"):
+            ask("POST", "/api/status", {"as": who, "task": "personal task 2"})
+        ask("POST", "/api/claim", {"as": "p-sess", "card": "zq-canary-claim", "note": "mine"})
+        ask("POST", "/api/release", {"as": "p-sess", "card": "zq-canary-claim"})
+        ask("POST", "/api/release", {"as": "p-sess", "card": "zq-canary-claim"})
+        ask("POST", "/api/claim", {"as": "zqcv", "card": "p-claim"})
+        for to in ("zqcv", "zq-canary-sess", "zq-canary-two", "zq-canary", "*", "p2-sess"):
+            ask("POST", "/api/message", {"from": "p-sess", "to": to, "body": "hello"})
+        for p in ("/api/inbox?as=p-sess&after=0", "/api/inbox?as=zqcv", "/api/signal?as=p-sess", "/api/signal?as=zqcv",
+                  "/api/signal?as=p-sess&after=0&mafter=0", "/api/wait?as=p-sess&after=0&mafter=0&timeout=0",
+                  "/api/wait?who=agent&after=0&timeout=0", "/api/wait?as=zqcv&after=0&timeout=0",
+                  "/api/wait?as=zq-canary-two&after=0&timeout=0", "/api/listening", "/api/board", "/api/summary"):
+            ask("GET", p)
+        ask("POST", "/api/beat", {"sid": "p-sid", "state": "idle", "name": "p-sess"})
+        for p in ("/board", "/board/zqcv", "/board/p-sess", "/", "/decisions"):  # the pages: the reviewer's alone
+            ask("GET", p)
+        return out
+
+    def test_spaces_no_byte_of_a_work_session_reaches_a_personal_caller(self):
+        self.maxDiff = None
+        P, W = self.sessions_hub()
+        msgs, ids_mod = sys.modules["hub.messages"], sys.modules["ids"]
+        n_work_msg = len(self.s.jsonl_lines(self.s.MSGLOG)) + 1  # the work session's message to its peer, once seeded
+        frozen = time.time() + 5
+        callers = {"personal key": ("p" * 64, "10.0.0.9"), "shared token": ("secret-abc", "10.0.0.6"),
+                   "personal key from this machine": ("p" * 64, "127.0.0.1"), "no key from this machine": (None, "127.0.0.1"),
+                   "a key whose space the hub dropped": ("g" * 64, "10.0.0.9")}
+        saved = self.tmp.parent / (self.tmp.name + "-s0")
+        shutil.copytree(self.tmp, saved)
+        self.addCleanup(shutil.rmtree, saved, ignore_errors=True)
+        heard = (copy.deepcopy(self.s.LISTENERS), copy.deepcopy(self.s.MSG_LISTENERS))
+
+        class Frozen(datetime):  # a message's time stamp
+            @classmethod
+            def now(cls, tz=None):
+                return datetime.fromtimestamp(frozen, tz)
+
+        def restore():
+            shutil.rmtree(self.tmp)
+            shutil.copytree(saved, self.tmp)
+            for live, then in zip((self.s.LISTENERS, self.s.MSG_LISTENERS), heard):
+                live.clear()
+                live.update(copy.deepcopy(then))
+
+        def everyone():
+            got = {}
+            for who, (tok, ip) in callers.items():
+                rng = random.Random(7)  # the named sessions a battery registers get the same ids every run
+                new_id = ids_mod.new_id
+                sys.modules["hub.sessions"]._SWEEP_AT[0] = frozen
+                with mock.patch.object(time, "time", lambda: frozen), mock.patch.object(msgs, "datetime", Frozen), \
+                        mock.patch.object(ids_mod, "new_id", lambda t, n, pick=None: new_id(t, n, rng.choice)):
+                    got[who] = self.sessions_battery(tok, ip, n_work_msg)
+                restore()  # each caller starts from the same files and listeners
+            return got
+
+        before = everyone()
+        self.seed_work_sessions(W)
+        # Seeded: refresh the snapshot to this world, so each caller of `after` starts from it as well.
+        shutil.rmtree(saved)
+        shutil.copytree(self.tmp, saved)
+        heard = (copy.deepcopy(self.s.LISTENERS), copy.deepcopy(self.s.MSG_LISTENERS))
+        self.assertTrue(any(k.startswith("acme-work:") for k in self.s.LISTENERS))  # work listens, anonymously too
+        after = everyone()
+        # Line numbers of the shared logs are the one thing that moves: a reply's message id and cursors count every
+        # line, work's too (a count, never a word of them). Everything else is byte for byte what the same request got
+        # before acme-work had a session: absent, not hidden.
+        clean = lambda raw: re.sub(r'"(lines|msg_lines|click|msg|id|re)": \d+', r'"\1": N',
+                                   re.sub(r"\r\n(?:Date|Set-Cookie|Content-Length): [^\r]*", "", raw))  # (a session id is a string)
+        for who in before:
+            self.assertEqual(len(before[who]), len(after[who]))
+            # A word the battery itself sends (a name, an id) may come back from personal's own world (an error's echo,
+            # the personal session it registers under that name): the byte comparison above covers those. Every other
+            # trace of the work session must not be in any reply at all.
+            sent = " ".join(asked for asked, _ in after[who]).lower()
+            for (asked, a), (_, b) in zip(before[who], after[who]):
+                self.assertEqual(clean(a), clean(b), (who, asked))
+                for word in self.SESS_CANARY:
+                    if word not in sent:
+                        self.assertIsNone(re.search(rf"\b{re.escape(word)}\b", b.lower()), (who, asked, word))
+        # The personal world was really there: the battery is not a list of 401s.
+        board = json.loads(after["personal key"][1][1].split("\r\n\r\n", 1)[1])
+        self.assertEqual(sorted(s["name"] for s in board["sessions"]), ["p-sess", "p2-sess"])
+        self.assertEqual([c["card"] for c in board["claims"]], ["p-claim"])
+        self.assertIn("personal prompt", json.dumps(board))
+        inbox = json.loads(next(r for q, r in after["personal key"] if "/api/inbox?as=p-sess" in q).split("\r\n\r\n", 1)[1])
+        self.assertEqual([m["body"] for m in inbox["messages"]], ["personal hello"])
+        waited = json.loads(next(r for q, r in after["personal key"] if "who=agent" in q).split("\r\n\r\n", 1)[1])
+        self.assertEqual([json.loads(c)["note"] for c in waited["clicks"]], ["a personal pick"])
+        self.assertIn('"personal:agent": true', [r for q, r in after["personal key"] if q.startswith("GET /api/listening")][-1])
+        for who in ("personal key", "shared token", "personal key from this machine"):
+            pages = [r for q, r in after[who] if q.startswith("GET /board") or q in ("GET / ", "GET /decisions ")]
+            self.assertTrue(all(r.startswith(("HTTP/1.0 302", "HTTP/1.0 403")) for r in pages), who)
+        dropped = dict((q, r) for q, r in after["a key whose space the hub dropped"])
+        self.assertIn("this key's space isn't on this hub", dropped['POST /api/status {"as": "p-sess", "task": "personal task 2"}'])
+        self.assertIn('"sessions": []', dropped["GET /api/board "])
+
+    def test_spaces_a_host_session_id_of_another_space_is_never_named(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        # Registering a sid that work already holds: the one reply that differs from a free sid, since two sessions
+        # can't share one. It names nothing: a sid is the host's own secret id, and this says only that it is taken.
+        for path, body in (("/api/beat", {"sid": "zq-canary-sid", "state": "idle", "name": "p"}),
+                           ("/api/session", {"sid": "zq-canary-sid", "kind": "claude"})):
+            code, d = P("POST", path, body)
+            self.assertEqual((code, d["message"]), (403, "that session id belongs to another machine"), path)
+            self.assertNotIn("zqcv", json.dumps(d))
+        # A card and its findings are shared until cards get spaces (C1), but the session that owns one stays unnamed.
+        code, d = W("POST", "/api/draft", {"platform": "findings", "title": "zq findings", "as": "zqcv",
+                                           "content": "Destination: x\n\n## F1. Something\n\nDetail.\n"})
+        self.assertEqual(code, 201, d)
+        code, out = P("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x", "as": "p-sess"})
+        self.assertEqual((code, out), (403, "forbidden: another session owns this card; only its session marks its findings"))
+        self.assertIn("zq-canary-sess owns", W("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x",
+                                                                         "as": "zq-canary-two"})[1])
+        code, out = P("POST", "/api/draft", {"platform": "findings", "title": "zq findings", "as": "p-sess", "overwrite": True,
+                                             "content": "Destination: x\n\n## F1. Something\n\nDetail.\n"})
+        self.assertEqual((code, out["owner"], out["owner_id"]), (201, "another session", ""))
+        self.assertEqual(self.s.card_owners()[d["path"]][2], "zqcv")  # and it stays work's
+
+    def test_spaces_a_work_key_sees_personal_sessions_acts_only_as_its_own_and_messages_go_up_not_down(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        # Work reads personal: its board has both spaces' sessions and claims; personal's has its own alone.
+        board = W("GET", "/api/board")[1]
+        self.assertEqual(sorted(s["name"] for s in board["sessions"]), ["p-sess", "p2-sess", "zq-canary-sess", "zq-canary-two"])
+        self.assertEqual(sorted(c["card"] for c in board["claims"]), ["p-claim", "zq-canary-claim"])
+        pid = board["beats"]["p-sess"]["id"]
+        self.assertEqual(W("GET", f"/api/session?as={pid}")[1]["name"], "p-sess")  # who an id is: any session it sees
+        self.assertEqual(W("GET", "/api/summary")[1]["sessions"]["live"], 4)
+        self.assertEqual(P("GET", "/api/summary")[1]["sessions"]["live"], 2)
+        # It acts only as its own: writing as a personal session would write down.
+        self.assertEqual(W("POST", "/api/status", {"as": pid, "task": "work words"})[0], 403)  # (another machine's key)
+        S = lambda m, p, b=None: self.agent(m, p, b, token="secret-abc", ip="10.0.0.6")  # the shared token: personal
+        sid_ = S("POST", "/api/beat", {"sid": "s-sid", "state": "idle", "name": "s-sess"})[1]["id"]
+        S("POST", "/api/status", {"as": sid_, "task": "shared task"})
+        code, d = W("POST", "/api/status", {"as": sid_, "task": "work words"})  # any key may act as it, but not from work
+        self.assertEqual((code, d["error"], d["message"]), (403, "not-yours", f"s-sess · {sid_} belongs to another space"))
+        for b in ({"from": sid_, "to": "*", "body": "work words"}, {"as": sid_, "card": "x"}):
+            self.assertEqual(W("POST", "/api/message" if "from" in b else "/api/claim", b)[0], 403)
+        # Its host session id, from a work key: the session moves up into work, as a shared one moves to a paired key.
+        self.assertEqual(W("POST", "/api/beat", {"sid": "s-sid", "state": "idle", "name": "s-sess"})[1]["id"], sid_)
+        self.assertNotIn("s-sess", json.dumps(P("GET", "/api/board")[1]))
+        self.assertIn("shared task", json.dumps(W("GET", "/api/board")[1]))
+        self.assertEqual(P("GET", "/api/board")[1]["stats"]["p-sess"]["task"], "personal task")
+        # By name it finds only its own sessions, as a name always did: one called p-sess is a new work session.
+        self.assertEqual(W("POST", "/api/status", {"as": "p-sess", "task": "work words"})[1]["id"] != pid, True)
+        self.assertNotIn("work words", json.dumps(P("GET", "/api/board")[1]))
+        # Up: a personal broadcast reaches work sessions; across: work to work. Down: refused, with the reason.
+        self.assertEqual(P("POST", "/api/message", {"from": "p-sess", "to": "*", "body": "personal news"})[0], 201)
+        got = [m["body"] for m in W("GET", "/api/inbox?as=zq-canary-two&after=0")[1]["messages"]]
+        self.assertEqual(got, ["ZQ canary message", "ZQ canary broadcast", "personal news"])
+        self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news"])
+        code, d = W("POST", "/api/message", {"from": "zqcv", "to": "p2-sess", "body": "work words"})
+        self.assertEqual(code, 403)
+        self.assertEqual(d["error"], "down")
+        self.assertIn("is a personal session, and personal doesn't read acme-work", d["message"])
+        self.assertIn("work-vocabulary check", d["message"])
+        # A reply obeys the same rule: work answering the personal broadcast would go down.
+        n = len(self.s.jsonl_lines(self.s.MSGLOG))
+        self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "re": n, "body": "work words"})[1]["error"], "down")
+        self.assertNotIn("work words", self.s.MSGLOG.read_text())
+        # The hook S3 replaces: when it lets the text through, the message goes down.
+        with mock.patch.object(sys.modules["hub.handler"], "down_message_ok", lambda text, frm, to: (frm, to) == ("acme-work", "personal")):
+            self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "p2-sess", "body": "checked words"})[0], 201)
+        self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news", "checked words"])
+        # Every message line of a hub with spaces says where it came from; a line from before spaces goes by its sender.
+        lines = self.s.jsonl_lines(self.s.MSGLOG)
+        self.assertEqual({json.loads(l).get("space") for l in lines[1:]}, {"personal", "acme-work"})
+        self.s.MSGLOG.write_text("".join(json.dumps({k: v for k, v in json.loads(l).items() if k != "space"}) + "\n" for l in lines))
+        self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news", "checked words"])
+        self.assertEqual([m["body"] for m in W("GET", "/api/inbox?as=zq-canary-two&after=0")[1]["messages"]],
+                         ["ZQ canary message", "ZQ canary broadcast", "personal news"])
+
+    def test_spaces_claims_are_seen_and_contested_only_within_the_view(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        # Personal can't see work's claim on zq-canary-claim: it claims the name in its own space, and is told nothing.
+        # (Refusing would confirm a guessed work name: "is anyone at work on acme-migration?". So the claim of a space
+        # nobody below can see is not there for them, and the two spaces coordinate apart, as they must.)
+        code, d = P("POST", "/api/claim", {"as": "p-sess", "card": "zq-canary-claim"})
+        self.assertEqual((code, d["claim"]["owner"]), (200, "p-sess"))
+        # Work sees both, so a second work session meets work's claim (and personal's would hold it too).
+        code, d = W("POST", "/api/claim", {"as": "zq-canary-two", "card": "zq-canary-claim"})
+        self.assertEqual((code, d["claim"]["owner_id"]), (409, "zqcv"))
+        self.assertEqual(W("POST", "/api/release", {"as": "zqcv", "card": "zq-canary-claim"})[1]["result"], "released")
+        code, d = W("POST", "/api/claim", {"as": "zq-canary-two", "card": "zq-canary-claim"})
+        self.assertEqual((code, d["claim"]["owner"]), (409, "p-sess"))  # personal's claim holds it for work too
+        code, d = W("POST", "/api/release", {"as": "zq-canary-two", "card": "zq-canary-claim"})
+        self.assertEqual((code, d["result"], d["claim"]["owner"]), (409, "held", "p-sess"))
+        code, d = W("POST", "/api/claim", {"as": "zq-canary-two", "card": "p-claim"})
+        self.assertEqual((code, d["claim"]["note"]), (409, "personal note"))
+        # Work's claims sit in files of their own; the base keeps the names it always had.
+        board_py = sys.modules["board"]
+        self.assertEqual(board_py.read(board_py.claim_file(self.tmp, "p-claim"))["owner"], "p-sess")
+        self.assertEqual(board_py.read(board_py.claim_file(self.tmp, "zq-canary-claim", "acme-work")), {})  # released
+        self.assertEqual(P("POST", "/api/release", {"as": "p-sess", "card": "zq-canary-claim"})[1]["result"], "released")
+
+    def test_spaces_clicks_reach_only_the_waiters_that_see_the_cards_space(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        notes = lambda caller, q: [json.loads(c)["note"] for c in caller("GET", q)[1]["clicks"]]
+        # A work key's anonymous waiter gets work's clicks (owned, and on a card nobody owns: card_space, by default
+        # the most restricted space) and personal's; a personal one only personal's.
+        self.assertEqual(notes(W, "/api/wait?who=x&after=0&timeout=0"), ["a personal pick", "a ZQ canary click", "a ZQ canary unowned"])
+        self.assertEqual(notes(P, "/api/wait?who=x&after=0&timeout=0"), ["a personal pick"])
+        self.assertEqual(notes(P, "/api/wait?as=p-sess&after=0&timeout=0"), ["a personal pick"])
+        self.assertEqual(notes(W, "/api/wait?as=zqcv&after=0&timeout=0"), ["a ZQ canary click", "a ZQ canary unowned"])
+        self.assertEqual(notes(W, "/api/wait?as=zq-canary-two&after=0&timeout=0"), ["a ZQ canary unowned"])
+        self.assertEqual(P("GET", "/api/signal?as=p-sess&after=0&mafter=0")[1]["pending"], 2)  # its click, the message
+        # Each click carries its space, fixed when it was made.
+        self.assertEqual([e.get("space") for e in self.log()], ["personal", "acme-work", "acme-work"])
+        # A line from before spaces (no space recorded): its owner session's space, else its card's.
+        lines = self.s.jsonl_lines(self.s.DECISIONS)
+        self.s.DECISIONS.write_text("".join(json.dumps({k: v for k, v in json.loads(l).items() if k != "space"}) + "\n" for l in lines))
+        self.assertEqual(notes(P, "/api/wait?who=x&after=0&timeout=0"), ["a personal pick"])
+        self.assertEqual(notes(W, "/api/wait?as=zqcv&after=0&timeout=0"), ["a ZQ canary click", "a ZQ canary unowned"])
+        # An admin who sends unlabelled cards to personal (card_space): a click nobody owns then reaches personal too.
+        self.s.config.SPACES_CONF["card_space"] = "personal"
+        (self.tmp / "decisions" / "loose.md").write_text(CARD)
+        self.call("POST", "/api/decision", {"path": "decisions/loose.md", "action": "chose", "note": "a loose pick",
+                                            "sha": self.sha("decisions/loose.md")}, headers=self.PAGE_FETCH)
+        self.assertEqual(self.log()[-1]["space"], "personal")
+        self.assertIn("a loose pick", notes(P, "/api/wait?who=x&after=0&timeout=0"))
+
+    def test_spaces_the_reviewer_sees_every_space(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        for hdr in (self.PAGE_FETCH, None):  # a browser on this machine with no passcode, then a signed-in one
+            hdr = hdr or self.signed_in()
+            board = self.jcall("GET", "/api/board", headers=hdr)[1]
+            self.assertEqual(len(board["sessions"]), 4)
+            self.assertEqual(board["stats"]["zq-canary-sess"]["task"], "ZQ canary task")
+            self.assertIn("ZQ canary task", self.call("GET", "/board", headers=hdr)[1])
+            self.assertIn("zq-canary-cwd", self.call("GET", "/board/zqcv", headers=hdr)[1])
+            self.assertEqual(self.jcall("GET", "/api/listening", headers=hdr)[1].keys() >= {"zqcv", "acme-work:agent"}, True)
+            self.assertEqual(len(self.jcall("GET", "/api/wait?after=0&timeout=0", headers=hdr)[1]["clicks"]), 3)
+        # With no passcode, an agent on this machine is no browser: the pages turn it away on a hub with spaces.
+        # (the passcode set above goes, to see this machine's agent at the pages)
+        (self.tmp / ".review" / "reviewer.json").unlink()
+        for path in ("/board", "/board/zqcv", "/", "/decisions", "/decisions/zq-canary-card.md"):
+            self.assertEqual(self.call("GET", path)[0], 403, path)
+            self.assertEqual(self.call("GET", path, headers=self.PAGE_FETCH)[0], 200, path)
+        self.assertEqual(self.call("GET", "/settings/machines")[0], 200)
+        self.assertEqual(self.call("GET", "/ref")[0], 200)
+
+    def test_sessions_change_nothing_until_the_config_sets_spaces(self):
+        self.s.config.TOKEN = "secret-abc"
+        a = lambda m, p, b=None: self.agent(m, p, b)
+        a("POST", "/api/beat", {"sid": "s1", "state": "idle", "name": "one"})
+        a("POST", "/api/beat", {"sid": "s2", "state": "idle", "name": "two"})
+        a("POST", "/api/claim", {"as": "one", "card": "c"})
+        a("POST", "/api/message", {"from": "one", "to": "two", "body": "hi"})
+        a("POST", "/api/message", {"from": "one", "to": "*", "body": "all"})
+        self.assertEqual(self.call("POST", "/api/decision", {"path": "decisions/[decision] pr 7.md", "action": "chose", "note": "a",
+                                                             "sha": self.sha("decisions/[decision] pr 7.md")})[0], 200)
+        a("GET", "/api/wait?who=agent&after=0&timeout=0")
+        # No line, claim or listener carries a space; the claim file has the name it always had.
+        self.assertNotIn('"space"', self.s.MSGLOG.read_text() + self.s.DECISIONS.read_text())
+        board_py = sys.modules["board"]
+        self.assertEqual(board_py.claim_file(self.tmp, "c"), self.tmp / ".claims" / (hashlib.sha1(b"c").hexdigest()[:16] + ".json"))
+        self.assertNotIn("space", board_py.read(board_py.claim_file(self.tmp, "c")))
+        self.assertIn("agent", self.s.LISTENERS)
+        self.assertEqual(self.api("/api/listening"), {"agent": True})
+        # This machine's agent still reads the pages; every scope is None.
+        self.assertEqual(self.call("GET", "/board")[0], 200)
+        self.assertIn('"name": "two"', self.call("GET", "/api/board", headers={"Authorization": "Bearer secret-abc"})[1])
+        pairing = sys.modules["hub.pairing"]
+        self.assertIsNone(pairing.key_scope(None))
+        self.assertIsNone(pairing.session_scope({"owner": "dev:x"}))
 
     def test_only_hub_refs_opens_a_reference_store(self):
         # The gate holds only if every way to a store passes through refs.view(): nothing else may open one.
