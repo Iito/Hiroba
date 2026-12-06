@@ -184,21 +184,23 @@ def stats_of(bd: dict) -> list:
     return [s["stat"] for s in bd["sessions"].values() if s.get("stat")]
 
 
-def card_owners(claims: list | None = None, stats=None) -> dict:
+def card_owners(claims: list | None = None, stats=None, keep=None) -> dict:
     """{rel: (label, how, id)} for every card with a known owner. how is "posted" (the session that
-    posted it over /api/draft), else "claimed" (a live claim), else "working" (the newest status
-    whose --card is this card). id is the owner's hub id, "" when the entry never resolved to a
-    session. The label is the session's current name when its id is still known. Pass a
-    board_data()'s claims and stats_of() to skip reading them again."""
+    posted it over /api/draft), else "claimed" (a live claim; the earliest of two), else "working" (the
+    newest status whose --card is this card). id is the owner's hub id, "" when the entry never resolved
+    to a session. The label is the session's current name when its id is still known. Pass a
+    board_data()'s claims and stats_of() to skip reading them again. `keep(rel, id)`, on a hub with
+    spaces, says which claiming or working sessions count (a post always does)."""
     if claims is None or stats is None:
         bd = board_data()
         claims, stats = bd["claims"], stats_of(bd)
+    ok = keep or (lambda rel, oid: True)
     out = {}
     for s in sorted(stats.values() if isinstance(stats, dict) else stats, key=lambda s: s.get("ts", 0)):
-        if s.get("card") and s.get("name"):
+        if s.get("card") and s.get("name") and ok(s["card"], str(s.get("id") or "")):
             out[s["card"]] = (s["name"], "working", str(s.get("id") or ""))
-    for c in claims:
-        if c.get("card") and c.get("owner"):
+    for c in sorted(claims, key=lambda c: -c.get("since", 0) if isinstance(c.get("since"), (int, float)) else 0):
+        if c.get("card") and c.get("owner") and ok(c["card"], str(c.get("owner_id") or "")):
             out[c["card"]] = (c["owner"], "claimed", str(c.get("owner_id") or ""))
     for rel, o in load_owners().items():
         if isinstance(o, dict) and o.get("owner"):
@@ -335,12 +337,15 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
     returns None until the card is reopened (_replay). With `confirmed` (the click came through Confirm prod go)
     the entry carries "confirmed": true, so an agent can check that a prod go was confirmed."""
     snapshot(rel, data)
-    label, _how, oid = card_owners().get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
+    # On a hub with spaces the click carries its card's space (refs.card_space: its poster's, else card_space), fixed
+    # now: who may wait for it (clicks_for) never depends on files that change later. A session that only claims the
+    # card or works on it owns the click only when its space sees the card's; else the click goes, unowned, to the
+    # waiters that see it.
+    space = card_space(rel) if config.SPACES_CONF else ""
+    keep = sees_card(space) if space else None
+    label, _how, oid = card_owners(keep=keep).get(rel, ("", "", ""))  # read before taking LOCK: it only reads other files
     owner_rec = ids.get(ROOT, oid) if oid else None
     owner_live = owner_rec is not None and ids.is_live(ROOT, owner_rec, forget_days=forget_days())
-    # On a hub with spaces the click carries its space, fixed now: who may wait for it (clicks_for) never depends on
-    # files that change later. Its owner session's space, else its card's (refs.card_space).
-    space = (session_space(owner_rec) if owner_rec is not None else card_space(rel)) if config.SPACES_CONF else ""
     with LOCK:
         REVIEW.mkdir(exist_ok=True)
         state = load_state()
@@ -419,13 +424,21 @@ def new_clicks(after: int, scope=None) -> tuple:
 
 def click_space(e: dict) -> str:
     """The space of a click, on a hub with spaces: the one recorded with it, else (a line from before spaces) its
-    owner session's, else its card's (refs.card_space, by default the most restricted space)."""
+    card's (refs.card_space: its poster's, else card_space)."""
     sp = e.get("space") if isinstance(e, dict) else None
     if isinstance(sp, str) and sp:
         return sp
-    oid = e.get("owner_id") if isinstance(e, dict) else None
-    rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
-    return session_space(rec) if rec is not None else card_space(str(e.get("path") or "") if isinstance(e, dict) else "")
+    return card_space(str(e.get("path") or "") if isinstance(e, dict) else "")
+
+
+def sees_card(space: str):
+    """card_owners' keep for a card of `space`: a session that claims it or works on it owns its clicks only when its
+    own space sees that space; else the click goes, unowned, to the waiters that do."""
+    def keep(rel, oid):
+        rec = ids.get(ROOT, oid) if oid else None
+        scope = session_scope(rec) if rec is not None else None
+        return scope is not None and space in scope.spaces
+    return keep
 
 
 def _from_end(after: int) -> int:
@@ -510,7 +523,7 @@ def wait_clicks(who: str, after: int, timeout: float, scope=None) -> dict:  # `w
 
 # Upward names (store is below refs/sessions/settings): bound at the end so the import cycle resolves,
 # these are only called at run time, never at import.
-from hub.pairing import listener_key, session_scope, session_space  # noqa: E402
+from hub.pairing import listener_key, session_scope  # noqa: E402
 from hub.refs import _load_props, _save_props, card_space, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402

@@ -6630,7 +6630,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(notes(W, "/api/wait?as=zqcv&after=0&timeout=0"), ["a ZQ canary click", "a ZQ canary unowned"])
         self.assertEqual(notes(W, "/api/wait?as=zq-canary-two&after=0&timeout=0"), ["a ZQ canary unowned"])
         self.assertEqual(P("GET", "/api/signal?as=p-sess&after=0&mafter=0")[1]["pending"], 2)  # its click, the message
-        # Each click carries its space, fixed when it was made.
+        # Each click carries its card's space, fixed when it was made.
         self.assertEqual([e.get("space") for e in self.log()], ["personal", "acme-work", "acme-work"])
         # A line from before spaces (no space recorded): its owner session's space, else its card's.
         lines = self.s.jsonl_lines(self.s.DECISIONS)
@@ -6644,6 +6644,24 @@ class HirobaTest(unittest.TestCase):
                                             "sha": self.sha("decisions/loose.md")}, headers=self.PAGE_FETCH)
         self.assertEqual(self.log()[-1]["space"], "personal")
         self.assertIn("a loose pick", notes(P, "/api/wait?who=x&after=0&timeout=0"))
+        # A personal session that claims a card of work's (here one nobody posted: card_space) doesn't get its click: the
+        # click goes, unowned, to the waiters that see work. A card a personal session posted stays its own.
+        self.s.config.SPACES_CONF["card_space"] = self.WORK
+        rel = "decisions/acme-unposted.md"
+        (self.tmp / rel).write_text(CARD)
+        self.assertEqual(P("POST", "/api/claim", {"as": "p-sess", "card": rel})[0], 200)
+        (self.tmp / "decisions" / "p-loose.md").write_text(CARD)
+        self.s.set_owner("decisions/p-loose.md", "p-sess", "", P("GET", "/api/board")[1]["beats"]["p-sess"]["id"])
+        self.assertEqual(W("POST", "/api/claim", {"as": "zq-canary-two", "card": rel})[0], 409)  # (personal's claim holds it)
+        for path, note in ((rel, "a ZQ acme unposted"), ("decisions/p-loose.md", "a personal loose")):
+            self.call("POST", "/api/decision", {"path": path, "action": "chose", "note": note, "sha": self.sha(path)}, headers=self.PAGE_FETCH)
+        line = self.log()[-2]
+        self.assertEqual((line["space"], "owner" in line, "owner_id" in line), ("acme-work", False, False))
+        self.assertNotIn("a ZQ acme unposted", notes(P, "/api/wait?as=p-sess&after=0&timeout=0"))
+        self.assertNotIn("a ZQ acme unposted", notes(P, "/api/wait?who=x&after=0&timeout=0"))
+        self.assertIn("a ZQ acme unposted", notes(W, "/api/wait?as=zq-canary-two&after=0&timeout=0"))
+        self.assertEqual(self.log()[-1]["space"], "personal")
+        self.assertIn("a personal loose", notes(P, "/api/wait?as=p-sess&after=0&timeout=0"))
 
     def test_spaces_the_reviewer_sees_every_space(self):
         P, W = self.sessions_hub()
