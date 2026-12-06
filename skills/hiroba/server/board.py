@@ -593,6 +593,8 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn" if ex.get("ignored") else "ok", f"hub exposure: {ex['line']}",
                 "allowed_macs in the hub's config is ignored: list the machines' addresses in allowed_ips"
                 if ex.get("ignored") else "")
+        if isinstance(ex.get("spaces_open"), str):
+            say("warn", f"hub: {ex['spaces_open']}", "set a reviewer passcode on the hub: python3 serve.py set-passcode")
     mine = _plugin_version()
     code, body = _probe(url, "/api/update", token)
     if code == 200 and mine:

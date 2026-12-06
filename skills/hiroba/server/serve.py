@@ -82,7 +82,7 @@ from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, 
         resolved_line, unanswered)
 from hub.settings import (FEATURES, FORGET_RANGE, SETTINGS, TONES, _apply_platform, _forget_days_of,  # noqa: F401
         auto_color, clean_settings, default_settings, feature, forget_days, lan_default, lan_open, load_settings,  # noqa: F401
-        migrate_lan, pinfo, platform_table, save_settings, settings_api)
+        migrate_lan, pinfo, platform_table, save_settings, settings_api, SPACES_OPEN)
 from hub.sessions import (BEAT_STATES, CLAIMS, RESERVED_NAMES, SESSIONS, SID_RE, _read_json, _status_file,  # noqa: F401
         _status_owner, _SWEEP_AT, agent_name, board_api, board_data, migrate_ids, purge_sessions, sender_name,
         start_migration, sync_sessions)
@@ -147,6 +147,8 @@ def main() -> None:
     same = refs.check_spaces()  # two spaces that turn out to be one store (the same file or table): stop
     if same:
         sys.exit(f"refusing to start: spaces share a store: {same}")
+    if config.SPACES_CONF and not reviewer_required():
+        print(f"WARNING: {SPACES_OPEN}. Set a reviewer passcode: python3 serve.py set-passcode", flush=True)
     _load_versions()
     start_migration()
     migrate_lan()  # write down whether other machines are let in, once, before the first request

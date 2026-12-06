@@ -6058,6 +6058,40 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(alive)
         self.assertEqual(done, [200])
 
+    def test_spaces_on_a_hub_with_no_passcode_are_called_out_wherever_exposure_shows(self):
+        warning = "spaces are on and this hub has no passcode: any process on this machine can read every space"
+        self.assertNotIn("spaces_open", self.api("/api/settings")["exposure"])  # no spaces: nothing to say
+        self.spaces_hub()
+        self.assertEqual(self.api("/api/settings")["exposure"]["spaces_open"], warning)
+        self.assertIn(f"Warning: {warning}.", self.call("GET", "/settings/machines")[1])
+        url = self.live()
+        (self.tmp / "doc.json").write_text(json.dumps({"url": url, "token": "secret-abc"}))
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}, "HIROBA_CONFIG": str(self.tmp / "doc.json")}
+        out = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env=env, capture_output=True, text=True, timeout=30).stdout
+        self.assertIn(f"warn  hub: {warning}", out)
+        # The hub says it at start, too.
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        (self.tmp / "sp.json").write_text(json.dumps({"spaces": {"personal": {}, "work": {"reads": ["personal"]}}}))
+        serve_env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "sp.json"), "HIROBA_DATABASE_URL": "memory:",
+                     "HIROBA_PORT": str(port), "HIROBA_HOST": "127.0.0.1"}
+        p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=serve_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        said = []
+        reader = threading.Thread(target=lambda: said.extend(iter(p.stdout.readline, "")), daemon=True)
+        reader.start()
+        deadline = time.time() + 15
+        while time.time() < deadline and not any("Serving" in l for l in said):
+            time.sleep(0.05)
+        p.terminate()
+        p.wait(10)
+        reader.join(5)
+        self.assertIn(f"WARNING: {warning}. Set a reviewer passcode: python3 serve.py set-passcode\n", said)
+        # With a passcode set, it goes away.
+        cookie = self.signed_in()
+        self.assertNotIn("spaces_open", self.api("/api/settings", **cookie)["exposure"])
+
     def test_spaces_decisions_and_proposals_land_in_their_space(self):
         P, W = self.spaces_hub()
         refs = sys.modules["hub.refs"]

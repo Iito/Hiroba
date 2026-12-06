@@ -317,8 +317,15 @@ def exposure() -> dict:
     https = bool(config.TRUSTED_PROXIES and config.HOST_NAMES)
     line = (f"Reachable from {reach} · sign-in: {sign_in} · agent keys: {' and '.join(keys)}"
             + (" · HTTPS through the proxy" if https else " · no HTTPS proxy"))
+    # Spaces keep a personal key out of work, but with no passcode the Reference page trusts any browser here, and an
+    # agent here can pass for one: say so wherever exposure is shown (Settings, board.py doctor, the start log).
+    spaces_open = bool(config.SPACES_CONF) and not reviewer.reviewer_required()
     return {"reach": reach, "sign_in": sign_in, "paired": paired, "shared_token": bool(config.TOKEN) and not config.DEV,
-            "https": https, "ignored": list(config.LEGACY_ALLOWLIST), "line": line}
+            "https": https, "ignored": list(config.LEGACY_ALLOWLIST), "line": line,
+            **({"spaces_open": SPACES_OPEN} if spaces_open else {})}
+
+
+SPACES_OPEN = "spaces are on and this hub has no passcode: any process on this machine can read every space"
 
 
 def settings_api() -> dict:
