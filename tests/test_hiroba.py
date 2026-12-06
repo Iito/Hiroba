@@ -6118,13 +6118,13 @@ class HirobaTest(unittest.TestCase):
         self.s.config.SPACES_CONF = self.s.config.parse_spaces(
             {"personal": {}, "a": {"database_url": f"sqlite:{self.tmp / 'one.sqlite3'}", "reads": ["personal"]},
              "b": {"database_url": f"sqlite:{self.tmp / 'same.sqlite3'}", "reads": ["personal"]}}, card_space="a")
-        # Both read their identity before either compares: the overlap that per-space locks allow.
-        import ref as refmod
-        gate, real = threading.Barrier(2, timeout=5), refmod.SqliteStore.identity
+        # Both have read their own store's identity, and wait for each other where each reads the base's: past that
+        # point the two run the comparison side by side, the overlap that per-space locks allow.
+        gate, real = threading.Barrier(2, timeout=10), refmod.SqliteStore.identity
 
         def identity(st):
             got = real(st)
-            if st.path != str(self.s.ROOT / ".review" / "reference.sqlite3"):
+            if st.path == str(self.s.ROOT / ".review" / "reference.sqlite3"):
                 try:
                     gate.wait()
                 except threading.BrokenBarrierError:
