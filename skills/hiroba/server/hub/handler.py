@@ -944,6 +944,11 @@ class Handler(BaseHTTPRequestHandler):
         rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False)
         if rec is None:
             return
+        scope = self.session_scope()
+        if scope is not None and refs.card_home(rel.as_posix()) != scope.home:
+            # On a hub with spaces only the card's own space marks its findings: anyone else is told what a session
+            # of another space holding the card is told, before the card is read (so no item id comes back either).
+            return self.send(403, b"forbidden: another session owns this card; only its session marks its findings", "text/plain")
         held = card_owners().get(rel.as_posix())
         if held and not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
             return self.send(403, f"forbidden: {self.owner_label(held)} owns this card; only its session marks its findings".encode(), "text/plain")
@@ -963,10 +968,10 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def may_overwrite(rel: str, scope, rec) -> bool:
         """Whether a caller of `scope` (posting as `rec`, or None) may overwrite card `rel` on a hub with spaces: only in
-        the card's own space (refs.card_space), and then as the session that posted it, as one holding a live claim on
+        the card's own space (refs.card_home: its posted space, else card_space, never a claim), and then as the session that posted it, as one holding a live claim on
         it in that space, or when no session of that space is recorded as its poster. Only the caller's own space is
         consulted, so the answer depends on nothing it can't see."""
-        if scope.home is None or refs.card_space(rel) != scope.home:
+        if scope.home is None or refs.card_home(rel) != scope.home:
             return False
         o = load_owners().get(rel)
         poster = ids.get(ROOT, o["owner_id"]) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None

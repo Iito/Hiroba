@@ -6644,6 +6644,41 @@ class HirobaTest(unittest.TestCase):
             sys.modules["hub.sessions"].mark_spaces()
         self.assertFalse((self.tmp / ".review" / "spaces.json").exists())
 
+    def test_spaces_only_a_cards_own_space_writes_to_it_and_claims_lift_only_its_clicks(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)
+        no = (403, "forbidden: another session owns this card; only its session marks its findings")
+        fin = "Destination: x\n\n### F1. Something\n\nSeverity: high\nDetail.\n"
+        # A findings card work posted without naming a session, and one written straight into the folder (card_space,
+        # acme-work here): personal marks neither, and learns no item id; work marks both.
+        code, d = W("POST", "/api/draft", {"platform": "findings", "title": "acme findings", "content": fin})
+        self.assertEqual(code, 201, d)
+        (self.tmp / "findings" / "on-disk.md").write_text(fin)
+        for rel in (d["path"], "findings/on-disk.md"):
+            before = (self.tmp / rel).read_text()
+            for item in ("F1", "F9"):
+                self.assertEqual(P("POST", "/api/finding", {"path": rel, "item": item, "kind": "withdrawn", "ref": "no", "as": "p-sess"}),
+                                 no, (rel, item))
+            self.assertEqual((self.tmp / rel).read_text(), before)
+            self.assertEqual(W("POST", "/api/finding", {"path": rel, "item": "F1", "kind": "fixed", "ref": "done", "as": "zqcv"})[0], 200)
+        # With card_space personal, a card on disk is personal's to write, whatever work claims (no oracle): both answer
+        # alike. Work's claim still lifts the card's clicks to work (the promotion), never down.
+        self.s.config.SPACES_CONF["card_space"] = "personal"
+        for t, claimed in (("disk-a", True), ("disk-b", False)):
+            (self.tmp / "decisions" / f"{t}.md").write_text(CARD)
+            if claimed:
+                self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": f"decisions/{t}.md"})[0], 200)
+            self.assertEqual(sys.modules["hub.refs"].card_space(f"decisions/{t}.md"), self.WORK if claimed else "personal")
+        (self.tmp / "decisions" / "disk-c.md").write_text(CARD)
+        self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "decisions/disk-c.md"})[0], 200)
+        self.call("POST", "/api/decision", {"path": "decisions/disk-c.md", "action": "chose", "note": "a ZQ lifted",
+                                            "sha": self.sha("decisions/disk-c.md")}, headers=self.PAGE_FETCH)
+        self.assertEqual((self.log()[-1]["space"], self.log()[-1]["owner_id"]), (self.WORK, "zqcv"))
+        self.assertNotIn("ZQ lifted", json.dumps(P("GET", "/api/wait?who=x&after=0&timeout=0")[1]))
+        got = [P("POST", "/api/draft", {"platform": "decisions", "title": t, "content": "P", "as": "p-sess", "overwrite": True})
+               for t in ("disk-a", "disk-b")]
+        self.assertEqual([(c, r["owner"]) for c, r in got], [(201, "p-sess")] * 2)
+
     def test_spaces_claims_are_seen_and_contested_only_within_the_view(self):
         P, W = self.sessions_hub()
         self.seed_work_sessions(W)
