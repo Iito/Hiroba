@@ -665,7 +665,7 @@ class SocketSource(KeySource):
 
 
 KEYCHAIN_SERVICE = "hiroba-master-key"
-KEYCHAIN_ACCOUNT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+KEYCHAIN_ACCOUNT = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")  # never a leading "-": security would read an option
 
 
 class KeychainSource(KeySource):
@@ -681,7 +681,7 @@ class KeychainSource(KeySource):
 
     def __init__(self, account: str = "", run=None):
         if account and not KEYCHAIN_ACCOUNT.match(account):
-            raise ValueError("encryption.key: keychain:ACCOUNT takes letters, digits, '.', '_' and '-'")
+            raise ValueError("encryption.key: keychain:ACCOUNT takes letters, digits, '.', '_' and '-' (not first)")
         self.account, self._fixed = account, bool(account)
         self._run = run or subprocess.run
 
