@@ -250,6 +250,18 @@ class StoreContract(RankingContract):
     def setUp(self):
         self.st = self.store()
 
+    def test_a_search_ranks_the_rows_it_reads_and_the_index_can_carry_stamps(self):
+        # hub/refs.py's SpaceView ranks the rows of several stores in one _rank call: rows() must be what search ranks.
+        self.st.put("fact", "a", "Build box", "heavy jobs")
+        self.st.put("fact", "b", "Old build", "retired", state="retired")
+        self.st.put("decision", "d", "Go", "Go line: build " + "x" * 3000)
+        for q, retired in (("build", False), ("build", True), ("", False)):
+            self.assertEqual(self.st.search(q, None, 20, retired), ref._rank(self.st.rows(None, retired), q, None, 20, retired), (q, retired))
+        plain, stamped = self.st.index(), self.st.index(stamps=True)
+        self.assertEqual([set(e) for e in plain["entries"]], [{"ref", "title"}] * 2)
+        self.assertEqual([e["ref"] for e in stamped["entries"]], [e["ref"] for e in plain["entries"]])
+        self.assertTrue(all(e["updated_at"] for e in stamped["entries"]))
+
     def test_create_update_and_version_conflicts(self):
         e = self.st.put("fact", "m4-pro-claims", "Claim it first", "Use a TTL.", {"area": "machines"}, {"by": "pi-agent"})
         self.assertEqual((e["version"], e["title"], e["fields"], e["source"]), (1, "Claim it first", {"area": "machines"}, {"by": "pi-agent"}))
@@ -399,6 +411,16 @@ class MemoryStoreTest(StoreContract, unittest.TestCase):
     def store(self):
         return ref.MemoryStore()
 
+    def test_a_spaces_store_keeps_links_whose_far_end_lives_elsewhere(self):
+        st = ref.MemoryStore(cross=True)
+        st.put("fact", "a", "A")
+        self.assertEqual(st.link("fact/a", "about", "fact/in-personal")["to"], "fact/in-personal")
+        with self.assertRaises(ref.RefError):
+            st.link("fact/nowhere", "about", "fact/a")  # `from` is always its own
+        self.st.put("fact", "a", "A")
+        with self.assertRaises(ref.RefError):
+            self.st.link("fact/a", "about", "fact/in-personal")  # the base's store keeps both ends
+
     def test_the_newer_of_updated_and_verified_sets_the_age(self):
         self.st.put("fact", "fresh", "Fresh")
         self.st.entries[("fact", "fresh")]["verified_at"] -= timedelta(days=100)  # updated_at stays now
@@ -426,6 +448,17 @@ class SqliteStoreTest(StoreContract, unittest.TestCase):
     def stamp(self, kind, id_, at):
         with self.st._conn() as c:
             c.execute("UPDATE ref_entries SET updated_at=? WHERE kind=? AND id=?", (at.isoformat(), kind, id_))
+
+    def test_a_spaces_store_keeps_links_whose_far_end_lives_elsewhere(self):
+        st = ref.SqliteStore(Path(self.dir) / "reference.sqlite3.work", cross=True)
+        st.put("fact", "a", "A")
+        self.assertEqual(st.link("fact/a", "about", "fact/in-personal")["to"], "fact/in-personal")
+        self.assertEqual(st.get("fact", "a")["links"][0]["to"], "fact/in-personal")
+        with self.assertRaises(ref.RefError):
+            st.link("fact/nowhere", "about", "fact/a")
+        self.st.put("fact", "a", "A")
+        with self.assertRaises(ref.RefError):
+            self.st.link("fact/a", "about", "fact/in-personal")
 
     def test_the_default_file_is_private_and_survives_a_restart(self):
         self.st.put("fact", "kept", "Kept", "body", {"a": 1})
@@ -590,6 +623,26 @@ class PgStoreTest(StoreContract, unittest.TestCase):
             ro.put("fact", "x", "t")
         self.assertEqual(cm.exception.code, 403)
         self.assertIsNone(self.st.get("fact", "x"))
+
+    def test_a_spaces_schema_is_its_own_and_never_falls_back_to_public(self):
+        import psycopg
+        with psycopg.connect(PG_URL, autocommit=True) as c:
+            c.execute("DROP SCHEMA IF EXISTS hiroba_t CASCADE")
+        self.addCleanup(lambda: psycopg.connect(PG_URL, autocommit=True).execute("DROP SCHEMA IF EXISTS hiroba_t CASCADE"))
+        with self.assertRaises(Exception):  # read-only, before the schema exists: an error, not public's tables
+            ref.PgStore(PG_URL, read_only=True, schema="hiroba_t", cross=True)
+        self.st.put("fact", "base-only", "In public")
+        st = ref.PgStore(PG_URL, schema="hiroba_t", cross=True)
+        self.assertIsNone(st.get("fact", "base-only"))
+        st.put("fact", "a", "In the space")
+        self.assertIsNone(self.st.get("fact", "a"))
+        self.assertEqual(st.link("fact/a", "about", "fact/base-only")["to"], "fact/base-only")
+        self.assertEqual(ref.PgStore(PG_URL, read_only=True, schema="hiroba_t").get("fact", "a")["title"], "In the space")
+        with psycopg.connect(PG_URL) as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace "
+                                        "WHERE n.nspname = 'hiroba_t'").fetchone())
+        with self.assertRaises(ref.RefError):
+            ref.PgStore(PG_URL, schema='x"; DROP TABLE ref_entries; --')
 
     def test_schema_setup_is_repeatable(self):
         self.st.put("fact", "kept", "Kept")

@@ -5298,6 +5298,46 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("can't reach the hub", r.stdout)
 
+    def test_board_py_in_a_work_folder_reads_with_the_work_key_and_doctor_says_so(self):
+        P, W = self.spaces_hub()
+        P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared personal"})
+        W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "Shared work"})
+        url = self.live()
+        work, home = self.tmp / "w", self.tmp / "p"
+        work.mkdir()
+        home.mkdir()
+        cfg = self.tmp / "doc.json"
+        conf = {"url": url, "token": "p" * 64, "spaces": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}, "default_space": self.WORK}
+        cfg.write_text(json.dumps(conf))
+        os.chmod(cfg, 0o600)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        run = lambda cwd, *args, **kw: subprocess.run([sys.executable, str(SERVER / "board.py"), *args], cwd=cwd, env={**env, "HIROBA_CONFIG": str(cfg), **kw},
+                                                      capture_output=True, text=True, timeout=30)
+        r = run(work, "ref", "get", "fact/shared-x")
+        self.assertIn("fact/shared-x  v1  Shared work", r.stdout)
+        self.assertIn("[space acme-work; also in personal]", r.stdout)
+        self.assertIn("Shared personal", run(work, "ref", "get", "fact/shared-x", "--space", "personal").stdout)
+        self.assertIn("[space personal]", run(work, "ref", "get", "fact/shared-x", HIROBA_SPACE="personal").stdout)
+        self.assertIn("fact/shared-x  Shared work [acme-work]", run(work, "ref", "search", "shared").stdout)
+        r = run(work, "doctor")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(f"this folder works in the space acme-work (chosen by the path {work})", r.stdout)
+        self.assertIn("the top-level key works in the space personal", r.stdout)
+        self.assertIn("the key of acme-work works in the space acme-work", r.stdout)
+        self.assertNotIn("p" * 64, r.stdout + r.stderr)
+        self.assertNotIn("w" * 64, r.stdout + r.stderr)
+        # A key filed under the wrong space: doctor fails it, and says how to fix it.
+        cfg.write_text(json.dumps({**conf, "spaces": {self.WORK: {"token": "p" * 64, "paths": [str(work)]}}}))
+        r = run(work, "doctor")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("this folder maps to the space acme-work, but its key is a personal key", r.stdout)
+        self.assertIn("the key of acme-work is a personal key on the hub", r.stdout)
+        # A map board.py can't follow fails before anything is sent.
+        cfg.write_text(json.dumps({**conf, "default_space": "gone"}))
+        r = run(self.tmp, "doctor")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn('default_space names the space "gone"', r.stdout)
+
     def test_doctor_tells_a_default_config_from_a_broken_one(self):
         # "{}" was reported as invalid JSON, and "[]" crashed every command.
         port = urllib.parse.urlsplit(self.live()).port
@@ -5576,6 +5616,8 @@ class HirobaTest(unittest.TestCase):
             import psycopg
             with psycopg.connect(pg, autocommit=True) as c:
                 c.execute("DROP TABLE IF EXISTS ref_links, ref_history, ref_entries, ref_schema CASCADE")
+                for (name,) in c.execute("SELECT nspname FROM pg_namespace WHERE nspname LIKE 'hiroba\\_%'").fetchall():
+                    c.execute(f'DROP SCHEMA "{name}" CASCADE')  # the stores of spaces (hub/refs.py)
         self.s.config.DATABASE_URL = pg or "memory:"
         self.s._ref.update(store=None, err="", tried=0.0)
         self.s.config.REF_ASYNC = False
@@ -5601,6 +5643,416 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("href='/ref'", self.call("GET", "/")[1])
         rel = "decisions/[decision] pr 7.md"  # clicks work as before
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
+
+    # ---------- spaces (S2): the gate between a key's space and the rest ----------
+
+    WORK = "acme-work"  # a space name that is itself something a personal caller must never see
+    SPACE_CANARY = ("zq-canary-id", "ZQ canary title", "ZQ canary body", "zq-canary-rule", "ZQ canary rule", "zq-canary-decision",
+              "ZQ canary shadow", "acme-work")
+
+    def spaces_hub(self):
+        """personal and acme-work, a key for each on one Mac, and the shared token. Returns (personal, work) key callers."""
+        self.ref_on()
+        self.spaces({"personal": {}, self.WORK: {"name": "Work", "reads": ["personal"]}})
+        pk, wk = "p" * 64, "w" * 64
+        self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
+                             {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
+        P = lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9")
+        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9")
+        return P, W
+
+    def personal_battery(self, token=None, ip="10.0.0.9"):
+        """Every reference route, GET and POST forms, the pages and /api/refui, as one caller outside acme-work: the raw
+        replies, status line and headers included."""
+        hdr = {"Authorization": f"Bearer {token}"} if token is not None else {}
+        out = []
+        agent = lambda label, m, p, b=None: out.append((label, self.call(m, p, b, ip=ip, headers=hdr)[1]))
+        for q in ("zq canary title", "canary", "shared", "work", ""):
+            agent(f"search {q}", "GET", "/api/ref?" + urllib.parse.urlencode({"q": q, "limit": 100}))
+            agent(f"search all {q}", "GET", "/api/ref?" + urllib.parse.urlencode({"q": q, "limit": 100, "all": 1, "retired": 1}))
+            agent(f"post search {q}", "POST", "/api/ref/search", {"q": q, "limit": 100, "all": 1, "retired": 1})
+        for kind in ("rule", "decision", "fact"):
+            agent(f"kind {kind}", "GET", f"/api/ref?kind={kind}&limit=100")
+            agent(f"post kind {kind}", "POST", "/api/ref/search", {"kind": kind, "limit": 100})
+        agent("index", "GET", "/api/ref/index")
+        for ref_ in ("fact/zq-canary-id", "rule/zq-canary-rule", "decision/zq-canary-decision", "fact/shared-x"):
+            agent(f"get {ref_}", "GET", f"/api/ref/{ref_}")
+            agent(f"get {ref_} in work", "GET", f"/api/ref/{ref_}?space={self.WORK}")
+            agent(f"versions {ref_}", "GET", f"/api/ref/{ref_}/versions")
+            agent(f"versions {ref_} in work", "GET", f"/api/ref/{ref_}/versions?space={self.WORK}")
+            agent(f"post get {ref_}", "POST", "/api/ref/get", {"ref": ref_})
+            agent(f"post get {ref_} in work", "POST", "/api/ref/get", {"ref": ref_, "space": self.WORK})
+            if ref_ != "fact/shared-x":  # (verifying its own entry would change what the next round reads)
+                agent(f"verify {ref_}", "POST", f"/api/ref/{ref_}/verify", {"as": "p-sess"})
+        agent("put over the canary", "POST", "/api/ref/fact/zq-canary-id", {"as": "p-sess", "title": "t", "version": 1})
+        agent("put over shared", "POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "t", "version": 7})
+        agent("put no version", "POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "t"})
+        agent("link to the canary", "POST", "/api/ref/link", {"as": "p-sess", "from": "fact/shared-x", "rel": "about", "to": "fact/zq-canary-id"})
+        agent("link from the canary", "POST", "/api/ref/link", {"as": "p-sess", "from": "fact/zq-canary-id", "rel": "about", "to": "fact/shared-x"})
+        agent("unlink", "POST", "/api/ref/unlink", {"as": "p-sess", "from": "fact/zq-canary-id", "rel": "about", "to": "fact/shared-x"})
+        agent("propose from the canary", "POST", "/api/ref/propose", {"as": "p-sess", "ref": "rule/p-x", "title": "t", "body": "b",
+                                                                     "from": "fact/zq-canary-id"})
+        agent("pages", "GET", "/ref")
+        agent("refui", "POST", "/api/refui/search", {"q": "canary"})
+        return out
+
+    def page_battery(self, headers=None):
+        """The Reference page and its search as this machine sees it with no passcode: an agent here (no browser
+        headers) gets the base space only."""
+        out = []
+        for path in ("/ref", "/ref?kind=fact", f"/ref?space={self.WORK}", "/ref?kind=rule", "/ref/fact/zq-canary-id",
+                     f"/ref/fact/zq-canary-id?space={self.WORK}", "/ref/fact/shared-x", f"/ref/fact/shared-x?space={self.WORK}",
+                     "/ref/decision/zq-canary-decision", "/ref/rule/zq-canary-rule"):
+            out.append((path, self.call("GET", path, headers=headers)[1]))
+        for body in ({"q": "canary"}, {"q": "zq"}, {"q": "", "kind": "fact"}, {"q": "", "space": self.WORK}, {"q": "shared"}):
+            out.append((json.dumps(body), self.call("POST", "/api/refui/search", body, headers=headers)[1]))
+        for path, body in (("/api/refui/verify", {"ref": "fact/zq-canary-id", "space": self.WORK}),
+                           ("/api/refui/restore", {"ref": "fact/zq-canary-id", "version": 1, "space": self.WORK}),
+                           ("/api/refui/save", {"ref": "fact/zq-canary-id", "title": "t", "version": 1, "space": self.WORK})):
+            out.append((path, self.call("POST", path, body, headers=headers)[1]))
+        return out
+
+    def seed_canary(self, W):
+        """Work's own knowledge: a fact, a rule the reviewer saved there, a decision from a work session's card, a link,
+        and its own version of an id personal has too."""
+        self.assertEqual(W("POST", "/api/ref/fact/zq-canary-id", {"as": "w-sess", "title": "ZQ canary title", "body": "ZQ canary body"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/zq-canary-id", {"as": "w-sess", "title": "ZQ canary title", "body": "ZQ canary body v2", "version": 1})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "Shared", "body": "ZQ canary shadow"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/link", {"as": "w-sess", "from": "fact/zq-canary-id", "rel": "about", "to": "fact/shared-x"})[0], 201)
+        self.assertEqual(self.call("POST", "/api/refui/save", {"ref": "rule/zq-canary-rule", "title": "ZQ canary rule", "body": "ZQ canary body",
+                                                               "space": self.WORK}, headers=self.PAGE_FETCH)[0], 200)
+        code, d = W("POST", "/api/draft", {"platform": "decisions", "title": "zq canary decision", "content": CARD, "as": "w-sess"})
+        self.assertEqual(code, 201, d)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": d["path"], "action": "chose", "note": "a ZQ canary pick",
+                                                             "sha": self.sha(d["path"])}, headers=self.PAGE_FETCH)[0], 200)
+
+    def test_spaces_no_byte_of_a_work_entry_reaches_a_personal_caller(self):
+        self.maxDiff = None
+        P, W = self.spaces_hub()
+        self.assertEqual(P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared", "body": "personal words"})[0], 200)
+        W("POST", "/api/ref/fact/work-only", {"as": "w-sess", "title": "Some work fact"})  # the work store is open and busy
+        refs = sys.modules["hub.refs"]
+        frozen = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        self.enterContext(mock.patch.object(sys.modules["ref"], "_now", lambda: frozen))
+        callers = {"personal key": ("p" * 64, "10.0.0.9"), "shared token": ("secret-abc", "10.0.0.6"),
+                   "personal key from this machine": ("p" * 64, "127.0.0.1"), "a revoked or unknown key": ("x" * 64, "10.0.0.9"),
+                   "no key from this machine": (None, "127.0.0.1")}
+
+        def everyone():
+            got = {who: self.personal_battery(tok, ip) for who, (tok, ip) in callers.items()}
+            got["this machine's agent on the pages"] = self.page_battery()
+            with mock.patch.object(self.s.config, "DB_READ_ONLY", True):
+                got["a read-only hub"] = self.personal_battery("p" * 64)
+            with mock.patch.object(self.s.config, "DEV", True):
+                got["a dev hub"] = self.personal_battery("p" * 64)
+            # This machine alone, with no token and no paired machine: keyed by its address, and in the base space.
+            devs, tok = self.s.load_devices(), self.s.config.TOKEN
+            self.s.save_devices([])
+            self.s.config.TOKEN = ""
+            got["no key, one machine"] = self.personal_battery(None, "127.0.0.1")
+            self.s.save_devices(devs)
+            self.s.config.TOKEN = tok
+            return got
+
+        before = everyone()
+        self.seed_canary(W)
+        # From here on, any touch of acme-work's store by a personal caller is recorded: it must not even be opened.
+        touched = []
+
+        class Watch:
+            def __init__(w, st):
+                w.st = st
+
+            def __getattr__(w, name):
+                touched.append(name)
+                return getattr(w.st, name)
+        slot = refs._spaces_ref[self.WORK]
+        slot["store"] = Watch(slot["store"])
+        after = everyone()
+        self.assertEqual(touched, [])
+        slot["store"] = slot["store"].st
+        for who in before:
+            self.assertEqual(len(before[who]), len(after[who]))
+            for (label, a), (_, b) in zip(before[who], after[who]):
+                # Byte for byte what the same request got before acme-work held any of it: absent, not hidden.
+                clean = lambda raw: re.sub(r"\r\n(?:Date|Set-Cookie): [^\r]*", "", raw)
+                self.assertEqual(clean(a), clean(b), (who, label))
+                for word in self.SPACE_CANARY:
+                    if word.startswith("zq-") or word == self.WORK:
+                        continue  # ids and the space name: a request may name them, and the reply may echo the request
+                    self.assertNotIn(word.lower(), b.lower(), (who, label))
+        # And the canary is really there: the work key and the signed-in reviewer see it.
+        self.assertEqual(W("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
+        self.assertIn("ZQ canary rule", self.call("GET", "/ref?kind=rule", headers=self.PAGE_FETCH)[1])
+        self.assertIn("zq-canary-decision", json.dumps(W("GET", "/api/ref?kind=decision")[1]))
+        # Nor do the ids or the space name show where the request didn't name them.
+        quiet = [l for l, _ in after["personal key"] if not any(w in l for w in ("zq-", "work", "canary", "/ref"))]
+        for (label, b) in after["personal key"]:
+            if label in quiet:
+                for word in ("zq-canary", self.WORK):
+                    self.assertNotIn(word, b, label)
+        # A browser signed in as the reviewer reads every space on the page, and a key never reaches the page.
+        cookie = self.signed_in()
+        self.assertIn("ZQ canary title", self.call("GET", "/ref", ip="10.0.0.6", headers=cookie)[1])
+        self.assertEqual(self.call("GET", "/ref", ip="10.0.0.9", headers={"Authorization": "Bearer " + "p" * 64})[0], 302)
+        self.assertEqual(self.call("GET", "/api/ref/fact/zq-canary-id", ip="10.0.0.6", headers=cookie)[0], 401)  # the API wants a key
+        # With a passcode set, this machine's agent no longer reaches the page at all.
+        self.assertEqual(self.call("GET", "/ref")[0], 302)
+
+    def test_spaces_a_work_key_reads_down_writes_home_and_meets_the_same_id_rule(self):
+        P, W = self.spaces_hub()
+        refs = sys.modules["hub.refs"]
+        work, base = refs._store(self.WORK), refs.ref_store()
+        self.assertEqual(P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared personal", "body": "p"})[0], 200)
+        self.assertEqual(P("POST", "/api/ref/fact/personal-only", {"as": "p-sess", "title": "Personal only fact"})[0], 200)
+        # Read down: a work session finds personal's entries; the reply says where each lives.
+        hits = W("GET", "/api/ref?q=personal")[1]
+        self.assertEqual({(h["ref"], h["space"]) for h in hits}, {("fact/shared-x", "personal"), ("fact/personal-only", "personal")})
+        # Write home: a new id lands in work only.
+        code, e = W("POST", "/api/ref/fact/w1", {"as": "w-sess", "title": "Work fact"})
+        self.assertEqual((code, e["space"]), (200, self.WORK))
+        self.assertIsNotNone(work.get("fact", "w1"))
+        self.assertIsNone(base.get("fact", "w1"))
+        # The same id: changing personal's entry from work is refused with what to do instead; a new work entry shadows it.
+        code, msg = W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "edited", "version": 1})
+        self.assertEqual((code, msg), (409, "fact/shared-x is a personal entry; you can't change it from an acme-work session. "
+                                            "Write an acme-work entry that supersedes it (no --version)."))
+        self.assertEqual(base.get("fact", "shared-x")["title"], "Shared personal")
+        self.assertEqual(W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "Shared, the work way"})[1]["version"], 1)
+        got = W("GET", "/api/ref/fact/shared-x")[1]
+        self.assertEqual((got["title"], got["space"], got["also_in"]), ("Shared, the work way", self.WORK, ["personal"]))
+        self.assertEqual(W("GET", "/api/ref/fact/shared-x?space=personal")[1]["title"], "Shared personal")
+        self.assertEqual(W("POST", "/api/ref/get", {"ref": "fact/shared-x", "space": "personal"})[1]["title"], "Shared personal")
+        hit = [h for h in W("GET", "/api/ref?q=shared")[1] if h["ref"] == "fact/shared-x"]
+        self.assertEqual([(h["title"], h["space"], h["also_in"]) for h in hit], [("Shared, the work way", self.WORK, ["personal"])])
+        self.assertEqual(P("GET", "/api/ref/fact/shared-x")[1]["title"], "Shared personal")  # personal never sees work's
+        self.assertEqual(W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "v2", "version": 1})[1]["version"], 2)
+        self.assertEqual(base.get("fact", "shared-x")["version"], 1)
+        # Verify carries no content: a work session may say a personal fact still holds.
+        code, e = W("POST", "/api/ref/fact/personal-only/verify", {"as": "w-sess"})
+        self.assertEqual((code, e["space"]), (200, "personal"))
+        # Links live with their `from` entry, which is home's; `to` may be anywhere in the view, and nowhere else.
+        link = lambda who, f, t: who("POST", "/api/ref/link", {"as": "s", "from": f, "rel": "about", "to": t})
+        self.assertEqual(link(W, "fact/w1", "fact/personal-only")[0], 201)
+        self.assertEqual(link(W, "fact/w1", "rule/findings-go-on-a-card")[0], 201)
+        self.assertEqual(link(W, "fact/w1", "fact/nowhere"), (404, "both ends must exist: fact/w1, fact/nowhere"))
+        self.assertEqual(link(W, "fact/personal-only", "fact/w1")[0], 404)  # from must be home's
+        self.assertEqual(link(P, "fact/personal-only", "fact/w1")[0], 404)  # personal can't point into work
+        self.assertEqual([l["to"] for l in W("GET", "/api/ref/fact/w1")[1]["links"]], ["fact/personal-only", "rule/findings-go-on-a-card"])
+        self.assertEqual(P("GET", "/api/ref/fact/personal-only")[1]["links"], [])
+        self.assertEqual(W("POST", "/api/ref/unlink", {"as": "s", "from": "fact/w1", "rel": "about", "to": "fact/personal-only"})[1], {"removed": True})
+        # The default rules live in personal only, and bind a work session through its reads.
+        self.assertEqual(work.search("", "rule", 100), [])
+        rules = {h["ref"] for h in W("GET", "/api/ref?kind=rule&limit=100")[1]}
+        self.assertEqual(rules, {"rule/findings-go-on-a-card", "rule/check-recipient-session-exists", "rule/route-questions-to-the-owning-session"})
+        # The index: counts over the view, and the text names the space and what it reads.
+        ix = W("GET", "/api/ref/index")[1]
+        self.assertEqual((ix["counts"], ix["space"]), ({"fact": 4, "rule": 3}, self.WORK))
+        self.assertTrue(ix["text"].startswith("Your space: acme-work (it also reads personal). Rules that bind you: "), ix["text"])
+        self.assertEqual(ix["text"].count("fact/shared-x"), 1)  # in both spaces, named once
+        pix = P("GET", "/api/ref/index")[1]
+        self.assertEqual((pix["counts"], pix["space"]), ({"fact": 2, "rule": 3}, "personal"))
+        self.assertTrue(pix["text"].startswith("Your space: personal. Rules that bind you: "), pix["text"])
+        # One ranking across spaces: the cap of 3 decisions counts them all.
+        for st, n in ((base, 2), (work, 2)):
+            for i in range(n):
+                st.put("decision", f"pick-{id(st)}-{i}", f"Pick {i}", "Go line: pick", force=True)
+        hits = W("GET", "/api/ref?q=pick")[1]
+        self.assertEqual(sum(h["kind"] == "decision" for h in hits), 3)
+        self.assertEqual([h.get("more_decisions") for h in hits if h["kind"] == "decision"][-1], 1)
+        self.assertEqual(sum(h["kind"] == "decision" for h in P("GET", "/api/ref?q=pick")[1]), 2)
+        # A key whose space left the config reads and writes nothing, rather than falling back to personal.
+        self.s.config.SPACES_CONF = self.s.config.parse_spaces({"personal": {}})
+        self.assertEqual(W("GET", "/api/ref?q=pick"), (403, "this key's space isn't on this hub: pair the machine again"))
+        self.assertEqual(W("POST", "/api/ref/fact/w2", {"as": "w-sess", "title": "t"})[0], 403)
+        self.assertEqual(P("GET", "/api/ref/fact/shared-x")[1]["title"], "Shared personal")
+
+    def test_spaces_each_store_is_its_own_file_or_schema(self):
+        self.s.config.TOKEN = "secret-abc"
+        pg = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
+        if pg:
+            self.ref_on()
+        else:
+            self.s.config.DATABASE_URL = "sqlite"
+        self.s.config.REF_ASYNC = False
+        P, W = self.spaces_hub() if pg else (None, None)
+        if not pg:
+            self.spaces({"personal": {}, self.WORK: {"reads": ["personal"]}})
+            pk, wk = "p" * 64, "w" * 64
+            self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
+                                 {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
+            P = lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9")
+            W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9")
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p", "title": "Personal fact"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/zq-canary-id", {"as": "w", "title": "ZQ canary title", "body": "ZQ canary body"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/link", {"as": "w", "from": "fact/zq-canary-id", "rel": "about", "to": "fact/p1"})[0], 201)
+        self.assertEqual(W("GET", "/api/ref/fact/zq-canary-id")[1]["links"][0]["to"], "fact/p1")
+        if pg:
+            import psycopg
+            with psycopg.connect(pg) as c:
+                self.assertIsNone(c.execute("SELECT 1 FROM public.ref_entries WHERE id = 'zq-canary-id'").fetchone())
+                self.assertEqual(c.execute("SELECT title FROM hiroba_acme_work.ref_entries WHERE id = 'zq-canary-id'").fetchone()[0],
+                                 "ZQ canary title")
+                self.assertIsNone(c.execute("SELECT 1 FROM hiroba_acme_work.ref_entries WHERE kind = 'rule'").fetchone())
+            return
+        base, work = self.tmp / ".review" / "reference.sqlite3", self.tmp / ".review" / f"reference.sqlite3.{self.WORK}"
+        self.assertTrue(work.exists())
+        self.assertEqual(work.stat().st_mode & 0o777, 0o600)
+        for f in base.parent.glob("reference.sqlite3*"):
+            if not f.name.startswith(work.name):
+                self.assertNotIn(b"ZQ canary", f.read_bytes(), f.name)
+        self.assertIn(b"ZQ canary", b"".join(f.read_bytes() for f in base.parent.glob(work.name + "*")))
+        # A space pointed at the base's own store (which the config check refuses) is refused again when opened.
+        conf = self.s.config.parse_spaces({"personal": {}, "w2": {"reads": ["personal"]}})
+        conf["spaces"]["w2"]["database_url"] = "sqlite"
+        self.s.config.SPACES_CONF = conf
+        self.assertIsNone(sys.modules["hub.refs"]._store("w2"))
+        self.assertIsNone(sys.modules["hub.refs"].view("w2"))
+
+    def test_spaces_decisions_and_proposals_land_in_their_space(self):
+        P, W = self.spaces_hub()
+        refs = sys.modules["hub.refs"]
+        work, base = refs._store(self.WORK), refs.ref_store()
+        click = lambda rel, **b: self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel), **b},
+                                           headers=self.PAGE_FETCH)[0]
+        # A card a work session posted: its decision is a work entry.
+        rel = W("POST", "/api/draft", {"platform": "decisions", "title": "work card", "content": CARD, "as": "w-sess"})[1]["path"]
+        self.assertEqual(click(rel), 200)
+        self.assertIsNotNone(work.get("decision", "work-card"))
+        self.assertIsNone(base.get("decision", "work-card"))
+        # A personal session's card: personal.
+        rel = P("POST", "/api/draft", {"platform": "decisions", "title": "home card", "content": CARD, "as": "p-sess"})[1]["path"]
+        self.assertEqual(click(rel), 200)
+        self.assertIsNotNone(base.get("decision", "home-card"))
+        # A card nobody posted through the hub: card_space, by default the most restricted space, never personal.
+        (self.tmp / "decisions" / "loose card.md").write_text(CARD)
+        self.assertEqual(click("decisions/loose card.md"), 200)
+        self.assertIsNotNone(work.get("decision", "loose-card"))
+        self.assertIsNone(base.get("decision", "loose-card"))
+        self.s.config.SPACES_CONF = self.s.config.parse_spaces({"personal": {}, self.WORK: {"reads": ["personal"]}}, card_space="personal")
+        (self.tmp / "decisions" / "loose two.md").write_text(CARD)
+        self.assertEqual(click("decisions/loose two.md"), 200)
+        self.assertIsNotNone(base.get("decision", "loose-two"))
+        # A rule a work session proposes is pinned to work; its card says so; accepting it writes work only.
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p-sess", "title": "Personal fact"})[0], 200)
+        code, d = W("POST", "/api/ref/propose", {"as": "w-sess", "ref": "rule/work-rule", "title": "Work rule", "body": "Do it.", "from": "fact/p1"})
+        self.assertEqual(code, 201)
+        self.assertIn("Destination: reference store, rule/work-rule in the space acme-work", (self.tmp / d["card"]).read_text())
+        self.assertEqual(self.s._load_props()[d["card"]]["space"], self.WORK)
+        self.assertEqual(click(d["card"]), 200)
+        self.assertEqual(work.get("rule", "work-rule")["links"], [{"from": "rule/work-rule", "rel": "derived-from", "to": "fact/p1",
+                                                                     "source": {"by": "user", "card": d["card"]}}])
+        self.assertIsNone(base.get("rule", "work-rule"))
+        self.assertEqual({h["ref"] for h in P("GET", "/api/ref?kind=rule&limit=100")[1]} & {"rule/work-rule"}, set())
+        self.assertIn("rule/work-rule", W("GET", "/api/ref/index")[1]["text"])
+        # A personal proposal can't name a work entry as its source: the same 404 as an entry that doesn't exist.
+        W("POST", "/api/ref/fact/w1", {"as": "w-sess", "title": "Work fact"})
+        self.assertEqual(P("POST", "/api/ref/propose", {"as": "p-sess", "ref": "rule/r", "title": "R", "body": "b", "from": "fact/w1"}),
+                         (404, "no such entry"))
+        code, d = P("POST", "/api/ref/propose", {"as": "p-sess", "ref": "rule/home-rule", "title": "Home rule", "body": "b"})
+        self.assertEqual((self.tmp / d["card"]).read_text().splitlines()[0], "Destination: reference store, rule/home-rule in the space personal")
+        self.assertEqual(click(d["card"]), 200)
+        self.assertIsNotNone(base.get("rule", "home-rule"))
+        # A proposal made before the hub had spaces goes to the base, where everything was then.
+        with self.s.LOCK:
+            props = self.s._load_props()
+            props["decisions/GO - rule old.md"] = {"kind": "rule", "id": "old", "title": "Old", "body": "b", "from": "", "as": "x",
+                                                   "sha": "", "ts": 0, "status": "pending"}
+            self.s._save_props(props)
+        (self.tmp / "decisions" / "GO - rule old.md").write_text("Destination: reference store, rule/old\n\nGo.\n")
+        props["decisions/GO - rule old.md"]["sha"] = self.sha("decisions/GO - rule old.md")
+        self.s._save_props(props)
+        self.assertEqual(click("decisions/GO - rule old.md"), 200)
+        self.assertIsNotNone(base.get("rule", "old"))
+
+    def test_spaces_the_reference_page_shows_each_entrys_space_to_the_reviewer(self):
+        P, W = self.spaces_hub()
+        P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared personal"})
+        W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "Shared work"})
+        W("POST", "/api/ref/fact/w1", {"as": "w-sess", "title": "Work fact"})
+        B = self.PAGE_FETCH
+        page = self.call("GET", "/ref", headers=B)[1]
+        self.assertIn("<span class='tag space'>acme-work</span><span class='tag' title='The same id is also in personal'>also in personal</span>", page)
+        self.assertIn("href='/ref/fact/w1?space=acme-work'", page)
+        self.assertIn("<a class='on' href='/ref'>every space</a>", page)
+        self.assertIn("/_static/refspace.js?v=", page)
+        self.assertIn("<select name='space' aria-label='Space'><option selected>acme-work</option><option>personal</option></select>", page)
+        only = self.call("GET", f"/ref?space={self.WORK}", headers=B)[1]
+        self.assertIn("Work fact", only)
+        self.assertNotIn("Route a question", only)  # personal's default rules aren't in work
+        self.assertIn("<input type='hidden' id='rf-space' value='acme-work'>", only)
+        self.assertNotIn("Work fact", self.call("GET", "/ref?space=personal", headers=B)[1])
+        entry = self.call("GET", "/ref/fact/shared-x", headers=B)[1]
+        self.assertIn("<h1>Shared work</h1>", entry)  # the most restricted space first, as a work session sees it
+        self.assertIn("href='/ref/fact/shared-x?space=personal'>also in personal</a>", entry)
+        self.assertIn("<h1>Shared personal</h1>", self.call("GET", "/ref/fact/shared-x?space=personal", headers=B)[1])
+        # The page's calls name the space: a search kept to it, a save into it, restore and verify of its entry.
+        html_ = self.jcall("POST", "/api/refui/search", {"q": "shared", "space": "personal"}, headers=B)[1]["html"]
+        self.assertIn("Shared personal", html_)
+        self.assertNotIn("Shared work", html_)
+        code, e = self.jcall("POST", "/api/refui/save", {"ref": "rule/work-only", "title": "Work rule", "body": "b", "space": self.WORK}, headers=B)
+        self.assertEqual((code, e["space"]), (200, self.WORK))
+        self.assertEqual(P("GET", "/api/ref/rule/work-only"), (404, "no such entry"))
+        self.assertEqual(self.jcall("POST", "/api/refui/save", {"ref": "rule/work-only", "title": "Work rule 2", "body": "b", "version": 1,
+                                                                "space": self.WORK}, headers=B)[1]["version"], 2)
+        self.assertEqual(self.jcall("POST", "/api/refui/restore", {"ref": "rule/work-only", "version": 1, "space": self.WORK}, headers=B)[1]["title"], "Work rule")
+        self.assertEqual(self.jcall("POST", "/api/refui/save", {"ref": "rule/x", "title": "X", "space": "nope"}, headers=B)[0], 404)
+        # "Make it a rule" stays in the decision's space: the entry page's script sends the entry's own space.
+        js = (SERVER / "static" / "refspace.js").read_text()
+        self.assertIn("document.getElementById('rf-space')", js)
+        self.assertIn("'?space=' + encodeURIComponent(res.space)", js)
+        # The script runs: it wraps ref.js's refPost so every call names the space, a form's own field first.
+        node = shutil.which("node")
+        if node:
+            probe = ("let sent=[];const document={getElementById:()=>({value:'acme-work'})};"
+                     "var refPost=async(p,b)=>{sent.push(b);return {kind:'fact',id:'x',space:b.space}};"
+                     "var refForm=()=>({ref:'fact/x',space:'personal'});var location={};"
+                     + (SERVER / "static" / "refspace.js").read_text()
+                     + ";(async()=>{await refPost('/x',{ref:'a'});await refSave('f');console.log(JSON.stringify([sent,location.href]))})()")
+            out = subprocess.run([node, "-e", probe], capture_output=True, text=True, timeout=20)
+            self.assertEqual(json.loads(out.stdout), [[{"space": "acme-work", "ref": "a"}, {"space": "personal", "ref": "fact/x"}],
+                                                      "/ref/fact/x?space=personal"], out.stderr)
+
+    def test_spaces_change_nothing_until_the_config_sets_them(self):
+        st = self.ref_on()
+        put = lambda ref, **b: self.agent("POST", f"/api/ref/{ref}", {"as": "pi", **b})
+        put("fact/a", title="Heavy jobs", body="build box")
+        put("machine/m", title="M4")
+        self.agent("POST", "/api/ref/link", {"as": "pi", "from": "fact/a", "rel": "about", "to": "machine/m"})
+        expect = json.loads(json.dumps(st.search("heavy"), default=str))
+        replies = [self.agent("GET", "/api/ref?q=heavy")[1], self.agent("POST", "/api/ref/search", {"q": "build"})[1],
+                   self.agent("GET", "/api/ref/fact/a")[1], self.agent("GET", "/api/ref/fact/a?space=work")[1],
+                   self.agent("POST", "/api/ref/get", {"ref": "fact/a", "space": "work"})[1], self.agent("GET", "/api/ref/index")[1],
+                   self.agent("GET", "/api/ref/fact/a/versions")[1], put("fact/a", title="v2", version=1)[1]]
+        self.assertEqual(replies[0], expect)
+        self.assertEqual(replies[2], replies[3])  # ?space= means nothing here
+        self.assertNotIn('"space"', json.dumps(replies))
+        self.assertNotIn("also_in", json.dumps(replies))
+        self.assertNotIn("Your space", replies[5]["text"])
+        page = self.call("GET", "/ref", headers=self.PAGE_FETCH)[1] + self.call("GET", "/ref/fact/a", headers=self.PAGE_FETCH)[1]
+        for word in ("refspace.js", "rf-space", "tag space", "every space", "name='space'"):
+            self.assertNotIn(word, page)
+        self.assertNotIn("pair-space", self.call("GET", "/settings/machines")[1])
+        # The stores of a hub without spaces: the one it always had, and no other file.
+        self.assertEqual(sys.modules["hub.refs"]._spaces_ref, {})
+
+    def test_only_hub_refs_opens_a_reference_store(self):
+        # The gate holds only if every way to a store passes through refs.view(): nothing else may open one.
+        import ast
+        openers = {"open_store", "SqliteStore", "PgStore", "MemoryStore", "ref_store", "_store", "_open_space"}
+        allowed = {SERVER / "ref.py", SERVER / "hub" / "refs.py"}
+        bad = []
+        for f in sorted(SERVER.rglob("*.py")):
+            if f in allowed or "vendor" in f.parts:
+                continue
+            for node in ast.walk(ast.parse(f.read_text(), str(f))):
+                if isinstance(node, ast.Call):
+                    name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+                    if name in openers:
+                        bad.append(f"{f.relative_to(SERVER)}:{node.lineno} {name}()")
+                if isinstance(node, (ast.Attribute, ast.Name)) and (getattr(node, "attr", None) or getattr(node, "id", None)) in ("_spaces_ref",):
+                    bad.append(f"{f.relative_to(SERVER)}:{node.lineno} _spaces_ref")
+        self.assertEqual(bad, [])
 
     def test_agents_record_facts_but_never_rules_or_decisions(self):
         self.ref_on()

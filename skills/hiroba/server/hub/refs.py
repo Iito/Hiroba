@@ -12,9 +12,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import ids
 from hub import config
 from hub.config import LOCK, REVIEW, ROOT
-from hub.store import sha
+from hub.pairing import device_space, load_devices
+from hub.store import load_owners, sha
 
 
 
@@ -38,24 +40,234 @@ def ref_on() -> bool:
 
 
 def ref_store():
-    """The store, opened on first use and retried every 30 s while it fails, so the hub serves
-    everything else even when Postgres is down or still starting."""
+    """The base space's store, opened on first use and retried every 30 s while it fails, so the hub serves
+    everything else even when Postgres is down or still starting. Only this module opens a store (a test fails the
+    build otherwise): every request goes through view(), the gate."""
+    return _store(config.BASE_SPACE)
+
+
+_spaces_ref: dict = {}  # the other spaces' stores, as _ref is the base's: space -> {"store", "err", "tried"}
+
+
+def spaces_on() -> bool:
+    """Whether the config sets "spaces": until it does, one store, and every reply as before spaces existed."""
+    return bool(config.SPACES_CONF)
+
+
+def _store(space: str):
+    """One space's store, opened (and retried) like the base's. A space the config doesn't hold is never opened."""
     if not ref_on():
         return None
+    base = space == config.BASE_SPACE
+    if not base and not (spaces_on() and space in config.SPACES_CONF["spaces"]):
+        return None
     with _ref_lock:
-        if _ref["store"] is None and time.time() - _ref["tried"] > 30:
-            _ref["tried"] = time.time()
+        slot = _ref if base else _spaces_ref.setdefault(space, {"store": None, "err": "", "tried": 0.0})
+        if slot["store"] is None and time.time() - slot["tried"] > 30:
+            slot["tried"] = time.time()
             try:
                 import ref as refmod
                 ro = config.read_only()
-                st = refmod.open_store(config.DATABASE_URL, ROOT, read_only=ro)
-                if not ro:  # a read-only hub never writes, the default rules included
+                st = refmod.open_store(config.DATABASE_URL, ROOT, read_only=ro) if base else _open_space(refmod, space, ro)
+                if not ro and base:  # a read-only hub never writes, the default rules included; they bind in the base only
                     _seed_default_rules(st, refmod)
-                _ref["store"], _ref["err"] = st, ""
+                slot["store"], slot["err"] = st, ""
             except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
-                _ref["err"] = f"{type(e).__name__}: {e}"[:300]
-                print(f"reference store unavailable: {_ref['err']}", flush=True)
-        return _ref["store"]
+                slot["err"] = f"{type(e).__name__}: {e}"[:300]
+                print(f"reference store{'' if base else ' of a space'} unavailable: {slot['err']}", flush=True)
+        return slot["store"]
+
+
+def _open_space(refmod, space: str, ro: bool):
+    """The store of a space other than the base: a file beside the base's, a schema of its own, or its own url
+    (config._space_loc). Never the base's own store: the config check refuses that, and this checks again."""
+    loc = config._space_loc(space, config.SPACES_CONF["spaces"][space], config.DATABASE_URL)
+    if loc == config._space_loc(config.BASE_SPACE, {}, config.DATABASE_URL):
+        raise RuntimeError("this space would share the base space's store")
+    if loc[0] == "memory":
+        return refmod.MemoryStore(ro, cross=True)
+    if loc[0] == "sqlite":
+        return refmod.SqliteStore(Path(loc[1]), ro, cross=True)
+    if loc[0] == "pg":
+        return refmod.PgStore(loc[1], ro, schema=loc[2] or None, cross=True)
+    raise RuntimeError("no store for this space")
+
+
+def ref_reset() -> None:
+    """Forget every open store, so the next call reconnects (after the database went away mid-request)."""
+    with _ref_lock:
+        for slot in (_ref, *_spaces_ref.values()):
+            slot["store"], slot["tried"] = None, 0.0
+
+
+# ---------- the gate: what one request may read and write ----------
+
+def _stamp(t) -> float:
+    if isinstance(t, datetime):
+        return t.timestamp()
+    try:
+        return datetime.fromisoformat(str(t)).timestamp()
+    except ValueError:
+        return 0.0
+
+
+_DEFAULT_CAP = object()  # search() called without decision_cap: the store's own default
+
+
+class SpaceView:
+    """The reference as one caller sees it: its home space's store, then the stores of the spaces home may read
+    (nearest first). It holds only those stores, so an entry outside the view is not filtered out: it is simply not
+    there, and every answer about it is the one an absent entry gets. Reads go through every store of the view;
+    writes go to home only. Same methods as a store, so the handler calls it as one.
+
+    labelled is False on a hub without spaces: then every method is the one store's own, and every reply is byte for
+    byte what it was before spaces."""
+
+    def __init__(self, home: str, spaces: tuple, stores: dict, labelled: bool):
+        self.home, self.spaces, self._stores, self.labelled = home, tuple(spaces), stores, labelled
+
+    def _ordered(self, space: str | None = None) -> list:
+        if space is not None:  # one space of the view; one outside it is as empty as one that doesn't exist
+            return [(space, self._stores[space])] if space in self._stores else []
+        return [(sp, self._stores[sp]) for sp in self.spaces]
+
+    @property
+    def _home(self):
+        return self._stores[self.home]
+
+    def get(self, kind: str, id_: str, space: str | None = None) -> dict | None:
+        if not self.labelled:
+            return self._home.get(kind, id_)
+        found = [(sp, e) for sp, st in self._ordered(space) for e in [st.get(kind, id_)] if e is not None]
+        if not found:
+            return None
+        sp, e = found[0]  # the nearest space wins: work's fact/x over personal's in a work view
+        e["space"] = sp
+        if found[1:]:
+            e["also_in"] = [x for x, _ in found[1:]]
+        return e
+
+    def versions(self, kind: str, id_: str, space: str | None = None) -> list:
+        if not self.labelled:
+            return self._home.versions(kind, id_)
+        return next((st.versions(kind, id_) for _, st in self._ordered(space) if st.get(kind, id_) is not None), [])
+
+    def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
+               decision_cap=_DEFAULT_CAP, space: str | None = None) -> list:
+        import ref as refmod
+        cap = {} if decision_cap is _DEFAULT_CAP else {"decision_cap": decision_cap}
+        if not self.labelled:
+            return self._home.search(q, kind, limit, include_retired, **cap)
+        # One ranking over every store's rows, so the decision cap and more_decisions count across spaces. Retired
+        # rows come too: a space's retired fact/x still hides a lower space's fact/x, as get() would show it.
+        rows, seen = [], {}
+        for sp, st in self._ordered(space):
+            for e in st.rows(kind, True):
+                key = (e["kind"], e["id"])
+                if key in seen:
+                    seen[key].setdefault("_also", []).append(sp)
+                    continue
+                seen[key] = e
+                e["_space"] = sp
+                rows.append(e)
+        return refmod._rank(rows, q, kind, limit, include_retired, **cap)
+
+    def index(self, space: str | None = None) -> dict:
+        if not self.labelled:
+            return self._home.index()
+        counts, recent = {}, []
+        for sp, st in self._ordered(space):
+            ix = st.index(stamps=True)
+            for k, n in ix["counts"].items():
+                counts[k] = counts.get(k, 0) + n
+            recent += [{"ref": e["ref"], "title": e["title"], "space": sp, "_t": _stamp(e.get("updated_at"))} for e in ix["entries"]]
+        recent.sort(key=lambda e: -e["_t"])
+        return {"counts": counts, "entries": [{k: v for k, v in e.items() if k != "_t"} for e in recent[:40]], "space": self.home}
+
+    def put(self, kind: str, id_: str, title: str, body: str = "", fields=None, source=None, version: int | None = None,
+            state: str = "active", force: bool = False, **kw) -> dict:
+        import ref as refmod
+        st = self._home
+        if self.labelled and not force and version not in (None, 0) and st.get(kind, id_) is None:
+            lower = next((sp for sp in self.spaces[1:] if self._stores[sp].get(kind, id_) is not None), None)
+            if lower:
+                a = lambda w: ("an " if w[:1] in "aeiou" else "a ") + w
+                raise refmod.RefError(409, f"{kind}/{id_} is {a(lower)} entry; you can't change it from {a(self.home)} session. "
+                                           f"Write {a(self.home)} entry that supersedes it (no --version).")
+        e = st.put(kind, id_, title, body, fields, source, version, state, force, **kw)
+        if self.labelled:
+            e["space"] = self.home
+        return e
+
+    def verify(self, kind: str, id_: str) -> dict:
+        if self.labelled:  # it carries no content, so an entry of a space home reads may be verified from home
+            for sp, st in self._ordered():
+                if st.get(kind, id_) is not None:
+                    e = st.verify(kind, id_)
+                    e["space"] = sp
+                    return e
+        return self._home.verify(kind, id_)  # absent: the store's own 404
+
+    def link(self, frm: str, rel: str, to: str, source=None) -> dict:
+        """Kept in the store of `from`, which is home: `to` may be an entry of any space in the view."""
+        import ref as refmod
+        if getattr(self._home, "cross", False):  # a store whose links may leave it checks `to` against the view; the
+            tk, _, ti = to.partition("/")  # base's store holds no such link, and answers for itself as it always did
+            if self.get(tk, ti) is None:  # outside the view, or nowhere: the same 404
+                raise refmod.RefError(404, f"both ends must exist: {frm}, {to}")
+        return self._home.link(frm, rel, to, source)
+
+    def unlink(self, frm: str, rel: str, to: str) -> bool:
+        return self._home.unlink(frm, rel, to)
+
+
+def view(space: str | None) -> SpaceView | None:
+    """The gate: the view of a caller in `space`. The handler passes the space of the request's key
+    (pairing.device_space), never one named in a body or a query, except on the reviewer's own Reference page. None
+    when the space isn't this hub's, or a store of the view is down: a partial view would drop the rules of a space it
+    reads."""
+    if space is None:
+        return None
+    if not spaces_on():
+        if space != config.BASE_SPACE:
+            return None
+        st = _store(space)
+        return SpaceView(space, (space,), {space: st}, False) if st is not None else None
+    sp = config.SPACES_CONF["spaces"].get(space)
+    if sp is None:
+        return None
+    stores = {}
+    for s_ in sp["closure"]:
+        st = _store(s_)
+        if st is None:
+            return None
+        stores[s_] = st
+    return SpaceView(space, sp["closure"], stores, True)
+
+
+def review_order() -> list:
+    """Every space, the most restricted first: what the reviewer's Reference page shows, and in which order an id kept in
+    two spaces is found."""
+    spaces = config.SPACES_CONF["spaces"]
+    return sorted(spaces, key=lambda k: (-len(spaces[k]["closure"]), list(spaces).index(k)))
+
+
+def view_all() -> tuple:
+    """(the reviewer's view of every space whose store opens, the spaces that didn't). Only the signed-in reviewer's
+    pages get it. On a hub without spaces: the one store's view, as view() gives it."""
+    if not spaces_on():
+        return view(config.BASE_SPACE), []
+    stores, down = {}, []
+    for sp in review_order():
+        st = _store(sp)
+        if st is None:
+            down.append(sp)
+        else:
+            stores[sp] = st
+    if not stores:
+        return None, down
+    order = tuple(stores)
+    return SpaceView(config.BASE_SPACE if config.BASE_SPACE in stores else order[0], order, stores, True), down
 
 
 def _seed_default_rules(st, refmod) -> None:
@@ -90,13 +302,15 @@ def _save_props(p: dict) -> None:
     os.replace(tmp, REF_PROPOSALS)
 
 
-def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, frm: str = "") -> str:
+def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, frm: str = "", space: str = "") -> str:
     """An agent's proposed rule or decision, as a go card. The exact entry is kept server-side with
-    the card's sha: accepting that card, unchanged, is what writes it."""
+    the card's sha: accepting that card, unchanged, is what writes it. On a hub with spaces it is pinned to `space`,
+    the proposer's (the key's): it is saved there and nowhere else."""
     rel = f"decisions/GO - {kind} {id_}.md"
     what = "a rule every session follows" if kind == "rule" else "a decision"
     src = f" It comes from `{frm}`." if frm else ""
-    text = (f"Destination: reference store, {kind}/{id_}\n\n"
+    where = f" in the space {space}" if space and spaces_on() else ""
+    text = (f"Destination: reference store, {kind}/{id_}{where}\n\n"
             f"**Go = the hub saves `{kind}/{id_}` below as {what}.** Nothing else happens.\n\n"
             f"## Decision\n\n{who} proposes this {kind}.{src} Save keeps it as written, Drop discards the proposal. "
             "If you want other wording, edit it on the Reference page instead: editing this card cancels the proposal.\n\n"
@@ -108,7 +322,7 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
     with LOCK:
         props = _load_props()
         props[rel] = {"kind": kind, "id": id_, "title": title, "body": body, "from": frm, "as": who,
-                      "sha": sha(data), "ts": int(time.time()), "status": "pending"}
+                      "sha": sha(data), "ts": int(time.time()), "status": "pending", **({"space": space} if where else {})}
         _save_props(props)
     return rel
 
@@ -133,22 +347,27 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
     if config.read_only():  # the click itself is still recorded in the hub's files; the reference just isn't
         print(f"reference store: {rel} was {action}; not written to the reference: it is read-only on this hub", flush=True)
         return
-    st = ref_store()
-    if st is None:
-        return
     import ref as refmod
     card_sha = sha(data)
     try:
         with LOCK:
             props = _load_props()
             p = props.get(rel)
+        # The space it is written to: a proposal's own (pinned when it was proposed; one from before spaces is the
+        # base's), else the space of the session that posted the card.
+        space = (p.get("space") or config.BASE_SPACE) if p else card_space(rel)
+        st = view(space)
+        if st is None:
+            if ref_on() and (spaces_on() or (p and p.get("space"))):
+                print(f"reference store: {rel} was {action}; not written: its space isn't open", flush=True)
+            return
         if p:
             if p["sha"] != card_sha:
                 p["status"] = "stale: the card changed after it was proposed"
             else:
                 st.put(p["kind"], p["id"], p["title"], p["body"], {},
                        source={"by": "user", "via": "card", "card": rel, "sha": card_sha, "proposed_by": p["as"]}, force=True)
-                if p.get("from"):
+                if p.get("from"):  # a link to an entry outside the proposal's space is refused like one to nothing
                     try:
                         st.link(f"{p['kind']}/{p['id']}", "derived-from", p["from"], {"by": "user", "card": rel})
                     except refmod.RefError:
@@ -180,7 +399,7 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
         # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
         # and never force-overwrite a different card already parked at this id: append the sha instead.
         cid = agent_name(title) or ("decision-" + card_sha[:8])
-        existing = st.get("decision", cid)
+        existing = st.get("decision", cid, space=space) if st.labelled else st.get("decision", cid)
         if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
             cid = f"{cid}-{hashlib.sha256((rel + card_sha).encode()).hexdigest()[:8]}"  # rel too: same text, other title
         st.put("decision", cid, title[:refmod.MAX_TITLE], body,
@@ -194,18 +413,42 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
 RULE_IDS_SHOWN = 30
 
 
-def ref_index_text(limit: int = 15) -> str:
-    """The compact index the session-start hook shows: what exists, so agents look before asking."""
-    st = ref_store()
+def card_space(rel: str) -> str:
+    """The space a card's decision is recorded in: that of the key whose session posted it (owners.json gives the
+    session, the session's owner the device, the device its space). A card with no known poster, or one whose key is
+    gone, goes to card_space (by default the most restricted space), so an unlabelled work card can't land in personal."""
+    if not spaces_on():
+        return config.BASE_SPACE
+    o = load_owners().get(rel)
+    oid = o.get("owner_id") if isinstance(o, dict) else ""
+    rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
+    owner = rec.get("owner") if isinstance(rec, dict) else None
+    if isinstance(owner, str) and owner.startswith("dev:"):
+        dev = next((d for d in load_devices() if d.get("id") == owner[4:]), None)
+        sp = device_space(dev) if dev else None
+        if sp:
+            return sp
+    elif owner in ("local", "shared"):  # this machine without a key, or the shared token: the base, as their reads are
+        return config.BASE_SPACE
+    return config.SPACES_CONF["card_space"]
+
+
+def ref_index_text(st, limit: int = 15) -> str:
+    """The compact index the session-start hook shows: what exists, so agents look before asking. Built from the
+    caller's view (refs.view): on a hub with spaces it names the caller's space and counts nothing outside it."""
     if st is None:
         return ""
     ix = st.index()
+    head = ""
+    if st.labelled:
+        reads = [s_ for s_ in st.spaces if s_ != st.home]
+        head = f"Your space: {st.home}" + (f" (it also reads {', '.join(reads)})" if reads else "") + ". "
     if not ix["counts"]:
-        return "The reference store is empty so far."
+        return head + "The reference store is empty so far."
     counts = ", ".join(f"{n} {k}{'s' if n != 1 else ''}" for k, n in sorted(ix["counts"].items()))
     # Ids only: this text lands in every session's context, and titles are free text any key holder
     # can write. An id is lowercase-with-dashes, too narrow to carry instructions; ref get shows the rest.
-    recent = ", ".join(e["ref"] for e in ix["entries"][:limit])
+    recent = ", ".join(dict.fromkeys(e["ref"] for e in ix["entries"][:limit]))  # an id in two spaces is named once
     # The rules come first: they bind every session, and a session that never reads them can't follow them.
     rules = [h["ref"] for h in st.search("", "rule", 100)]
     total = max(len(rules), ix["counts"].get("rule", 0))
@@ -214,7 +457,7 @@ def ref_index_text(limit: int = 15) -> str:
         shown = rules[:RULE_IDS_SHOWN]
         more = f", +{total - len(shown)} more" if total > len(shown) else ""
         bind = f"Rules that bind you: {', '.join(shown)}{more} (read them: board.py ref rules). "
-    return f"{bind}Reference store: {counts}. Recently updated: {recent}."
+    return f"{head}{bind}Reference store: {counts}. Recently updated: {recent}."
 
 
 # Upward names (refs is below drafts/sessions): bound at the end so the import cycle resolves, only called at run time.

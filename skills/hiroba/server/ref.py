@@ -136,8 +136,9 @@ def public(e: dict) -> dict:
 class MemoryStore:
     """In-process store with the same behaviour as PgStore."""
 
-    def __init__(self, read_only: bool = False):
+    def __init__(self, read_only: bool = False, cross: bool = False):
         self.read_only = read_only
+        self.cross = cross  # a link's far end may live in another space's store (see SpaceView.link)
         self.lock = threading.Lock()
         self.entries: dict = {}
         self.links: dict = {}
@@ -189,7 +190,7 @@ class MemoryStore:
         if self.read_only:
             raise RefError(403, READ_ONLY_MSG)
         with self.lock:
-            for ref in (frm, to):
+            for ref in (frm,) if self.cross else (frm, to):
                 if tuple(ref.split("/", 1)) not in self.entries:
                     raise RefError(404, f"no {ref}")
             l = {"from": frm, "rel": rel, "to": to, "source": source or {}}
@@ -206,20 +207,23 @@ class MemoryStore:
         with self.lock:
             return [public(copy.deepcopy(h)) for h in reversed(self.history.get((kind, id_), []))]
 
+    def rows(self, kind: str | None = None, include_retired: bool = False) -> list:
+        """What a search ranks: every entry (_rank picks by kind and state)."""
+        with self.lock:
+            return [copy.deepcopy(e) for e in self.entries.values()]
+
     def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
                decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
-        with self.lock:
-            rows = [copy.deepcopy(e) for e in self.entries.values()]
-        return _rank(rows, q, kind, limit, include_retired, decision_cap)
+        return _rank(self.rows(kind, include_retired), q, kind, limit, include_retired, decision_cap)
 
-    def index(self) -> dict:
+    def index(self, stamps: bool = False) -> dict:
         with self.lock:
             counts, recent = {}, []
             for e in sorted(self.entries.values(), key=lambda e: e["updated_at"], reverse=True):
                 if e["state"] != "active":
                     continue
                 counts[e["kind"]] = counts.get(e["kind"], 0) + 1
-                recent.append({"ref": f"{e['kind']}/{e['id']}", "title": e["title"]})
+                recent.append({"ref": f"{e['kind']}/{e['id']}", "title": e["title"], **({"updated_at": e["updated_at"]} if stamps else {})})
             return {"counts": counts, "entries": recent[:40]}
 
 
@@ -366,7 +370,9 @@ def _hit(e: dict, q: str) -> dict:
     snip = ("…" if start else "") + snip[start:start + 160] + ("…" if len(snip) > start + 160 else "")
     return {"ref": f"{e['kind']}/{e['id']}", "kind": e["kind"], "id": e["id"], "title": e["title"], "snippet": snip,
             "state": e["state"], "version": e["version"], "unverified": e.get("unverified", False),
-            "checked_days": e.get("checked_days"), "source": e.get("source", {})}
+            "checked_days": e.get("checked_days"), "source": e.get("source", {}),
+            # Only a search through several spaces (hub/refs.py's SpaceView) tags its rows; a store's own search never does.
+            **({"space": e["_space"]} if "_space" in e else {}), **({"also_in": e["_also"]} if e.get("_also") else {})}
 
 
 SCHEMA = [
@@ -395,6 +401,11 @@ SCHEMA = [
 # Optional: a trigram index on ids and titles. pg_trgm is a trusted extension, so the database owner may create it.
 # Search no longer reads it, nor the search column (since 0.24.0 every store ranks in _rank); both stay so an older
 # hub on the same database keeps working, and so nothing needs migrating.
+# The store of a space other than the base: a link's `to` may be an entry of a space it reads, kept in that space's own
+# store, so only `from` is a foreign key. SpaceView.link checks that `to` is in the caller's view first.
+CROSS_SCHEMA = [x.replace("""        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE,
+        FOREIGN KEY (to_kind, to_id) REFERENCES ref_entries ON DELETE CASCADE)""",
+                          """        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE)""") for x in SCHEMA]
 TRGM = [
     "CREATE EXTENSION IF NOT EXISTS pg_trgm",
     "CREATE INDEX IF NOT EXISTS ref_entries_trgm ON ref_entries USING gin ((kind || '/' || id || ' ' || title) gin_trgm_ops)",
@@ -403,7 +414,7 @@ COLS = "kind, id, title, body, fields, state, source, verified_at, created_at, u
 
 
 class PgStore:
-    def __init__(self, dsn: str, read_only: bool = False):
+    def __init__(self, dsn: str, read_only: bool = False, schema: str | None = None, cross: bool = False):
         import psycopg  # only here: the hub runs without it when no database is configured
         from psycopg.rows import dict_row
         from psycopg.types.json import Jsonb
@@ -411,6 +422,27 @@ class PgStore:
         self.dsn = dsn
         self.read_only = read_only
         self.trgm = False
+        self.cross = cross
+        # A space's own schema (hiroba_<space>): every connection searches it alone, so a table missing there is an
+        # error, never the base space's table of the same name in public.
+        self.schema = schema
+        if schema is not None and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
+            raise RefError(500, "schema: lowercase letters, digits and _")
+        if schema is not None and not read_only:
+            with self.psycopg.connect(dsn, connect_timeout=5) as c:
+                c.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+        if schema is not None or cross:
+            # Search doesn't use pg_trgm (see TRGM); a space's schema is made without it, so the extension never lands in
+            # the space's schema.
+            with self._conn() as c:
+                if not read_only:
+                    for stmt in CROSS_SCHEMA if cross else SCHEMA:
+                        c.execute(stmt)
+                    if not c.execute("SELECT 1 FROM ref_schema").fetchone():
+                        c.execute("INSERT INTO ref_schema VALUES (1)")
+                else:
+                    c.execute("SELECT 1 FROM ref_entries LIMIT 1").fetchall()
+            return
         if read_only:
             # A SELECT-only role can't create tables or extensions: the schema is the owner's. Whether
             # fuzzy search is available is read from the catalog instead of by trying to create it.
@@ -433,6 +465,8 @@ class PgStore:
     def _conn(self):
         # A connection per call: the hub's traffic is a few requests a minute, and this survives a
         # Postgres restart with no reconnect logic. `with` commits on success, rolls back on error.
+        if self.schema is not None:
+            return self.psycopg.connect(self.dsn, row_factory=self.dict_row, connect_timeout=5, options=f"-c search_path={self.schema}")
         return self.psycopg.connect(self.dsn, row_factory=self.dict_row, connect_timeout=5)
 
     def get(self, kind: str, id_: str) -> dict | None:
@@ -518,6 +552,10 @@ class PgStore:
     def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
                decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
         # Ranked in Python like the other stores (_rank), so a query gives the same list everywhere; see TRGM.
+        return _rank(self.rows(kind, include_retired), q, kind, limit, include_retired, decision_cap)
+
+    def rows(self, kind: str | None = None, include_retired: bool = False) -> list:
+        """What a search ranks: the entries of that kind and state, a decision's body cut to SEARCH_DECISION_CHARS."""
         where, args = [], []
         if kind:
             where.append("kind = %s")
@@ -527,14 +565,13 @@ class PgStore:
         cols = COLS.replace("body,", f"CASE WHEN kind = 'decision' THEN left(body, {int(SEARCH_DECISION_CHARS)}) ELSE body END AS body,")
         sql = f"SELECT {cols} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "")
         with self._conn() as c:
-            rows = c.execute(sql, args).fetchall()
-        return _rank(rows, q, kind, limit, include_retired, decision_cap)
+            return c.execute(sql, args).fetchall()
 
-    def index(self) -> dict:
+    def index(self, stamps: bool = False) -> dict:
         with self._conn() as c:
             counts = {r["kind"]: r["n"] for r in c.execute(
                 "SELECT kind, count(*) AS n FROM ref_entries WHERE state='active' GROUP BY kind").fetchall()}
-            recent = c.execute("SELECT kind||'/'||id AS ref, title FROM ref_entries WHERE state='active' "
+            recent = c.execute(f"SELECT kind||'/'||id AS ref, title{', updated_at' if stamps else ''} FROM ref_entries WHERE state='active' "
                                "ORDER BY updated_at DESC LIMIT 40").fetchall()
         return {"counts": counts, "entries": [dict(r) for r in recent]}
 
@@ -558,15 +595,21 @@ SQLITE_SCHEMA = [
 ]
 
 
+SQLITE_CROSS_SCHEMA = [x.replace("""        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE,
+        FOREIGN KEY (to_kind, to_id) REFERENCES ref_entries ON DELETE CASCADE)""",
+                                   """        FOREIGN KEY (from_kind, from_id) REFERENCES ref_entries ON DELETE CASCADE)""") for x in SQLITE_SCHEMA]
+
+
 class SqliteStore:
     """One file, stdlib only: the default, so a hub has a reference store with nothing to install.
     Same behaviour as PgStore, search ranking included (_rank)."""
 
-    def __init__(self, path, read_only: bool = False):
+    def __init__(self, path, read_only: bool = False, cross: bool = False):
         import sqlite3
         self.sqlite3 = sqlite3
         self.path = str(path)
         self.read_only = read_only
+        self.cross = cross
         if read_only:  # never creates the file, its folder or its schema; a missing file raises, so the store is "unavailable"
             with self._conn() as c:
                 c.execute("SELECT 1 FROM ref_entries LIMIT 1").fetchall()
@@ -580,7 +623,7 @@ class SqliteStore:
         finally:
             c.close()
         with self._conn() as c:
-            for stmt in SQLITE_SCHEMA:
+            for stmt in SQLITE_CROSS_SCHEMA if cross else SQLITE_SCHEMA:
                 c.execute(stmt)
             if not c.execute("SELECT 1 FROM ref_schema").fetchone():
                 c.execute("INSERT INTO ref_schema VALUES (1)")
@@ -695,6 +738,10 @@ class SqliteStore:
 
     def search(self, q: str = "", kind: str | None = None, limit: int = 20, include_retired: bool = False,
                decision_cap: int | None = SEARCH_DECISION_CAP) -> list:
+        return _rank(self.rows(kind, include_retired), q, kind, limit, include_retired, decision_cap)
+
+    def rows(self, kind: str | None = None, include_retired: bool = False) -> list:
+        """What a search ranks: the entries of that kind and state, a decision's body cut to SEARCH_DECISION_CHARS."""
         where, args = [], []
         if kind:
             where.append("kind = ?")
@@ -704,14 +751,13 @@ class SqliteStore:
         cols = COLS.replace("body,", f"CASE WHEN kind = 'decision' THEN substr(body, 1, {int(SEARCH_DECISION_CHARS)}) ELSE body END AS body,")
         sql = f"SELECT {cols} FROM ref_entries" + (" WHERE " + " AND ".join(where) if where else "")
         with self._conn() as c:
-            rows = [self._entry(r) for r in c.execute(sql, args).fetchall()]
-        return _rank(rows, q, kind, limit, include_retired, decision_cap)
+            return [self._entry(r) for r in c.execute(sql, args).fetchall()]
 
-    def index(self) -> dict:
+    def index(self, stamps: bool = False) -> dict:
         with self._conn() as c:
             counts = {r["kind"]: r["n"] for r in c.execute(
                 "SELECT kind, count(*) AS n FROM ref_entries WHERE state='active' GROUP BY kind").fetchall()}
-            recent = c.execute("SELECT kind||'/'||id AS ref, title FROM ref_entries WHERE state='active' "
+            recent = c.execute(f"SELECT kind||'/'||id AS ref, title{', updated_at' if stamps else ''} FROM ref_entries WHERE state='active' "
                                "ORDER BY updated_at DESC LIMIT 40").fetchall()
         return {"counts": counts, "entries": [dict(r) for r in recent]}
 

@@ -30,7 +30,7 @@ from hub.net import (local_host, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
-from hub.pairing import (device_for_token, is_agent_path, listening, load_devices, pair_approve,
+from hub.pairing import (device_for_token, device_space, is_agent_path, listening, load_devices, pair_approve,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
@@ -40,7 +40,8 @@ from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEW
 from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allowed, copy_allowed, update_busy, update_channel,
                         update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_latest, push_remove, push_send, push_subscribe)
-from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
+from hub import refs
+from hub.refs import (REL_RE, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, spaces_on)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, prod_go, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
@@ -564,9 +565,12 @@ class Handler(BaseHTTPRequestHandler):
             if not feature("reference"):
                 return self.send(404, page("Not found", "<div class='empty'>The Reference page is off. Turn it on in <a href='/settings'>Settings</a>.</div>"))
             q = urllib.parse.parse_qs(url.query)
+            st, down = self.ref_page_view()
+            space = q.get("space", [""])[0]
             if url.path.strip("/") == "ref":
-                return self.send(200, ref_page(q.get("q", [""])[0][:300], q.get("kind", [""])[0], q.get("retired", [""])[0] == "1"))
-            return self.send(200, ref_entry_page(urllib.parse.unquote(url.path[len("/ref/"):])))
+                return self.send(200, ref_page(st, q.get("q", [""])[0][:300], q.get("kind", [""])[0], q.get("retired", [""])[0] == "1",
+                                               space, down))
+            return self.send(200, ref_entry_page(st, urllib.parse.unquote(url.path[len("/ref/"):]), space))
         if url.path == "/api/wait":
             q = urllib.parse.parse_qs(url.query)
             try:
@@ -1065,13 +1069,38 @@ class Handler(BaseHTTPRequestHandler):
     # ----- reference store -----
 
     def ref_ready(self):
-        """The store, or None after answering 503 (not configured, or the database is down)."""
-        st = ref_store()
+        """The reference as this request's key sees it (refs.SpaceView: its space and the spaces that one reads), or None
+        after answering 503 (not configured, or the database is down) or 403 (a key whose space the hub no longer
+        holds). The space comes from the key alone, never from the request's body or query."""
+        space = device_space(None if config.DEV else device_for_token(self.bearer()))
+        if space is None and ref_on():
+            self.send(403, b"this key's space isn't on this hub: pair the machine again", "text/plain")
+            return None
+        st = refs.view(space)
         if st is None:
-            msg = "reference store is off: database_url is \"off\" in the server's config" if not ref_on() \
-                else "reference store unavailable right now; try again shortly"
-            self.send(503, msg.encode(), "text/plain")
+            self.ref_down()
         return st
+
+    def ref_down(self) -> None:
+        """503: the reference is off, or its database can't be reached right now."""
+        msg = "reference store is off: database_url is \"off\" in the server's config" if not ref_on() \
+            else "reference store unavailable right now; try again shortly"
+        self.send(503, msg.encode(), "text/plain")
+
+    def ref_reviewer(self) -> bool:
+        """The reviewer, for the Reference page and its calls on a hub with spaces: they see every space. A signed-in
+        browser once a passcode is set; with none, a browser on this machine (an agent there, which sends no browser
+        headers, gets the base space, as its key would)."""
+        if reviewer_required():
+            return reviewer_session(self.headers.get("Cookie", ""), self.client_ip()) is not None
+        return self.direct_from_here() and not self.is_local()
+
+    def ref_page_view(self):
+        """(view, spaces that didn't open) for the Reference page and /api/refui: every space for the reviewer, the base
+        space for anyone else the page lets in. A hub without spaces: its one store, as before."""
+        if not spaces_on() or self.ref_reviewer():
+            return refs.view_all()
+        return refs.view(config.BASE_SPACE), []
 
     def ref_call(self, fn, *a, code: int = 200, **kw):
         import ref as refmod
@@ -1083,8 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(e, "sqlstate", None) in refmod.READ_ONLY_SQLSTATES:  # insufficient_privilege, read_only_sql_transaction
                 return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")  # the role is read-only: not an outage
             print(f"reference store error: {e}", flush=True)
-            with _ref_lock:
-                _ref["store"], _ref["tried"] = None, 0.0  # reconnect on the next call
+            refs.ref_reset()  # reconnect on the next call
             return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
         if out is None:
             return self.send(404, b"no such entry", "text/plain")
@@ -1108,12 +1136,14 @@ class Handler(BaseHTTPRequestHandler):
                                  include_retired=q.get("retired", [""])[0] == "1",
                                  **({"decision_cap": None} if q.get("all", [""])[0] == "1" else {}))
         if path == "/api/ref/index":
-            return self.ref_call(lambda: {**st.index(), "text": ref_index_text()})
+            return self.ref_call(lambda: {**st.index(), "text": ref_index_text(st)})
         versions = path.endswith("/versions")
         kind, id_ = ref_parse(path[len("/api/ref/"):].removesuffix("/versions"))
         if not kind:
             return self.send(400, b"bad request: expected /api/ref/<kind>/<id>", "text/plain")
-        self.ref_call(st.versions if versions else st.get, kind, id_)
+        # ?space= picks one space of the caller's view; one outside it answers as an absent entry does.
+        pick = {"space": q.get("space", [""])[0]} if st.labelled and q.get("space", [""])[0] else {}
+        self.ref_call(st.versions if versions else st.get, kind, id_, **pick)
 
     def ref_read(self, path: str, body: dict) -> None:
         """POST /api/ref/search and /api/ref/get: the same answers as GET /api/ref?... and GET /api/ref/<kind>/<id>, with
@@ -1132,7 +1162,8 @@ class Handler(BaseHTTPRequestHandler):
             kind, id_ = ref_parse(urllib.parse.quote(raw, safe="/") if isinstance(raw, str) else raw)
             if not kind:
                 return self.send(400, b"bad request: expected kind and id", "text/plain")
-            return self.ref_call(st.get, kind, id_)
+            pick = {"space": body["space"]} if st.labelled and isinstance(body.get("space"), str) and body["space"] else {}
+            return self.ref_call(st.get, kind, id_, **pick)
         q, kind, limit = body.get("q", ""), body.get("kind") or "", body.get("limit", 20)
         if not isinstance(q, str) or not isinstance(kind, str) or isinstance(limit, bool) or not isinstance(limit, (int, str)):
             return self.send(400, b"bad request", "text/plain")
@@ -1179,7 +1210,14 @@ class Handler(BaseHTTPRequestHandler):
                 refmod.check_entry(kind, title, text, {})
             except refmod.RefError as e:
                 return self.send(e.code, str(e).encode(), "text/plain")
-            return self.send_json(201, {"card": ref_propose(who, ip, kind, id_, title, text, frm)})
+            if st.labelled and frm:  # it must come from an entry the proposer can read: else the same 404 as nothing
+                try:
+                    seen = st.get(*frm.split("/", 1))
+                except Exception:
+                    return self.ref_call(st.get, *frm.split("/", 1))  # answers the failure as every read does
+                if seen is None:
+                    return self.send(404, b"no such entry", "text/plain")
+            return self.send_json(201, {"card": ref_propose(who, ip, kind, id_, title, text, frm, st.home if st.labelled else "")})
         verify = path.endswith("/verify")
         kind, id_ = ref_parse(path[len("/api/ref/"):].removesuffix("/verify"))
         if not kind:
@@ -1200,24 +1238,32 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/refui/search":  # the page's search box: a read, so a read-only hub answers it too
             if not feature("reference"):
                 return self.send(404, b"the Reference page is off", "text/plain")
-            st = self.ref_ready()
+            st = self.ref_page_view()[0]
+            if st is None:
+                self.ref_down()
             q, kind = body.get("q", ""), body.get("kind") or ""
             if st is None or not isinstance(q, str) or not isinstance(kind, str):
                 return None if st is None else self.send(400, b"bad request", "text/plain")
+            sp = body.get("space") if st.labelled and isinstance(body.get("space"), str) and body["space"] else None
             try:
                 hits = st.search(q[:300], kind if kind in refmod.KINDS else None, 60, include_retired=body.get("retired") is True,
-                                 decision_cap=None)
+                                 decision_cap=None, **({"space": sp} if sp else {}))
             except Exception as e:
                 print(f"reference store error: {e}", flush=True)
-                with _ref_lock:
-                    _ref["store"], _ref["tried"] = None, 0.0  # reconnect on the next call, as ref_call does
+                refs.ref_reset()  # reconnect on the next call, as ref_call does
                 return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
             return self.send_json(200, {"html": ref_rows(hits, q)})
         if config.read_only():
             return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")
-        st = self.ref_ready()
+        sp = config.BASE_SPACE
+        if spaces_on():  # the space the page names; the reviewer may write in any, anyone else the page lets in in the base
+            sp = body.get("space") if isinstance(body.get("space"), str) and body["space"] else config.BASE_SPACE
+            if sp not in config.SPACES_CONF["spaces"] or (sp != config.BASE_SPACE and not self.ref_reviewer()):
+                return self.send(404, b"no such entry", "text/plain")
+        st = refs.view(sp)
         if st is None:
-            return
+            return self.ref_down()
+        pin = {"space": sp} if st.labelled else {}  # restore and history: the entry of that space, not a lower one
         kind, id_ = ref_parse(body.get("ref"))
         if not kind:
             return self.send(400, b"bad request: ref is kind/id", "text/plain")
@@ -1237,8 +1283,8 @@ class Handler(BaseHTTPRequestHandler):
                 return e
             return self.ref_call(save)
         if path == "/api/refui/restore":
-            cur = st.get(kind, id_)
-            old = next((h for h in st.versions(kind, id_) if h.get("version") == body.get("version")), None)
+            cur = st.get(kind, id_, **pin)
+            old = next((h for h in st.versions(kind, id_, **pin) if h.get("version") == body.get("version")), None)
             if not cur or not old:
                 return self.send(404, b"no such version", "text/plain")
             return self.ref_call(st.put, kind, id_, old["title"], old["body"], old.get("fields") or {},

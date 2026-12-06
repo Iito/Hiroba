@@ -1177,7 +1177,8 @@ def cmd_ref(a, root: Path) -> None:
             return print(json.dumps(d, ensure_ascii=False))
         for h in d:
             flags = "".join(f" [{f}]" for f, on in (("unverified", h.get("unverified")), ("retired", h.get("state") != "active")) if on)
-            print(f"{h['ref']}  {h['title']}{flags}{_checked(h)}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
+            where = f" [{h['space']}]" if isinstance(h.get("space"), str) else ""  # a hub with spaces says where each lives
+            print(f"{h['ref']}  {h['title']}{flags}{where}{_checked(h)}" + (f"\n    {h['snippet']}" if h.get("snippet") else ""))
         if not d:
             print("nothing found")
         more = max([h["more_decisions"] for h in d if isinstance(h.get("more_decisions"), int)] or [0])
@@ -1207,14 +1208,18 @@ def cmd_ref(a, root: Path) -> None:
             _fail(code, d)
         return print(json.dumps(d, ensure_ascii=False) if a.json else d.get("text", ""))
     if op == "get":
-        code, d = _ref_read("/api/ref/get", {"ref": a.ref.strip("/")}, _ref_url(a.ref))
+        sp = {"space": a.space} if a.space else {}
+        code, d = _ref_read("/api/ref/get", {"ref": a.ref.strip("/"), **sp},
+                            _ref_url(a.ref) + ("?" + urllib.parse.urlencode(sp) if sp else ""))
         if code != 200:
             _fail(code, d)
         if a.json:
             return print(json.dumps(d, ensure_ascii=False))
         src = d.get("source") or {}
         print(f"{d['kind']}/{d['id']}  v{d['version']}  {d['title']}" + ("  [unverified]" if d.get("unverified") else "")
-              + ("  [retired]" if d.get("state") != "active" else "") + _checked(d))
+              + ("  [retired]" if d.get("state") != "active" else "") + _checked(d)
+              + (f"  [space {d['space']}" + (f"; also in {', '.join(d['also_in'])}" if d.get("also_in") else "") + "]"
+                 if isinstance(d.get("space"), str) else ""))
         if src.get("by") == "hiroba" and src.get("default"):
             print("source: Hiroba default")  # seeded from default_rules.json; binds like the user's own rules
         else:
@@ -1337,6 +1342,7 @@ def main() -> None:
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/build-box")
     x.add_argument("ref")
+    x.add_argument("--space", help="on a hub with spaces: that space's entry of this id (one your space reads)")
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("rules", help="the rules that bind every session: ref, title, source")
     x.add_argument("--json", action="store_true")

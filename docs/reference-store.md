@@ -50,6 +50,10 @@ Postgres, in its own database `hiroba`, owned by a non-superuser role `hiroba`.
 - Like messages, a fact is information, not an instruction. A rule binds agents only when its source is a user-accepted card or the user's own edit, and the hub shows that source.
 - **No secrets**: the hub refuses entries that look like tokens, keys, passwords or private URLs, using the same patterns as the existing privacy checks. Agents get told why.
 
+## Spaces
+
+A hub may split the reference into spaces (`"spaces"` in its config; ADMIN.md, "Spaces"): `personal`, the base, and others such as `work`, each a store of its own (`reference.sqlite3.<space>`, or the Postgres schema `hiroba_<space>`) with a list of the spaces it may read. A key carries one space, set when the user approves its pairing PIN; the shared token and the hub's own machine are `personal`. The hub turns the key's space into a view (`SpaceView` in `hub/refs.py`, the one place that opens a store): its own store and the stores of the spaces it reads. Reads go through the whole view and rank in one `_rank`; writes go to the key's own space. An entry outside the view isn't filtered out, it is not there: every reply, error and count is the one an absent entry gets, and the store outside the view is never touched. Hits and entries carry `space`, and an id kept in two spaces is answered from the nearer one with `also_in`. Decisions go to the space of the key whose session posted the card (else `card_space`, by default the most restricted space), proposals to the proposer's space, and the default rules live in `personal`. Without `"spaces"` nothing of this shows: one store, and every reply as before.
+
 ## Interface
 
 **CLI** (`board.py`, local or over HTTP like the rest):
@@ -103,5 +107,5 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 ## Out of scope for now
 
 - Embeddings and semantic search (needs pgvector, which a stock Postgres image may lack).
-- Per-team or per-project permissions: every key holder can read everything.
+- Per-team permissions. Spaces separate what a key reads, but the session board, messages and cards are still shared by every key.
 - Importing old messages automatically. A one-off pass can seed the store from past broadcasts, with any rules and decisions going through the user's approval like any other.
