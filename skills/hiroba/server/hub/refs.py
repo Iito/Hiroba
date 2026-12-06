@@ -4,9 +4,11 @@ Not ref.py (the store itself); this is the hub's glue around it."""
 from __future__ import annotations  # "dict | None" hints on Python 3.9
 
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import threading
 import time
 from datetime import datetime
@@ -396,14 +398,47 @@ def _save_props(p: dict) -> None:
     os.replace(tmp, REF_PROPOSALS)
 
 
+TAG_KEY = REVIEW / "space_tag.key"
+
+
+def _tag_key() -> bytes:
+    """This hub's secret for space_tag, made on first use (mode 600, beside the hub's other state); a garbled one is
+    replaced, which only gives later proposals other paths."""
+    try:
+        return bytes.fromhex(TAG_KEY.read_text().strip())
+    except (OSError, ValueError):
+        pass
+    REVIEW.mkdir(exist_ok=True)
+    tmp = TAG_KEY.with_name(f".{TAG_KEY.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(secrets.token_hex(32))
+    try:
+        os.link(tmp, TAG_KEY)  # the first writer wins: two at once never end with two keys
+    except FileExistsError:
+        try:
+            bytes.fromhex(TAG_KEY.read_text().strip())
+        except ValueError:
+            os.replace(tmp, TAG_KEY)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return bytes.fromhex(TAG_KEY.read_text().strip())
+
+
+def space_tag(space: str) -> str:
+    """A stand-in for a space outside the gate (a proposal card's file name), the same each time on this hub: an HMAC of
+    the space id under this hub's own secret, so no one listing the folder can work the name back from it."""
+    return hmac.new(_tag_key(), f"hiroba-space:{space}".encode(), hashlib.sha256).hexdigest()[:12]
+
+
 def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, frm: str = "", space: str = "") -> str:
     """An agent's proposed rule or decision, as a go card. The exact entry is kept server-side with
     the card's sha: accepting that card, unchanged, is what writes it. On a hub with spaces it is pinned to `space`,
     the proposer's (the key's): it is saved there and nowhere else."""
-    # A space's proposals have card paths of their own (a tag, not the space's name, which the card's file name would
-    # show to anyone listing the folder), so a proposal in one space never overwrites or re-pins another's pending card
+    # A space's proposals have card paths of their own (space_tag: not the space's name, nor anything that can be worked
+    # back to it, as the card's file name shows to anyone listing the folder), so a proposal in one space never overwrites or re-pins another's pending card
     # of the same id. The base keeps the paths it always had.
-    tag = f" ({config.space_tag(space)})" if space and spaces_on() and space != config.BASE_SPACE else ""
+    tag = f" ({space_tag(space)})" if space and spaces_on() and space != config.BASE_SPACE else ""
     rel = f"decisions/GO - {kind} {id_}{tag}.md"
     what = "a rule every session follows" if kind == "rule" else "a decision"
     src = f" It comes from `{frm}`." if frm else ""
