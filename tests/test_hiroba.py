@@ -5384,6 +5384,18 @@ class HirobaTest(unittest.TestCase):
         r = run(self.tmp, "doctor")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertIn('default_space puts this session in the space "gone", and config.json has no key for it', r.stdout)
+        # HIROBA_TOKEN overrides space_keys, and doctor says so instead of "the top-level key".
+        cfg.write_text(json.dumps(conf))
+        r = run(work, "doctor", HIROBA_TOKEN="w" * 64)
+        self.assertIn("warn  HIROBA_TOKEN overrides space_keys: every session here uses that key, whatever its folder", r.stdout)
+        self.assertIn("this folder works in the space acme-work (HIROBA_TOKEN overrides space_keys)", r.stdout)
+        self.assertNotIn("the top-level key)", r.stdout)
+        # Keys left under the old name "spaces": unused, and doctor says to rename them.
+        cfg.write_text(json.dumps({"url": url, "token": "p" * 64, "spaces": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}}))
+        r = run(work, "doctor")
+        self.assertIn('warn  config.json lists keys under "spaces"', r.stdout)
+        self.assertIn("rename `spaces` to `space_keys`", r.stdout)
+        self.assertNotIn("w" * 64, r.stdout + r.stderr)
 
     def test_doctor_tells_a_default_config_from_a_broken_one(self):
         # "{}" was reported as invalid JSON, and "[]" crashed every command.

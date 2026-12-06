@@ -564,6 +564,13 @@ def _plugin_version() -> str:
         return ""
 
 
+def old_space_map(cfg: dict) -> bool:
+    """config.json still has an agent's keys under "spaces" (their name before space_keys): a token or paths there.
+    (The hub's own "spaces" never has them: it refuses both.)"""
+    sp = cfg.get("spaces")
+    return isinstance(sp, dict) and any(isinstance(v, dict) and ("token" in v or "paths" in v) for v in sp.values())
+
+
 def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes) -> None:
     """Which space this folder works in, and the space the hub gives each key in config.json (never the key)."""
     spaces = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
@@ -577,7 +584,8 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
         say("warn", "config.json lists space_keys, but the hub has no spaces: every key reads and writes the one store",
             "set \"spaces\" in the hub's config (ADMIN.md, \"Spaces\"), or drop space_keys here")
         return
-    say("ok", f"this folder works in the space {hub_space}" + (f" (chosen by {why})" if why else " (the top-level key)"))
+    say("ok", f"this folder works in the space {hub_space}" + (" (HIROBA_TOKEN overrides space_keys)" if why == "HIROBA_TOKEN"
+                                                                else f" (chosen by {why})" if why else " (the top-level key)"))
     if space and space != hub_space:
         say("fail", f"this folder maps to the space {space}, but its key is a {hub_space} key",
             f"pair a key for it: board.py pair --space {space}, saved under space_keys.{space}.token")
@@ -655,6 +663,12 @@ def cmd_doctor(a, root: Path) -> None:
     except SpaceError as e:
         space, token, why = "", "", ""
         say("fail", str(e), 'fix "space_keys" or "default_space" in the config, or HIROBA_SPACE')
+    if old_space_map(cfg):
+        say("warn", 'config.json lists keys under "spaces", which this version doesn\'t read: they are unused',
+            'rename `spaces` to `space_keys` (the hub\'s own policy keeps the name "spaces")')
+    if why == "HIROBA_TOKEN" and (cfg.get("space_keys") or cfg.get("default_space")):
+        say("warn", "HIROBA_TOKEN overrides space_keys: every session here uses that key, whatever its folder",
+            "unset HIROBA_TOKEN to let space_keys choose")
     local = not url
     if local:
         url = f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}"

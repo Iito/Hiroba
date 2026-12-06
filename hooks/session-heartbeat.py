@@ -126,6 +126,11 @@ def session_space(cfg, sid, cwd, event, home):
     try:
         space, token, why = space_key(cfg, cwd or None, env, sid)
     except SpaceError as e:
+        if pin and event == "SessionStart":
+            try:  # an earlier start's choice must not outlive this one: the wake module would wait with its key
+                os.remove(pin)
+            except OSError:
+                pass
         return "", "", "", str(e)
     if pin and event == "SessionStart" and (cfg.get("space_keys") or cfg.get("default_space")):
         try:
@@ -142,6 +147,12 @@ def session_space(cfg, sid, cwd, event, home):
             except OSError:
                 pass
     return space, token, why, ""
+
+
+def old_space_map(cfg) -> bool:
+    """config.json still has an agent's keys under "spaces" (their name before space_keys): a token or paths there."""
+    sp = cfg.get("spaces")
+    return isinstance(sp, dict) and any(isinstance(v, dict) and ("token" in v or "paths" in v) for v in sp.values())
 
 
 def _exit0(*_a):
@@ -250,8 +261,14 @@ def main():
         if not os.path.isdir(root):
             return  # no inbox on this machine and none configured: nothing to report to
         dir_ = os.path.join(root, ".sessions")
+    # The hub's own machine, its hub has spaces, and no key can be chosen: written into the folder, the session would be
+    # a keyless one of this machine, on the board after all. It is left out, and the note says why.
+    muted = bool(space_err) and not url and os.path.exists(os.path.join(root, ".review", "spaces.json"))
+    if muted and event != "SessionStart":
+        return
     try:
-        os.makedirs(dir_, exist_ok=True)
+        if not muted:
+            os.makedirs(dir_, exist_ok=True)
     except Exception:
         return
     f = os.path.join(dir_, sid + ".json")
@@ -348,7 +365,7 @@ def main():
                     hname = re.sub(r"[^a-z0-9]+", "-", str(reply.get("name") or "").lower()).strip("-")[:63]
             except Exception:
                 pass
-    elif event == "SessionStart":
+    elif event == "SessionStart" and not muted:
         try:
             sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                             "skills", "hiroba", "server"))
@@ -360,6 +377,8 @@ def main():
     if hid:
         obj["hid"] = hid
     try:
+        if muted:
+            raise OSError("not on the board")
         tmp = "%s.%d" % (f, os.getpid())
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, ensure_ascii=False)
@@ -388,10 +407,15 @@ def main():
         if space_err:  # never name a space the session holds no key for: say it has none, and why
             lead += ("Hiroba: this session has no key for the hub, so it isn't on the board and can't use the reference: "
                      "%s. Ask the user to fix config.json; never fall back to another key. " % space_err)
+        elif why == "HIROBA_TOKEN" and (cfg.get("space_keys") or cfg.get("default_space")):
+            lead += "Hiroba space: HIROBA_TOKEN overrides space_keys: this session uses that key, whatever its folder. "
         elif cfg.get("space_keys") or cfg.get("default_space"):
             lead += (("Hiroba space: this session works in the space %s (chosen by %s); from another folder, run board.py "
                       "with HIROBA_SPACE=%s. " % (space, why, space)) if SPACE_RE.fullmatch(space) else
                      "Hiroba space: this session uses the top-level key. ")
+        if old_space_map(cfg):
+            lead += ("Hiroba: config.json lists keys under \"spaces\", which this version reads as \"space_keys\": ask the "
+                     "user to rename `spaces` to `space_keys`; until then those keys aren't used. ")
         here = os.path.dirname(os.path.abspath(__file__))
         plugin_root = os.path.dirname(here)
         board = os.path.join(plugin_root, "skills", "hiroba", "server", "board.py")

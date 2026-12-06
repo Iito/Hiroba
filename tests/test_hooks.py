@@ -258,6 +258,51 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertFalse(envfile.exists())
 
 
+    def test_a_session_with_no_safe_key_leaves_no_pin_and_no_trace_on_a_hub_with_spaces(self):
+        import socket as so
+        with so.socket() as x:
+            x.bind(("127.0.0.1", 0))
+            port = x.getsockname()[1]  # nothing listens there: no request reaches a real hub
+        work = self.tmp / "w"
+        work.mkdir()
+        cfgfile, envfile = self.tmp / "sk.json", self.tmp / "claude-env"
+        pin = self.tmp / ".local" / "state" / "hiroba" / "space" / "a1"
+        self.env.update(HIROBA_CONFIG=str(cfgfile), CLAUDE_ENV_FILE=str(envfile))
+        good = {"port": port, "token": "top", "space_keys": {"work": {"token": "kw", "paths": [str(work)]}}}
+        cfgfile.write_text(json.dumps(good))
+        self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(work)})
+        self.assertEqual(pin.read_text(), "work")
+        # The work key is gone from the config: the next start can't choose, and the old choice goes with it, so the wake
+        # module (which reads the pin) never waits with a key the session no longer has.
+        envfile.unlink()
+        cfgfile.write_text(json.dumps({**good, "space_keys": {"work": {"paths": [str(work)]}}}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("this session has no key for the hub", ctx)
+        self.assertFalse(pin.exists())
+        self.assertFalse(envfile.exists())
+        # On a hub's own machine whose hub has spaces, such a session is written nowhere: not as this machine's keyless one.
+        (self.root / ".review" / "spaces.json").write_text(json.dumps({"port": port}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "m1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("this session has no key for the hub, so it isn't on the board", ctx)
+        self.assertNotIn("Hiroba: you are", ctx)
+        self.run_hook({"session_id": "m1", "hook_event_name": "Stop", "cwd": str(work)})
+        self.assertFalse((self.root / ".sessions" / "m1.json").exists())
+        ids_file = self.root / ".review" / "ids.json"
+        self.assertNotIn('"m1"', ids_file.read_text() if ids_file.exists() else "")
+        (self.root / ".review" / "spaces.json").unlink()
+        # HIROBA_TOKEN wins over space_keys, and the note says so rather than "the top-level key".
+        cfgfile.write_text(json.dumps(good))
+        self.env["HIROBA_TOKEN"] = "env-key"
+        ctx = self.ctx_of(self.run_hook({"session_id": "t1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("HIROBA_TOKEN overrides space_keys", ctx)
+        self.assertNotIn("uses the top-level key", ctx)
+        del self.env["HIROBA_TOKEN"]
+        # Keys still under the old name "spaces" are unused, and the note says to rename them.
+        cfgfile.write_text(json.dumps({"port": port, "token": "top", "spaces": {"work": {"token": "kw", "paths": [str(work)]}}}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "o1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("rename `spaces` to `space_keys`", ctx)
+
+
 def load_wake_hook():
     import importlib.util
     spec = importlib.util.spec_from_file_location("wake_hook_under_test", DI_HOOKS / "wake-hook.py")

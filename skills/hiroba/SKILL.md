@@ -293,7 +293,7 @@ A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Co
 "default_space": "work"
 ```
 
-`board.py` and the hooks use the key of the space whose path holds the real working folder (the deepest one), else of `default_space`, else the top-level `token`. Only `personal` may use the top-level token: any other space needs its own key, or nothing is sent. `HIROBA_SPACE` may narrow that choice (a personal folder to work), never widen it: in a work folder, `HIROBA_SPACE=personal` is refused. The session-start note says which space you are in, or that the session has no key and why; never work around that with another key. The hook exports `HIROBA_SPACE` for your own `board.py` commands, bound to your session, so you can run them from another folder; a process you start doesn't inherit it.
+`board.py` and the hooks use the key of the space whose path holds the real working folder (the deepest one), else of `default_space`, else the top-level `token`. Only `personal` may use the top-level token: any other space needs its own key, or nothing is sent. `HIROBA_TOKEN`, when set, overrides all of this with its one key. `HIROBA_SPACE` may narrow that choice (a personal folder to work), never widen it: in a work folder, `HIROBA_SPACE=personal` is refused. The session-start note says which space you are in, or that the session has no key and why; never work around that with another key. The hook exports `HIROBA_SPACE` for your own `board.py` commands, bound to your session, so you can run them from another folder; a process you start doesn't inherit it.
 
 ### Presence and claims
 
