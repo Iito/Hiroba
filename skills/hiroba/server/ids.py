@@ -578,7 +578,10 @@ def actor(root, raw, sid=None, host=None, caller="local", devices=None, mint=Tru
             return mark(rec)
     if not n or n in RESERVED:
         raise IdError(400, "bad", "'as' must be a session id or name")
-    gone = retired_ids(root)
+    # A retired id is one more session the caller may or may not see: a row that kept its space (a hub with spaces)
+    # answers 410 only to a caller that sees that space, else the lookup goes on as for an id never issued.
+    gone = {row["id"] for row in _retired_rows(root)
+            if scope is None or not isinstance(row.get("space"), str) or scope.sees({"space": row["space"]})}
     if _key(raw) in gone or n in gone:
         raise IdError(410, "ended", f"the session id {n} was retired; it is never reissued")
     mine = [r for r in load(root)["sessions"].values()
@@ -774,7 +777,7 @@ def sweep(root: Path, now=None, forget_days=None) -> int:
         if gone:
             with open(_paths(root)[1], "a", encoding="utf-8") as f:
                 for r in gone:
-                    f.write(json.dumps({"id": r["id"]}) + "\n")
+                    f.write(json.dumps({"id": r["id"], **({"space": r["space"]} if r.get("space") else {})}) + "\n")
             for r in gone:
                 del data["sessions"][r["id"]]
     return len(gone)

@@ -480,6 +480,7 @@ class Handler(BaseHTTPRequestHandler):
         _req.refresh = _cookie_token(self.headers.get("Cookie", "")) if _req.required and _req.signed_in else ""
         _req.here = self.direct_from_here()  # Settings words the Other machines switch differently for another machine
         _req.pk_host = "" if self.passkey_unusable() else passkey_host(self.headers.get("Host", ""))
+        _req.scope = self.session_scope()  # the "no agent is listening" banner counts only the listeners this caller sees
         if url.path in ("/login", "/login/"):
             return self.send(200, login_page(_req.signed_in, _req.required, passkey_host(self.headers.get("Host", "")),
                                              self.via_https(), self.plain_public()))
@@ -1494,6 +1495,10 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, IndexError, ValueError):
                 answered = None
             if not isinstance(answered, dict):
+                return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
+            seen = self.session_scope()
+            to_rec = ids.get(ROOT, answered["to_id"]) if isinstance(answered.get("to_id"), str) and answered["to_id"] not in ("", "*", "user") else None
+            if seen is not None and to_rec is not None and not seen.sees(to_rec):  # a message to a session it can't see
                 return self.send(400, f"bad request: no message #{re_} to answer".encode(), "text/plain")
             if answered.get("from_id") == "user" or (not answered.get("from_id") and answered.get("from") == "user"):
                 return self.send(400, f"bad request: #{re_} came from the reviewer; reply in the inbox".encode(), "text/plain")

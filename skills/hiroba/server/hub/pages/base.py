@@ -265,7 +265,7 @@ def signed_out_banner() -> str:
 
 
 def deaf() -> str:
-    if listening() or not feature("listening_banner"):
+    if listening(scope=getattr(_req, "scope", None)) or not feature("listening_banner"):  # (the reviewer: every listener)
         return ""
     return "<div id='deaf'>No agent is listening right now. Your clicks are saved and get picked up when one is back.</div>"
 

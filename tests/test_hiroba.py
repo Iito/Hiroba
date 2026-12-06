@@ -6238,7 +6238,7 @@ class HirobaTest(unittest.TestCase):
     SESS_CANARY = ("zqcv", "zq-canary-sess", "zq-canary-sid", "zq-canary-host", "zq-canary-cwd", "zq-canary-branch",
                    "zq canary prompt", "zq canary task", "zq-canary-card", "zq canary blocker", "zq canary point",
                    "zq-canary-claim", "zq canary note", "zq canary message", "zq canary broadcast", "zq canary click",
-                   "zq canary unowned", "zq-canary-two", "acme-work")
+                   "zq canary unowned", "zq-canary-two", "acme-work", "zq-named", "zq named task", "zq to named")
 
     def sessions_hub(self):
         """spaces_hub, with prompts kept, a key whose space the config no longer has, and a personal world: two
@@ -6274,6 +6274,10 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "zq-canary-claim", "note": "ZQ canary note"})[0], 200)
         self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "zq-canary-two", "body": "ZQ canary message"})[0], 201)
         self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "*", "body": "ZQ canary broadcast"})[0], 201)
+        # A work session registered by name alone (no host session): this machine's shared token may act as any session
+        # it may see, so only the scope keeps it from this one.
+        self.assertEqual(W("POST", "/api/status", {"as": "zq-named", "task": "ZQ named task"})[0], 200)
+        self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "zq-named", "body": "ZQ to named"})[0], 201)
         code, d = W("POST", "/api/message", {"from": "zqcv", "to": "p-sess", "body": "ZQ canary down"})
         self.assertEqual((code, d["error"]), (403, "down"))  # nothing goes down until S3's vocabulary check
         code, d = W("POST", "/api/draft", {"platform": "decisions", "title": "zq-canary-card", "content": CARD, "as": "zqcv"})
@@ -6295,11 +6299,12 @@ class HirobaTest(unittest.TestCase):
             out.append((f"{m} {p} {json.dumps(b) if b is not None else ''}", self.call(m, p, b, ip=ip, headers=hdr)[1]))
         ask("POST", "/api/message", {"from": "p-sess", "re": n_work_msg, "body": "a reply"})  # the work message's number
         for p in ("/api/board", "/api/summary", "/api/listening", "/api/session?as=zq-canary-sess", "/api/session?as=zqcv",
-                  "/api/session?sid=zq-canary-sid", "/api/session?sid=p-sid", "/api/session?as=zq-canary-two"):
+                  "/api/session?sid=zq-canary-sid", "/api/session?sid=p-sid", "/api/session?as=zq-canary-two",
+                  "/api/session?as=zq-named", "/api/inbox?as=zq-named&after=0"):
             ask("GET", p)
         for b in ({"as": "zqcv"}, {"as": "p-sess", "sid": "zq-canary-sid"}, {"as": "zq-canary-sess"}, {"as": "zqcv", "end": True}):
             ask("POST", "/api/session", b)
-        for who in ("p-sess", "zqcv", "zq-canary-two"):
+        for who in ("p-sess", "zqcv", "zq-canary-two", "zq-named"):
             ask("POST", "/api/status", {"as": who, "task": "personal task 2"})
         ask("POST", "/api/claim", {"as": "p-sess", "card": "zq-canary-claim", "note": "mine"})
         ask("POST", "/api/release", {"as": "p-sess", "card": "zq-canary-claim"})
@@ -6325,6 +6330,7 @@ class HirobaTest(unittest.TestCase):
         frozen = time.time() + 5
         callers = {"personal key": ("p" * 64, "10.0.0.9"), "shared token": ("secret-abc", "10.0.0.6"),
                    "personal key from this machine": ("p" * 64, "127.0.0.1"), "no key from this machine": (None, "127.0.0.1"),
+                   "the shared token from this machine (it may act as any session)": ("secret-abc", "127.0.0.1"),
                    "a key whose space the hub dropped": ("g" * 64, "10.0.0.9")}
         saved = self.tmp.parent / (self.tmp.name + "-s0")
         shutil.copytree(self.tmp, saved)
@@ -6432,11 +6438,11 @@ class HirobaTest(unittest.TestCase):
         self.seed_work_sessions(W)
         # Work reads personal: its board has both spaces' sessions and claims; personal's has its own alone.
         board = W("GET", "/api/board")[1]
-        self.assertEqual(sorted(s["name"] for s in board["sessions"]), ["p-sess", "p2-sess", "zq-canary-sess", "zq-canary-two"])
+        self.assertEqual(sorted(s["name"] for s in board["sessions"]), ["p-sess", "p2-sess", "zq-canary-sess", "zq-canary-two", "zq-named"])
         self.assertEqual(sorted(c["card"] for c in board["claims"]), ["p-claim", "zq-canary-claim"])
         pid = board["beats"]["p-sess"]["id"]
         self.assertEqual(W("GET", f"/api/session?as={pid}")[1]["name"], "p-sess")  # who an id is: any session it sees
-        self.assertEqual(W("GET", "/api/summary")[1]["sessions"]["live"], 4)
+        self.assertEqual(W("GET", "/api/summary")[1]["sessions"]["live"], 5)
         self.assertEqual(P("GET", "/api/summary")[1]["sessions"]["live"], 2)
         # It acts only as its own: writing as a personal session would write down.
         self.assertEqual(W("POST", "/api/status", {"as": pid, "task": "work words"})[0], 403)  # (another machine's key)
@@ -6474,9 +6480,16 @@ class HirobaTest(unittest.TestCase):
         with mock.patch.object(sys.modules["hub.handler"], "down_message_ok", lambda text, frm, to: (frm, to) == ("acme-work", "personal")):
             self.assertEqual(W("POST", "/api/message", {"from": "zqcv", "to": "p2-sess", "body": "checked words"})[0], 201)
         self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news", "checked words"])
+        # A reply to the reviewer's message to a work session: from personal, as if there were no such message.
+        n = self.jcall("POST", "/api/say", {"to": "zqcv", "body": "reviewer to work"}, headers=self.signed_in())[1]["id"]
+        nothing = P("POST", "/api/message", {"from": "p-sess", "re": n + 50, "body": "x"})
+        self.assertEqual(P("POST", "/api/message", {"from": "p-sess", "re": n, "body": "x"}), (400, f"bad request: no message #{n} to answer"))
+        self.assertEqual(nothing, (400, f"bad request: no message #{n + 50} to answer"))
+        self.assertIn("came from the reviewer", W("POST", "/api/message", {"from": "zq-canary-two", "re": n, "body": "x"})[1])
+        (self.tmp / ".review" / "reviewer.json").unlink()  # (back to no passcode for the rest)
         # Every message line of a hub with spaces says where it came from; a line from before spaces goes by its sender.
         lines = self.s.jsonl_lines(self.s.MSGLOG)
-        self.assertEqual({json.loads(l).get("space") for l in lines[1:]}, {"personal", "acme-work"})
+        self.assertEqual({json.loads(l).get("space") for l in lines[1:] if json.loads(l)["from"] != "user"}, {"personal", "acme-work"})
         self.s.MSGLOG.write_text("".join(json.dumps({k: v for k, v in json.loads(l).items() if k != "space"}) + "\n" for l in lines))
         self.assertEqual([m["body"] for m in P("GET", "/api/inbox?as=p2-sess&after=0")[1]["messages"]], ["personal news", "checked words"])
         self.assertEqual([m["body"] for m in W("GET", "/api/inbox?as=zq-canary-two&after=0")[1]["messages"]],
@@ -6671,13 +6684,34 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.log()[-1]["space"], "personal")
         self.assertIn("a personal loose", notes(P, "/api/wait?as=p-sess&after=0&timeout=0"))
 
+    def test_spaces_a_retired_id_and_the_listening_banner_answer_by_space(self):
+        P, W = self.sessions_hub()
+        retired = self.s.ids._paths(self.tmp)[1]
+        with open(retired, "a") as f:  # a work session purged on a hub with spaces, and one from before spaces
+            f.write(json.dumps({"id": "wq7z", "space": self.WORK}) + "\n" + json.dumps({"id": "wq7x"}) + "\n")
+        same = lambda raw, i: json.dumps(raw).replace(i, "ID")
+        a, b = P("POST", "/api/status", {"as": "wq7z", "task": "t"}), P("POST", "/api/status", {"as": "wq7y", "task": "t"})
+        self.assertEqual((a[0], same(a[1], "wq7z")), (b[0], same(b[1], "wq7y")))  # as an id never issued
+        self.assertEqual(W("POST", "/api/status", {"as": "wq7z", "task": "t"})[0], 410)
+        self.assertEqual(P("POST", "/api/status", {"as": "wq7x", "task": "t"})[0], 410)
+        # The "no agent is listening" banner on Settings (this machine's agent, no passcode): only its own space's
+        # listeners count; the reviewer's page counts every one.
+        self.s.LISTENERS.clear()
+        deaf = lambda h=None: "id='deaf'" in self.call("GET", "/settings", headers=h)[1]
+        self.assertTrue(deaf())
+        W("GET", "/api/wait?who=agent&after=-1&timeout=0")
+        self.assertTrue(deaf())
+        self.assertFalse(deaf(self.PAGE_FETCH))
+        P("GET", "/api/wait?who=agent&after=-1&timeout=0")
+        self.assertFalse(deaf())
+
     def test_spaces_the_reviewer_sees_every_space(self):
         P, W = self.sessions_hub()
         self.seed_work_sessions(W)
         for hdr in (self.PAGE_FETCH, None):  # a browser on this machine with no passcode, then a signed-in one
             hdr = hdr or self.signed_in()
             board = self.jcall("GET", "/api/board", headers=hdr)[1]
-            self.assertEqual(len(board["sessions"]), 4)
+            self.assertEqual(len(board["sessions"]), 5)
             self.assertEqual(board["stats"]["zq-canary-sess"]["task"], "ZQ canary task")
             self.assertIn("ZQ canary task", self.call("GET", "/board", headers=hdr)[1])
             self.assertIn("zq-canary-cwd", self.call("GET", "/board/zqcv", headers=hdr)[1])
