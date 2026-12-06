@@ -827,6 +827,23 @@ class SealedSqliteStoreTest(SealedContract, unittest.TestCase):
             sql(t) if callable(sql) else t._x(sql, args)
         self.st.drop_cache()
 
+    def test_a_cached_row_whose_clear_columns_changed_is_opened_again_and_fails(self):
+        # The cache must never vouch for clear values a row wasn't sealed with: a retired entry flipped active, or its
+        # DEK number changed, in the database without a new version, after the hub had read and cached it.
+        st = self.st
+        st.put("fact", "r", "Retired", "old words", state="retired")
+        st.put("fact", "d", "Plain", "words")
+        self.assertEqual([h["ref"] for h in st.search("old", include_retired=True)], ["fact/r"])
+        self.assertEqual(st.get("fact", "d")["body"], "words")
+        self.assertEqual(len(st._cache), 2)
+        tag = lambda i: st._sk().tag("entry", "fact", i)
+        for sql, read in (("UPDATE ref_entries SET state='active' WHERE tag=?", lambda: st.search("old")),
+                          ("UPDATE ref_entries SET dek=dek+1 WHERE tag=?", lambda: st.get("fact", "d"))):
+            with st.db.tx(write=True) as t:  # straight to the database: the cache isn't told
+                t._x(sql, (tag("r") if "state" in sql else tag("d"),))
+            with self.assertRaises(refcrypt.CryptoError, msg=sql):
+                read()
+
     def test_a_row_moved_swapped_or_flipped_fails_to_open(self):
         """Associated data binds every ciphertext to its space, table, column, kind, tag, version, state and DEK number."""
         st = self.st
@@ -861,6 +878,7 @@ class SealedSqliteStoreTest(SealedContract, unittest.TestCase):
             "a row moved to another id": ("UPDATE ref_entries SET tag=? WHERE tag=?", ("0" * 64, tag("a")), lambda: st.rows()),
             "a history row renumbered": ("UPDATE ref_history SET version=7 WHERE tag=?", (tag("h"),), lambda: st.versions("fact", "h")),
             "a link pointed elsewhere": ("UPDATE ref_links SET to_tag=?", (tag("h"),), lambda: st.get("fact", "a")),
+            "a link's far space changed": ("UPDATE ref_links SET to_space='personal'", (), lambda: st.get("fact", "a")),
             "a flipped byte": (lambda t: t._x("UPDATE ref_entries SET body=? WHERE tag=?", (flip(t, tag("a")), tag("a"))), (), lambda: st.get("fact", "a")),
         }
         for why, (sql, args, read) in cases.items():
@@ -969,9 +987,15 @@ class RefcryptTest(unittest.TestCase):
             ("work", "ref_entries", "head", "fact", "t", 1, "active", 1), ("work", "ref_entries", "body", "rule", "t", 1, "active", 1),
             ("work", "ref_entries", "body", "fact", "u", 1, "active", 1), ("work", "ref_entries", "body", "fact", "t", 2, "active", 1),
             ("work", "ref_entries", "body", "fact", "t", 1, "retired", 1), ("work", "ref_entries", "body", "fact", "t", 1, "active", 2))]
+        others.append(refcrypt.row_ad("work", "ref_entries", "body", "fact", "t", 1, "active", 1, ("x",)))
         for i, other in enumerate(others):
             with self.assertRaises(refcrypt.CryptoError, msg=i):
                 refcrypt.unseal(key, blob, other)
+        linked = refcrypt.row_ad("work", "ref_links", "sealed", "fact", "l", 0, "", 1, ("f", "work", "fact", "t"))
+        self.assertEqual(linked, b'["hiroba-ref",1,"work","ref_links","sealed","fact","l",0,"",1,"f","work","fact","t"]')
+        moved = refcrypt.seal(key, b"link", linked)
+        with self.assertRaises(refcrypt.CryptoError):
+            refcrypt.unseal(key, moved, refcrypt.row_ad("work", "ref_links", "sealed", "fact", "l", 0, "", 1, ("f", "personal", "fact", "t")))
         for i in range(len(blob)):
             bad = bytearray(blob)
             bad[i] ^= 1
@@ -1051,13 +1075,17 @@ class RefcryptTest(unittest.TestCase):
         vault = refcrypt.Vault(self.dir / "keys.json", refcrypt.StaticSource(mk))
         vault.RECHECK = 0
         st = sealed_store(ref_sealed.MemoryRows(), vault)
-        st.put("fact", "old", "Old", "sealed under DEK 1")
-        st.search("old")
-        self.assertEqual(len(st._cache), 1)
+        # A store that isn't told by the vault (no vault=) notices new keys by itself.
+        alone = ref_sealed.SealedStore(ref_sealed.MemoryRows(), "work", lambda: vault.space_keys("work"))
+        for s_ in (st, alone):
+            s_.put("fact", "old", "Old", "sealed under DEK 1")
+            s_.search("old")
+            self.assertEqual(len(s_._cache), 1)
         self.assertEqual(kf.rotate_dek(mk, "work"), 2)
         kf.save()
         st.put("fact", "new", "New", "sealed under DEK 2")
-        self.assertEqual(len(st._cache), 0)  # keys reloaded: what was decrypted under the old ones is gone
+        alone.index()
+        self.assertEqual((len(st._cache), len(alone._cache)), (0, 0))  # keys reloaded: what was decrypted under the old ones is gone
         self.assertEqual({r["dek"] for r in st.db.entries.values()}, {1, 2})
         self.assertEqual(st.get("fact", "old")["body"], "sealed under DEK 1")
         # A new master key: the space keys are re-wrapped, the old slots go, the old key is refused.
@@ -1113,8 +1141,12 @@ class RefcryptTest(unittest.TestCase):
         st.put("decision", "d", "D", "Go line: x\n" + "y" * 60000, max_body=ref.MAX_CARD_BODY)
         st.search("", kind="decision")
         tag = st._sk().tag("entry", "decision", "d")
-        self.assertIsNone(st._cache[("work", "decision", tag, 1)]["body"])
+        self.assertIsNone(st._cache[("work", "decision", tag, 1, "active", 1)]["body"])
         self.assertEqual(len(st.get("decision", "d")["body"]), len("Go line: x\n") + 60000)
+        self.assertIsNone(st._cache[("work", "decision", tag, 1, "active", 1)]["body"])  # nor after a get read it whole
+        st.put("decision", "d2", "D2", "Go line: y")
+        st.get("decision", "d2")  # read first by a get, not a search
+        self.assertIsNone(st._cache[("work", "decision", st._sk().tag("entry", "decision", "d2"), 1, "active", 1)]["body"])
         vault.lock()
         self.assertEqual(len(st._cache), 0)
         vault.source = refcrypt.StaticSource(None)
