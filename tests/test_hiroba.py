@@ -6876,12 +6876,16 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(code, 403, path)
             self.assertIn("is in a sealed space: it is shown only over HTTPS.", out)
         self.assertEqual(json.loads(body(self.call("GET", "/api/push/latest?id=b1", ip="10.0.0.6", headers=browser)[1])), {})
-        # With card_space personal, a file nobody posted is personal's, unless a sealed space's card shows it.
-        conf = self.s.config.SPACES_CONF
-        with mock.patch.dict(conf, {"card_space": "personal"}):
-            (self.tmp / "decisions" / "p-shot.png").write_bytes(self.PNG)
-            self.assertEqual(self.call("GET", "/decisions/p-shot.png", ip="10.0.0.6", headers=browser)[0], 200)
-            self.assertEqual(self.call("GET", "/decisions/zq-shot.png", ip="10.0.0.6", headers=browser)[0], 403)
+        # A file that isn't a card is on record for no space, and a card may point at it from any folder in any
+        # spelling: over plain HTTP every such file and upload is refused, even with card_space personal and in a folder
+        # with no work card, and an image only a personal card shows. Over loopback they are served.
+        (self.tmp / "slack" / "p-shot.png").write_bytes(self.PNG)
+        code, pup = P("POST", "/api/image", {"data": base64.b64encode(self.PNG[:-1] + b"\x01").decode()})
+        self.assertEqual(code, 201, pup)
+        with mock.patch.dict(self.s.config.SPACES_CONF, {"card_space": "personal"}):
+            for path in ("/slack/p-shot.png", "/decisions/zq-shot.png", "/decisions/zq%2Dshot.png", pup["path"]):
+                self.assertEqual(self.call("GET", path, ip="10.0.0.6", headers=browser)[0], 403, path)
+                self.assertEqual(self.call("GET", path, headers=browser)[0], 200, path)
         for ip, hdr in (("127.0.0.1", browser), ("172.17.0.2", {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})):
             if ip != "127.0.0.1":
                 self.proxied()

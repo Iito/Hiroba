@@ -28,7 +28,7 @@ from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, H
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
-                       note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, visible, wait_clicks)
+                       note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (ClearScope, device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
                          session_scope, session_space,
@@ -645,7 +645,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
         if url.path.startswith("/images/") and IMAGE_NAME.fullmatch(url.path[len("/images/"):]):
             name = url.path[len("/images/"):]
-            if self.sealed_cards_mention(name):  # an image a sealed space's card shows: HTTPS only, like the card
+            if isinstance(self.session_scope(), ClearScope):  # an upload is on record for no space: fail closed (file_sealed)
                 return self.send(403, config.sealed_msg("image").encode(), "text/plain")
             data = read_image(name)
             if data is not None:  # named by its sha, so it never changes: the browser may keep it
@@ -1228,30 +1228,14 @@ class Handler(BaseHTTPRequestHandler):
         return sealed if sealed and not self.tls_or_loopback() else frozenset()
 
     def file_sealed(self, rel) -> bool:
-        """card_sealed for any file under the drafts folder: a card, or a file beside one (an attachment, a
-        screenshot), which belongs to no card on record and so goes by card_space like an unlabelled card, and is
-        held back as well when a card of a sealed space names it."""
-        if self.card_sealed(rel):
-            return True
-        rel = Path(rel)
-        return rel.suffix.lower() != ".md" and self.sealed_cards_mention(rel.name, rel.parts[0] if len(rel.parts) > 1 else "")
-
-    def sealed_cards_mention(self, name: str, folder: str = "") -> bool:
-        """Whether a card of a space this request may not see (ClearScope), in `folder` or anywhere, has `name` in its
-        text: an image or attachment it shows is that space's too. False with no ClearScope."""
-        scope = self.session_scope()
-        if not isinstance(scope, ClearScope):
-            return False
-        for f in (ROOT / folder if folder else ROOT).rglob("*.md"):
-            rel = f.relative_to(ROOT).as_posix()
-            if not visible(f) or refs.card_space(rel) in scope.spaces:
-                continue
-            try:
-                if name in f.read_text(encoding="utf-8", errors="replace"):
-                    return True
-            except OSError:
-                continue
-        return False
+        """card_sealed for any file under the drafts folder. A file that isn't a card (an attachment, a screenshot a
+        card shows) is on record for no space, and a card can point at it from any folder and in any spelling the
+        renderer accepts (encoded, escaped, relative), so no scan could say for sure it isn't a sealed space's: over
+        plain HTTP with a sealed space (ClearScope) every such file is refused, fail closed. Over HTTPS or loopback,
+        and on a hub with no sealed space, nothing changes."""
+        if Path(rel).suffix.lower() != ".md":
+            return isinstance(self.session_scope(), ClearScope)
+        return self.card_sealed(rel)
 
     def card_sealed(self, rel) -> bool:
         """Whether card `rel` is of a space this request may not see (sealed_hidden): its page, its clicks and its
