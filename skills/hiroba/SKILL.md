@@ -388,7 +388,9 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | `GET /api/board` | none; a key (or the signed-in browser, like the page) | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |
 | `POST /api/pair/start` | `name`; no key needed, from the LAN, a VPN or an address in `allowed_ips` | `201 {id, pin, expires}`, `403` from the internet, `429` too many waiting or asked within 30 s |
 | `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name`, handed over once |
-| `GET /api/ref` | `?q=&kind=&limit=&retired=1` | `200 [{ref, title, snippet, version, unverified, checked_days, source}]`, `503` no database |
+| `POST /api/ref/search` | `q`, `kind`, `limit`, `retired`, `all` (1 lifts the cap of 3 decisions); a key. Words in the body, not the URL, so no log records them. board.py uses it and falls back to the GET on an older hub | the same as `GET /api/ref` |
+| `POST /api/ref/get` | `kind` and `id` (or `ref`: `kind/id`); a key | the same as `GET /api/ref/<kind>/<id>`, `404` `no such entry` |
+| `GET /api/ref` | `?q=&kind=&limit=&retired=1` (kept for older clients; the query reaches a proxy's log) | `200 [{ref, title, snippet, version, unverified, checked_days, source}]`, `503` no database |
 | `GET /api/ref/<kind>/<id>` | `/versions` for its history | `200 {kind, id, title, body, fields, state, source, version, unverified, checked_days, links}`, `404` |
 | `POST /api/ref/<kind>/<id>` | `as` (id or name), `title`, `body`, `fields`, `state`, `version` (required to update) | `200` entry, `409` version, `403` rule/decision, `422` secret |
 | `POST /api/ref/<kind>/<id>/verify` | `as` | `200` entry |

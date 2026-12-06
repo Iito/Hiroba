@@ -767,6 +767,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.upload_image(body)
         if path == "/api/finding":
             return self.finding_resolution(body)
+        if path in ("/api/ref/search", "/api/ref/get"):  # reads, sent as a body so words and ids stay out of URLs and logs
+            return self.ref_read(path, body)
         if path.startswith("/api/ref/"):
             return self.ref_post(path, body)
         if path.startswith("/api/refui/"):
@@ -1091,6 +1093,32 @@ class Handler(BaseHTTPRequestHandler):
         if not kind:
             return self.send(400, b"bad request: expected /api/ref/<kind>/<id>", "text/plain")
         self.ref_call(st.versions if versions else st.get, kind, id_)
+
+    def ref_read(self, path: str, body: dict) -> None:
+        """POST /api/ref/search and /api/ref/get: the same answers as GET /api/ref?... and GET /api/ref/<kind>/<id>, with
+        the words and the id in the body, so no request line (here or at a proxy) carries them. Held to the key like
+        the GETs, and read-only hubs answer them: they only read."""
+        if not self.token_ok():
+            return
+        st = self.ref_ready()
+        if st is None:
+            return
+        flag = lambda v: v is True or v == 1 or v == "1"
+        if path == "/api/ref/get":
+            k, i = body.get("kind"), body.get("id")
+            kind, id_ = ref_parse(f"{k}/{i}" if isinstance(k, str) and isinstance(i, str) else body.get("ref"))
+            if not kind:
+                return self.send(400, b"bad request: expected kind and id", "text/plain")
+            return self.ref_call(st.get, kind, id_)
+        q, kind, limit = body.get("q", ""), body.get("kind") or "", body.get("limit", 20)
+        if not isinstance(q, str) or not isinstance(kind, str) or isinstance(limit, bool) or not isinstance(limit, (int, str)):
+            return self.send(400, b"bad request", "text/plain")
+        try:
+            limit = min(max(1, int(limit)), 100)
+        except ValueError:
+            return self.send(400, b"bad request", "text/plain")
+        self.ref_call(st.search, q[:300], kind or None, limit, include_retired=flag(body.get("retired")),
+                      **({"decision_cap": None} if flag(body.get("all")) else {}))
 
     def ref_post(self, path: str, body: dict) -> None:
         """Agent writes. Facts only: a rule or decision needs the user (see ref_propose)."""

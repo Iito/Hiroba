@@ -67,8 +67,10 @@ board.py ref propose rule/... --title ... --body -   # becomes a go card for the
 
 | method, path | does |
 |---|---|
+| `POST /api/ref/search` | the same search with `q`, `kind`, `limit`, `retired` and `all` in the body, so the words stay out of URLs and logs; `board.py ref search` uses it |
+| `POST /api/ref/get` | one entry by `kind` and `id` in the body; `board.py ref get` uses it |
 | `GET /api/ref?q=&kind=&all=` | search; `all=1` lifts the cap of 3 decisions, and the last decision shown under the cap has `more_decisions` |
-| `GET /api/ref/<kind>/<id>` | one entry, its links, and its source |
+| `GET /api/ref/<kind>/<id>` | one entry, its links, and its source (the GETs stay for older clients; `board.py` falls back to them, once, when the hub has no POST route) |
 | `POST /api/ref/<kind>/<id>` | create or update a fact-kind entry (send `version` when updating) |
 | `POST /api/ref/link` | add a link |
 | `POST /api/ref/propose` | propose a rule or decision as a go card |
