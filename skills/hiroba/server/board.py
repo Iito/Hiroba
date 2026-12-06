@@ -744,7 +744,11 @@ def _doctor_encryption(say, enc: dict) -> None:
     else:
         say("fail", f"encryption: the hub can't get its key from {src}" + (f": {text('error')}" if enc.get("error") else ""),
             "on the hub's host: hiroba-key status (ADMIN.md, \"Encrypted spaces\")")
-    if state == "open":
+    refused = [str(x)[:64] for x in enc.get("refused") or [] if isinstance(x, str)]
+    if refused:  # opened with the key, and found a store that isn't what the config says: closed, never read as plain
+        say("fail", f"encryption: the store of {', '.join(refused)} isn't what the hub's config says; it stays closed",
+            "fix the config or the store on the hub, then restart it (ADMIN.md, \"Encrypted spaces\")")
+    elif state == "open":
         say("ok", "encryption: unlocked, the sealed spaces are open")
     elif state in ("locked", "wrong"):
         pend = enc.get("pending") if isinstance(enc.get("pending"), int) else 0

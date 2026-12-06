@@ -93,7 +93,7 @@ def _store(space: str):
                 st = _open_base(refmod, ro) if base else _open_space(refmod, space, ro)
                 if not ro and base:  # a read-only hub never writes, the default rules included; they bind in the base only
                     _seed_default_rules(st, refmod)
-                slot["store"], slot["err"] = st, ""
+                slot["store"], slot["err"], slot["refused"] = st, "", False
             except Exception as e:  # missing driver, refused connection, bad url, no key yet: all mean "not now"
                 slot["err"] = f"{type(e).__name__}: {e}"[:300]
                 # A store whose layout isn't what the config says (sealed as plain, plain as sealed, another space's
@@ -180,9 +180,13 @@ def _open_sealed(space: str, loc: tuple, ro: bool, cross: bool):
 
 def check_sealed() -> tuple:
     """At start, with encryption configured (design 7.7): (why the hub must not start, or "", a note to print, or "").
-    Refused: cryptography missing or too old, keys.json missing or damaged, a broken key source, a key that fails the
-    check value, a sealed space keys.json holds no keys for. No key yet (the source answers with nothing): it starts,
-    and the sealed spaces stay closed until the key comes. Nothing ever falls back to a plain store."""
+    Refused, as configuration the hub can't run on: cryptography missing or too old, keys.json missing, damaged or
+    readable by others, a sealed space keys.json holds no keys for, and a Keychain source (a Mac) whose key is absent
+    or isn't this hub's. A socket source is fed by the host while the hub runs (hiroba-key unlock), so whatever it
+    answers at start, no key yet, a key that fails the check value (after `keys rotate --master`), or nothing at all
+    (the socket's unit not up yet at boot, a TPM credential that doesn't decrypt), the hub starts with the sealed
+    spaces closed: 503 on their views, the strip saying what to run, key_watch asking again. A self-update in that
+    window then never rolls back over a key the host hasn't served yet. Nothing ever falls back to a plain store."""
     if not config.encryption_on():
         return "", ""
     import refcrypt
@@ -198,9 +202,15 @@ def check_sealed() -> tuple:
         if missing:
             return (f"keys.json holds no keys for the sealed space{'s' if len(missing) > 1 else ''} {', '.join(missing)}: "
                     f"run serve.py keys add-space {missing[0]}"), ""
-        state = v.unlock()
     except (refcrypt.CryptoError, ValueError) as e:
         return str(e), ""
+    try:
+        state = v.unlock()
+    except (refcrypt.CryptoError, ValueError) as e:
+        if not isinstance(v.source, refcrypt.SocketSource):
+            return str(e), ""
+        return "", (f"the reference's sealed spaces are closed: {e}. The hub serves everything else, asks "
+                    f"{v.source.describe()} again every {LOCKED_POLL:g} s and opens them when it serves this hub's key")
     if state == "locked":
         return "", ("the reference's sealed spaces are locked: the hub waits for its key from "
                     f"{v.source.describe()} and opens them when it comes")
@@ -212,7 +222,6 @@ def check_sealed() -> tuple:
 LOCKED_POLL = 5.0  # seconds between asks of the key source while locked (each ask is one short-lived unit on the host)
 OPEN_POLL = 60.0  # while open: whether the host still has the key (`hiroba-key lock` makes the running hub forget it)
 REF_PENDING = REVIEW / "ref_pending.jsonl"
-PENDING_TRIES = 10
 _pending_lock = threading.Lock()
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
 LOCKED_MSG = {
@@ -220,21 +229,39 @@ LOCKED_MSG = {
     "wrong": "the reference is locked: the key the host serves isn't this hub's master key (keys.json has a new one); "
              "the hub waits for the new key",
     "error": "the reference is locked: the hub can't get its key from its key source",
+    "layout": "the reference is closed: a sealed space's store isn't what the hub's config says, and the hub never reads "
+              "it as anything else; the hub's admin must fix the config or the store",
 }
+
+
+def refused_spaces() -> list:
+    """The sealed spaces whose store turned out not to be what the config says (a plain store, another space's or
+    hub's keys) when it opened: at start that stops the hub (check_spaces), but a hub that started locked only finds
+    out at unlock. Those stay closed (never read as plain) and the hub says so: key_state "layout"."""
+    return [sp for sp in config.sealed_spaces()
+            if (_ref if sp == config.BASE_SPACE else _spaces_ref.get(sp, {})).get("refused")]
 
 
 def key_state() -> str:
     """"" when the reference isn't locked (no encryption, or the key is in), else why: "locked" (no key yet), "wrong"
-    (the source serves a key that isn't this hub's, as after `serve.py keys rotate --master`) or "error"."""
+    (the source serves a key that isn't this hub's, as after `serve.py keys rotate --master`), "error" (the source
+    can't be reached or sends something that isn't a key), or "layout" (the key is in, but a sealed store wasn't what
+    the config says when it opened: refused_spaces)."""
     if not config.encryption_on():
         return ""
     v = _vault["v"]
-    return v.state if v is not None and v.state in LOCKED_MSG else ""
+    if v is not None and v.state in ("locked", "wrong", "error"):
+        return v.state
+    return "layout" if refused_spaces() else ""
 
 
 def locked_view(space) -> str:
-    """The 503 text for a caller in `space` whose view holds a sealed space while the hub has no key, else ""."""
+    """The 503 text for a caller in `space` whose view holds a sealed space while the hub has no key (or one of them
+    whose store was refused at unlock), else ""."""
     st = key_state()
+    if st == "layout":
+        sp = config.SPACES_CONF["spaces"].get(space) if config.SPACES_CONF and isinstance(space, str) else None
+        return LOCKED_MSG[st] if sp and set(sp["closure"]) & set(refused_spaces()) else ""
     return LOCKED_MSG[st] if st and config.view_sealed(space) else ""
 
 
@@ -262,6 +289,11 @@ def lock_line() -> str:
         head = f"Reference locked since {since}."
     elif st == "wrong":
         head = "Reference locked: the key the host serves isn't this hub's (keys.json has a new master key)."
+    elif st == "layout":
+        bad = ", ".join(refused_spaces())
+        return (f"Reference closed: the store of {bad} isn't what the config says (a plain store where the config says "
+                "encrypted, or one sealed with another space's or hub's keys). It stays closed; fix the config or the "
+                "store, then restart the hub.")
     else:
         head = "Reference locked: the hub can't get its key."
     return f"{head} {unlock_hint()}"
@@ -281,6 +313,7 @@ def lock_status() -> dict | None:
     return {"source": v.source.describe() if v is not None else config.ENCRYPTION.get("key", ""),
             "state": "unknown" if v is None else v.state, "reachable": v is not None and v.state in ("open", "locked", "wrong"),
             **({"error": v.last_error} if v is not None and v.state == "error" and v.last_error else {}),
+            **({"refused": refused_spaces()} if refused_spaces() else {}),
             "cryptography": crypto, "cryptography_ok": refcrypt.available() == "", "swap": disk_swap(),
             **({"line": lock_line(), "pending": pending_count()} if key_state() else {})}
 
@@ -305,7 +338,12 @@ def _opened() -> None:
     _sealed_reset()
     for sp in config.sealed_spaces():
         _store(sp)
-    print("reference: the key came; the sealed spaces are open", flush=True)
+    bad = refused_spaces()
+    if bad:
+        print(f"reference: the key came, but the store of {', '.join(bad)} isn't what the config says: it stays closed "
+              "(never read as plain); fix the config or the store, then restart", flush=True)
+    else:
+        print("reference: the key came; the sealed spaces are open", flush=True)
     replay_pending()
 
 
@@ -388,37 +426,55 @@ def queue_click(rel: str, action: str, note: str, data: bytes, space: str) -> No
     print(f"reference store: {rel} was {action}; its space is locked: written when the key comes", flush=True)
 
 
+def _pending_invalid(e: dict) -> str:
+    """Why a queued click can never be written ("" when it can): its space is no longer in the config."""
+    if spaces_on() and e["space"] not in config.SPACES_CONF["spaces"]:
+        return f"the space it was queued for ({e['space']}) is no longer in the config"
+    if not spaces_on() and e["space"] != config.BASE_SPACE:
+        return "the hub has no spaces any more"
+    return ""
+
+
 def replay_pending() -> int:
-    """At unlock: write the queued clicks' entries, in click order, each from its card's snapshot. One whose space is
-    still not open stays; one that fails is tried again later, PENDING_TRIES times at most. Returns how many were written."""
+    """At unlock (and on each key_watch round while clicks wait): write the queued clicks' entries, each from its
+    card's snapshot. Entries are independent: one whose space isn't open yet, or whose write fails, stays (however
+    long; the file grows only with clicks), and so does every later click on the same card in the same space, so an
+    older click never lands after a newer one. One that can never be written is dropped with a log line (the click
+    itself stays in decisions.jsonl): its space is no longer in the config, its snapshot is gone, or the card now
+    belongs to another space than the one it was queued for. A write checks first whether the entry already holds
+    this click or a newer one (a crash between the write and the queue's rewrite, or a click made directly after the
+    key came), and then leaves it. Returns how many were written."""
     from hub.store import VERSIONS
     done = 0
     with _pending_lock:
         entries = _pending_read()
-        while entries:
-            e = entries[0]
-            if view(e["space"]) is None:
-                break  # still locked or down: keep the order, try at the next unlock
-            try:
-                data = (VERSIONS / f"{e['sha']}.md").read_bytes() if re.fullmatch(r"[0-9a-f]{64}", e["sha"]) else None
-            except OSError:
-                data = None
-            if data is None or sha(data) != e["sha"]:
-                print(f"reference store: {e['path']}: the card's snapshot is gone; its click stays in decisions.jsonl "
-                      "but isn't written to the reference", flush=True)
-                entries.pop(0)
-            else:
-                got = ref_on_click(e["path"], e["action"], e["picks"], data, space=e["space"], replay=True)
-                if got == "retry":
-                    e["tries"] = int(e.get("tries", 0)) + 1
-                    if e["tries"] < PENDING_TRIES:
-                        _pending_write(entries)
-                        break
-                    print(f"reference store: {e['path']}: gave up writing it after {PENDING_TRIES} tries", flush=True)
+        keep, held = [], set()
+        for e in entries:
+            key = (e["space"], e["path"])
+            why = _pending_invalid(e)
+            if not why and key not in held and view(e["space"]) is not None:
+                try:
+                    data = (VERSIONS / f"{e['sha']}.md").read_bytes() if re.fullmatch(r"[0-9a-f]{64}", e["sha"]) else None
+                except OSError:
+                    data = None
+                if data is None or sha(data) != e["sha"]:
+                    why = "the card's snapshot is gone"
+                elif click_space(e["path"]) != e["space"]:
+                    why = f"the card now belongs to the space {click_space(e['path'])}, not {e['space']}"
                 else:
-                    done += got == "written"
-                entries.pop(0)
-            _pending_write(entries)
+                    ts = e.get("ts") if isinstance(e.get("ts"), int) else None
+                    got = ref_on_click(e["path"], e["action"], e["picks"], data, space=e["space"], replay=True, clicked=ts)
+                    if got != "retry":
+                        done += got == "written"
+                        continue
+            if why:
+                print(f"reference store: dropped the queued {e['action']} on {e['path']}: {why}; the click stays in "
+                      "decisions.jsonl but isn't written to the reference", flush=True)
+                continue
+            held.add(key)  # not open yet, or the write failed: it waits, and every later click on this card with it
+            keep.append(e)
+        if keep != entries:
+            _pending_write(keep)
     if done:
         print(f"reference store: wrote {done} click(s) that waited for the key", flush=True)
     return done
@@ -772,11 +828,40 @@ def is_proposal(rel: str) -> bool:
 RECORD_CARD = re.compile(r"^\s*(?:\[(?:done|fyi)\]|(?:done|fyi)\b)", re.I)
 
 
-def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | None = None, replay: bool = False):
+def click_space(rel: str, p: dict | None = None) -> str:
+    """The space a click on `rel` writes to: a proposal's own (pinned when it was proposed; one from before spaces is
+    the base's), else the space of the session that posted the card."""
+    if p is None:
+        with LOCK:
+            p = _load_props().get(rel)
+    return (p.get("space") or config.BASE_SPACE) if p else card_space(rel)
+
+
+def _holds_click(e: dict | None, rel: str, card_sha: str, clicked: int | None) -> bool:
+    """Whether the entry `e` already holds a click on `rel` from `clicked` or later: the same queued click written before
+    a crash, or a newer click made directly. A proposal's entry is the card's once its source names the card's sha."""
+    if not e:
+        return False
+    src, fields = e.get("source") or {}, e.get("fields") or {}
+    if src.get("card") != rel:
+        return False
+    if fields.get("card") != rel:  # a proposal: one card, one sha, written once
+        return src.get("sha") == card_sha
+    if clicked is None:
+        return fields.get("sha") == card_sha
+    if isinstance(fields.get("clicked"), int):  # written by a replay: that click's time
+        return fields["clicked"] >= clicked
+    return _stamp(e.get("updated_at")) >= clicked  # written directly: when it was written
+
+
+def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | None = None, replay: bool = False,
+                 clicked: int | None = None):
     """After the user accepts a card in decisions/ (or answers a report's questions): write the proposal it
     carries, or record the card itself as a decision. Runs off the request thread; a failure is logged, never raised.
-    A click whose space is locked waits in the queue (queue_click); replay_pending passes the space recorded then.
-    Returns "written", "queued", "retry" (replay: it failed, try again) or None (nothing to write)."""
+    A click whose space is locked waits in the queue (queue_click); replay_pending passes the space recorded then and
+    the click's time (`clicked`), which dates the entry and keeps an older click from overwriting a newer one.
+    Returns "written", "queued", "skipped" (replay: the entry holds it already), "retry" (replay: it failed, try
+    again) or None (nothing to write)."""
     report = rel.startswith("reports/")
     if report and action != "chose":
         return  # a report is recorded for the answers to its questions only
@@ -794,7 +879,7 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | Non
         # The space it is written to: a proposal's own (pinned when it was proposed; one from before spaces is the
         # base's), else the space of the session that posted the card.
         if space is None:
-            space = (p.get("space") or config.BASE_SPACE) if p else card_space(rel)
+            space = click_space(rel, p)
         st = view(space)
         if st is None:
             if replay:
@@ -806,8 +891,16 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | Non
                 print(f"reference store: {rel} was {action}; not written: its space isn't open", flush=True)
             return
         if p:
+            mine = (lambda: st.get(p["kind"], p["id"], space=space) if st.labelled else st.get(p["kind"], p["id"]))
             if p["sha"] != card_sha:
                 p["status"] = "stale: the card changed after it was proposed"
+            elif replay and (p.get("status") == "applied" or _holds_click(mine(), rel, card_sha, clicked)):
+                p["status"] = "applied"
+                with LOCK:
+                    props = _load_props()
+                    props[rel] = p
+                    _save_props(props)
+                return "skipped"
             else:
                 st.put(p["kind"], p["id"], p["title"], p["body"], {},
                        source={"by": "user", "via": "card", "card": rel, "sha": card_sha, "proposed_by": p["as"]}, force=True)
@@ -837,7 +930,8 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | Non
         # The whole card, not the first MAX_BODY chars: fields.sha is the whole card's sha, and a reader (a publish
         # hook, say) re-hashes the text after the first blank line to check the Go was for that card. A card past
         # MAX_CARD_BODY is cut, and says so in fields.truncated.
-        body = f"{picked} ({datetime.now().strftime('%Y-%m-%d %H:%M')}).\n\n{text}"
+        when = datetime.fromtimestamp(clicked) if clicked else datetime.now()  # a replayed click: when it was made
+        body = f"{picked} ({when.strftime('%Y-%m-%d %H:%M')}).\n\n{text}"
         cut = len(body) > refmod.MAX_CARD_BODY
         body = body[:refmod.MAX_CARD_BODY]
         # agent_name() drops a non-ASCII (e.g. Japanese) title to "", so fall back to the card's sha,
@@ -846,9 +940,12 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes, space: str | Non
         existing = st.get("decision", cid, space=space) if st.labelled else st.get("decision", cid)
         if existing and (existing.get("fields") or {}).get("card") not in (rel, None):
             cid = f"{cid}-{hashlib.sha256((rel + card_sha).encode()).hexdigest()[:8]}"  # rel too: same text, other title
+            existing = st.get("decision", cid, space=space) if st.labelled else st.get("decision", cid)
+        if replay and _holds_click(existing, rel, card_sha, clicked):
+            return "skipped"
         st.put("decision", cid, title[:refmod.MAX_TITLE], body,
                {"card": rel, "sha": card_sha, "action": action, "picks": note[:500], "destination": dest[:300],
-                **({"truncated": True} if cut else {})},
+                **({"truncated": True} if cut else {}), **({"clicked": int(clicked)} if replay and clicked else {})},
                source={"by": "user", "via": "card", "card": rel, "sha": card_sha}, force=True, max_body=refmod.MAX_CARD_BODY)
         return "written"
     except Exception as e:

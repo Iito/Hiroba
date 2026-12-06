@@ -328,12 +328,13 @@ def exposure() -> dict:
 SPACES_OPEN = "spaces are on and this hub has no passcode: any process on this machine can read every space"
 
 
-def settings_api() -> dict:
+def settings_api(encryption: bool = False) -> dict:
     """What an agent reads before writing a draft: voice, enabled platforms and how to send there; and the hub's
-    exposure, for board.py doctor."""
+    exposure, for board.py doctor. `encryption`: the caller is the signed-in reviewer or on the hub's own machine, and
+    also gets the key source and its state."""
     from hub import refs
     st = load_settings()
-    enc = refs.lock_status()  # a hub with encryption: its key source and state, for doctor (never a key)
+    enc = refs.lock_status() if encryption else None  # its key source and state, for doctor (never a key)
     return {
         "exposure": exposure(),
         **({"encryption": enc} if enc is not None else {}),

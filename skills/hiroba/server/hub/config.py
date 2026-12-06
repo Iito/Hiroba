@@ -214,7 +214,7 @@ PG_RESERVED = re.compile(r"^(?:public|information_schema|pg_.*)$")
 
 
 ENCRYPTION_FIELDS = {"key", "hub"}
-KEYCHAIN_SPEC = re.compile(r"^keychain:[A-Za-z0-9._-]{0,64}$")
+KEYCHAIN_SPEC = re.compile(r"^keychain:(?:[A-Za-z0-9._][A-Za-z0-9._-]{0,63})?$")  # refcrypt.KEYCHAIN_ACCOUNT, or none
 HUB_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,20}$")  # the host updater's name for a hub (updater.valid_hub_name)
 
 
