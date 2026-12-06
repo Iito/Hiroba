@@ -6837,6 +6837,13 @@ class HirobaTest(unittest.TestCase):
         P, W = self.sessions_hub()
         self.seed_work_sessions(W)  # work's sessions, messages, claims, clicks and cards, written before it is sealed
         work_card = next(r for r, o in self.s.load_owners().items() if o.get("space") == self.WORK)
+        # What a work card shows beside its text: an uploaded image, and a file next to it in the folder.
+        code, up = W("POST", "/api/image", {"data": base64.b64encode(self.PNG).decode()})
+        self.assertEqual(code, 201, up)
+        (self.tmp / "decisions" / "zq-shot.png").write_bytes(self.PNG)
+        with open(self.tmp / work_card, "a") as fh:
+            fh.write(f"\n{up['markdown']} and ![shot](zq-shot.png)\n")
+        (self.tmp / ".review" / "push.json").write_text(json.dumps({"last": {"id": "b1", "total": 1, "paths": [work_card]}}))
         cookie = self.signed_in()
         browser = {**cookie, **self.PAGE_FETCH}
         asks = ["/", "/?show=all", "/?show=all&q=canary", "/decisions", "/board", "/board/messages", "/board/inbox",
@@ -6863,6 +6870,24 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(code, 403, path)
             self.assertIn(f"This {what} is in a sealed space: it is shown only over HTTPS.", out)
             self.assertNotIn("ZQ canary", out)
+        # The image it shows, the file beside it and the push's title: the same.
+        for path in (up["path"], "/decisions/zq-shot.png"):
+            code, out = self.call("GET", path, ip="10.0.0.6", headers=browser)
+            self.assertEqual(code, 403, path)
+            self.assertIn("is in a sealed space: it is shown only over HTTPS.", out)
+        self.assertEqual(json.loads(body(self.call("GET", "/api/push/latest?id=b1", ip="10.0.0.6", headers=browser)[1])), {})
+        # With card_space personal, a file nobody posted is personal's, unless a sealed space's card shows it.
+        conf = self.s.config.SPACES_CONF
+        with mock.patch.dict(conf, {"card_space": "personal"}):
+            (self.tmp / "decisions" / "p-shot.png").write_bytes(self.PNG)
+            self.assertEqual(self.call("GET", "/decisions/p-shot.png", ip="10.0.0.6", headers=browser)[0], 200)
+            self.assertEqual(self.call("GET", "/decisions/zq-shot.png", ip="10.0.0.6", headers=browser)[0], 403)
+        for ip, hdr in (("127.0.0.1", browser), ("172.17.0.2", {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})):
+            if ip != "127.0.0.1":
+                self.proxied()
+            for path in (up["path"], "/decisions/zq-shot.png"):
+                self.assertEqual(self.call("GET", path, ip=ip, headers=hdr)[0], 200, (ip, path))
+            self.assertIn("zq-canary-card", body(self.call("GET", "/api/push/latest?id=b1", ip=ip, headers=hdr)[1]))
         # No click, no edit, no approval of a work card over plain HTTP (a click writes to work's reference store):
         # nothing is recorded. A personal card is answered as before.
         n = len(self.log())
