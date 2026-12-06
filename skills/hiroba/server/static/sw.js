@@ -7,16 +7,20 @@ const ICON = '/_static/apple-touch-icon.png';
 // Only paths on this inbox: a payload can't send the tap somewhere else.
 const safeUrl = (u) => typeof u === 'string' && u.startsWith('/') && !u.startsWith('//') ? u : '/';
 
-async function titled(tag) {
+async function titled(tag, id) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
   try {
-    const r = await fetch('/api/push/latest', { credentials: 'same-origin', cache: 'no-store' });
+    const r = await fetch('/api/push/latest?id=' + encodeURIComponent(id), { credentials: 'same-origin', cache: 'no-store', signal: ctl.signal });
     if (!r.ok) return;
     const d = await r.json();
     if (!d || typeof d.title !== 'string' || !d.title) return;
+    // The reviewer may have tapped or dismissed the generic one while this ran: don't bring it back.
+    if (!(await self.registration.getNotifications({ tag })).length) return;
     await self.registration.showNotification(String(d.title), {
       body: String(d.body || ''), tag, renotify: false, icon: ICON, data: { url: safeUrl(d.url) },
     });
-  } catch (_) { /* the generic notification stays */ }
+  } catch (_) { /* the generic notification stays */ } finally { clearTimeout(timer); }
 }
 
 self.addEventListener('push', (e) => {
@@ -27,8 +31,8 @@ self.addEventListener('push', (e) => {
     await self.registration.showNotification(String(d.title || 'Hiroba'), {
       body: String(d.body || ''), tag, renotify: true, icon: ICON, data: { url: safeUrl(d.url) },
     });
-    // The test notification (tag hiroba-test) has nothing to look up.
-    if (tag === 'hiroba-card') await titled(tag);
+    // The test notification (tag hiroba-test) has nothing to look up; "more" is the hub's titles setting.
+    if (tag === 'hiroba-card' && d.more === true && typeof d.id === 'string' && d.id) await titled(tag, d.id);
   })());
 });
 
