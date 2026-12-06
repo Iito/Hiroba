@@ -6377,11 +6377,21 @@ console.log(JSON.stringify(out));
         self.s.config.SPACES_CONF = parse({"personal": {}, "w": {"reads": ["personal"], "schema": role}}, hub_url=pg)
         refs.ref_reset()
         self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
+        # The same database as a key=value conninfo, which psycopg takes as well as a url: still pinned to public.
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        kv = make_conninfo("", **conninfo_to_dict(pg))
+        self.s.config.DATABASE_URL = kv
+        refs.ref_reset()
+        self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
+        self.s.config.DATABASE_URL = pg
+        refs.ref_reset()
         self.assertIsNone(refs._store("w"))
         self.assertIn("name of the database role", refs._spaces_ref["w"]["err"])
         self.assertTrue(refs._spaces_ref["w"]["same"])  # a configuration error, not "down": the hub won't start on it
         conf = parse({"personal": {}, "w": {"reads": ["personal"]}}, hub_url=pg)
-        conf["spaces"]["w"]["database_url"] = pg.replace("127.0.0.1", "localhost")  # another name for the same server
+        # Another name for the same database, one the config check can't see through: the key=value spelling of the url
+        # (a host swapped for another name of it, as before, did nothing for a url that says localhost).
+        conf["spaces"]["w"]["database_url"] = kv
         self.s.config.SPACES_CONF = conf
         refs._spaces_ref.clear()
         self.assertIsNone(refs._store("w"))

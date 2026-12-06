@@ -107,11 +107,13 @@ def _store(space: str):
 
 def _open_base(refmod, ro: bool):
     """The base space's store, as it always opened. With spaces on, a Postgres one is pinned to the public schema, so
-    Postgres never finds its tables in another schema first (by default it searches one named like the role)."""
+    Postgres never finds its tables in another schema first (by default it searches one named like the role). Postgres
+    is whatever _space_loc calls it, a key=value conninfo as much as a postgresql:// url: psycopg takes both."""
     url = config.DATABASE_URL
+    loc = config._space_loc(config.BASE_SPACE, {}, url)
     if config.sealed(config.BASE_SPACE):
-        return _open_sealed(config.BASE_SPACE, config._space_loc(config.BASE_SPACE, {}, url), ro, cross=False)
-    if spaces_on() and url.startswith(("postgres://", "postgresql://")):
+        return _open_sealed(config.BASE_SPACE, loc, ro, cross=False)
+    if spaces_on() and loc[0] == "pg":
         return refmod.PgStore(url, ro, schema="public")
     return refmod.open_store(url, ROOT, read_only=ro)
 
