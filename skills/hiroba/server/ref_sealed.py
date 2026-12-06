@@ -27,7 +27,7 @@ import ref
 from ref import MAX_BODY, READ_ONLY_MSG, SEARCH_DECISION_CHARS, SEARCH_DECISION_CAP, STATES, RefError
 
 LAYOUT = 2  # ref_schema.version of a sealed store; a plain one is 1
-CACHE_MAX = 4096  # decrypted rows kept per store, keyed (space, kind, tag, version)
+CACHE_MAX = 4096  # decrypted rows kept per store, keyed (space, kind, tag, version, state, dek): see SealedStore._ckey
 
 
 class LayoutRefused(ref.LayoutRefused):
@@ -441,6 +441,12 @@ class SealedStore:
         with self._cache_lock:
             self._cache.clear()
 
+    def _ckey(self, r) -> tuple:
+        """A decrypted row's cache key: every clear column its associated data covers (space, kind, tag, version, state,
+        DEK number). A row whose state or DEK number was changed in the database is a miss, so it is opened again and
+        fails authentication, rather than served from the cache under clear values it was never sealed with."""
+        return (self.space, r["kind"], r["tag"], r["version"], r["state"], r["dek"])
+
     def _cached(self, key):
         with self._cache_lock:
             v = self._cache.get(key)
@@ -482,7 +488,7 @@ class SealedStore:
                 "created_at": _ts(r["created_at"]), "updated_at": _ts(r["updated_at"]), "version": r["version"]}
 
     def _full(self, sk, r) -> dict:
-        key = (self.space, r["kind"], r["tag"], r["version"])
+        key = self._ckey(r)
         c = self._cached(key)
         head = c["head"] if c else self._head(sk, r)
         body = c["body"] if c and c["body"] is not None else self._body(sk, r)
@@ -609,7 +615,7 @@ class SealedStore:
         """Entries for clear rows: from the cache at their version, else fetched and opened (a decision's head only)."""
         out, missing = {}, []
         for r in clear:
-            c = self._cached((self.space, r["kind"], r["tag"], r["version"]))
+            c = self._cached(self._ckey(r))
             if c:
                 out[(r["kind"], r["tag"])] = (r, c)
             else:
@@ -624,7 +630,7 @@ class SealedStore:
                 full = {**r, "head": got[k][0], "body": got[k][1]}
                 head = self._head(sk, full)
                 c = {"head": head, "body": self._body(sk, full) if r["kind"] != "decision" else None}
-                self._remember((self.space, r["kind"], r["tag"], r["version"]), c)
+                self._remember(self._ckey(r), c)
                 out[k] = (r, c)
         res = []
         for r in clear:
@@ -653,7 +659,7 @@ class SealedStore:
             recent = t.recent(40)
         out = []
         for r in recent:
-            c = self._cached((self.space, r["kind"], r["tag"], r["version"]))
+            c = self._cached(self._ckey(r))
             head = c["head"] if c else self._head(sk, r)
             out.append({"ref": f"{r['kind']}/{head['id']}", "title": head["title"],
                         **({"updated_at": _ts(r["updated_at"]).isoformat()} if stamps else {})})
