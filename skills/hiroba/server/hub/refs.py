@@ -501,19 +501,32 @@ def ref_on_click(rel: str, action: str, note: str, data: bytes) -> None:
 RULE_IDS_SHOWN = 30
 
 
+def posted_space(rel: str) -> str:
+    """The space of a card posted through the hub: the one recorded with its poster (owners.json), else (posted before
+    spaces were recorded) its poster session's pinned space; "" for a card nobody posted. No claim changes it."""
+    o = load_owners().get(rel)
+    if isinstance(o, dict) and isinstance(o.get("space"), str) and o["space"]:
+        return o["space"]
+    oid = o.get("owner_id") if isinstance(o, dict) else ""
+    rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
+    return session_space(rec) if isinstance(rec, dict) else ""
+
+
+def card_home(rel: str) -> str:
+    """The space that may write to a card (overwrite it, mark its findings): its posted space, else the configured
+    card_space. Unlike card_space it never looks at claims, which may be of spaces the writer can't see."""
+    return posted_space(rel) or config.SPACES_CONF["card_space"]
+
+
 def card_space(rel: str) -> str:
     """The space of a card, where its clicks go and its decision is recorded: the one recorded when it was posted
     (owners.json: the poster's space). A card with no recorded poster goes to card_space (by default the most
     restricted space), so an unlabelled work card can't land in personal."""
     if not spaces_on():
         return config.BASE_SPACE
-    o = load_owners().get(rel)
-    if isinstance(o, dict) and isinstance(o.get("space"), str) and o["space"]:
-        return o["space"]  # recorded when it was posted: the poster's space, which no claim changes
-    oid = o.get("owner_id") if isinstance(o, dict) else ""
-    rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
-    if isinstance(rec, dict):
-        return session_space(rec)  # posted before the space was recorded: its poster's pinned space
+    posted = posted_space(rel)
+    if posted:
+        return posted
     # No recorded poster (written straight into the folder): card_space, or a space that claims the card if it reads
     # card_space and every other claimant's, so a claim never takes such a card down.
     spaces, dflt = config.SPACES_CONF["spaces"], owner_space(None)
