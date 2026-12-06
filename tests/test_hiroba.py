@@ -6315,6 +6315,35 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(W("GET", "/api/ref/fact/w1")[0], 503)
         self.assertTrue(refs._spaces_ref[self.WORK]["refused"])
 
+    def test_sealed_a_sealed_base_store_stops_a_hub_without_spaces_at_start(self):
+        # Design 7.7: with "spaces" (and "encryption") dropped from the config, a sealed base store is neither served as
+        # plain nor left answering 503: the start check stops the hub. One read-only look at ref_schema, which needs no
+        # cryptography, makes nothing, and leaves a plain hub's start as it was.
+        import contextlib
+        import sqlite3
+        import ref as refmod
+        refs = sys.modules["hub.refs"]
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.s.config.SPACES_CONF = {}
+        base = self.tmp / ".review" / "reference.sqlite3"
+        self.assertFalse(base.exists())
+        self.assertEqual(refs.check_spaces(), "")  # no store yet: passes, and makes none
+        self.assertFalse(base.exists())
+        refmod.SqliteStore(base).put("fact", "p", "Plain")
+        self.assertEqual(refs.check_spaces(), "")  # a plain store: as before
+        with contextlib.closing(sqlite3.connect(base)) as c, c:
+            c.execute("UPDATE ref_schema SET version=2")  # what a sealed store records
+        before = base.read_bytes()
+        self.assertIn(f"a store isn't what the config says: {self.s.config.BASE_SPACE}: LayoutRefused: this store is sealed",
+                      refs.check_spaces())
+        self.assertEqual(base.read_bytes(), before)
+        self.assertIsNone(self.s._ref["store"])  # looked at, never opened
+        for url in ("off", "memory:", f"sqlite:{self.tmp / 'nothing' / 'here.sqlite3'}"):
+            self.s.config.DATABASE_URL = url
+            self.assertEqual(refs.check_spaces(), "", url)
+        self.assertFalse((self.tmp / "nothing").exists())
+
     def key_socket(self, payload):
         """A unix socket that sends payload() to each connection and closes it: the host's socket unit, in a thread."""
         d = tempfile.mkdtemp()

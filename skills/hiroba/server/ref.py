@@ -858,3 +858,40 @@ def open_store(dsn: str | None, root=None, read_only: bool = False):
             path = Path(root) / ".review" / "reference.sqlite3"
         return SqliteStore(Path(path).expanduser(), read_only)
     return PgStore(dsn, read_only)
+
+
+def refuse_sealed_at(dsn: str | None, root=None) -> None:
+    """At start, for a hub whose config marks nothing sealed: LayoutRefused when the store open_store would open is a
+    sealed one, else nothing. One read-only look at ref_schema (no table, file or schema is made, cryptography isn't
+    needed); a store that doesn't exist yet, or a database that can't be reached now, passes (opening it refuses later)."""
+    if not dsn or dsn in ("off", "memory:"):
+        return
+    if dsn == "sqlite" or dsn.startswith("sqlite:"):
+        path = dsn[len("sqlite:"):] if dsn.startswith("sqlite:") else ""
+        if not path:
+            if root is None:
+                return
+            path = Path(root) / ".review" / "reference.sqlite3"
+        path = Path(path).expanduser()
+        if not path.is_file():
+            return
+        import sqlite3
+        try:
+            c = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+            c.row_factory = sqlite3.Row
+            try:
+                v = SqliteStore._layout(c)
+            finally:
+                c.close()
+        except sqlite3.Error:
+            return
+        _refuse_sealed(v)
+        return
+    try:
+        import psycopg
+        from psycopg.rows import dict_row
+        with psycopg.connect(dsn, row_factory=dict_row, connect_timeout=5) as c:
+            v = PgStore._layout(c)
+    except Exception:  # no driver, down, refused: the store's own open says so on first use
+        return
+    _refuse_sealed(v)
