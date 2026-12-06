@@ -49,6 +49,11 @@ def ref_store():
 _spaces_ref: dict = {}  # the other spaces' stores, as _ref is the base's: space -> {"store", "err", "tried", "same"}
 _space_locks: dict = {}  # one lock per space: a store that hangs or fails while opening holds up only its own space
 _locks_lock = threading.Lock()
+# Identities of the stores of open spaces (hub/refs._open_space), each published under _ident_lock in the same step as
+# the comparison, so two spaces that are one store can't both open even when they first open at once. The lock is never
+# held while connecting: identities are read before it is taken.
+_idents: dict = {}
+_ident_lock = threading.Lock()
 _failed = threading.local()  # the space whose store last failed on this thread, for ref_reset_failed
 
 
@@ -115,17 +120,22 @@ def _open_space(refmod, space: str, ro: bool):
     elif loc[0] == "sqlite":
         st = refmod.SqliteStore(Path(loc[1]), ro, cross=True)
     elif loc[0] == "pg":
-        st = refmod.PgStore(loc[1], ro, schema=loc[2] or "public", cross=True)
+        try:
+            st = refmod.PgStore(loc[1], ro, schema=loc[2] or "public", cross=True)
+        except refmod.SchemaRefused as e:
+            raise SameStore(str(e))  # a schema Postgres searches for the role first: as good as another store's
     else:
         raise RuntimeError("no store for this space")
     base = _store(config.BASE_SPACE)  # its own lock: never one a space's opening holds
     if base is None:
         raise RuntimeError("the base space's store isn't open, so this one can't be checked against it")
-    mine = st.identity()
-    others = [(config.BASE_SPACE, base)] + [(k, v["store"]) for k, v in list(_spaces_ref.items()) if k != space and v["store"] is not None]
-    for name, other in others:
-        if other.identity() == mine:
+    mine, base_id = st.identity(), base.identity()  # read before the lock: they may wait on the database
+    with _ident_lock:  # compare and publish in one step: of two spaces that are one store, the second is refused
+        _idents[config.BASE_SPACE] = base_id
+        name = next((k for k, v in _idents.items() if k != space and v == mine), None)
+        if name:
             raise SameStore(f"this space's store is the store of {name}: give it its own database_url or schema")
+        _idents[space] = mine
     return st
 
 
