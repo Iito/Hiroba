@@ -49,25 +49,26 @@ const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba", "wake");
 
 /**
- * Whether a request to `url` would go through a proxy the environment names (http_proxy, HTTP_PROXY, all_proxy,
- * ALL_PROXY) in the clear: a plain http:// url whose host no_proxy / NO_PROXY doesn't list exactly (or "*"). The host's
- * fetch may honour those variables (Bun's does; Node's with NODE_USE_ENV_PROXY), and a module can't turn that off for one request, so a key of a space
- * other than personal is not sent then. A port of hooks/wake.ts's viaProxy (a test checks the two agree): board.py and the hooks send it past any proxy instead (key_urlopen).
+ * Whether a key sent to `url` could go through a proxy the environment names (http_proxy, HTTP_PROXY, all_proxy,
+ * ALL_PROXY) in the clear. The host's fetch may honour those (Bun's does, Node's with NODE_USE_ENV_PROXY), and a module
+ * can't turn that off for one request. Fail closed: a plain http:// url with any of them set counts as proxied unless
+ * every no_proxy / NO_PROXY that is set lists the bare host name exactly; "*", a host:port entry, a leading-dot suffix
+ * or a range are not read, since runtimes read them differently. board.py and the hooks go past any proxy instead
+ * (key_urlopen). A port of hooks/wake.ts's viaProxy (a test checks the two agree).
  */
 export const viaProxy = (url: string, env: Readonly<Record<string, string | undefined>>): boolean => {
   let u: URL;
   try {
     u = new URL(url);
   } catch {
-    return false;
+    return true;
   }
   if (u.protocol !== "http:") return false;
-  const proxy = env["http_proxy"] || env["HTTP_PROXY"] || env["all_proxy"] || env["ALL_PROXY"] || "";
-  if (proxy === "") return false;
+  if (!["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].some((k) => (env[k] ?? "") !== "")) return false;
   const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const port = u.port || "80";
-  const skip = (env["no_proxy"] ?? env["NO_PROXY"] ?? "").split(",").map((x) => x.trim().toLowerCase().replace(/^\[|\]$/g, ""));
-  return !skip.some((x) => x === "*" || x === host || x === `${host}:${port}`);
+  const lists = [env["no_proxy"], env["NO_PROXY"]].filter((v): v is string => v !== undefined);
+  if (lists.length === 0) return true;
+  return !lists.every((l) => l.split(",").map((x) => x.trim().toLowerCase().replace(/^\[|\]$/g, "")).includes(host));
 };
 
 /** The hub's url, the key this folder's session uses, whether it is a space's own key (not personal's), and why
