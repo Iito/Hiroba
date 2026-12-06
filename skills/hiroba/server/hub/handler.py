@@ -1112,7 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(e, "sqlstate", None) in refmod.READ_ONLY_SQLSTATES:  # insufficient_privilege, read_only_sql_transaction
                 return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")  # the role is read-only: not an outage
             print(f"reference store error: {e}", flush=True)
-            refs.ref_reset()  # reconnect on the next call
+            refs.ref_reset_failed()  # reconnect on the next call: the store that failed only
             return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
         if out is None:
             return self.send(404, b"no such entry", "text/plain")
@@ -1250,7 +1250,7 @@ class Handler(BaseHTTPRequestHandler):
                                  decision_cap=None, **({"space": sp} if sp else {}))
             except Exception as e:
                 print(f"reference store error: {e}", flush=True)
-                refs.ref_reset()  # reconnect on the next call, as ref_call does
+                refs.ref_reset_failed()  # reconnect on the next call, as ref_call does
                 return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
             return self.send_json(200, {"html": ref_rows(hits, q)})
         if config.read_only():

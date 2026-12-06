@@ -144,6 +144,9 @@ class MemoryStore:
         self.links: dict = {}
         self.history: dict = {}
 
+    def identity(self) -> tuple:
+        return ("memory", id(self))
+
     def get(self, kind: str, id_: str) -> dict | None:
         with self.lock:
             e = self.entries.get((kind, id_))
@@ -428,9 +431,14 @@ class PgStore:
         self.schema = schema
         if schema is not None and not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema):
             raise RefError(500, "schema: lowercase letters, digits and _")
-        if schema is not None and not read_only:
+        if schema is not None and schema != "public":
             with self.psycopg.connect(dsn, connect_timeout=5) as c:
-                c.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+                # A schema named like the role is the one Postgres searches first by default ("$user"): another store
+                # without a pinned search_path would read this space's tables. Never a space's.
+                if c.execute("SELECT current_user").fetchone()[0] == schema:
+                    raise RefError(500, f"schema {schema} is the name of the database role: pick another")
+                if not read_only:
+                    c.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
         if schema is not None or cross:
             # Search doesn't use pg_trgm (see TRGM); a space's schema is made without it, so the extension never lands in
             # the space's schema.
@@ -461,6 +469,14 @@ class PgStore:
             self.trgm = True
         except psycopg.Error:
             pass
+
+    def identity(self) -> tuple:
+        """What this store is, whatever url reached it: the server (its start time), the database, and the table's oid.
+        Two spaces whose stores have the same identity share one table (hub/refs.py refuses that)."""
+        with self._conn() as c:
+            r = c.execute("SELECT current_database() AS db, to_regclass('ref_entries')::oid AS t, "
+                          "pg_postmaster_start_time() AS up").fetchone()
+        return ("pg", str(r["up"]), r["db"], r["t"])
 
     def _conn(self):
         # A connection per call: the hub's traffic is a few requests a minute, and this survives a
@@ -648,6 +664,11 @@ class SqliteStore:
             raise
         finally:
             c.close()
+
+    def identity(self) -> tuple:
+        """The file itself (device and inode), however its path was spelled: ../, a symlink, /var or /private/var."""
+        st = os.stat(self.path)
+        return ("sqlite", st.st_dev, st.st_ino)
 
     @staticmethod
     def _entry(r) -> dict:

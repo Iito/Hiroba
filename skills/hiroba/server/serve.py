@@ -75,6 +75,7 @@ from hub.push import (PUSH, PUSH_EVERY, PUSH_HOSTS, PUSH_SKIP, PUSH_SUBJECT, VAP
         push_watch_once, push_watcher)  # noqa: F401
 from hub.refs import (RECORD_CARD, REF_PROPOSALS, REL_RE, _load_props, _ref, _ref_lock, _save_props, is_proposal,
         ref_index_text, ref_on, ref_on_click, ref_parse, ref_propose, ref_store)  # noqa: F401
+from hub import refs
 from hub import sessions  # BORN is rebound by hub.sessions.migrate_ids: read it as sessions.BORN, one shared binding.
 from hub.drafts import (COMBINE, FENCE, OPTION, PLATFORM_TITLE, QUESTION, RECO, RESOLVED, SECTION, drafts,  # noqa: F401
         finding_states, fmt_choice, mention_map, parse, parse_choice, parse_decision, parse_findings, parse_report, rebuild,
@@ -143,6 +144,9 @@ def handed_socket():
 def main() -> None:
     if config.SPACES_ERROR:  # a policy the hub can't follow as written: stop, never guess (hub/config.py, spaces)
         sys.exit(f"refusing to start: {config.SPACES_ERROR}")
+    same = refs.check_spaces()  # two spaces that turn out to be one store (the same file or table): stop
+    if same:
+        sys.exit(f"refusing to start: spaces share a store: {same}")
     _load_versions()
     start_migration()
     migrate_lan()  # write down whether other machines are let in, once, before the first request

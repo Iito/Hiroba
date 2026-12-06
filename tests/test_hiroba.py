@@ -5948,6 +5948,107 @@ class HirobaTest(unittest.TestCase):
         self.assertIsNone(sys.modules["hub.refs"]._store("w2"))
         self.assertIsNone(sys.modules["hub.refs"].view("w2"))
 
+    def test_spaces_two_names_for_one_store_are_refused_by_what_the_store_is(self):
+        parse = self.s.config.parse_spaces
+        pg_url = "postgresql://hiroba@127.0.0.1:5432/hiroba"
+        for raw in ({"personal": {}, "w": {"database_url": pg_url, "schema": "public"}},
+                    {"personal": {}, "w": {"database_url": pg_url, "schema": "pg_temp"}},
+                    {"personal": {}, "w": {"database_url": pg_url + "?sslmode=disable"}},  # the base's own public schema
+                    {"personal": {}, "w": {"database_url": "postgresql://hiroba@127.0.0.1/hiroba?application_name=x"}}):
+            with self.assertRaises(ValueError, msg=raw):
+                parse(raw, hub_url=pg_url)
+        self.assertIn("w", parse({"personal": {}, "w": {"database_url": pg_url.replace("/hiroba", "/other")}}, hub_url=pg_url)["spaces"])
+        base = self.s.ROOT / ".review" / "reference.sqlite3"
+        (self.tmp / "alias").symlink_to(self.tmp / ".review")
+        for path in (str(self.tmp / "x" / ".." / ".review" / "reference.sqlite3"), str(self.tmp / "alias" / "reference.sqlite3")):
+            with self.assertRaises(ValueError, msg=path):
+                parse({"personal": {}, "w": {"database_url": "sqlite:" + path}})
+        # Two names no config check can see through: a hard link. The store, once open, is compared by what it is.
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s.config.REF_ASYNC = False
+        self.assertIsNotNone(self.s.ref_store())
+        os.link(base, self.tmp / "hard.sqlite3")
+        conf = parse({"personal": {}, "w": {"database_url": f"sqlite:{self.tmp / 'hard.sqlite3'}", "reads": ["personal"]},
+                      "v": {"database_url": f"sqlite:{self.tmp / 'v.sqlite3'}", "reads": ["personal"]},
+                      "v2": {"database_url": f"sqlite:{self.tmp / 'v2.sqlite3'}", "reads": ["personal"]}}, card_space="w")
+        self.s.config.SPACES_CONF = conf
+        refs = sys.modules["hub.refs"]
+        self.assertIsNone(refs._store("w"))
+        self.assertIn("is the store of personal", refs._spaces_ref["w"]["err"])
+        self.assertIsNone(refs.view("w"))
+        self.assertIsNotNone(refs._store("v"))
+        os.link(self.tmp / "v.sqlite3", self.tmp / "v-again.sqlite3")
+        conf["spaces"]["v2"]["database_url"] = f"sqlite:{self.tmp / 'v-again.sqlite3'}"  # one space onto another's file
+        self.assertIsNone(refs._store("v2"))
+        self.assertIn("is the store of v", refs._spaces_ref["v2"]["err"])
+        self.assertIn("w: ", refs.check_spaces())
+        # And the hub won't start on it.
+        (self.tmp / "hl.json").write_text(json.dumps({"spaces": {"personal": {}, "w": {"database_url": f"sqlite:{self.tmp / 'hard.sqlite3'}",
+                                                                                         "reads": ["personal"]}}}))
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "hl.json"), "HIROBA_PORT": "1",
+               "HIROBA_DATABASE_URL": "sqlite"}
+        r = subprocess.run([sys.executable, str(SERVER / "serve.py")], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing to start: spaces share a store: w: SameStore: this space's store is the store of personal", r.stderr)
+        pg = os.environ.get("HIROBA_TEST_DATABASE_URL", "")
+        if not pg:
+            return
+        # Postgres: the base is pinned to public, so a schema named like the role (searched first by default) is never
+        # read as personal's; such a schema is refused as a space's; and a url spelled differently is still the same table.
+        import psycopg
+        self.ref_on()
+        with psycopg.connect(pg) as c:
+            role = c.execute("SELECT current_user").fetchone()[0]
+        with psycopg.connect(pg, autocommit=True) as c:
+            c.execute(f'CREATE SCHEMA "{role}"')
+            c.execute(f'CREATE TABLE "{role}".ref_entries (LIKE public.ref_entries INCLUDING ALL)')
+            c.execute(f"""INSERT INTO "{role}".ref_entries (kind, id, title, created_at, updated_at) VALUES ('fact', 'in-role-schema', 'ZQ', now(), now())""")
+        def drop():
+            with psycopg.connect(pg, autocommit=True) as c:
+                c.execute(f'DROP SCHEMA IF EXISTS "{role}" CASCADE')
+        self.addCleanup(drop)
+        self.s.config.SPACES_CONF = parse({"personal": {}, "w": {"reads": ["personal"], "schema": role}}, hub_url=pg)
+        refs.ref_reset()
+        self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
+        self.assertIsNone(refs._store("w"))
+        self.assertIn("name of the database role", refs._spaces_ref["w"]["err"])
+        conf = parse({"personal": {}, "w": {"reads": ["personal"]}}, hub_url=pg)
+        conf["spaces"]["w"]["database_url"] = pg.replace("127.0.0.1", "localhost")  # another name for the same server
+        self.s.config.SPACES_CONF = conf
+        refs._spaces_ref.clear()
+        self.assertIsNone(refs._store("w"))
+        self.assertIn("is the store of personal", refs._spaces_ref["w"]["err"])
+
+    def test_spaces_a_failing_work_store_never_holds_up_or_drops_personals(self):
+        P, W = self.spaces_hub()
+        refs = sys.modules["hub.refs"]
+        base, work = refs.ref_store(), refs._store(self.WORK)
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work fact"})[0], 200)
+        # The work store fails mid-request: work's request answers 503, and only work's store is dropped.
+        with mock.patch.object(work, "rows", side_effect=OSError("disk gone")):
+            self.assertEqual(W("GET", "/api/ref?q=fact")[0], 503)
+        self.assertIsNone(refs._spaces_ref[self.WORK]["store"])
+        self.assertIs(refs._ref["store"], base)
+        # A refusal is an answer, not a failure: nothing is dropped.
+        refs._spaces_ref[self.WORK].update(store=work)
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "again"})[0], 409)
+        self.assertIs(refs._spaces_ref[self.WORK]["store"], work)
+        self.assertIsNone(getattr(refs._failed, "space", None))  # nothing marked to be dropped on a later failure
+        # A work store stuck while opening holds its own lock only: personal's requests go on.
+        refs._spaces_ref[self.WORK].update(store=None, tried=0.0)
+        hold = refs._lock(self.WORK)
+        hold.acquire()
+        done = []
+        t = threading.Thread(target=lambda: done.append(P("GET", "/api/ref?q=x")[0]), daemon=True)
+        t.start()
+        t.join(5)
+        alive = t.is_alive()
+        hold.release()
+        t.join(5)
+        self.assertFalse(alive)
+        self.assertEqual(done, [200])
+
     def test_spaces_decisions_and_proposals_land_in_their_space(self):
         P, W = self.spaces_hub()
         refs = sys.modules["hub.refs"]

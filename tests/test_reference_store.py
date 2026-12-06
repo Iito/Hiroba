@@ -628,7 +628,10 @@ class PgStoreTest(StoreContract, unittest.TestCase):
         import psycopg
         with psycopg.connect(PG_URL, autocommit=True) as c:
             c.execute("DROP SCHEMA IF EXISTS hiroba_t CASCADE")
-        self.addCleanup(lambda: psycopg.connect(PG_URL, autocommit=True).execute("DROP SCHEMA IF EXISTS hiroba_t CASCADE"))
+        def drop():
+            with psycopg.connect(PG_URL, autocommit=True) as c:
+                c.execute("DROP SCHEMA IF EXISTS hiroba_t CASCADE")
+        self.addCleanup(drop)
         with self.assertRaises(Exception):  # read-only, before the schema exists: an error, not public's tables
             ref.PgStore(PG_URL, read_only=True, schema="hiroba_t", cross=True)
         self.st.put("fact", "base-only", "In public")

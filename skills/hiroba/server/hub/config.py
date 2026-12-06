@@ -178,7 +178,8 @@ CLIENT_SPACE_FIELDS = {"token", "paths"}
 
 def _space_loc(sid: str, sp: dict, hub_url: str) -> tuple:
     """Where a space's store lives, to refuse two spaces on one store: ("sqlite", path), ("pg", dsn, schema),
-    ("memory", space) or ("off",)."""
+    ("memory", space) or ("off",). A first check on what the config says; hub/refs.py checks again what each store
+    turns out to be when it opens (the same file, the same table), since two names can reach one store."""
     url = sp.get("database_url") or hub_url
     own = bool(sp.get("database_url"))
     if not url or url == "off":
@@ -188,9 +189,27 @@ def _space_loc(sid: str, sp: dict, hub_url: str) -> tuple:
     if url == "sqlite" or url.startswith("sqlite:"):
         path = url[len("sqlite:"):] if url.startswith("sqlite:") else ""
         path = str(Path(path).expanduser()) if path else str(ROOT / ".review" / "reference.sqlite3")
-        return ("sqlite", path if own or sid == BASE_SPACE else f"{path}.{sid}")
+        return ("sqlite", os.path.realpath(path if own or sid == BASE_SPACE else f"{path}.{sid}"))  # ../ and symlinks resolved
     schema = sp.get("schema") or ("" if own or sid == BASE_SPACE else "hiroba_" + sid.replace("-", "_"))
     return ("pg", url, schema)
+
+
+def _same_loc(a: tuple, b: tuple) -> bool:
+    """Whether two locations are one store as far as the config can tell: Postgres urls compared by host, port and
+    database (not by their options), with no schema meaning public."""
+    if a[0] != b[0] or a[0] != "pg":
+        return a == b and a != ("off",)
+    import urllib.parse
+    where = lambda u: (lambda x: ((x.hostname or "").lower(), x.port or 5432, x.path.strip("/")))(urllib.parse.urlsplit(u))
+    try:
+        return where(a[1]) == where(b[1]) and (a[2] or "public") == (b[2] or "public")
+    except ValueError:
+        return False
+
+
+# Schemas a space may never use: public is the base space's own, the others are Postgres' (a schema named like the
+# connecting role is refused when the store opens: Postgres searches it first by default).
+PG_RESERVED = re.compile(r"^(?:public|information_schema|pg_.*)$")
 
 
 def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None) -> dict:
@@ -237,6 +256,8 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
                 raise ValueError(f"space {sid}: {k} is a string")
         if sp.get("schema") is not None and not PG_SCHEMA.match(sp["schema"]):
             raise ValueError(f"space {sid}: schema is a Postgres name: lowercase letters, digits and _")
+        if sp.get("schema") is not None and PG_RESERVED.match(sp["schema"]):
+            raise ValueError(f"space {sid}: schema {sp['schema']} is the base space's or Postgres' own; pick another name")
         spaces[sid] = {"id": sid, "name": name.strip(), "reads": list(dict.fromkeys(reads)),
                        "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or ""}
     if BASE_SPACE not in spaces:
@@ -266,12 +287,13 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         return out
     for sid, sp in spaces.items():
         sp["closure"] = tuple([sid, *[x for x in closure(sid, (sid,)) if x != sid]])
-    seen = {}
+    seen = []
     for sid, sp in spaces.items():
         loc = _space_loc(sid, sp, hub_url)
-        if loc != ("off",) and loc in seen:
-            raise ValueError(f"spaces {seen[loc]} and {sid} would share one store: give {sid} its own database_url or schema")
-        seen[loc] = sid
+        other = next((o for l_, o in seen if _same_loc(l_, loc)), None)
+        if other:
+            raise ValueError(f"spaces {other} and {sid} would share one store: give {sid} its own database_url or schema")
+        seen.append((loc, sid))
     if card_space is None:
         card_space = most_restricted(spaces)
     elif card_space not in spaces:
