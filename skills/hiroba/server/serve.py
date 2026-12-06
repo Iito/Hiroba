@@ -57,7 +57,7 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         msg_from, msg_state, msg_to, msg_wakes, note_poll, polls, post_message, recent_messages,
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
-        device_for_token, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
+        approved_space, device_for_token, device_space, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
         pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
 from hub.samples import seed_dev_samples
@@ -141,6 +141,8 @@ def handed_socket():
 
 
 def main() -> None:
+    if config.SPACES_ERROR:  # a policy the hub can't follow as written: stop, never guess (hub/config.py, spaces)
+        sys.exit(f"refusing to start: {config.SPACES_ERROR}")
     _load_versions()
     start_migration()
     migrate_lan()  # write down whether other machines are let in, once, before the first request

@@ -95,9 +95,11 @@ def _prune_pairs(now: float) -> None:
             PAIRS.pop(k)
 
 
-def pair_start(name: str, ip: str) -> dict | int | None:
+def pair_start(name: str, ip: str, space: str = "") -> dict | int | None:
     """A pending pairing and its PIN; or the seconds to wait when this address asked within PAIR_COOLDOWN; or None
-    when PAIR_MAX requests are already pending. One pending request per address: a new one replaces it."""
+    when PAIR_MAX requests are already pending. One pending request per address: a new one replaces it. `space` is
+    the space the machine asks a key for (board.py pair --space): only a wish, shown on the PIN form, where the
+    reviewer approves it or picks another."""
     with PAIR:
         now = time.time()
         _prune_pairs(now)
@@ -117,30 +119,60 @@ def pair_start(name: str, ip: str) -> dict | int | None:
         while pin in taken:
             pin = f"{secrets.randbelow(10 ** 6):06d}"
         rid = secrets.token_hex(16)
-        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": ""}
+        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": "", "space": space}
         return {"id": rid, "pin": f"{pin[:3]}-{pin[3:]}", "expires": int(now + PAIR_TTL)}
 
 
 def pending_pairs() -> list:
     with PAIR:
         _prune_pairs(time.time())
-        return [{"id": k, "name": p["name"], "ip": p["ip"], "ts": p["ts"]} for k, p in PAIRS.items() if p["status"] == "pending"]
+        return [{"id": k, "name": p["name"], "ip": p["ip"], "ts": p["ts"], "space": p.get("space", "")}
+                for k, p in PAIRS.items() if p["status"] == "pending"]
 
 
-def pair_approve(pin: str) -> dict | None:
+def approved_space(asked: str, chosen) -> str:
+    """The space a new key gets: the one the reviewer picked on the PIN form, else the one the machine asked for, else
+    the base. "" on a hub without spaces, where a key carries none. Raises ValueError for a space the hub doesn't hold."""
+    if not config.SPACES_CONF:
+        if (chosen or asked or config.BASE_SPACE) != config.BASE_SPACE:
+            raise ValueError("this hub has no spaces")
+        return ""
+    want = chosen or asked or config.BASE_SPACE
+    if not isinstance(want, str) or want not in config.SPACES_CONF["spaces"]:
+        raise ValueError("pick a space this hub has for the key")
+    return want
+
+
+def device_space(dev: dict | None) -> str | None:
+    """The space a key works in: a paired machine's own (none recorded: the base); the shared token and this machine
+    without a key: the base. None for a space this hub doesn't hold (removed from the config): such a key reads and
+    writes nothing in the reference, rather than falling back to the base."""
+    sp = (dev or {}).get("space") or config.BASE_SPACE
+    if sp == config.BASE_SPACE:
+        return sp
+    return sp if config.SPACES_CONF and sp in config.SPACES_CONF["spaces"] else None
+
+
+def pair_approve(pin: str, space=None) -> dict | None:
+    """The new device for the pending request with this PIN, or None. Raises ValueError (approving nothing) when the
+    space can't be given: see approved_space."""
     pin = re.sub(r"\D", "", pin)
     with PAIR:
         _prune_pairs(time.time())
         hit = next((p for p in PAIRS.values() if p["status"] == "pending" and hmac.compare_digest(p["pin"], pin)), None)
         if not hit:
             return None
+        sp = approved_space(hit.get("space", ""), space)
         token = secrets.token_hex(32)
-        # Re-pairing the same machine (same name and address) replaces its old key.
-        devs = [dict(d) for d in load_devices() if not (d.get("name") == hit["name"] and d.get("ip") == hit["ip"])]
+        # Re-pairing the same machine (same name, address and space) replaces its old key; one machine may hold a key
+        # per space.
+        same = lambda d: (d.get("name") == hit["name"] and d.get("ip") == hit["ip"]
+                          and (d.get("space") or config.BASE_SPACE) == (sp or config.BASE_SPACE))
+        devs = [dict(d) for d in load_devices() if not same(d)]
         dev = {"id": secrets.token_hex(4), "name": hit["name"], "ip": hit["ip"], "token_sha": sha(token.encode()),
-               "created": int(time.time()), "last_seen": 0}
+               "created": int(time.time()), "last_seen": 0, **({"space": sp} if sp else {})}
         save_devices(devs + [dev])
-        hit["status"], hit["token"] = "approved", token
+        hit["status"], hit["token"], hit["approved_space"] = "approved", token, sp
         PAIR.notify_all()
         return dev
 
@@ -168,6 +200,8 @@ def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
                 out = {"status": p["status"]}
                 if p["status"] == "approved":
                     out.update(token=p["token"], name=p["name"])
+                    if p.get("approved_space"):  # only on a hub with spaces: the space the reviewer gave the key
+                        out["space"] = p["approved_space"]
                 if p["status"] != "pending":
                     PAIRS.pop(rid)
                 return out

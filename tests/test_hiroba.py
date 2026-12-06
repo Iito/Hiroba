@@ -3679,6 +3679,139 @@ class HirobaTest(unittest.TestCase):
         os.utime(devices, ns=(before, before))
         self.assertEqual(self.jcall("POST", "/api/status", {"as": "laptop"}, headers=auth)[0], 200)
 
+    # ---------- spaces (S1): the policy, keys per space, pairing with a space ----------
+
+    def spaces(self, raw=None, **kw):
+        """Turn spaces on (personal, and work reading it) for the rest of the test; returns the parsed policy."""
+        raw = raw if raw is not None else {"personal": {}, "work": {"name": "Work", "reads": ["personal"]}}
+        self.s.config.SPACES_CONF = self.s.config.parse_spaces(raw, hub_url=self.s.config.DATABASE_URL, **kw)
+        return self.s.config.SPACES_CONF
+
+    def test_the_spaces_policy_is_checked_and_its_reads_closed_over(self):
+        parse = self.s.config.parse_spaces
+        self.assertEqual(parse(None), {})  # no "spaces": the one implicit space, as before
+        conf = parse({"personal": {}, "work": {"reads": ["personal"]}, "client": {"reads": ["work"], "name": "Acme"}})
+        sp = conf["spaces"]
+        self.assertEqual([sp[k]["closure"] for k in sp], [("personal",), ("work", "personal"), ("client", "work", "personal")])
+        self.assertEqual((sp["client"]["name"], sp["work"]["name"]), ("Acme", "work"))
+        self.assertEqual(conf["card_space"], "client")  # the most restricted: no space reads it, and it reads the most
+        self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}})["card_space"], "work")
+        self.assertEqual(parse({"personal": None})["card_space"], "personal")
+        self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}}, card_space="personal")["card_space"], "personal")
+        # board.py's own keys for a space (its key, its folders) may sit in the same file: the hub reads past them.
+        self.assertIn("work", parse({"personal": {"paths": ["~/p"]}, "work": {"token": "x", "paths": ["~/w"], "reads": ["personal"]}})["spaces"])
+        bad = {
+            "a list": ["personal"],
+            "empty": {},
+            "no base": {"work": {}},
+            "a bad id": {"personal": {}, "Work": {}},
+            "an id too long": {"personal": {}, "w" * 32: {}},
+            "an unknown setting": {"personal": {}, "work": {"read": ["personal"]}},
+            "reads unknown": {"personal": {}, "work": {"reads": ["persnal"]}},
+            "reads itself": {"personal": {}, "work": {"reads": ["work"]}},
+            "a circle": {"personal": {}, "a": {"reads": ["b"]}, "b": {"reads": ["a"]}},
+            "a longer circle": {"personal": {}, "a": {"reads": ["b"]}, "b": {"reads": ["c"]}, "c": {"reads": ["a", "personal"]}},
+            "the base reads": {"personal": {"reads": ["work"]}, "work": {}},
+            "the base moved": {"personal": {"database_url": "sqlite:/x"}},
+            "reads not a list": {"personal": {}, "work": {"reads": "personal"}},
+            "schema on sqlite": {"personal": {}, "work": {"schema": "w"}},
+            "a bad schema": {"personal": {}, "work": {"database_url": "postgresql://h/db", "schema": "drop table"}},
+            "one store for two": {"personal": {}, "work": {"database_url": "sqlite"}},
+            "one schema for two": {"personal": {}, "a": {"database_url": "postgresql://h/db", "schema": "s"},
+                                   "b": {"database_url": "postgresql://h/db", "schema": "s"}},
+        }
+        for why, raw in bad.items():
+            with self.assertRaises(ValueError, msg=why):
+                parse(raw)
+        with self.assertRaises(ValueError):
+            parse({"personal": {}}, card_space="work")
+        with self.assertRaises(ValueError):
+            parse(None, card_space="work")
+        # Encryption isn't built yet: a space or a block asking for it stops the hub, never stores it plain.
+        for raw, enc in (({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, None),
+                         ({"personal": {"encrypted": "yes"}}, None), (None, {"key": "keychain"}), ({"personal": {}}, {})):
+            with self.assertRaises(ValueError) as cm:
+                parse(raw, enc)
+            self.assertIn("can't encrypt", str(cm.exception))
+        self.assertIn("work", parse({"personal": {}, "work": {"encrypted": False}})["spaces"])
+        # Postgres: each space its own schema in the hub's database unless it names its own.
+        loc = self.s.config._space_loc
+        self.assertEqual(loc("work", {"database_url": "", "schema": ""}, "postgresql://h/db"), ("pg", "postgresql://h/db", "hiroba_work"))
+        self.assertEqual(loc("a-b", {"database_url": "", "schema": ""}, "postgresql://h/db"), ("pg", "postgresql://h/db", "hiroba_a_b"))
+        self.assertEqual(loc("personal", {"database_url": "", "schema": ""}, "postgresql://h/db"), ("pg", "postgresql://h/db", ""))
+        self.assertEqual(loc("work", {"database_url": "", "schema": ""}, "sqlite")[1], str(self.s.ROOT / ".review" / "reference.sqlite3.work"))
+
+    def test_a_hub_refuses_to_start_on_a_spaces_policy_it_cant_follow(self):
+        for cfg, said in (({"spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}}, "can't encrypt"),
+                          ({"spaces": {"personal": {}}, "encryption": {"key": "keychain"}}, "can't encrypt"),
+                          ({"spaces": {"personal": {}, "a": {"reads": ["b"]}, "b": {"reads": ["a"]}}}, "circle"),
+                          ({"spaces": {"work": {}}}, "needs \"personal\"")):
+            (self.tmp / "bad.json").write_text(json.dumps(cfg))
+            env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "bad.json"), "HIROBA_PORT": "1"}
+            r = subprocess.run([sys.executable, str(SERVER / "serve.py")], env=env, capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0, cfg)
+            self.assertIn("refusing to start", r.stderr)
+            self.assertIn(said, r.stderr)
+        # A good policy loads, and the error stays empty.
+        (self.tmp / "good.json").write_text(json.dumps({"spaces": {"personal": {}, "work": {"reads": ["personal"]}}}))
+        out = subprocess.run([sys.executable, "-c", "import json,sys; sys.path.insert(0, sys.argv[1]); from hub import config as c; "
+                              "print(json.dumps([c.SPACES_ERROR, sorted(c.SPACES_CONF['spaces']), c.SPACES_CONF['card_space']]))", str(SERVER)],
+                             env={**os.environ, "HIROBA_CONFIG": str(self.tmp / "good.json")}, capture_output=True, text=True, check=True).stdout
+        self.assertEqual(json.loads(out), ["", ["personal", "work"], "work"])
+
+    def test_pairing_asks_for_a_space_and_the_reviewer_approves_it_or_picks_another(self):
+        self.s.config.TOKEN = "secret-abc"
+        # A hub without spaces: a machine asking for one is told so before anyone approves anything.
+        code, msg = self.jcall("POST", "/api/pair/start", {"name": "laptop", "space": "work"}, ip="10.0.0.9")
+        self.assertEqual((code, msg), (400, "this hub has no spaces: pair without --space"))
+        self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "laptop", "space": "Not A Space"}, ip="10.0.0.9")[0], 400)
+        self.assertNotIn("pair-space", self.call("GET", "/settings/machines")[1])
+        self.spaces()
+        start = lambda ip, space=None: self.jcall("POST", "/api/pair/start", {"name": "laptop", **({"space": space} if space else {})}, ip=ip)
+        code, d = start("10.0.0.9", "work")
+        self.assertEqual(code, 201)
+        page = self.call("GET", "/settings/machines")[1]
+        self.assertIn("asks for work", page)
+        self.assertIn("<select id='pair-space'", page)
+        self.assertIn("space:document.getElementById('pair-space').value", page)
+        r = self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})  # nothing picked: the space it asked for
+        self.assertEqual(r, (200, {"name": "laptop", "ip": "10.0.0.9", "space": "work"}))
+        r = self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.9")[1]
+        self.assertEqual((r["status"], r["space"]), ("approved", "work"))
+        work_key = r["token"]
+        # The same machine pairs again for personal: a second key beside the first, not in its place.
+        sys.modules["hub.pairing"]._pair_asked.clear()  # (a machine may ask again only after a cooldown)
+        code, d = start("10.0.0.9")
+        self.assertIn("asks for no space (personal)", self.call("GET", "/settings/machines")[1])
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], "personal")
+        personal_key = self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.9")[1]["token"]
+        devs = self.s.load_devices()
+        self.assertEqual(sorted(x["space"] for x in devs), ["personal", "work"])
+        self.assertEqual({self.s.device_space(self.s.device_for_token(k)) for k in (work_key, personal_key)}, {"work", "personal"})
+        page = self.call("GET", "/settings/machines")[1]
+        self.assertIn("· space work ·", page)
+        # Re-pairing for work replaces the work key only.
+        sys.modules["hub.pairing"]._pair_asked.clear()
+        code, d = start("10.0.0.9", "work")
+        self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        self.assertIsNone(self.s.device_for_token(work_key))
+        self.assertEqual(self.s.device_space(self.s.device_for_token(personal_key)), "personal")
+        # The reviewer picks another space than the one asked for; a space the hub doesn't hold approves nothing.
+        code, d = start("10.0.0.10", "acme")
+        self.assertIn("acme (not a space here)", self.call("GET", "/settings/machines")[1])
+        code, msg = self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})
+        self.assertEqual((code, msg), (400, "Not paired: pick a space this hub has for the key."))
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": "nope"})[0], 400)
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.10")[1], {"status": "pending"})
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": "personal"})[1]["space"], "personal")
+        self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip="10.0.0.10")[1]["space"], "personal")
+        # A key whose space left the config reads as no space at all, never as the base.
+        self.assertIsNone(self.s.device_space({"space": "gone"}))
+        self.assertEqual(self.s.device_space(None), "personal")
+        self.assertEqual(self.s.device_space({"name": "old"}), "personal")
+        self.s.config.SPACES_CONF = {}
+        self.assertIsNone(self.s.device_space({"space": "work"}))
+
     def test_pairing_requests_are_capped_expire_and_can_be_denied(self):
         for body in ({"name": "../"}, {"name": ""}, ["laptop"], {"name": "?!"}):
             self.assertEqual(self.jcall("POST", "/api/pair/start", body, ip="10.0.0.9")[0], 400, body)

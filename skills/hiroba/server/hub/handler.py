@@ -741,9 +741,12 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/push/subscribe", "/api/push/remove", "/api/push/test"):
             return self.push_post(path, body)
         if path == "/api/pair/approve":
-            dev = pair_approve(str(body.get("pin") or ""))
-            return self.send_json(200, {"name": dev["name"], "ip": dev["ip"]}) if dev else \
-                self.send(404, b"no pending request with that PIN (it may have expired)", "text/plain")
+            try:
+                dev = pair_approve(str(body.get("pin") or ""), body.get("space") or None)
+            except ValueError as e:
+                return self.send(400, f"Not paired: {e}.".encode(), "text/plain")
+            return self.send_json(200, {"name": dev["name"], "ip": dev["ip"], **({"space": dev["space"]} if dev.get("space") else {})}) \
+                if dev else self.send(404, b"no pending request with that PIN (it may have expired)", "text/plain")
         if path == "/api/pair/deny":
             return self.send_json(200 if pair_deny(str(body.get("id") or "")) else 404, {})
         if path == "/api/pair/revoke":
@@ -1035,7 +1038,12 @@ class Handler(BaseHTTPRequestHandler):
         name = agent_name((body or {}).get("name")) if isinstance(body, dict) else ""
         if not name:
             return self.send(400, b"bad request: name must be a machine or session name", "text/plain")
-        r = pair_start(name, self.client_ip())
+        space = body.get("space") or ""
+        if space and (not isinstance(space, str) or not config.SPACE_ID.match(space)):
+            return self.send(400, b"bad request: space is a space id (lowercase letters, digits and dashes)", "text/plain")
+        if space and not config.SPACES_CONF and space != config.BASE_SPACE:
+            return self.send(400, b"this hub has no spaces: pair without --space", "text/plain")
+        r = pair_start(name, self.client_ip(), space)
         if isinstance(r, int):  # this address asked a moment ago
             return self.send(429, f"pairing asked from this address a moment ago; try again in {r} s".encode(),
                              "text/plain", headers={"Retry-After": str(r)})

@@ -192,6 +192,25 @@ The Reference page (`/ref`) searches, edits, retires, restores old versions, and
 
 The hub seeds three default rules (`server/default_rules.json`) the first time the store opens: route a question to the session that owns its subject, check a session exists before messaging it, and put findings on a card. Each is added only if its id never existed in the store, so a default you edit becomes yours, and one you retire on the Reference page stays gone across restarts. The same text is in SKILL.md under "Default rules", which agents read; a test keeps the two identical.
 
+### Spaces
+
+A space is a reference store of its own, with a list of the spaces it may read. Without `"spaces"` in the server's config the hub has one store, as it always had, and nothing below applies. To keep work knowledge apart from personal knowledge:
+
+```json
+"spaces": {
+  "personal": {},
+  "work": {"name": "Work", "reads": ["personal"]}
+}
+```
+
+- `personal` is the base: the store the hub already has, unchanged. It reads no other space.
+- A space id is lowercase letters, digits and dashes (at most 31). `reads` lists the spaces it may read; the hub follows them through (a space reading `work` reads `personal` too), and refuses a circle.
+- Each other space gets its own store: with SQLite the file `<root>/.review/reference.sqlite3.<space>` next to the base one, with Postgres the schema `hiroba_<space>` in the same database (the role needs CREATE on the database). `database_url` and `schema` in a space put it elsewhere; two spaces never share a store.
+- `"encrypted": true` on a space, or an `"encryption"` block, stops the hub at start: this version can't encrypt the store yet, and it won't keep in the clear what you asked to seal.
+- The hub checks the whole block when it starts and refuses to start on anything it can't follow, saying what to fix. The config folder is mounted read-only in the container, so the running hub can't widen its own policy.
+
+**Keys carry a space.** `board.py pair --space work` asks for a work key; Settings → Machines shows the space each request asks for and each paired machine's space, and the PIN form has a list to approve it as asked or pick another. One machine may hold a key per space: re-pairing replaces only the key of the same name, address and space. The shared token, and this machine without a key, are `personal`. A key whose space you later remove from the config opens nothing in the reference.
+
 ### Session pages
 
 Each session has a page at `/board/<id>`, linked from its card on the board and from ids in messages. It shows the summary the agent wrote (or a line built from counters, marked "auto"), what the session is doing now, a details table (agent and version, model, effort, permission mode, machine and OS, directory, times, Hiroba client), a box to message it, and a timeline of its own history, newest first. The page is as open as `/board`: any allowed device can read it, so the table includes the permission mode, which tells that device which sessions run unguarded. Two things are gated: with a reviewer passcode set, message text in the timeline shows only to the signed-in reviewer (others see sender, recipient and time), and the compose box is the reviewer's, as everywhere. Details come from the host's hooks and show "not reported" where a host can't say; a value an agent reports about itself is tagged as such, field by field, and never replaces one a hook reported. A report with no `via` counts as the agent's own, and `via: "hook"` is only the client's label: the hub does not verify it, so anyone holding a key can send it. History starts when a hub is upgraded and is deleted with the session after `session_forget_days`. The hub never sends prompts, transcript text, environment or tokens to the page, and calls no model.
@@ -201,7 +220,7 @@ Each session has a page at `/board/<id>`, linked from its card on the board and 
 **Pair each agent machine** (the easy way). On the machine, with this plugin installed (and Settings → Machines → **Other machines** turned on, on the hub, or the hub answers 403):
 
 ```bash
-python3 <skill dir>/server/board.py pair --url http://<server host>:8790 [--name <machine>]
+python3 <skill dir>/server/board.py pair --url http://<server host>:8790 [--name <machine>] [--space <space>]
 ```
 
 It prints a PIN and waits. The user opens the inbox's **Settings → Machines** in a signed-in browser and types the PIN. The machine then gets a key of its own, saved with the url in its `~/.config/hiroba/config.json` (mode 600). Nothing to copy by hand.

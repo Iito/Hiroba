@@ -161,3 +161,132 @@ _req = threading.local()  # per request: whether the reviewer is signed in, for 
 
 DATABASE_URL = _setting("database_url", "sqlite")
 REF_ASYNC = True  # tests switch it off to see the write before the click returns
+
+# ---------- spaces: separate reference stores, and which may read which (opt-in) ----------
+# A space is a named reference store with a list of spaces it may read (hub/refs.py's SpaceView is the gate). The
+# policy lives here, in the server's config.json, beside database_url: an admin decision, in a file the container
+# mounts read-only, so the running hub can't widen it. No "spaces" key: one implicit space, the base, exactly as
+# before. Encryption at rest comes in a later release; until then a space or block asking for it stops the hub,
+# so a store the admin asked to seal is never written in the clear.
+BASE_SPACE = "personal"
+SPACE_ID = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
+PG_SCHEMA = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+SPACE_FIELDS = {"name", "reads", "encrypted", "database_url", "schema"}
+# board.py's own keys for a space (its key and the project folders it covers): one config.json serves a machine that
+# runs the hub and agents, so the hub reads past them.
+CLIENT_SPACE_FIELDS = {"token", "paths"}
+
+
+def _space_loc(sid: str, sp: dict, hub_url: str) -> tuple:
+    """Where a space's store lives, to refuse two spaces on one store: ("sqlite", path), ("pg", dsn, schema),
+    ("memory", space) or ("off",)."""
+    url = sp.get("database_url") or hub_url
+    own = bool(sp.get("database_url"))
+    if not url or url == "off":
+        return ("off",)
+    if url == "memory:":
+        return ("memory", sid)
+    if url == "sqlite" or url.startswith("sqlite:"):
+        path = url[len("sqlite:"):] if url.startswith("sqlite:") else ""
+        path = str(Path(path).expanduser()) if path else str(ROOT / ".review" / "reference.sqlite3")
+        return ("sqlite", path if own or sid == BASE_SPACE else f"{path}.{sid}")
+    schema = sp.get("schema") or ("" if own or sid == BASE_SPACE else "hiroba_" + sid.replace("-", "_"))
+    return ("pg", url, schema)
+
+
+def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None) -> dict:
+    """The "spaces" block of config.json, checked: {} when there is none, else {"spaces": {id: {...}}, "card_space": id}.
+    Each space gets "closure": itself, then every space it may read, nearest first (reads order, depth first). Raises
+    ValueError with what to fix: the hub refuses to start rather than guess at a policy."""
+    if encryption is not None:
+        raise ValueError("\"encryption\" is set in the config, but this version of Hiroba can't encrypt the reference "
+                         "store yet. Remove the block, or wait for the release that seals spaces; the hub won't store "
+                         "in the clear what you asked to seal.")
+    if raw is None:
+        if card_space is not None:
+            raise ValueError("\"card_space\" is set but \"spaces\" isn't: card_space names one of the spaces")
+        return {}
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("\"spaces\" must be an object of spaces, e.g. {\"personal\": {}, \"work\": {\"reads\": [\"personal\"]}}")
+    spaces = {}
+    for sid, sp in raw.items():
+        if not isinstance(sid, str) or not SPACE_ID.match(sid):
+            raise ValueError(f"space id {sid!r}: lowercase letters, digits and dashes, starting with a letter, at most 31")
+        if sp is None:
+            sp = {}
+        if not isinstance(sp, dict):
+            raise ValueError(f"space {sid}: must be an object")
+        extra = set(sp) - SPACE_FIELDS - CLIENT_SPACE_FIELDS
+        if extra:
+            raise ValueError(f"space {sid}: unknown setting {', '.join(sorted(extra))} "
+                             f"(a space takes {', '.join(sorted(SPACE_FIELDS))})")
+        if sp.get("encrypted") not in (None, False):
+            raise ValueError(f"space {sid} has \"encrypted\": {json.dumps(sp['encrypted'])}, but this version of Hiroba "
+                             "can't encrypt the reference store yet. Remove it, or wait for the release that seals spaces; "
+                             "the hub won't store in the clear what you asked to seal.")
+        name = sp.get("name", sid)
+        if not isinstance(name, str) or not name.strip() or len(name) > 60:
+            raise ValueError(f"space {sid}: name is 1-60 characters")
+        reads = sp.get("reads", [])
+        if not isinstance(reads, list) or not all(isinstance(r, str) for r in reads):
+            raise ValueError(f"space {sid}: reads is a list of space ids")
+        for k in ("database_url", "schema"):
+            if sp.get(k) is not None and (not isinstance(sp[k], str) or not sp[k].strip()):
+                raise ValueError(f"space {sid}: {k} is a string")
+        if sp.get("schema") is not None and not PG_SCHEMA.match(sp["schema"]):
+            raise ValueError(f"space {sid}: schema is a Postgres name: lowercase letters, digits and _")
+        spaces[sid] = {"id": sid, "name": name.strip(), "reads": list(dict.fromkeys(reads)),
+                       "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or ""}
+    if BASE_SPACE not in spaces:
+        raise ValueError(f"\"spaces\" needs \"{BASE_SPACE}\", the base space: the store this hub has always had")
+    base = spaces[BASE_SPACE]
+    if base["reads"]:
+        raise ValueError(f"space {BASE_SPACE} is the base: it reads no other space")
+    if base["database_url"] or base["schema"]:
+        raise ValueError(f"space {BASE_SPACE} is the hub's own store: set database_url at the top level, not in the space")
+    for sid, sp in spaces.items():
+        for r in sp["reads"]:
+            if r == sid:
+                raise ValueError(f"space {sid} lists itself in reads")
+            if r not in spaces:
+                raise ValueError(f"space {sid} reads {r}, which isn't in \"spaces\"")
+        if sp["schema"] and (sp["database_url"] or hub_url).startswith(("sqlite", "memory:")):
+            raise ValueError(f"space {sid}: schema is for a Postgres store")
+
+    def closure(sid: str, path: tuple) -> list:
+        out = []
+        for r in spaces[sid]["reads"]:
+            if r in path:
+                raise ValueError("spaces can't read in a circle: " + " -> ".join((*path, r)))
+            for x in [r, *closure(r, (*path, r))]:
+                if x not in out:
+                    out.append(x)
+        return out
+    for sid, sp in spaces.items():
+        sp["closure"] = tuple([sid, *[x for x in closure(sid, (sid,)) if x != sid]])
+    seen = {}
+    for sid, sp in spaces.items():
+        loc = _space_loc(sid, sp, hub_url)
+        if loc != ("off",) and loc in seen:
+            raise ValueError(f"spaces {seen[loc]} and {sid} would share one store: give {sid} its own database_url or schema")
+        seen[loc] = sid
+    if card_space is None:
+        card_space = most_restricted(spaces)
+    elif card_space not in spaces:
+        raise ValueError(f"card_space is {card_space!r}, which isn't in \"spaces\"")
+    return {"spaces": spaces, "card_space": card_space}
+
+
+def most_restricted(spaces: dict) -> str:
+    """The space fewest others can read: one no space reads, reading the most (config order breaks a tie). An
+    unlabelled card is recorded there, so a work card can never land in personal by default."""
+    read_by = {r for sp in spaces.values() for r in sp["closure"][1:]}
+    tops = [sid for sid in spaces if sid not in read_by] or list(spaces)
+    return max(tops, key=lambda sid: (len(spaces[sid]["closure"]), -list(spaces).index(sid)))
+
+
+try:
+    SPACES_CONF = parse_spaces(_cfg.get("spaces"), _cfg.get("encryption"), DATABASE_URL, _cfg.get("card_space"))
+    SPACES_ERROR = ""
+except ValueError as e:
+    SPACES_CONF, SPACES_ERROR = {}, f"config {CONFIG_FILE}: {e}"

@@ -417,8 +417,12 @@ def machines_html() -> str:
     if config.DEV:
         return ("<div id='machines'><h2>Machines</h2><div class='card'><div class='row2 none'><div class='t'><span>This is a dev hub: "
                 "agents talk to the real inbox, so nothing pairs here and no agent key works.</span></div></div></div></div>")
+    spaces = (config.SPACES_CONF or {}).get("spaces") or {}
+    # On a hub with spaces a key carries one: the machine asks for one, the reviewer approves it or picks another.
+    asks = lambda p: (" · asks for " + (esc(p["space"]) if p.get("space") in spaces else f"{esc(p['space'])} (not a space here)" if p.get("space")
+                                         else f"no space ({config.BASE_SPACE})")) if spaces else ""
     reqs = "".join(
-        f"<div class='row2'><div class='t'><b>{esc(p['name'])}</b><span>wants to pair · {esc(p['ip'])} · {esc(ago(p['ts']))}</span></div>"
+        f"<div class='row2'><div class='t'><b>{esc(p['name'])}</b><span>wants to pair · {esc(p['ip'])}{asks(p)} · {esc(ago(p['ts']))}</span></div>"
         f"<button class='sm' onclick=\"pairAct('deny','{esc(p['id'])}','')\">Deny</button></div>"
         for p in pending_pairs()
     )
@@ -429,7 +433,10 @@ def machines_html() -> str:
         "Only approve a request you started yourself.</span>"
         "<form class='inl' onsubmit='pairApprove();return false'>"
         "<input type='text' id='pair-pin' inputmode='numeric' autocomplete='off' placeholder='123-456' aria-label='Pairing PIN'>"
-        "<button class='sm pri'>Approve</button></form>"
+        + ("<select id='pair-space' aria-label='Space of the new key'><option value=''>the space it asks for</option>"
+           + "".join(f"<option value='{esc(k)}'>{esc(v['name'])} ({esc(k)})</option>" for k, v in spaces.items()) + "</select>"
+           if spaces else "")
+        + "<button class='sm pri'>Approve</button></form>"
         "<div id='pair-msg' class='meta'></div></div></div>"
     )
     rows = []
@@ -437,7 +444,8 @@ def machines_html() -> str:
         seen = ("last seen " + ago(d["last_seen"])) if d.get("last_seen") else "not seen yet"
         paired = datetime.fromtimestamp(d.get("created", 0)).strftime("%Y-%m-%d")
         rows.append(
-            f"<div class='row2'><div class='t'><b>{esc(d.get('name', ''))}</b><span>{esc(d.get('ip', ''))} · paired {paired} · {esc(seen)}</span></div>"
+            f"<div class='row2'><div class='t'><b>{esc(d.get('name', ''))}</b><span>{esc(d.get('ip', ''))}"
+            + (f" · space {esc(d.get('space') or config.BASE_SPACE)}" if spaces else "") + f" · paired {paired} · {esc(seen)}</span></div>"
             f"<button class='sm danger' onclick=\"pairAct('revoke','{esc(d.get('id', ''))}','{esc(d.get('name', ''))}')\">Revoke</button></div>"
         )
     devs = "".join(rows) or "<div class='row2 none'><div class='t'><span>No paired machines yet.</span></div></div>"
@@ -687,6 +695,13 @@ SAVE_JS = (
     "</script>"
 )
 
+def machines_js() -> str:
+    """MACHINES_JS; on a hub with spaces the PIN form also sends the space picked for the key."""
+    if not config.SPACES_CONF:
+        return MACHINES_JS
+    return MACHINES_JS.replace("JSON.stringify({pin})", "JSON.stringify({pin,space:document.getElementById('pair-space').value})", 1)
+
+
 MACHINES_JS = (
     "<script>const J={method:'POST',headers:{'Content-Type':'application/json'}};"
     "async function pairApprove(){const pin=document.getElementById('pair-pin').value.trim();if(!pin)return;"
@@ -716,6 +731,6 @@ def settings_page(slug: str = "") -> bytes:
         + f"<section class='spane' aria-labelledby='stitle'><div class='spt'><a class='back' href='/settings' aria-label='Back to Settings'>Settings</a>"
         f"<h2 id='stitle' tabindex='-1'>{esc(SET_NAMES[here])}</h2></div>"
         f"<div class='tp' data-t='{here}'>{_section_html(here, st)}</div>{savebar}</section></div></div>"
-        + SET_JS + (SAVE_JS if savebar else "") + (MACHINES_JS + _js("lan.js") if here == "machines" else "")
+        + SET_JS + (SAVE_JS if savebar else "") + (machines_js() + _js("lan.js") if here == "machines" else "")
     )
     return page("Settings", body, "settings", "", drafts())
