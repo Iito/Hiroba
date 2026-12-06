@@ -161,6 +161,17 @@ def public_address(ip: str) -> bool:
     return a.is_global or (a.version == 6 and any(a in n for n in _TUNNELS))
 
 
+# What the request log never records: a query string, or anything after /api/ref/, /api/refui/ or /ref/ (the words
+# searched for and the ids read say what the reference holds). Applied to the whole line, so a malformed request
+# that the server quotes back is cleaned too.
+_LOG_REF = re.compile(r"(/api/refui/|/api/ref/|/ref/)[^\s\"']*")
+_LOG_QUERY = re.compile(r"(/[^\s\"'?]*)\?[^\s\"']*")
+
+
+def log_safe(line: str) -> str:
+    return _LOG_QUERY.sub(r"\1", _LOG_REF.sub(r"\1-", line))
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "hiroba"
 
@@ -1871,4 +1882,4 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def log_message(self, fmt, *args):
-        sys.stderr.write(f"{self.client_ip()} {fmt % args}\n")
+        sys.stderr.write(f"{self.client_ip()} {log_safe(fmt % args)}\n")

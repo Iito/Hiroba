@@ -38,7 +38,7 @@ bash ~/.claude/plugins/.../skills/hiroba/server/install.sh --root ~/Documents/dr
 **macOS gotchas** (each one shows up as a page that loads forever, or a 403):
 - **Firewall:** an interpreter the firewall doesn't know gets connections silently dropped. Use a Python already in the firewall list; the installer prefers Homebrew's.
 - **Documents folder (TCC):** the first request blocks until you allow "python … Documents folder". Requests hang until then.
-- The log at `~/.local/share/hiroba/serve.log` shows each request's client IP.
+- The log at `~/.local/share/hiroba/serve.log` shows each request's client IP. It never records a query string, nor anything after `/api/ref/`, `/api/refui/` or `/ref/` (shown as `/api/ref/-`), so the words searched for and the entries read in the reference stay out of it. A reverse proxy in front keeps its own log: `board.py` looks entries up by POST, so its words and ids are not in the URLs there either.
 
 ### Reviewer passcode
 
