@@ -2,7 +2,7 @@
 # cryptography come from pip inside the image, so the host gets nothing installed. Build from the server folder:
 #   docker compose -f container/compose.yml build
 FROM python:3.12-slim
-RUN pip install --no-cache-dir "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
+RUN pip install --no-cache-dir "psycopg[binary]>=3.1,<4" "cryptography>=44,<47"
 WORKDIR /app
 COPY *.py *.json watch.sh ./
 COPY hub ./hub
