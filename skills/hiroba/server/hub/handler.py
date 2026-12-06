@@ -576,7 +576,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(404, page("Not found", "<div class='empty'>No such Settings section. <a href='/settings'>Back to Settings</a>.</div>"))
             return self.send(200, settings_page(slug))
         if url.path == "/api/settings":
-            return self.send(200, json.dumps(settings_api(), ensure_ascii=False).encode(), "application/json")
+            # The key source and its state are for the reviewer and for board.py doctor on the hub's own machine. Any
+            # other key gets the rest: an agent needs only "locked or not", which a reference call's 503 tells it.
+            enc = self.direct_from_here() or (reviewer_required() and
+                                              reviewer_session(self.headers.get("Cookie", ""), self.client_ip()) is not None)
+            return self.send(200, json.dumps(settings_api(encryption=enc), ensure_ascii=False).encode(), "application/json")
         if url.path == "/api/update":
             return self.send(200, json.dumps(update_status()).encode(), "application/json")
         if url.path in ("/board", "/board/"):

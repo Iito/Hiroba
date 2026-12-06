@@ -6528,6 +6528,13 @@ console.log(JSON.stringify(out));
         self.assertRegex(page, r"Reference locked since \d\d:\d\d\. On [^:<]+: hiroba-key unlock<")
         enc = self.api("/api/settings")["encryption"]
         self.assertEqual((enc["state"], enc["reachable"], enc["source"]), ("locked", True, "in memory"))
+        # The key source and its state are the reviewer's and the hub machine's (board.py doctor there): another
+        # machine's key gets the rest of /api/settings without them; the 503 tells its agents the reference is locked.
+        code, other = P("GET", "/api/settings")
+        self.assertEqual(code, 200)
+        self.assertIn("exposure", other)
+        self.assertNotIn("encryption", other)
+        self.assertIn("encryption", W("GET", "/api/settings")[1])  # a key on the hub's own machine
         self.assertTrue(enc["cryptography"])
         self.assertNotIn(self.mk.hex(), json.dumps(enc))
         self.assertEqual(self.call("GET", "/login")[0], 200)  # what the updater's health check asks: a locked hub is up
@@ -6565,6 +6572,131 @@ console.log(JSON.stringify(out));
         vault._mk = None
         vault.source = refcrypt.StaticSource(None)
         self.assertEqual(W("GET", "/api/ref/fact/w1"), (503, "the reference is locked: the hub restarted and waits for its key"))
+        # The signed-in reviewer's browser on another machine sees the encryption block; that machine's key still doesn't.
+        ck = self.signed_in()
+        code, out = self.call("GET", "/api/settings", ip="10.0.0.9", headers=ck)
+        self.assertEqual(code, 200, out[-300:])
+        self.assertEqual(json.loads(out.split("\r\n\r\n", 1)[1])["encryption"]["state"], "locked")
+        self.assertNotIn("encryption", P("GET", "/api/settings")[1])
+
+    @needs_crypto
+    def test_locked_hub_replays_each_queued_click_on_its_own_in_order_and_once(self):
+        import refcrypt
+        from hub.store import snapshot
+        refs = sys.modules["hub.refs"]
+        P, W, vault = self.sealed_sqlite_hub()
+        click = lambda rel, **b: self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel), **b},
+                                           headers=self.PAGE_FETCH)[0]
+        post = lambda A, title, who: A("POST", "/api/draft", {"platform": "decisions", "title": title, "content": CARD, "as": who})[1]["path"]
+        wa, wb, wd, pc = post(W, "work a", "w-sess"), post(W, "work b", "w-sess"), post(W, "work d", "w-sess"), post(P, "home c", "p-sess")
+        code, prop = W("POST", "/api/ref/propose", {"as": "w-sess", "ref": "rule/work-rule", "title": "Work rule", "body": "Do it."})
+        self.assertEqual(code, 201)
+        self.assertEqual(click(wd), 200)  # written directly while the key is in: no "clicked" field, its own time
+        vault.source = refcrypt.StaticSource(None)
+        self.assertEqual(refs.watch_once(now=time.monotonic() + 10 * refs.OPEN_POLL), "locked")
+        self.assertEqual(click(wa), 200)
+        self.assertEqual(click(wb), 200)
+        self.assertEqual(click(prop["card"]), 200)
+        qa, qb, qp = [json.loads(l) for l in refs.REF_PENDING.read_text().splitlines()]
+        self.assertEqual([qa["path"], qb["path"], qp["path"]], [wa, wb, prop["card"]])
+        snapshot(pc, (self.tmp / pc).read_bytes())
+        t0 = int(time.time()) - 86400 * 3  # clicked three days ago: the entry says so, not the replay's time
+        qa, qa2 = {**qa, "ts": t0}, {**qa, "ts": t0 + 60, "picks": "the second click"}
+        qc = {"ts": t0, "path": pc, "action": "accepted", "picks": "", "sha": self.sha(pc), "space": "personal"}
+        refs._pending_write([{**qa, "space": "gone-space"},  # a space no longer in the config: dropped, never blocking
+                             qa, qa2, {**qb, "space": "personal"},  # queued for a space the card isn't in: refused
+                             qb, qc, {**qb, "sha": "0" * 64}])  # a snapshot that is gone: dropped once its space opens
+        # The key is back, but the work space stays closed for now: only the personal click goes through.
+        vault.source = refcrypt.StaticSource(self.mk)
+        real_view = refs.view
+        with mock.patch.object(refs, "view", lambda sp: None if sp == self.WORK else real_view(sp)):
+            self.assertEqual(refs.replay_pending(), 1)
+        left = lambda: [(e["path"], e["space"], e.get("picks")) for e in refs._pending_read()]
+        self.assertEqual(left(), [(wa, self.WORK, ""), (wa, self.WORK, "the second click"), (wb, self.WORK, ""), (wb, self.WORK, "")])
+        self.assertEqual(P("GET", "/api/ref/decision/home-c")[1]["space"], "personal")
+        self.assertEqual(P("GET", "/api/ref/decision/work-b")[0], 404)  # never written to a space the card isn't in
+        # Work open, but writing work a fails, again and again: it is never dropped, its later click waits behind it
+        # (an older click never lands after a newer one), and the other card goes through.
+        refs._sealed_reset()  # what the key's arrival does (watch_once): open the sealed stores now, not in 30 s
+        real_click, tried = refs.ref_on_click, []
+
+        def flaky(rel, *a, **kw):
+            tried.append(rel)
+            return "retry" if rel == wa else real_click(rel, *a, **kw)
+        with mock.patch.object(refs, "ref_on_click", flaky):
+            for _ in range(15):
+                refs.replay_pending()
+        self.assertEqual(tried.count(wa), 15)  # once a round: its second click never ran ahead of it
+        self.assertEqual(tried.count(wb), 1)
+        self.assertEqual(left(), [(wa, self.WORK, ""), (wa, self.WORK, "the second click")])
+        self.assertEqual(W("GET", "/api/ref/decision/work-b")[0], 200)
+        # The store works again: both clicks, in order, each dated when it was made.
+        self.assertEqual(refs.replay_pending(), 2)
+        self.assertFalse(refs.REF_PENDING.exists())
+        e = W("GET", "/api/ref/decision/work-a")[1]
+        self.assertEqual((e["fields"]["picks"], e["fields"]["clicked"]), ("the second click", t0 + 60))
+        self.assertTrue(e["body"].startswith(f"Accepted: the second click ({datetime.fromtimestamp(t0 + 60).strftime('%Y-%m-%d %H:%M')})."),
+                        e["body"][:80])
+        self.assertEqual(len(W("GET", "/api/ref/decision/work-a/versions")[1]), 1)
+        # A crash between the write and the queue's rewrite: the same clicks again write nothing.
+        refs._pending_write([qa, qa2, qp])
+        self.assertEqual(refs.replay_pending(), 1)  # the proposal: written once
+        refs._pending_write([qa, qa2, qp])
+        self.assertEqual(refs.replay_pending(), 0)
+        self.assertFalse(refs.REF_PENDING.exists())
+        self.assertEqual(len(W("GET", "/api/ref/decision/work-a/versions")[1]), 1)
+        self.assertEqual(W("GET", "/api/ref/rule/work-rule/versions")[1], [])
+        # An older queued click never overwrites a newer one made directly once the key was back (work d, above).
+        before = W("GET", "/api/ref/decision/work-d")[1]
+        refs._pending_write([{"ts": int(time.time()) - 120, "path": wd, "action": "accepted", "picks": "older", "sha": self.sha(wd),
+                              "space": self.WORK}])
+        snapshot(wd, (self.tmp / wd).read_bytes())
+        self.assertEqual(refs.replay_pending(), 0)
+        self.assertEqual(W("GET", "/api/ref/decision/work-d")[1]["fields"], before["fields"])
+        self.assertFalse(refs.REF_PENDING.exists())
+
+    @needs_crypto
+    def test_locked_hub_that_finds_a_store_it_cant_read_at_unlock_says_so_everywhere(self):
+        """Started locked, a sealed space's layout can't be checked until the key comes. If the store then isn't what the
+        config says (here a plain store where the config says encrypted), it stays closed, never read as plain, and the
+        strip, the 503, /api/settings and board.py doctor say so instead of a generic 503."""
+        import refcrypt
+        import ref as refmod
+        refs = sys.modules["hub.refs"]
+        P, W, vault = self.sealed_sqlite_hub()
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p", "title": "Personal fact"})[0], 200)
+        work = self.tmp / ".review" / f"reference.sqlite3.{self.WORK}"
+        for f in work.parent.glob(work.name + "*"):
+            f.unlink()
+        refmod.SqliteStore(work, cross=True).put("fact", "w", "Work, plain")
+        before = work.read_bytes()
+        refs.ref_reset()
+        vault.lock()
+        vault.source = refcrypt.StaticSource(None)
+        self.assertEqual(refs.check_spaces(), "")  # locked: the layout can't be checked yet
+        self.assertEqual(refs.key_state(), "locked")
+        vault.source = refcrypt.StaticSource(self.mk)
+        self.assertEqual(refs.watch_once(), "open")
+        self.assertEqual(refs.refused_spaces(), [self.WORK])
+        self.assertEqual(refs.key_state(), "layout")
+        self.assertEqual(W("GET", "/api/ref/fact/w"), (503, refs.LOCKED_MSG["layout"]))
+        self.assertEqual(P("GET", "/api/ref/fact/p1")[0], 200)  # a view without the refused space is served
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn(f"Reference closed: the store of {self.WORK} isn&#x27;t what the config says", page)
+        enc = self.api("/api/settings")["encryption"]
+        self.assertEqual((enc["state"], enc["refused"]), ("open", [self.WORK]))
+        said = []
+        sys.modules["board"]._doctor_encryption(lambda level, what, fix="": said.append((level, what)), enc)
+        self.assertIn(("fail", f"encryption: the store of {self.WORK} isn't what the hub's config says; it stays closed"), said)
+        self.assertNotIn("ok", [l for l, w in said if "sealed spaces are open" in w])
+        self.assertEqual(work.read_bytes(), before)  # never written to
+        # The store put right (here: gone, so a new sealed one is made): it opens and the hub stops saying so.
+        for f in work.parent.glob(work.name + "*"):
+            f.unlink()
+        refs.ref_reset(self.WORK)
+        self.assertEqual(W("POST", "/api/ref/fact/w2", {"as": "w", "title": "Work, sealed"})[0], 200)
+        self.assertEqual((refs.refused_spaces(), refs.key_state()), ([], ""))
+        self.assertNotIn("lockstrip", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     @needs_crypto
     def test_locked_hub_after_a_new_master_key_says_what_to_run(self):
@@ -6584,6 +6716,41 @@ console.log(JSON.stringify(out));
         self.assertIn("hiroba-key unlock", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     @needs_crypto
+    def test_locked_hub_starts_closed_on_a_wrong_or_unreachable_socket_and_opens_when_it_serves_the_key(self):
+        """Design 7.7 as the owner holds it: an update never rolls back over a key the host hasn't served. At start a
+        socket that isn't there yet (its unit after the container at boot), or one serving the old key after
+        `keys rotate --master`, closes the sealed spaces (503, the strip, key_watch asking again); it never stops the
+        hub, and nothing sealed is ever served as plain."""
+        import refcrypt
+        refs = sys.modules["hub.refs"]
+        P, W, vault = self.sealed_sqlite_hub()
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work fact"})[0], 200)
+        serving = [os.urandom(32)]
+        sock = self.key_socket(lambda: serving[0])
+        for state, path, line, run in (("wrong", sock, "isn&#x27;t this hub&#x27;s (keys.json has a new master key)", "hiroba-key unlock"),
+                                       ("error", str(self.tmp / "not-yet.sock"), "the hub can&#x27;t get its key", "hiroba-key status")):
+            refs.ref_reset()
+            refs._vault["v"] = refcrypt.Vault(self.s.config.KEYS_FILE, refcrypt.SocketSource(path))
+            why, note = refs.check_sealed()
+            self.assertEqual(why, "", state)
+            self.assertIn("the reference's sealed spaces are closed: ", note)
+            self.assertNotIn(self.mk.hex(), note)
+            self.assertEqual(refs.check_spaces(), "", state)
+            self.assertEqual(refs.key_state(), state)
+            self.assertEqual(W("GET", "/api/ref/fact/w1"), (503, refs.LOCKED_MSG[state]), state)
+            self.assertEqual(W("GET", "/api/ref?q=personal")[0], 503, state)  # never the plain part of the view alone
+            page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+            self.assertIn(line, page, state)
+            self.assertIn(run, page, state)
+            self.assertEqual(self.call("GET", "/login")[0], 200)  # healthy for the updater
+        # The socket comes up, serving this hub's key: the next round opens the sealed spaces, no restart.
+        refs._vault["v"].source = refcrypt.SocketSource(sock)
+        serving[0] = self.mk
+        self.assertEqual(refs.watch_once(), "open")
+        self.assertEqual(refs.key_state(), "")
+        self.assertEqual(W("GET", "/api/ref/fact/w1")[1]["title"], "Work fact")
+
+    @needs_crypto
     def test_sealed_a_keychain_key_that_isnt_there_stops_the_hub(self):
         import refcrypt
         refs = sys.modules["hub.refs"]
@@ -6594,6 +6761,9 @@ console.log(JSON.stringify(out));
         why, note = refs.check_sealed()
         self.assertIn("isn't in the Keychain", why)
         self.assertEqual(note, "")
+        # On a Mac the Keychain is the configuration: a key there that isn't this hub's stops the hub too.
+        src._run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, os.urandom(32).hex().encode() + b"\n", b"")
+        self.assertIn("isn't this hub's master key", refs.check_sealed()[0])
         hub = refcrypt.KeyFile.load(self.s.config.KEYS_FILE).hub
         src._run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, self.mk.hex().encode() + b"\n", b"")
         self.assertEqual(refs.check_sealed(), ("", ""))
@@ -6604,7 +6774,16 @@ console.log(JSON.stringify(out));
         parse = self.s.config.parse_encryption
         self.assertEqual(parse({"key": "keychain:"}), {"key": "keychain:"})
         self.assertEqual(parse({"key": "socket:/config/key/mk.sock", "hub": "dev"}), {"key": "socket:/config/key/mk.sock", "hub": "dev"})
-        for bad in ({"key": "file:/run/hiroba/mk"}, {"key": "keychain:a b"}, {"key": "socket:/x", "hub": "Dev Hub"},
+        self.assertEqual(parse({"key": "keychain:hub-1"}), {"key": "keychain:hub-1"})
+        import refcrypt  # an account security(1) would read as an option is refused, from the config or keys.json's hub id
+        with self.assertRaises(ValueError):
+            refcrypt.KeychainSource("-w")
+        src = refcrypt.KeychainSource()
+        src.bind("-d")
+        self.assertEqual(src.account, "")
+        src.bind("hub-1")
+        self.assertEqual(src.account, "hub-1")
+        for bad in ({"key": "file:/run/hiroba/mk"}, {"key": "keychain:a b"}, {"key": "keychain:-w"}, {"key": "socket:/x", "hub": "Dev Hub"},
                     {"key": "socket:/x", "hub": 3}, {"key": "socket:/x", "extra": 1}):
             with self.assertRaises(ValueError):
                 parse(bad)
@@ -6757,9 +6936,6 @@ console.log(JSON.stringify(out));
 
         refuses("cryptography missing", "needs the cryptography package", env=self.fake_cryptography())
         refuses("cryptography too old", "needs cryptography 44 or newer; this is 43.0.3", env=self.fake_cryptography("43.0.3"))
-        refuses("a key that fails the check value", "isn't this hub's master key", cfg(self.key_socket(lambda: os.urandom(32))))
-        refuses("a key source that sends garbage", "sent 5 bytes", cfg(self.key_socket(lambda: b"hello")))
-        refuses("a key source that isn't there", "can't reach the key socket", cfg(str(self.tmp / "absent.sock")))
         keys.chmod(0o644)
         refuses("keys.json readable by others", "chmod 600")
         keys.chmod(0o600)
@@ -6785,10 +6961,7 @@ console.log(JSON.stringify(out));
         import ref as refmod
         refmod.SqliteStore(work, cross=True).put("fact", "w", "W")
         refuses("a plain store configured sealed", "its store is a plain one")
-        # A TPM credential that doesn't decrypt: the host's socket says so instead of a key, and the hub stops (7.7).
-        refuses("a credential that doesn't decrypt", "sent 42 bytes",
-                cfg(self.key_socket(lambda: b"error: the TPM credential did not decrypt\n")))
-        self.assertEqual(len(refused), 13)
+        self.assertEqual(len(refused), 9)
         for f in work.parent.glob(work.name + "*"):
             f.unlink()
         # The key arrives: it serves. No key yet (0 bytes): it serves too, with the sealed spaces closed and a note.
@@ -6798,6 +6971,21 @@ console.log(JSON.stringify(out));
         code, out = self.start_hub(cfg(self.key_socket(lambda: b"")))
         self.assertIsNone(code, out)
         self.assertIn("note: the reference's sealed spaces are locked", out)
+        # Whatever else the host's socket answers, the host can still fix it while the hub runs (hiroba-key unlock,
+        # tpm-seal, the socket's unit coming up after the container at boot): the hub starts with the sealed spaces
+        # closed, so a self-update in that window passes the health check instead of rolling back.
+        for why, sock, said in (("a key that fails the check value", self.key_socket(lambda: os.urandom(32)), "isn't this hub's master key"),
+                                ("a key source that sends garbage", self.key_socket(lambda: b"hello"), "sent 5 bytes"),
+                                ("a key source that isn't there", str(self.tmp / "absent.sock"), "can't reach the key socket"),
+                                ("a TPM credential that doesn't decrypt", self.key_socket(lambda: b"error: the TPM credential did not decrypt\n"),
+                                 "sent 42 bytes")):
+            code, out = self.start_hub(cfg(sock))
+            self.assertIsNone(code, (why, out))
+            self.assertIn("Serving", out, why)
+            self.assertIn("note: the reference's sealed spaces are closed: ", out, why)
+            self.assertIn(said, out, why)
+            self.assertNotIn("refusing", out, why)
+            self.assertNotIn(mk.hex(), out, why)
 
     def test_sealed_a_hub_that_seals_nothing_starts_without_cryptography(self):
         # No encryption anywhere: nothing of refcrypt runs and the cryptography package isn't needed, spaces or not.
