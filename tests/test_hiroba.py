@@ -6102,6 +6102,17 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((self.tmp / d["card"]).read_text().splitlines()[0], "Destination: reference store, rule/home-rule in the space personal")
         self.assertEqual(click(d["card"]), 200)
         self.assertIsNotNone(base.get("rule", "home-rule"))
+        # The same id proposed in two spaces: two cards, neither overwriting nor re-pinning the other's.
+        cw = W("POST", "/api/ref/propose", {"as": "w-sess", "ref": "rule/same", "title": "Work same", "body": "w"})[1]["card"]
+        cp = P("POST", "/api/ref/propose", {"as": "p-sess", "ref": "rule/same", "title": "Home same", "body": "p"})[1]["card"]
+        self.assertEqual(cp, "decisions/GO - rule same.md")  # the base keeps its paths
+        self.assertNotEqual(cw, cp)
+        self.assertNotIn(self.WORK, cw)  # a tag, not the space's name, in a file name anyone listing the folder sees
+        props = self.s._load_props()
+        self.assertEqual((props[cw]["space"], props[cp]["space"], props[cw]["title"]), (self.WORK, "personal", "Work same"))
+        self.assertEqual(click(cw), 200)
+        self.assertEqual(click(cp), 200)
+        self.assertEqual((work.get("rule", "same")["title"], base.get("rule", "same")["title"]), ("Work same", "Home same"))
         # A proposal made before the hub had spaces goes to the base, where everything was then.
         with self.s.LOCK:
             props = self.s._load_props()

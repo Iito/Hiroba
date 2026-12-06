@@ -294,6 +294,9 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         if other:
             raise ValueError(f"spaces {other} and {sid} would share one store: give {sid} its own database_url or schema")
         seen.append((loc, sid))
+    tags = [space_tag(k) for k in spaces if k != BASE_SPACE]
+    if len(set(tags)) != len(tags):
+        raise ValueError("two space ids hash alike for their proposal cards: rename one")
     if card_space is None:
         read_by = {r for sp in spaces.values() for r in sp["closure"][1:]}
         tops = [k for k in spaces if k not in read_by]
@@ -304,6 +307,13 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
     elif card_space not in spaces:
         raise ValueError(f"card_space is {card_space!r}, which isn't in \"spaces\"")
     return {"spaces": spaces, "card_space": card_space}
+
+
+def space_tag(sid: str) -> str:
+    """A short, stable stand-in for a space that isn't its name, for things outside the gate (a proposal card's file
+    name) that must differ per space."""
+    import hashlib
+    return hashlib.sha256(f"hiroba-space:{sid}".encode()).hexdigest()[:8]
 
 
 def most_restricted(spaces: dict) -> str:

@@ -390,7 +390,11 @@ def ref_propose(who: str, ip: str, kind: str, id_: str, title: str, body: str, f
     """An agent's proposed rule or decision, as a go card. The exact entry is kept server-side with
     the card's sha: accepting that card, unchanged, is what writes it. On a hub with spaces it is pinned to `space`,
     the proposer's (the key's): it is saved there and nowhere else."""
-    rel = f"decisions/GO - {kind} {id_}.md"
+    # A space's proposals have card paths of their own (a tag, not the space's name, which the card's file name would
+    # show to anyone listing the folder), so a proposal in one space never overwrites or re-pins another's pending card
+    # of the same id. The base keeps the paths it always had.
+    tag = f" ({config.space_tag(space)})" if space and spaces_on() and space != config.BASE_SPACE else ""
+    rel = f"decisions/GO - {kind} {id_}{tag}.md"
     what = "a rule every session follows" if kind == "rule" else "a decision"
     src = f" It comes from `{frm}`." if frm else ""
     where = f" in the space {space}" if space and spaces_on() else ""
