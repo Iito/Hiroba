@@ -86,15 +86,18 @@ def _store(space: str):
         slot = _ref if base else _spaces_ref.setdefault(space, {"store": None, "err": "", "tried": 0.0, "same": False})
         if slot["store"] is None and time.time() - slot["tried"] > 30:
             slot["tried"] = time.time()
+            import ref as refmod
             try:
-                import ref as refmod
                 ro = config.read_only()
                 st = _open_base(refmod, ro) if base else _open_space(refmod, space, ro)
                 if not ro and base:  # a read-only hub never writes, the default rules included; they bind in the base only
                     _seed_default_rules(st, refmod)
                 slot["store"], slot["err"] = st, ""
-            except Exception as e:  # missing driver, refused connection, bad url: all mean "not now"
+            except Exception as e:  # missing driver, refused connection, bad url, no key yet: all mean "not now"
                 slot["err"] = f"{type(e).__name__}: {e}"[:300]
+                # A store whose layout isn't what the config says (sealed as plain, plain as sealed, another space's
+                # keys): a configuration error the hub won't start on, never read as the other layout.
+                slot["refused"] = isinstance(e, refmod.LayoutRefused)
                 if not base:
                     slot["same"] = isinstance(e, SameStore)
                 print(f"reference store{'' if base else ' of a space'} unavailable: {slot['err']}", flush=True)
@@ -105,6 +108,8 @@ def _open_base(refmod, ro: bool):
     """The base space's store, as it always opened. With spaces on, a Postgres one is pinned to the public schema, so
     Postgres never finds its tables in another schema first (by default it searches one named like the role)."""
     url = config.DATABASE_URL
+    if config.sealed(config.BASE_SPACE):
+        return _open_sealed(config.BASE_SPACE, config._space_loc(config.BASE_SPACE, {}, url), ro, cross=False)
     if spaces_on() and url.startswith(("postgres://", "postgresql://")):
         return refmod.PgStore(url, ro, schema="public")
     return refmod.open_store(url, ROOT, read_only=ro)
@@ -117,7 +122,12 @@ def _open_space(refmod, space: str, ro: bool):
     loc = config._space_loc(space, config.SPACES_CONF["spaces"][space], config.DATABASE_URL)
     if config._same_loc(loc, config._space_loc(config.BASE_SPACE, {}, config.DATABASE_URL)):
         raise SameStore("this space would share the base space's store")
-    if loc[0] == "memory":
+    if config.sealed(space) and loc[0] in ("memory", "sqlite", "pg"):
+        try:
+            st = _open_sealed(space, loc, ro, cross=True)
+        except refmod.SchemaRefused as e:
+            raise SameStore(str(e))
+    elif loc[0] == "memory":
         st = refmod.MemoryStore(ro, cross=True)
     elif loc[0] == "sqlite":
         st = refmod.SqliteStore(Path(loc[1]), ro, cross=True)
@@ -141,17 +151,77 @@ def _open_space(refmod, space: str, ro: bool):
     return st
 
 
+# ---------- sealed spaces: the hub's keys (refcrypt.py) ----------
+# A space marked "encrypted" opens as a ref_sealed.SealedStore, whose keys come from the vault: keys.json (wrapped keys)
+# and the key source the "encryption" block names. While the source has no key (locked), a sealed store doesn't open,
+# so every view holding it is down (503), as a database that isn't up yet; it is retried like one. E3 turns that into
+# the locked hub (its own 503 text, the strip, clicks queued for the unlock): the seams are vault().lock() / unlock()
+# and the Locked error a sealed store raises.
+
+_vault: dict = {"v": None}
+_vault_lock = threading.Lock()
+
+
+def vault():
+    """The hub's refcrypt.Vault, made on first use from the config (tests put one with a StaticSource here)."""
+    with _vault_lock:
+        if _vault["v"] is None:
+            import refcrypt
+            _vault["v"] = refcrypt.Vault(config.KEYS_FILE, refcrypt.source_from_spec(config.ENCRYPTION.get("key", "")))
+        return _vault["v"]
+
+
+def _open_sealed(space: str, loc: tuple, ro: bool, cross: bool):
+    import ref_sealed
+    v = vault()
+    return ref_sealed.open_sealed(loc, space, lambda: v.space_keys(space), ro, cross, v)
+
+
+def check_sealed() -> tuple:
+    """At start, with encryption configured (design 7.7): (why the hub must not start, or "", a note to print, or "").
+    Refused: cryptography missing or too old, keys.json missing or damaged, a broken key source, a key that fails the
+    check value, a sealed space keys.json holds no keys for. No key yet (the source answers with nothing): it starts,
+    and the sealed spaces stay closed until the key comes. Nothing ever falls back to a plain store."""
+    if not config.encryption_on():
+        return "", ""
+    import refcrypt
+    why = refcrypt.available()
+    if why:
+        return why, ""
+    try:
+        v = vault()
+        kf = v.keyfile()
+        if not refcrypt.private(kf.path):
+            return f"{kf.path} is readable by others: chmod 600 it", ""
+        missing = [sp for sp in config.sealed_spaces() if sp not in kf.spaces]
+        if missing:
+            return (f"keys.json holds no keys for the sealed space{'s' if len(missing) > 1 else ''} {', '.join(missing)}: "
+                    f"run serve.py keys add-space {missing[0]}"), ""
+        state = v.unlock()
+    except (refcrypt.CryptoError, ValueError) as e:
+        return str(e), ""
+    if state == "locked":
+        return "", ("the reference's sealed spaces are locked: the hub waits for its key from "
+                    f"{v.source.describe()} and opens them when it comes")
+    return "", ""
+
+
 def check_spaces() -> str:
-    """At start: open every space's store and say which turned out to be another's ("" when none). One that can't be
-    reached now is not an error here; it is retried on use, and checked again when it opens."""
+    """At start: open every space's store and say which turned out to be another's, or whose layout isn't what the
+    config says ("" when none; else what to print after "refusing to start: "). One that can't be reached now is not an error here; it is retried on use, and checked
+    again when it opens."""
     if not spaces_on() or not ref_on():
         return ""
     bad = []
+    if _store(config.BASE_SPACE) is None and _ref.get("refused"):
+        bad.append(f"a store isn't what the config says: {config.BASE_SPACE}: {_ref['err']}")
     for sp in config.SPACES_CONF["spaces"]:
         if sp != config.BASE_SPACE and _store(sp) is None:
             slot = _spaces_ref.get(sp, {})
             if slot.get("same"):
-                bad.append(f"{sp}: {slot['err']}")
+                bad.append(f"spaces share a store: {sp}: {slot['err']}")
+            elif slot.get("refused"):
+                bad.append(f"a store isn't what the config says: {sp}: {slot['err']}")
             else:
                 slot["tried"] = 0.0  # down now (Postgres still starting): the first request tries again at once
     if _ref["store"] is None:
@@ -309,8 +379,11 @@ class SpaceView:
         import ref as refmod
         if getattr(self._home, "cross", False):  # a store whose links may leave it checks `to` against the view; the
             tk, _, ti = to.partition("/")  # base's store holds no such link, and answers for itself as it always did
-            if self.get(tk, ti) is None:  # outside the view, or nowhere: the same 404
+            end = self.get(tk, ti)
+            if end is None:  # outside the view, or nowhere: the same 404
                 raise refmod.RefError(404, f"both ends must exist: {frm}, {to}")
+            if getattr(self._home, "sealed", False):  # a sealed store records which space `to` lives in (clear, 7.2)
+                return self._home.link(frm, rel, to, source, to_space=end.get("space") or self.home)
         return self._home.link(frm, rel, to, source)
 
     def unlink(self, frm: str, rel: str, to: str) -> bool:
