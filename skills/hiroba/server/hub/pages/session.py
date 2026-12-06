@@ -15,11 +15,11 @@ from pathlib import Path
 import ids
 import sessionlog
 from hub import messages
-from hub.config import ROOT, _req
+from hub.config import ROOT, _req, sealed_msg
 from hub.sessions import CLAIMS, _read_json, _status_file
 from hub.settings import feature, forget_days
 from hub.pages.base import _css, ago, esc, href, linkify, page, sess_href
-from hub.pages.board import PANES, layout, pane_page, say_html, session_state
+from hub.pages.board import PANES, layout, pane_page, say_html, session_state, view_scope
 
 PAGE = 50   # timeline rows per page
 FILTERS = {  # chip name -> the event types it keeps; None keeps all
@@ -67,6 +67,9 @@ def route(seg: str, query: str = "") -> tuple:
         out = pane_page(seg)
         return (200, out, "") if out else (404, _notfound("Not found", "That part of the Sessions page is off or empty."), "")
     rec = ids.get(ROOT, seg)
+    scope = view_scope()
+    if rec is not None and scope is not None and not scope.sees(rec):  # a sealed space's session, over plain HTTP
+        return 403, _notfound("HTTPS only", esc(sealed_msg("session"))), ""
     if rec is not None and not rec.get("merged"):
         if rec["id"] != seg:   # a folded id, or the id in another case: the survivor's page
             return 302, b"", sess_href(rec["id"])
@@ -76,7 +79,8 @@ def route(seg: str, query: str = "") -> tuple:
         now = time.time()
         fd = forget_days()
         hits = [r for r in ids.load(ROOT)["sessions"].values()
-                if not r.get("merged") and r.get("name") == key and ids.is_live(ROOT, r, now, fd)]
+                if not r.get("merged") and r.get("name") == key and ids.is_live(ROOT, r, now, fd)
+                and (scope is None or scope.sees(r))]
         if len(hits) == 1:
             return 302, b"", sess_href(hits[0]["id"])
         if hits:

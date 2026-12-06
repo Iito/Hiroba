@@ -9,7 +9,7 @@ import threading
 import unicodedata
 from collections import OrderedDict
 
-from hub.config import LATE_FOLDERS, ROOT
+from hub.config import LATE_FOLDERS, ROOT, _req
 from hub.store import load_state, sha, snapshot, status_of, visible
 
 # The statuses a card can show, in the order the status tabs list them. "tracking" and "closed" belong to
@@ -911,10 +911,14 @@ def drafts() -> list:
     state = load_state()
     items = []
     types = {k: card_type(k) for k in LATE_FOLDERS}  # once per listing: reads the settings
+    scope = getattr(_req, "scope", None)
+    hide = isinstance(scope, ClearScope)  # the reviewer over plain HTTP: no card of a sealed space (X1)
     for f in ROOT.rglob("*.md"):
         if not visible(f):
             continue
         rel = f.relative_to(ROOT).as_posix()
+        if hide and card_space(rel) not in scope.spaces:
+            continue
         data = f.read_bytes()
         snapshot(rel, data)
         text = data.decode("utf-8", errors="replace")
@@ -960,3 +964,5 @@ def resolved_line(text: str):
 
 
 from hub.settings import card_type  # noqa: E402  (settings is above drafts: bound at the end, used at run time)
+from hub.pairing import ClearScope  # noqa: E402  (likewise)
+from hub.refs import card_space  # noqa: E402  (likewise)

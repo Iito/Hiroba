@@ -172,16 +172,17 @@ def card_detail(new: list, total: int = 0) -> dict:
             "url": "/", "tag": "hiroba-card"}
 
 
-def push_latest(batch: str = "") -> dict:
+def push_latest(batch: str = "", keep=None) -> dict:
     """What the service worker fetches after a push: the details of the cards last announced, over the hub's own
     connection. {} when the reviewer chose never to show titles, when the batch id is not the latest (a late push must
-    not show a later batch), or when nothing is left to show."""
+    not show a later batch), or when nothing is left to show. `keep`, when given, says which cards the asking browser may
+    see (over plain HTTP, none of a sealed space's: hub/handler's card_sealed)."""
     if not load_settings().get("push_titles", True):
         return {}
     rec = _json_load(PUSH, {}).get("last", {})
     if not isinstance(rec, dict) or not batch or rec.get("id") != batch:
         return {}
-    last = [r for r in rec.get("paths", []) if isinstance(r, str) and (ROOT / r).is_file()]
+    last = [r for r in rec.get("paths", []) if isinstance(r, str) and (ROOT / r).is_file() and (keep is None or keep(r))]
     return card_detail(last, int(rec.get("total") or 0)) if last else {}
 
 

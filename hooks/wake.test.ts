@@ -44,6 +44,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(session) };
   };
   const curls: { argv: readonly string[]; stdin: string }[] = [];
+  const redirects: string[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
@@ -85,6 +86,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { value: { exitCode: 0, stdout: `${got.text}\n${got.status}`, stderr: "" } };
   });
   on("http.fetch", async (_$, e) => {
+    redirects.push(e.init?.redirect ?? "follow");
     if (e.init?.method === "POST" && e.url.endsWith("/api/session")) {
       if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
       reports.push({ via: "host", auth: e.init?.headers?.["Authorization"] ?? "", body: JSON.parse(String(e.init?.body)) });
@@ -134,7 +136,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, runs };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, runs, redirects };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -525,6 +527,41 @@ test("a personal session's key still goes to a plain http url", async ($, on) =>
 test("a work key on loopback is sent, through the host", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, {
+    configText: JSON.stringify({ url: "http://127.0.0.1:8790/", token: "k-123", space_keys: { work: { token: "k-work" } } }),
+    files: { "/home/t/.local/state/hiroba/space/s1": "work" } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer k-work");
+  expect(rig.redirects.length).toBeGreaterThan(0);
+  expect(rig.redirects.every((r) => r === "manual")).toBe(true); // a work key never follows a redirect
+});
+
+test("a personal key follows redirects as before", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)]);
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.redirects.length).toBeGreaterThan(0);
+  expect(rig.redirects.every((r) => r === "follow")).toBe(true);
+});
+
+test("a work key to loopback is not sent while a proxy in the environment would carry it, unless NO_PROXY lists the host", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", http_proxy: "http://proxy.lan:3128" });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, {
+    configText: JSON.stringify({ url: "http://127.0.0.1:8790/", token: "k-123", space_keys: { work: { token: "k-work" } } }),
+    files: { "/home/t/.local/state/hiroba/space/s1": "work" } });
+  await $.session.start(start);
+  await clock.advance(16_000);
+  expect([...rig.lookups, ...rig.urls, ...rig.signals, ...rig.reports.map((r) => r.auth), ...rig.runs]).toEqual([]);
+  expect(rig.status.at(-1)).toMatch(/^hiroba: not delivering \(the key of the space work would go to http:\/\/127\.0\.0\.1:8790 through the proxy/);
+});
+
+test("with NO_PROXY listing loopback, the work key goes to it", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", http_proxy: "http://proxy.lan:3128", NO_PROXY: "localhost,127.0.0.1" });
   const rig = hub(on, clock, [empty(0, 0)], "host", undefined, {
     configText: JSON.stringify({ url: "http://127.0.0.1:8790/", token: "k-123", space_keys: { work: { token: "k-work" } } }),
     files: { "/home/t/.local/state/hiroba/space/s1": "work" } });

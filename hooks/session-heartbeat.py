@@ -179,34 +179,68 @@ def clear_url(url):
         return True
 
 
+def key_urlopen(url, space):
+    """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
+    of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
+    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
+    any host). A copy of board.py's (the test suite checks the copies agree)."""
+    import urllib.parse
+    import urllib.request
+    if space in ("", "personal"):
+        return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
+
+    def origin(u):
+        p = urllib.parse.urlsplit(u)
+        return p.scheme.lower(), (p.hostname or "").lower(), p.port or {"http": 80, "https": 443}.get(p.scheme.lower())
+
+    class SameOrigin(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            try:
+                ok = origin(newurl) == origin(req.full_url) and not clear_url(newurl)
+            except ValueError:
+                ok = False
+            return super().redirect_request(req, fp, code, msg, headers, newurl) if ok else None
+
+    plain = urllib.parse.urlsplit(url).scheme.lower() != "https"
+    return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
+
+
 # Run detached for a beat that mustn't hold up the turn: the request arrives on stdin (the key never in argv).
+# Never through a proxy to a plain http:// url (loopback, the only one such a key goes to) and never across a redirect:
+# the hub never redirects /api/beat, and urllib would carry the key along (key_urlopen, cut down to a few lines).
 _SEND = ("import json,sys,urllib.request\n"
          "d=json.loads(sys.stdin.read())\n"
+         "class R(urllib.request.HTTPRedirectHandler):\n"
+         " def redirect_request(self,*a):\n  return None\n"
+         "o=urllib.request.build_opener(R,*([urllib.request.ProxyHandler({})] if d['url'][:6].lower()!='https:' else []))\n"
          "r=urllib.request.Request(d['url'],data=d['body'].encode('utf-8'),method='POST',"
          "headers={'Authorization':'Bearer '+d['token'],'Content-Type':'application/json'})\n"
-         "try:\n urllib.request.urlopen(r,timeout=d['timeout']).read()\nexcept Exception:\n pass\n")
+         "try:\n o.open(r,timeout=d['timeout']).read()\nexcept Exception:\n pass\n")
 
 
-def fetch(url, token, body=None, timeout=2.0):
-    """The hub's answer (bytes) to a GET, or a POST of `body` (a str), through urllib; b"" on any failure."""
+def fetch(url, token, body=None, timeout=2.0, space=""):
+    """The hub's answer (bytes) to a GET, or a POST of `body` (a str), with the key of `space`, through urllib
+    (key_urlopen); b"" on any failure."""
     import urllib.request
     req = urllib.request.Request(url, data=body.encode("utf-8") if body is not None else None,
                                  method="POST" if body is not None else "GET",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with key_urlopen(url, space)(req, timeout=timeout) as r:
             return r.read() if 200 <= r.status < 300 else b""
     except Exception:
         return b""
 
 
-def fetch_status(url, token, timeout=2.0):
-    """(status, body) of a GET through urllib, an error status's body included; (0, b"") when nothing answered."""
+def fetch_status(url, token, timeout=2.0, space=""):
+    """(status, body) of a GET with the key of `space` through urllib (key_urlopen), an error status's body included;
+    (0, b"") when nothing answered."""
     import urllib.error
     import urllib.request
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with key_urlopen(url, space)(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         try:
@@ -425,7 +459,7 @@ def main():
             # without ids answers {"ok": true}, which leaves hid as it was.
             try:
                 if own_key:
-                    out = fetch(url + "/api/beat", token, body, timeout=2)
+                    out = fetch(url + "/api/beat", token, body, timeout=2, space=space)
                 else:
                     cmd[cmd.index("--max-time") + 1] = "2"
                     out = subprocess.run(cmd, input=hdr, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4).stdout
@@ -509,7 +543,7 @@ def main():
             if clear:
                 code, out = 0, b""
             elif own_key:
-                code, out = fetch_status(base + "/api/ref/index", tok, timeout=2)
+                code, out = fetch_status(base + "/api/ref/index", tok, timeout=2, space=space)
             else:
                 raw = subprocess.run(
                     ["curl", "-s", "--max-time", "2", "-w", "\n%{http_code}", "-K", "-", base + "/api/ref/index"],

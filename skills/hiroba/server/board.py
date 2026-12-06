@@ -365,6 +365,34 @@ def clear_key_problem(url: str, space: str) -> str:
             f"or to this machine. Set \"url\" in {_config_path()} (or HIROBA_URL) to the hub's https name")
 
 
+def key_urlopen(url: str, space: str):
+    """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
+    of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
+    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
+    any host). The hooks (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy: keep them the same (a test
+    checks the copies)."""
+    import urllib.parse
+    import urllib.request
+    if space in ("", "personal"):
+        return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
+
+    def origin(u):
+        p = urllib.parse.urlsplit(u)
+        return p.scheme.lower(), (p.hostname or "").lower(), p.port or {"http": 80, "https": 443}.get(p.scheme.lower())
+
+    class SameOrigin(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            try:
+                ok = origin(newurl) == origin(req.full_url) and not clear_url(newurl)
+            except ValueError:
+                ok = False
+            return super().redirect_request(req, fp, code, msg, headers, newurl) if ok else None
+
+    plain = urllib.parse.urlsplit(url).scheme.lower() != "https"
+    return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
+
+
 SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"host", "port"}
 
 
@@ -544,13 +572,18 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         problem = clear_key_problem(url, space)
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
+    else:
+        # Pairing sends no key, but its poll's reply carries the new one, maybe of a space: past any proxy over plain
+        # http, and across no redirect to elsewhere, as a space's key goes (key_urlopen).
+        space = "(pairing)" if path.startswith("/api/pair/") else ""
+    urlopen = key_urlopen(url, space)
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
     deadline, delay = time.time() + (RETRY_FOR if fatal else 0), 0.25
     while True:
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urlopen(req, timeout=timeout) as r:
                 code, raw = r.status, r.read()
             break
         except urllib.error.HTTPError as e:
@@ -597,8 +630,11 @@ def _probe(url: str, path: str, token: str, timeout: float = 5) -> tuple:
     import urllib.error
     import urllib.request
     req = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {token}"} if token else {})
+    keys = _config().get("space_keys")
+    space = next((n for n, sp in keys.items() if isinstance(sp, dict) and token and sp.get("token") == token),
+                 "") if isinstance(keys, dict) else ""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with key_urlopen(url, space)(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -657,6 +693,10 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
             say("warn", f"the hub didn't take the {label} ({code})", "pair this machine again for that space")
         elif label.startswith("key of ") and label[7:] != got:
             say("fail", f"the {label} is a {got} key on the hub", f"pair again: board.py pair --space {label[7:]}")
+        elif not label.startswith("key of ") and got != "personal":  # sent as personal's: over plain http too
+            say("fail", f"the top-level key is a {got} key on the hub, and board.py and the hooks treat the top-level key "
+                        "as personal's", f"move it to space_keys.{got}.token in the config (a url with https), or pair "
+                        f"again: board.py pair --space {got}")
         else:
             say("ok", f"the {label} works in the space {got}")
 
@@ -1375,6 +1415,10 @@ def cmd_pair(a, root: Path) -> None:
                  "Settings -> Machines and pair again with --url set to the hub's https name")
     cfgp = _config_path()
     cfg = _config()
+    if not space and got not in ("", "personal"):
+        # Paired without --space, and the reviewer gave the key another space: every client sends the top-level token
+        # as personal's (to a plain http:// url too), so the key goes under space_keys like any key of that space.
+        space = got
     if space:
         # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
         keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
@@ -1393,7 +1437,11 @@ def cmd_pair(a, root: Path) -> None:
           + (f" (the key of the space {got})" if got else ""))
     if space and got and got != space:
         print(f"Note: you asked for {space}; the reviewer gave the key the space {got}, and it is saved under that name.")
-    if got and not space:
+    if got and not a.space and got != "personal":
+        print(f"Note: the hub gave this key the space {got}, so it is saved under space_keys.{got}, not as the top-level "
+              f"key (which is personal's). Sessions use it in the folders listed under space_keys.{got}.paths, or with "
+              f"\"default_space\": \"{got}\".")
+    elif got and not space:
         print(f"Note: the hub gave this key the space {got}; it is this machine's top-level key.")
     if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
         print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")

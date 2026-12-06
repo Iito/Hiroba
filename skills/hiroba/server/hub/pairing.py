@@ -193,8 +193,10 @@ def pair_deny(rid: str) -> bool:
         return True
 
 
-def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
-    """The request's status; the new key comes back exactly once, to the machine that asked."""
+def pair_poll(rid: str, ip: str, timeout: float, clear: bool = False) -> dict | str | None:
+    """The request's status; the new key comes back exactly once, to the machine that asked. "sealed" when the poll
+    came over plain HTTP (`clear`) and the key works in or reads a sealed space: the key isn't handed out, and the
+    request stays for a poll over HTTPS (one started over HTTPS and polled in the clear, X1)."""
     end = time.time() + timeout
     with PAIR:
         while True:
@@ -205,6 +207,8 @@ def pair_poll(rid: str, ip: str, timeout: float) -> dict | None:
             if p["status"] != "pending" or time.time() >= end or STOPPING.is_set():
                 out = {"status": p["status"]}
                 if p["status"] == "approved":
+                    if clear and config.view_sealed(p.get("approved_space") or config.BASE_SPACE):
+                        return "sealed"
                     out.update(token=p["token"], name=p["name"])
                     if p.get("approved_space"):  # only on a hub with spaces: the space the reviewer gave the key
                         out["space"] = p["approved_space"]
@@ -285,6 +289,17 @@ class Scope:
 
     def owns(self, rec) -> bool:
         return self.home is not None and session_space(rec) == self.home
+
+
+class ClearScope(Scope):
+    """The signed-in reviewer's request over plain HTTP on a hub with a sealed space (X1): it sees and acts as the
+    sessions of every space but the sealed ones, as the reviewer does, and nothing of a sealed space: not its sessions,
+    messages, claims, clicks or cards (hub/drafts.drafts, hub/handler's card_sealed). `home` is None: the reviewer has
+    no space of its own to register a session in."""
+    __slots__ = ()
+
+    def owns(self, rec) -> bool:
+        return self.sees(rec)
 
 
 def space_scope(space) -> Scope | None:

@@ -3893,6 +3893,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads((self.tmp / ".sessions" / "by-id" / f"{self.id_of('cli-mac')}.json").read_text())["task"], "paired")
 
     def test_board_py_pair_with_a_space_files_the_key_under_that_space(self):
+        self.ref_on()  # doctor reads a key's space from the reference index
         self.spaces()
         url = self.live()
         cfg = self.tmp / "client" / "config.json"
@@ -3930,6 +3931,28 @@ class HirobaTest(unittest.TestCase):
         saved2 = json.loads(cfg.read_text())
         self.assertEqual(saved2["space_keys"]["work"], saved["space_keys"]["work"])
         self.assertEqual((saved2["space_keys"]["personal"]["paths"], len(saved2["space_keys"]["personal"]["token"])), (["~/p"], 64))
+        # Paired without --space, and the reviewer gave the key work: every client sends the top-level key as personal's,
+        # so it is filed under space_keys.work, and the top-level key stays as it was.
+        sys.modules["hub.pairing"]._pair_asked.clear()
+        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac"],
+                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        pin = next(m.group(1) for m in (re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline()) for _ in range(20)) if m)
+        self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin, "space": "work"})[0], 200)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("saved under space_keys.work, not as the top-level key", out)
+        saved3 = json.loads(cfg.read_text())
+        self.assertEqual(saved3["token"], "base-key")
+        self.assertNotEqual(saved3["space_keys"]["work"]["token"], saved["space_keys"]["work"]["token"])
+        self.assertEqual(self.s.device_space(self.s.device_for_token(saved3["space_keys"]["work"]["token"])), "work")
+        # doctor: a top-level key that is another space's on the hub (one an older board.py saved there) fails.
+        cfg.write_text(json.dumps({"url": url, "token": saved3["space_keys"]["work"]["token"]}))
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env=env, capture_output=True, text=True, timeout=30)
+        self.assertIn("fail  the top-level key is a work key on the hub", r.stdout)
+        self.assertIn("move it to space_keys.work.token", r.stdout)
+        self.assertNotIn(saved3["space_keys"]["work"]["token"], r.stdout + r.stderr)
+        cfg.write_text(json.dumps(saved3))
         # A hub that hands back a key with no space (one older than spaces): never filed as the work key.
         before = cfg.read_text()
         with mock.patch.object(sys.modules["hub.pairing"], "approved_space", lambda asked, chosen: ""):
@@ -5493,6 +5516,194 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[1].startswith("fail TLS to 127.0.0.1 failed"), lines)
 
+    @unittest.skipUnless(shutil.which("node") and subprocess.run(["node", "--experimental-strip-types", "-e", ""],
+                                                                capture_output=True).returncode == 0,
+                         "needs node 22.6+ to run the TypeScript ports")
+    def test_the_typescript_ports_agree_with_board_py_on_where_a_space_key_may_go(self):
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import board
+        urls = ["https://hub.example.jp", "HTTPS://hub.example.jp:8443/x", "http://127.0.0.1:8790", "http://127.9.9.9",
+                "http://localhost:8790", "http://LOCALHOST:8790", "http://[::1]:8790", "http://10.0.0.5:8790",
+                "http://192.168.11.33:8790", "http://hub.local:8790", "http://localhost.evil.example",
+                "http://127.0.0.1.nip.io", "ftp://127.0.0.1", "nonsense", "http://[::1", "", "http://127.1",
+                "http://0.0.0.0:8790", "http://user@10.0.0.5", "http://127.0.0.1.:8790", "http://2130706433/",
+                "http://0x7f.1/", "http://127.000.000.001/", "http://localhost@10.0.0.5:8790", "http://10.0.0.5#@127.0.0.1",
+                "http://127.0.0.1:8790\\@10.0.0.5", "http://127.0.0.1%2f@10.0.0.5", "http:/10.0.0.5"]
+        # Spellings the two URL parsers read differently: the ports may only be stricter than board.py there.
+        stricter = ["http://[::ffff:127.0.0.1]:8790", "http://[::1%25lo0]:8790"]
+        proxied = [({}, "http://127.0.0.1:8790", False), ({"http_proxy": "http://p:3128"}, "http://127.0.0.1:8790", True),
+                   ({"HTTP_PROXY": "http://p:3128"}, "http://localhost:8790", True),
+                   ({"ALL_PROXY": "socks5://p:1080"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128"}, "https://hub.example.jp", False),
+                   ({"http_proxy": "http://p:3128", "NO_PROXY": "127.0.0.1,localhost"}, "http://127.0.0.1:8790", False),
+                   ({"http_proxy": "http://p:3128", "no_proxy": " LOCALHOST "}, "http://localhost:8790", False),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "::1"}, "http://[::1]:8790", False),
+                   # Fail closed on what runtimes read differently: "*", host:port, a suffix, a range, an empty list,
+                   # and the two spellings disagreeing.
+                   ({"http_proxy": "http://p:3128", "no_proxy": "*"}, "http://localhost:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1:8790"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": ".0.0.1,localhost"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.0/8"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "NO_PROXY": ""}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1", "NO_PROXY": "localhost"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}, "http://127.0.0.1:8790", False),
+                   ({"https_proxy": "http://p:3128"}, "http://127.0.0.1:8790", False)]
+        cfg = self.tmp / "pi.json"
+        work, home = self.tmp / "w", self.tmp / "p"
+        work.mkdir()
+        home.mkdir()
+        keys = {"work": {"token": "w" * 64, "paths": [str(work)]}, "personal": {"paths": [str(home)]}}
+        # (environment, config, folder): what the Pi extension's configOf answers
+        cases = [({}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "space_keys": keys}, home),
+                 ({}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "space_keys": keys}, work),
+                 ({}, {"url": "https://hub.example.jp", "token": "p" * 64, "space_keys": keys}, work),
+                 ({}, {"url": "http://127.0.0.1:8790", "token": "p" * 64, "space_keys": keys}, work),
+                 ({"http_proxy": "http://p:3128"}, {"url": "http://127.0.0.1:8790", "space_keys": keys}, work),
+                 ({"http_proxy": "http://p:3128", "NO_PROXY": "127.0.0.1"}, {"url": "http://127.0.0.1:8790", "space_keys": keys}, work),
+                 ({"http_proxy": "http://p:3128"}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "space_keys": keys}, home),
+                 ({"HIROBA_TOKEN": "t" * 64}, {"url": "http://10.0.0.5:8790", "space_keys": keys}, work)]
+        js = """
+const [wake, pi] = await Promise.all([import(process.argv[1]), import(process.argv[2])]);
+const job = JSON.parse(process.argv[3]);
+const out = {clear: job.urls.map((u) => [wake.isClear(u), pi.isClear(u)]),
+             proxy: job.proxied.map(([env, u]) => [wake.viaProxy(u, env), pi.viaProxy(u, env)]), pi: []};
+const keep = {...process.env};
+for (const [env, cfgText, cwd] of job.cases) {
+  for (const k of Object.keys(process.env)) if (/^(HIROBA_|https?_proxy$|all_proxy$|no_proxy$)/i.test(k)) delete process.env[k];
+  Object.assign(process.env, env, {HIROBA_CONFIG: job.cfg});
+  await (await import("node:fs/promises")).writeFile(job.cfg, cfgText);
+  process.chdir(cwd);
+  const got = await pi.configOf();
+  out.pi.push([got.token.slice(0, 1), got.isOwnKey, got.blocked]);
+}
+console.log(JSON.stringify(out));
+"""
+        job = {"urls": urls + stricter, "proxied": [[e, u] for e, u, _ in proxied], "cfg": str(cfg),
+               "cases": [[e, json.dumps(c), str(d)] for e, c, d in cases]}
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_") and not k.lower().endswith("_proxy")}
+        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", js,
+                            (ROOT / "hooks" / "wake.ts").as_uri(), (ROOT / "hosts" / "pi" / "index.ts").as_uri(), json.dumps(job)],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = json.loads(r.stdout)
+        for url, (ts_wake, ts_pi) in zip(urls, got["clear"]):  # the ports agree with board.py's clear_url
+            self.assertEqual((ts_wake, ts_pi), (board.clear_url(url), board.clear_url(url)), url)
+        for url, pair in zip(stricter, got["clear"][len(urls):]):
+            self.assertEqual(pair, [True, True], url)
+        for (env_, url, want), pair in zip(proxied, got["proxy"]):
+            self.assertEqual(pair, [want, want], (env_, url))
+        said = lambda b: ("https" if "goes only over HTTPS" in b else "proxy" if "through the proxy" in b else b)
+        self.assertEqual([(t, own, said(b)) for t, own, b in got["pi"]],
+                         [("p", False, ""), ("", True, "https"), ("w", True, ""), ("w", True, ""), ("", True, "proxy"),
+                          ("w", True, ""), ("p", False, ""), ("t", False, "")])
+        self.assertIn("add 127.0.0.1 to NO_PROXY", got["pi"][4][2])
+
+    def test_a_space_key_never_goes_through_a_proxy_in_the_clear_nor_across_a_redirect(self):
+        import importlib.util
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import board
+        mods = [board]
+        for name in ("session-heartbeat.py", "wake-hook.py"):
+            spec = importlib.util.spec_from_file_location("hook_" + name.split("-")[0], ROOT / "hooks" / name)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mods.append(mod)
+        got = []
+
+        class Sink(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                got.append((h.server.server_port, h.path, h.headers.get("Authorization")))
+                if "/to/" in h.path:  # a redirect to the url after /to/
+                    h.send_response(302)
+                    h.send_header("Location", urllib.parse.unquote(h.path.split("/to/", 1)[1]))
+                    h.end_headers()
+                    return
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"ok": true}')
+            do_POST = do_GET
+
+            def log_message(h, *a):
+                pass
+
+        def serve():
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Sink)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return srv.server_port
+        hub, other, proxy = serve(), serve(), serve()  # `proxy` stands in for a proxy on the LAN that logs what it gets
+        with socket.socket() as sk:  # a loopback port nothing listens on: the proxy would answer for it
+            sk.bind(("127.0.0.1", 0))
+            closed = sk.getsockname()[1]
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env.update(http_proxy=f"http://127.0.0.1:{proxy}", HTTP_PROXY=f"http://127.0.0.1:{proxy}")
+        req = lambda url: urllib.request.Request(url, headers={"Authorization": "Bearer KEY"})
+        to = lambda url: f"http://127.0.0.1:{hub}/to/" + urllib.parse.quote(url, safe="")
+
+        def outcome(fn):
+            try:
+                with fn() as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+            except OSError:
+                return "unreachable"
+        with mock.patch.dict(os.environ, env, clear=True):
+            for mod in mods:  # the copies agree
+                got.clear()
+                # The personal key goes where it always went, the proxy included (the stand-in shows the setting works).
+                self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{closed}", "")(req(f"http://127.0.0.1:{closed}/x"), timeout=5)), 200)
+                self.assertEqual([g[0] for g in got], [proxy])
+                got.clear()
+                # A work key to loopback over plain http: straight there, never to the proxy.
+                self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{closed}", "work")(req(f"http://127.0.0.1:{closed}/x"), timeout=5)),
+                                 "unreachable", mod.__name__)
+                self.assertEqual(got, [], mod.__name__)
+                # A redirect: followed on the same scheme, host and port; to another port or host, or to a plain url on
+                # the LAN, not at all (the key would go along).
+                wk = lambda url: outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{hub}", "work")(req(to(url)), timeout=5))
+                self.assertEqual(wk(f"http://127.0.0.1:{hub}/same"), 200)
+                for there in (f"http://127.0.0.1:{other}/x", f"http://localhost:{hub}/x", "http://10.0.0.5:8790/x",
+                              f"https://127.0.0.1:{hub}/x"):
+                    self.assertEqual(wk(there), 302, (mod.__name__, there))
+                self.assertEqual([g[:2] for g in got if g[0] != hub], [], mod.__name__)
+                self.assertEqual([g[1] for g in got], ["/to/" + urllib.parse.quote(f"http://127.0.0.1:{hub}/same", safe=""), "/same"]
+                                 + ["/to/" + urllib.parse.quote(t, safe="") for t in (f"http://127.0.0.1:{other}/x", f"http://localhost:{hub}/x",
+                                                                                     "http://10.0.0.5:8790/x", f"https://127.0.0.1:{hub}/x")])
+                got.clear()
+                # The personal key: urllib's own urlopen, as always (here through the proxy the environment names).
+                self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{hub}", "personal")(
+                    req(to(f"http://127.0.0.1:{other}/x")), timeout=5)), 200)
+                self.assertEqual(got[-1][0], proxy)
+            # board.py's requests, and the heartbeat's detached sender, go the same way.
+            cfg = self.tmp / "agent.json"
+            cfg.write_text(json.dumps({"url": f"http://127.0.0.1:{closed}", "default_space": "work", "space_keys": {"work": {"token": "w" * 64}}}))
+            got.clear()
+            with mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg)}):
+                self.assertEqual(board.http("GET", "/api/ref/index", fatal=False)[0], None)
+                # Pairing sends no key, but the poll's reply carries the new one: past the proxy too.
+                for m, path in (("POST", "/api/pair/start"), ("GET", "/api/pair/poll?id=x&timeout=0")):
+                    self.assertEqual(board.http(m, path, {} if m == "POST" else None, url=f"http://127.0.0.1:{closed}",
+                                                token="", fatal=False)[0], None)
+                self.assertEqual(board.http("GET", "/api/pair/to/" + urllib.parse.quote(f"http://127.0.0.1:{other}/x", safe=""),
+                                            url=f"http://127.0.0.1:{hub}", token="", fatal=False)[0], 302)
+                self.assertEqual(board._probe(f"http://127.0.0.1:{closed}", "/api/ref/index", "w" * 64)[0], None)
+                self.assertEqual(mods[2].ask("k7q2", 2.0), "the inbox can't be reached")
+                self.assertIsNone(mods[2].register("codex", "s1"))
+                self.assertEqual(mods[1].fetch(f"http://127.0.0.1:{closed}/api/beat", "w" * 64, "{}", space="work"), b"")
+                cfg.write_text(json.dumps({"url": f"http://127.0.0.1:{hub}", "default_space": "work", "space_keys": {"work": {"token": "w" * 64}}}))
+                self.assertEqual(board.http("GET", "/to/" + urllib.parse.quote(f"http://127.0.0.1:{other}/x", safe=""), fatal=False)[0], 302)
+            self.assertEqual([g for g in got if g[0] != hub], [])
+            got.clear()
+            for url in (f"http://127.0.0.1:{closed}/api/beat", to(f"http://127.0.0.1:{other}/x")):
+                subprocess.run([sys.executable, "-I", "-c", mods[1]._SEND], env=os.environ.copy(), timeout=20,
+                               input=json.dumps({"url": url, "token": "w" * 64, "body": "{}", "timeout": 3}).encode())
+            self.assertEqual([g for g in got if g[0] != hub], [])
+            self.assertTrue(any(g[0] == hub for g in got))  # the sender did reach the hub
+
     def test_doctor_tells_a_default_config_from_a_broken_one(self):
         # "{}" was reported as invalid JSON, and "[]" crashed every command.
         port = urllib.parse.urlsplit(self.live()).port
@@ -6963,12 +7174,103 @@ class HirobaTest(unittest.TestCase):
         pairing._pair_asked.clear()
         d = start(self.WORK, ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
+        # Asked over HTTPS, then polled over plain HTTP from the same address: the key isn't handed out, and the request
+        # waits for a poll over HTTPS, which gets it once.
+        poll = lambda ip="10.0.0.9", **kw: self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip=ip, **kw)
+        for _ in range(2):
+            self.assertEqual(poll(), (403, self.SEALED_MSG))
+        over_tls = lambda: poll(ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
+        code, r = over_tls()
+        self.assertEqual((code, r["status"], r["space"], len(r["token"])), (200, "approved", self.WORK, 64))
+        self.assertEqual(over_tls()[0], 404)
         d = start(self.WORK, ip="127.0.0.1")
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
         # A personal request over plain HTTP that the reviewer turns into a sealed space's key: refused too.
         pairing._pair_asked.clear()
         d = start("personal", ip="10.0.0.11")
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": self.WORK})[0], 400)
+
+    def test_sealed_the_reviewer_over_plain_http_sees_nothing_of_a_sealed_space_and_clicks_none_of_its_cards(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)  # work's sessions, messages, claims, clicks and cards, written before it is sealed
+        work_card = next(r for r, o in self.s.load_owners().items() if o.get("space") == self.WORK)
+        # What a work card shows beside its text: an uploaded image, and a file next to it in the folder.
+        code, up = W("POST", "/api/image", {"data": base64.b64encode(self.PNG).decode()})
+        self.assertEqual(code, 201, up)
+        (self.tmp / "decisions" / "zq-shot.png").write_bytes(self.PNG)
+        with open(self.tmp / work_card, "a") as fh:
+            fh.write(f"\n{up['markdown']} and ![shot](zq-shot.png)\n")
+        (self.tmp / ".review" / "push.json").write_text(json.dumps({"last": {"id": "b1", "total": 1, "paths": [work_card]}}))
+        cookie = self.signed_in()
+        browser = {**cookie, **self.PAGE_FETCH}
+        asks = ["/", "/?show=all", "/?show=all&q=canary", "/decisions", "/board", "/board/messages", "/board/inbox",
+                "/board/claims", "/board/backlog", "/board/zq-canary-sess", "/api/board", "/api/listening",
+                "/api/wait?who=agent&after=0&timeout=0", f"/api/sha?path={urllib.parse.quote(work_card)}"]
+        body = lambda out: out.split("\r\n\r\n", 1)[1]
+        battery = lambda ip, hdr: {p: self.call("GET", p, ip=ip, headers=hdr) for p in asks}
+        traces = lambda got: sorted({w for p, (_, out) in got.items() for w in self.SESS_CANARY if w not in p.lower()
+                                     and re.search(rf"\b{re.escape(w)}\b", body(out).lower())})
+        # Nothing sealed yet: the reviewer's browser on the LAN sees work's traces (the battery reaches them).
+        self.assertIn("zq canary task", traces(battery("10.0.0.6", browser)))
+        self.seal(self.WORK)
+        lan = battery("10.0.0.6", browser)
+        self.assertEqual(traces(lan), [])
+        self.assertEqual({p: c for p, (c, _) in lan.items() if c != 200}, {"/board/zq-canary-sess": 404})  # its name finds none
+        self.assertIn("p-sess", body(lan["/api/board"][1]))  # personal's world is all there
+        self.assertIn("p card", body(lan["/"][1]))
+        self.assertIn("personal hello", body(lan["/board/messages"][1]))
+        self.assertEqual(json.loads(body(lan[asks[-1]][1])), {"sha": ""})
+        # A work session's or card's own address: 403, saying where to open it.
+        for path, what in (("/board/zqcv", "session"), ("/" + urllib.parse.quote(work_card), "card"),
+                           ("/decisions/%5Bdecision%5D%20pr%207.md", "card")):  # no poster: card_space, the sealed one
+            code, out = self.call("GET", path, ip="10.0.0.6", headers=browser)
+            self.assertEqual(code, 403, path)
+            self.assertIn(f"This {what} is in a sealed space: it is shown only over HTTPS.", out)
+            self.assertNotIn("ZQ canary", out)
+        # The image it shows, the file beside it and the push's title: the same.
+        for path in (up["path"], "/decisions/zq-shot.png"):
+            code, out = self.call("GET", path, ip="10.0.0.6", headers=browser)
+            self.assertEqual(code, 403, path)
+            self.assertIn("is in a sealed space: it is shown only over HTTPS.", out)
+        self.assertEqual(json.loads(body(self.call("GET", "/api/push/latest?id=b1", ip="10.0.0.6", headers=browser)[1])), {})
+        # A file that isn't a card is on record for no space, and a card may point at it from any folder in any
+        # spelling: over plain HTTP every such file and upload is refused, even with card_space personal and in a folder
+        # with no work card, and an image only a personal card shows. Over loopback they are served.
+        (self.tmp / "slack" / "p-shot.png").write_bytes(self.PNG)
+        code, pup = P("POST", "/api/image", {"data": base64.b64encode(self.PNG[:-1] + b"\x01").decode()})
+        self.assertEqual(code, 201, pup)
+        with mock.patch.dict(self.s.config.SPACES_CONF, {"card_space": "personal"}):
+            for path in ("/slack/p-shot.png", "/decisions/zq-shot.png", "/decisions/zq%2Dshot.png", pup["path"]):
+                self.assertEqual(self.call("GET", path, ip="10.0.0.6", headers=browser)[0], 403, path)
+                self.assertEqual(self.call("GET", path, headers=browser)[0], 200, path)
+        for ip, hdr in (("127.0.0.1", browser), ("172.17.0.2", {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})):
+            if ip != "127.0.0.1":
+                self.proxied()
+            for path in (up["path"], "/decisions/zq-shot.png"):
+                self.assertEqual(self.call("GET", path, ip=ip, headers=hdr)[0], 200, (ip, path))
+            self.assertIn("zq-canary-card", body(self.call("GET", "/api/push/latest?id=b1", ip=ip, headers=hdr)[1]))
+        # No click, no edit, no approval of a work card over plain HTTP (a click writes to work's reference store):
+        # nothing is recorded. A personal card is answered as before.
+        n = len(self.log())
+        for path, b in (("/api/decision", {"action": "chose", "note": "x"}), ("/api/decision", {"action": "accepted"}),
+                        ("/api/decision", {"action": "verdict", "item": "F1", "note": "fix"}), ("/api/save", {"content": "x"})):
+            code, out = self.call("POST", path, {"path": work_card, "sha": self.sha(work_card), **b}, ip="10.0.0.6", headers=browser)
+            self.assertEqual((code, body(out)[:43]), (403, "This card is in a sealed space: it is shown"), (path, b))
+        self.assertEqual(len(self.log()), n)
+        self.assertNotEqual((self.tmp / work_card).read_text(), "x")
+        mine = next(r for r, o in self.s.load_owners().items() if o.get("space") == "personal")
+        self.assertEqual(self.call("POST", "/api/save", {"path": mine, "content": CARD + "\nedited\n", "sha": self.sha(mine)},
+                                   ip="10.0.0.6", headers=browser)[0], 200)
+        self.assertEqual(len(self.log()), n + 1)
+        # The reviewer's words go to sessions it can see only.
+        code, out = self.call("POST", "/api/say", {"to": "zqcv", "body": "hi"}, ip="10.0.0.6", headers=browser)
+        self.assertEqual(code, 404)
+        self.assertNotIn("zq-canary-sess", out)
+        # The same browser on loopback, or through the proxy over HTTPS: every space, as before.
+        self.assertIn("zq canary task", traces(battery("127.0.0.1", browser)))
+        self.proxied()
+        self.assertIn("zq canary task", traces(battery("172.17.0.2", {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})))
+        self.assertEqual(self.call("GET", "/board/zqcv", ip="172.17.0.2", headers={**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})[0], 200)
 
     @needs_crypto
     def test_sealed_the_https_gate_on_a_real_sealed_store_never_opens_it_and_a_locked_one_still_503s(self):
