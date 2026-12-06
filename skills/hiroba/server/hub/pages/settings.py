@@ -400,6 +400,9 @@ def lan_html() -> str:
     ex = exposure()
     ignored = ("<span class='meta'><strong>allowed_macs in the config is ignored</strong> since 0.23.0: MACs aren't "
                "checked any more. List the machines' addresses in allowed_ips.</span>" if ex["ignored"] else "")
+    if ex.get("spaces_open"):
+        ignored += (f"<span class='meta'><strong>Warning: {esc(ex['spaces_open'])}.</strong> Set a reviewer passcode "
+                    "(Settings → Reviewer) so only you read them.</span>")
     return (
         "<div id='lan'><div class='card'><div class='sub'>Other machines</div>"
         "<div class='row2'><div class='t'><b>Let other machines in</b>"
