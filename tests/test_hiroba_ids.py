@@ -380,11 +380,11 @@ class IdsTest(unittest.TestCase):
             def __init__(s, home, spaces):
                 s.home, s.spaces = home, spaces
 
-            def sees(s, rec):
-                return rec.get("owner") in s.spaces
+            def sees(s, rec):  # (a record pinned to a space, as the hub pins them, else its owner)
+                return (rec.get("space") or rec.get("owner")) in s.spaces
 
             def owns(s, rec):
-                return rec.get("owner") == s.home
+                return (rec.get("space") or rec.get("owner")) == s.home
         work = self.live("w1", "acme", caller="dev:w")
         base = self.live("b1", "basic", caller="local")
         mine = Scope("local", {"local"})  # local sees and owns its own; dev:w's sessions are not there
@@ -409,8 +409,23 @@ class IdsTest(unittest.TestCase):
             with self.assertRaises(ids.IdError) as cm:
                 call()
             self.assertEqual(cm.exception.message, f"basic · {base['id']} belongs to another space")
+        # A record minted for a caller keeps its space; purged, its retired row does too.
+        minted = ids.actor(self.tmp, "fresh", caller="dev:w", scope=reads)
+        self.assertEqual(ids.get(self.tmp, minted["id"])["space"], "dev:w")
+        ids.sweep(self.tmp, now=time.time() + 400 * 86400)
+        rows = {r["id"]: r for r in ids._retired_rows(self.tmp)}
+        self.assertEqual(rows[minted["id"]].get("space"), "dev:w")
+        self.assertNotIn("space", rows[base["id"]])  # minted with no scope: none
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, minted["id"], caller="local", mint=False, scope=mine)
+        self.assertEqual(cm.exception.code, 404)
+        with self.assertRaises(ids.IdError) as cm:
+            ids.actor(self.tmp, minted["id"], caller="dev:w", mint=False, scope=reads)
+        self.assertEqual(cm.exception.code, 410)
         # Without a scope, everything as before.
-        self.assertEqual(ids.recipient(self.tmp, work["id"])[0]["id"], work["id"])
+        with self.assertRaises(ids.IdError) as cm:
+            ids.recipient(self.tmp, work["id"])
+        self.assertEqual(cm.exception.code, 404)  # (purged by the sweep above: no session, with or without a scope)
 
     def test_leave_ends_a_hand_registered_session(self):
         ids = self.ids
