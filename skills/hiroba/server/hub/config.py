@@ -295,6 +295,11 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
             raise ValueError(f"spaces {other} and {sid} would share one store: give {sid} its own database_url or schema")
         seen.append((loc, sid))
     if card_space is None:
+        read_by = {r for sp in spaces.values() for r in sp["closure"][1:]}
+        tops = [k for k in spaces if k not in read_by]
+        if len(tops) > 1:  # siblings (work and a client space, say): which one an unlabelled card belongs to is the admin's call
+            raise ValueError(f"no space reads {', '.join(tops)}, so which of them an unlabelled card's decision goes to "
+                             "is your call: set \"card_space\" to one of them")
         card_space = most_restricted(spaces)
     elif card_space not in spaces:
         raise ValueError(f"card_space is {card_space!r}, which isn't in \"spaces\"")

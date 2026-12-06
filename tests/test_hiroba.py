@@ -3697,6 +3697,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(conf["card_space"], "client")  # the most restricted: no space reads it, and it reads the most
         self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}})["card_space"], "work")
         self.assertEqual(parse({"personal": None})["card_space"], "personal")
+        # Two spaces nobody reads (siblings): the hub won't pick one for unlabelled cards; the admin names it.
+        siblings = {"personal": {}, "work": {"reads": ["personal"]}, "client": {"reads": ["personal"]}}
+        with self.assertRaises(ValueError) as cm:
+            parse(siblings)
+        self.assertIn("card_space", str(cm.exception))
+        self.assertEqual(parse(siblings, card_space="client")["card_space"], "client")
         self.assertEqual(parse({"personal": {}, "work": {"reads": ["personal"]}}, card_space="personal")["card_space"], "personal")
         # board.py's own keys (a key, its folders) live in "space_keys": in the hub's policy they are refused, so one file
         # serving hub and agent can't turn an agent's map into policy, nor a policy into keys.
@@ -3737,7 +3743,7 @@ class HirobaTest(unittest.TestCase):
             with self.assertRaises(ValueError) as cm:
                 parse(raw, enc)
             self.assertIn("can't encrypt", str(cm.exception))
-        self.assertIn("work", parse({"personal": {}, "work": {"encrypted": False}})["spaces"])
+        self.assertIn("work", parse({"personal": {}, "work": {"encrypted": False, "reads": ["personal"]}})["spaces"])
         # Postgres: each space its own schema in the hub's database unless it names its own.
         loc = self.s.config._space_loc
         self.assertEqual(loc("work", {"database_url": "", "schema": ""}, "postgresql://h/db"), ("pg", "postgresql://h/db", "hiroba_work"))
@@ -5951,18 +5957,21 @@ class HirobaTest(unittest.TestCase):
     def test_spaces_two_names_for_one_store_are_refused_by_what_the_store_is(self):
         parse = self.s.config.parse_spaces
         pg_url = "postgresql://hiroba@127.0.0.1:5432/hiroba"
-        for raw in ({"personal": {}, "w": {"database_url": pg_url, "schema": "public"}},
-                    {"personal": {}, "w": {"database_url": pg_url, "schema": "pg_temp"}},
-                    {"personal": {}, "w": {"database_url": pg_url + "?sslmode=disable"}},  # the base's own public schema
-                    {"personal": {}, "w": {"database_url": "postgresql://hiroba@127.0.0.1/hiroba?application_name=x"}}):
-            with self.assertRaises(ValueError, msg=raw):
-                parse(raw, hub_url=pg_url)
-        self.assertIn("w", parse({"personal": {}, "w": {"database_url": pg_url.replace("/hiroba", "/other")}}, hub_url=pg_url)["spaces"])
+        for w, said in (({"database_url": pg_url, "schema": "public"}, "is the base space's or Postgres' own"),
+                        ({"database_url": pg_url, "schema": "pg_temp"}, "is the base space's or Postgres' own"),
+                        ({"database_url": pg_url + "?sslmode=disable"}, "would share one store"),  # the base's own public schema
+                        ({"database_url": "postgresql://hiroba@127.0.0.1/hiroba?application_name=x"}, "would share one store")):
+            with self.assertRaises(ValueError, msg=w) as cm:
+                parse({"personal": {}, "w": {**w, "reads": ["personal"]}}, hub_url=pg_url)
+            self.assertIn(said, str(cm.exception))
+        self.assertIn("w", parse({"personal": {}, "w": {"database_url": pg_url.replace("/hiroba", "/other"), "reads": ["personal"]}},
+                                 hub_url=pg_url)["spaces"])
         base = self.s.ROOT / ".review" / "reference.sqlite3"
         (self.tmp / "alias").symlink_to(self.tmp / ".review")
         for path in (str(self.tmp / "x" / ".." / ".review" / "reference.sqlite3"), str(self.tmp / "alias" / "reference.sqlite3")):
-            with self.assertRaises(ValueError, msg=path):
-                parse({"personal": {}, "w": {"database_url": "sqlite:" + path}})
+            with self.assertRaises(ValueError, msg=path) as cm:
+                parse({"personal": {}, "w": {"database_url": "sqlite:" + path, "reads": ["personal"]}})
+            self.assertIn("would share one store", str(cm.exception))
         # Two names no config check can see through: a hard link. The store, once open, is compared by what it is.
         self.s.config.TOKEN = "secret-abc"
         self.s.config.DATABASE_URL = "sqlite"
