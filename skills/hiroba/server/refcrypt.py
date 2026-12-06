@@ -1,0 +1,827 @@
+"""Keys and sealing for the sealed reference store: the only module that touches a key or AEAD.
+
+A hub with encryption has one master key (MK, 32 random bytes) that never lives on its disk in the clear. MK wraps, per
+sealed space, numbered data keys (DEK_n, AES-256-GCM) and one index key (IK, HMAC-SHA256 for the tags that stand in
+for ids). <root>/.review/keys.json (0600) holds only wrapped material: the hub id, each space's wrapped keys, a check
+value (a constant sealed under MK, so a wrong key is caught before anything is decrypted) and the unlock slots (ways to
+get MK back: a passphrase through Argon2id, or a recovery key shown once). It is useless without MK.
+
+Everything here is symmetric: AES-256-GCM, HMAC-SHA256, Argon2id. pyca/cryptography is imported only when something is
+sealed, so a hub that seals nothing runs without it. A key or a passphrase is never put in an exception, a log line or a
+repr (Secret hides its bytes), and the CLI reads passphrases from the terminal or stdin, never argv or the environment.
+
+The running hub gets MK from a key source (KeySource): 32 bytes, or "locked". SocketSource reads it from a unix socket
+(a systemd socket unit on the host pipes it from the kernel keyring: 32 bytes = the key, 0 bytes = no key yet).
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import socket
+import stat
+import threading
+import time
+import unicodedata
+import weakref
+from pathlib import Path
+
+FORMAT = 1  # keys.json's format, and the version in every associated data list
+KEY_LEN = 32
+NONCE_LEN = 12
+TAG_LEN = 16
+BLOB_V1 = b"\x01"  # a ciphertext: 0x01 | 12 random nonce bytes | AES-256-GCM output with its 16-byte tag
+MIN_CRYPTOGRAPHY = (44, 0)  # Argon2id came in 44.0.0
+# Argon2id for a passphrase slot: 256 MiB, 3 passes, 4 lanes, about 1.4 s on a Raspberry Pi 4 (measured in the
+# hub's image). Stored in the slot, so a slot made with other parameters still opens.
+ARGON2_DEFAULT = {"memory_kib": 256 * 1024, "iterations": 3, "lanes": 4}
+ARGON2_LIMITS = {"memory_kib": (8 * 1024, 4 * 1024 * 1024), "iterations": (1, 16), "lanes": (1, 16)}
+CHECK_TEXT = b"hiroba master key check v1"
+RECOVERY_GROUP = 4
+
+
+class CryptoError(Exception):
+    """Something sealed can't be opened, or keys.json can't be used. The message never holds key material."""
+
+
+class Locked(CryptoError):
+    """No key yet: the key source answered with nothing (a hub waiting for its passphrase unlock)."""
+
+
+class KeyFileError(CryptoError):
+    """keys.json is missing, damaged, or doesn't hold what is asked of it."""
+
+
+class KeySourceError(CryptoError):
+    """The key source is broken (not "no key yet"): unreachable, or it sent something that isn't a key."""
+
+
+class Secret(bytes):
+    """Key bytes that never print: repr, str and format show a placeholder, so a key can't reach a log by accident."""
+
+    def __repr__(self):
+        return "<secret>"
+
+    __str__ = __repr__
+
+    def __format__(self, spec):
+        return "<secret>"
+
+
+# ---------- the primitives ----------
+
+def available() -> str:
+    """"" when the cryptography package this needs is importable, else what to install."""
+    try:
+        import cryptography
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: F401
+    except ImportError:
+        return ("encryption needs the cryptography package (44 or newer), which isn't installed: "
+                "pip install 'cryptography>=44,<47', or run the hub's container, which has it")
+    try:
+        have = tuple(int(x) for x in cryptography.__version__.split(".")[:2])
+    except ValueError:
+        have = (0, 0)
+    if have < MIN_CRYPTOGRAPHY:
+        return (f"encryption needs cryptography 44 or newer; this is {cryptography.__version__}: "
+                "pip install -U 'cryptography>=44,<47'")
+    return ""
+
+
+def canon(parts) -> bytes:
+    """A list of strings and integers as canonical bytes: compact JSON, ASCII only. Associated data and tag inputs."""
+    for p in parts:
+        if isinstance(p, bool) or not isinstance(p, (str, int)):
+            raise TypeError("canon takes strings and integers only")
+    return json.dumps(list(parts), separators=(",", ":"), ensure_ascii=True).encode()
+
+
+def _aesgcm(key: bytes):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    if len(key) != KEY_LEN:
+        raise CryptoError("a key must be 32 bytes")
+    return AESGCM(bytes(key))
+
+
+def seal(key: bytes, plaintext: bytes, ad: bytes, _nonce: bytes | None = None) -> bytes:
+    """AES-256-GCM with a fresh random nonce from the OS. _nonce is for the known-answer tests only."""
+    nonce = os.urandom(NONCE_LEN) if _nonce is None else _nonce
+    if len(nonce) != NONCE_LEN:
+        raise CryptoError("a nonce is 12 bytes")
+    return BLOB_V1 + nonce + _aesgcm(key).encrypt(nonce, bytes(plaintext), ad)
+
+
+def unseal(key: bytes, blob: bytes, ad: bytes) -> bytes:
+    """The plaintext of a sealed blob, or CryptoError when it was changed, moved, or sealed under another key."""
+    from cryptography.exceptions import InvalidTag
+    blob = bytes(blob)
+    if len(blob) < 1 + NONCE_LEN + TAG_LEN or blob[:1] != BLOB_V1:
+        raise CryptoError("a sealed value is malformed")
+    try:
+        return _aesgcm(key).decrypt(blob[1:1 + NONCE_LEN], blob[1 + NONCE_LEN:], ad)
+    except InvalidTag:
+        raise CryptoError("a sealed value failed authentication: changed, moved to another place, or another key") from None
+
+
+def hmac_hex(key: bytes, parts) -> str:
+    return hmac.new(bytes(key), canon(parts), hashlib.sha256).hexdigest()
+
+
+def wrap_ad(hub: str, space: str, what: str, n: int) -> bytes:
+    """Associated data of a wrapped space key (section 7.1): ["hiroba-wrap", 1, hub id, space, "dek" or "ik", n]."""
+    return canon(["hiroba-wrap", FORMAT, hub, space, what, n])
+
+
+def check_ad(hub: str) -> bytes:
+    return canon(["hiroba-check", FORMAT, hub])
+
+
+def slot_ad(hub: str, kind: str, slot_id: str) -> bytes:
+    return canon(["hiroba-slot", FORMAT, hub, kind, slot_id])
+
+
+def row_ad(space: str, table: str, column: str, kind: str, tag: str, version: int, state: str, dek: int,
+           extra=()) -> bytes:
+    """Associated data of a sealed column (section 7.3): ["hiroba-ref", 1, space, table, column, kind, tag, version,
+    state, DEK number], then any clear columns the row also depends on (a link's two ends). A ciphertext moved to another
+    row, column, version, space or state, or out of history into the live table, fails to open."""
+    return canon(["hiroba-ref", FORMAT, space, table, column, kind, tag, version, state, dek, *extra])
+
+
+def argon2id(passphrase: bytes, salt: bytes, memory_kib: int, iterations: int, lanes: int,
+             secret: bytes | None = None, ad: bytes | None = None) -> Secret:
+    from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
+    kdf = Argon2id(salt=salt, length=KEY_LEN, iterations=iterations, lanes=lanes, memory_cost=memory_kib, ad=ad, secret=secret)
+    return Secret(kdf.derive(passphrase))
+
+
+def _b64(b: bytes) -> str:
+    return base64.b64encode(bytes(b)).decode()
+
+
+def _unb64(s, what: str) -> bytes:
+    if not isinstance(s, str):
+        raise KeyFileError(f"keys.json is damaged: {what} isn't text")
+    try:
+        return base64.b64decode(s, validate=True)
+    except (binascii.Error, ValueError):
+        raise KeyFileError(f"keys.json is damaged: {what} isn't base64") from None
+
+
+def _passphrase_bytes(p: str) -> bytes:
+    return unicodedata.normalize("NFC", p).encode("utf-8")
+
+
+def recovery_text(key: bytes) -> str:
+    """A recovery key as it is shown once: base32 in dash-separated groups of four, easy to print and retype."""
+    s = base64.b32encode(bytes(key)).decode().rstrip("=")
+    return "-".join(s[i:i + RECOVERY_GROUP] for i in range(0, len(s), RECOVERY_GROUP))
+
+
+def recovery_key(text: str) -> Secret | None:
+    """The 32 bytes a typed recovery key stands for, or None when it isn't one (case, dashes and spaces don't matter)."""
+    s = "".join(ch for ch in str(text).upper() if ch not in "- \t\r\n")
+    if len(s) != 52:
+        return None
+    try:
+        b = base64.b32decode(s + "====")
+    except (binascii.Error, ValueError):
+        return None
+    return Secret(b) if len(b) == KEY_LEN else None
+
+
+# ---------- one space's keys, unwrapped ----------
+
+class SpaceKeys:
+    """A sealed space's keys, unwrapped: what a SealedStore seals and opens with. It never hands out a key itself."""
+
+    __slots__ = ("hub", "space", "_ik", "_deks", "current")
+
+    def __init__(self, hub: str, space: str, ik: bytes, deks: dict, current: int):
+        self.hub, self.space, self._ik, self._deks, self.current = hub, space, Secret(ik), dict(deks), current
+
+    def __repr__(self):
+        return f"<SpaceKeys {self.space} dek {self.current}>"
+
+    def tag(self, *parts) -> str:
+        """The stand-in for a readable id in the clear columns: HMAC-SHA256 under the space's index key."""
+        return hmac_hex(self._ik, ["hiroba-tag", self.space, *parts])
+
+    def meta_check(self) -> str:
+        """What ref_meta records, so a store opened with another space's (or another hub's) keys is refused."""
+        return hmac_hex(self._ik, ["hiroba-meta", FORMAT, self.hub, self.space])
+
+    def seal(self, plaintext: bytes, table: str, column: str, kind: str, tag: str, version: int, state: str,
+             extra=()) -> tuple:
+        """(the DEK number it was sealed under: the current one, the blob)."""
+        n = self.current
+        return n, seal(self._deks[n], plaintext, row_ad(self.space, table, column, kind, tag, version, state, n, extra))
+
+    def unseal(self, blob: bytes, dek: int, table: str, column: str, kind: str, tag: str, version: int, state: str,
+               extra=()) -> bytes:
+        key = self._deks.get(dek)
+        if key is None:
+            raise CryptoError(f"a row names data key {dek}, which keys.json doesn't hold for this space")
+        return unseal(key, blob, row_ad(self.space, table, column, kind, tag, version, state, dek, extra))
+
+
+# ---------- keys.json ----------
+
+class KeyFile:
+    """keys.json: {"format": 1, "hub": id, "check": b64, "spaces": {space: {"dek": {"1": b64, ...}, "current": n,
+    "ik": b64}}, "slots": [{"id", "type": "passphrase" | "recovery", ...}]}. Every key in it is wrapped under MK."""
+
+    def __init__(self, path, data: dict):
+        self.path, self.data = Path(path), data
+
+    @property
+    def hub(self) -> str:
+        return self.data["hub"]
+
+    @property
+    def spaces(self) -> dict:
+        return self.data["spaces"]
+
+    @property
+    def slots(self) -> list:
+        return self.data["slots"]
+
+    # -- reading and writing --
+
+    @classmethod
+    def load(cls, path) -> "KeyFile":
+        path = Path(path)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raise KeyFileError(f"{path} is missing: make it with `serve.py keys init`, or restore it from the backup "
+                               "kept with the stores") from None
+        except OSError as e:
+            raise KeyFileError(f"{path} can't be read: {e.strerror}") from None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise KeyFileError(f"{path} is damaged: not JSON") from None
+        kf = cls(path, data)
+        kf._validate()
+        return kf
+
+    def _validate(self) -> None:
+        d, p = self.data, self.path
+        bad = lambda what: KeyFileError(f"{p} is damaged: {what}")
+        if not isinstance(d, dict) or d.get("format") != FORMAT:
+            raise bad("not a format 1 key file")
+        if not isinstance(d.get("hub"), str) or not d["hub"] or len(d["hub"]) > 64:
+            raise bad("no hub id")
+        _unb64(d.get("check"), "the check value")
+        if not isinstance(d.get("spaces"), dict) or not isinstance(d.get("slots"), list):
+            raise bad("spaces or slots missing")
+        for sp, v in d["spaces"].items():
+            if not isinstance(v, dict) or not isinstance(v.get("dek"), dict) or not v["dek"]:
+                raise bad(f"space {sp} has no data keys")
+            if not all(isinstance(k, str) and k.isdigit() and int(k) > 0 for k in v["dek"]):
+                raise bad(f"space {sp}: data keys are numbered 1, 2, ...")
+            if not isinstance(v.get("current"), int) or str(v["current"]) not in v["dek"]:
+                raise bad(f"space {sp}: its current data key isn't there")
+            for k, w in v["dek"].items():
+                _unb64(w, f"space {sp}'s data key {k}")
+            _unb64(v.get("ik"), f"space {sp}'s index key")
+        for s in d["slots"]:
+            if not isinstance(s, dict) or s.get("type") not in ("passphrase", "recovery") or not isinstance(s.get("id"), str):
+                raise bad("an unlock slot is malformed")
+            _unb64(s.get("wrapped"), f"slot {s.get('id')}")
+            if s["type"] == "passphrase":
+                _unb64(s.get("salt"), f"slot {s['id']}'s salt")
+                for k, (lo, hi) in ARGON2_LIMITS.items():
+                    if not isinstance(s.get(k), int) or not lo <= s[k] <= hi:
+                        raise bad(f"slot {s['id']}: {k} out of range")
+
+    def save(self) -> None:
+        """Atomically, private (0600) from the first byte: a temporary file beside it, then a rename."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(f".{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(self.data, indent=1, sort_keys=True) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+    @classmethod
+    def create(cls, path, mk: bytes, hub: str | None = None) -> "KeyFile":
+        hub = hub or secrets.token_hex(16)
+        return cls(path, {"format": FORMAT, "hub": hub, "check": _b64(seal(mk, CHECK_TEXT, check_ad(hub))),
+                          "spaces": {}, "slots": []})
+
+    # -- the master key --
+
+    def check(self, mk: bytes) -> bool:
+        """Whether mk is this file's master key (the check value opens), before anything else is decrypted."""
+        if mk is None or len(mk) != KEY_LEN:
+            return False
+        try:
+            return hmac.compare_digest(unseal(mk, _unb64(self.data["check"], "the check value"), check_ad(self.hub)), CHECK_TEXT)
+        except CryptoError:
+            return False
+
+    def _need(self, mk: bytes) -> None:
+        if not self.check(mk):
+            raise CryptoError("the master key doesn't match keys.json (its check value doesn't open)")
+
+    # -- spaces --
+
+    def add_space(self, mk: bytes, space: str) -> None:
+        self._need(mk)
+        if space in self.spaces:
+            raise KeyFileError(f"keys.json already holds keys for space {space}")
+        self.spaces[space] = {"dek": {"1": _b64(seal(mk, os.urandom(KEY_LEN), wrap_ad(self.hub, space, "dek", 1)))},
+                              "current": 1, "ik": _b64(seal(mk, os.urandom(KEY_LEN), wrap_ad(self.hub, space, "ik", 1)))}
+
+    def rotate_dek(self, mk: bytes, space: str) -> int:
+        """A new data key for every new write; the old ones stay, so old rows still open. Returns its number."""
+        self._need(mk)
+        sp = self._space(space)
+        n = max(int(k) for k in sp["dek"]) + 1
+        sp["dek"][str(n)] = _b64(seal(mk, os.urandom(KEY_LEN), wrap_ad(self.hub, space, "dek", n)))
+        sp["current"] = n
+        return n
+
+    def _space(self, space: str) -> dict:
+        sp = self.spaces.get(space)
+        if sp is None:
+            raise KeyFileError(f"keys.json holds no keys for space {space}: add them with `serve.py keys add-space {space}`")
+        return sp
+
+    def space_keys(self, mk: bytes, space: str) -> SpaceKeys:
+        self._need(mk)
+        sp = self._space(space)
+        deks = {int(k): Secret(unseal(mk, _unb64(w, "a data key"), wrap_ad(self.hub, space, "dek", int(k))))
+                for k, w in sp["dek"].items()}
+        ik = unseal(mk, _unb64(sp["ik"], "an index key"), wrap_ad(self.hub, space, "ik", 1))
+        return SpaceKeys(self.hub, space, ik, deks, sp["current"])
+
+    def rewrap(self, old_mk: bytes, new_mk: bytes) -> int:
+        """A new master key: every space key re-wrapped under it, a new check value. The slots wrapped the old key, so
+        they go (returned: how many); the caller adds new ones before saving."""
+        self._need(old_mk)
+        for space, sp in self.spaces.items():
+            for k, w in list(sp["dek"].items()):
+                plain = unseal(old_mk, _unb64(w, "a data key"), wrap_ad(self.hub, space, "dek", int(k)))
+                sp["dek"][k] = _b64(seal(new_mk, plain, wrap_ad(self.hub, space, "dek", int(k))))
+            plain = unseal(old_mk, _unb64(sp["ik"], "an index key"), wrap_ad(self.hub, space, "ik", 1))
+            sp["ik"] = _b64(seal(new_mk, plain, wrap_ad(self.hub, space, "ik", 1)))
+        self.data["check"] = _b64(seal(new_mk, CHECK_TEXT, check_ad(self.hub)))
+        dropped = len(self.slots)
+        self.data["slots"] = []
+        return dropped
+
+    # -- unlock slots --
+
+    def _slot_id(self, kind: str) -> str:
+        used = {s["id"] for s in self.slots}
+        n = 1
+        while f"{kind}-{n}" in used:
+            n += 1
+        return f"{kind}-{n}"
+
+    def add_passphrase(self, mk: bytes, passphrase: str, params: dict | None = None) -> str:
+        self._need(mk)
+        if not isinstance(passphrase, str) or not passphrase:
+            raise CryptoError("an empty passphrase")
+        p = {**ARGON2_DEFAULT, **(params or {})}
+        for k, (lo, hi) in ARGON2_LIMITS.items():
+            if not isinstance(p[k], int) or not lo <= p[k] <= hi:
+                raise CryptoError(f"{k} out of range")
+        sid, salt = self._slot_id("passphrase"), os.urandom(16)
+        kek = argon2id(_passphrase_bytes(passphrase), salt, p["memory_kib"], p["iterations"], p["lanes"])
+        self.slots.append({"id": sid, "type": "passphrase", "kdf": "argon2id", "salt": _b64(salt), **{k: p[k] for k in ARGON2_DEFAULT},
+                           "wrapped": _b64(seal(kek, mk, slot_ad(self.hub, "passphrase", sid))), "created": int(time.time())})
+        return sid
+
+    def add_recovery(self, mk: bytes) -> tuple:
+        """(slot id, the recovery key's text, to show once and never again)."""
+        self._need(mk)
+        rk, sid = Secret(os.urandom(KEY_LEN)), self._slot_id("recovery")
+        self.slots.append({"id": sid, "type": "recovery", "wrapped": _b64(seal(rk, mk, slot_ad(self.hub, "recovery", sid))),
+                           "created": int(time.time())})
+        return sid, recovery_text(rk)
+
+    def remove_slot(self, sid: str) -> None:
+        keep = [s for s in self.slots if s["id"] != sid]
+        if len(keep) == len(self.slots):
+            raise KeyFileError(f"no slot {sid}")
+        if not keep:
+            raise KeyFileError("that is the last unlock slot: add another first, or the master key is lost with it")
+        self.data["slots"] = keep
+
+    def unlock_passphrase(self, passphrase: str) -> Secret | None:
+        """MK from the first passphrase slot this passphrase opens, or None."""
+        for s in self.slots:
+            if s["type"] != "passphrase":
+                continue
+            kek = argon2id(_passphrase_bytes(passphrase), _unb64(s["salt"], "a salt"), s["memory_kib"], s["iterations"], s["lanes"])
+            try:
+                mk = Secret(unseal(kek, _unb64(s["wrapped"], "a slot"), slot_ad(self.hub, "passphrase", s["id"])))
+            except CryptoError:
+                continue
+            if self.check(mk):
+                return mk
+        return None
+
+    def unlock_recovery(self, text: str) -> Secret | None:
+        rk = recovery_key(text)
+        if rk is None:
+            return None
+        for s in self.slots:
+            if s["type"] != "recovery":
+                continue
+            try:
+                mk = Secret(unseal(rk, _unb64(s["wrapped"], "a slot"), slot_ad(self.hub, "recovery", s["id"])))
+            except CryptoError:
+                continue
+            if self.check(mk):
+                return mk
+        return None
+
+
+# ---------- key sources: where the running hub gets MK ----------
+
+class KeySource:
+    """Gives the master key: fetch() returns 32 bytes, or None for "no key yet" (locked); it raises KeySourceError when
+    the source itself is broken. E3 adds the Keychain and systemd-creds sources behind the same call."""
+
+    def fetch(self) -> Secret | None:
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        return type(self).__name__
+
+
+class StaticSource(KeySource):
+    """A key held in memory (tests, and a CLI that has just unlocked one). None: locked."""
+
+    def __init__(self, key: bytes | None):
+        self._key = None if key is None else Secret(key)
+
+    def fetch(self):
+        return self._key
+
+    def describe(self) -> str:
+        return "in memory"
+
+
+class SocketSource(KeySource):
+    """A unix socket that writes the key and closes: connect, read to EOF. 32 bytes are the key; 0 bytes mean the host
+    has no key yet (locked); anything else is an error. On jerry it is a user .socket unit (Accept=yes, mode 0600) whose
+    service runs `keyctl pipe` on the key in the kernel keyring, mounted read-only into the container."""
+
+    MAX = 64
+
+    def __init__(self, path: str, timeout: float = 5.0):
+        self.path, self.timeout = str(path), timeout
+
+    def describe(self) -> str:
+        return f"socket {self.path}"
+
+    def fetch(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(self.timeout)
+        try:
+            try:
+                s.connect(self.path)
+            except OSError as e:
+                raise KeySourceError(f"can't reach the key socket {self.path}: {e.strerror or type(e).__name__}") from None
+            buf = bytearray()
+            try:
+                while len(buf) <= self.MAX:
+                    chunk = s.recv(self.MAX + 1 - len(buf))
+                    if not chunk:
+                        break
+                    buf += chunk
+            except OSError as e:
+                raise KeySourceError(f"the key socket {self.path} failed mid-read: {e.strerror or type(e).__name__}") from None
+        finally:
+            s.close()
+        n = len(buf)
+        try:
+            if n == 0:
+                return None
+            if n != KEY_LEN:
+                raise KeySourceError(f"the key socket {self.path} sent {n if n <= self.MAX else 'too many'} bytes; "
+                                     "a key is 32 (or none while locked)")
+            return Secret(bytes(buf))
+        finally:
+            buf[:] = b"\0" * n
+
+
+def source_from_spec(spec: str) -> KeySource:
+    """The key source a config's encryption.key names. Only "socket:/absolute/path" in this version."""
+    if isinstance(spec, str) and spec.startswith("socket:") and spec[len("socket:"):].startswith("/"):
+        return SocketSource(spec[len("socket:"):])
+    raise ValueError("encryption.key: \"socket:/absolute/path\" (a unix socket that hands the hub its master key)")
+
+
+# ---------- the vault: the running hub's keys ----------
+
+class Vault:
+    """The hub's master key and the space keys it unwraps, from keys.json and a key source. space_keys() is what a
+    sealed store asks on every call: it reloads keys.json when the file changes (a rotation by `serve.py keys`) and,
+    while locked, asks the source again. lock() forgets every key and tells each sealed store to drop its cache."""
+
+    RECHECK = 1.0  # seconds between stats of keys.json
+
+    def __init__(self, path, source: KeySource):
+        self.path, self.source = Path(path), source
+        self._mk: Secret | None = None
+        self._kf: KeyFile | None = None
+        self._stamp = None
+        self._seen = 0.0
+        self._spaces: dict = {}
+        self._lock = threading.RLock()
+        self._listeners: list = []
+
+    def on_forget(self, fn) -> None:
+        """Call fn() whenever keys are forgotten or replaced (lock, rotation): a store drops its decrypted rows. Held weakly."""
+        ref = weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda f=fn: f)
+        with self._lock:
+            self._listeners.append(ref)
+
+    def _forget(self) -> None:
+        self._spaces = {}
+        for r in list(self._listeners):
+            fn = r()
+            if fn is None:
+                self._listeners.remove(r)
+            else:
+                fn()
+
+    def _file_stamp(self):
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            return None
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+    def keyfile(self) -> KeyFile:
+        with self._lock:
+            now = time.monotonic()
+            if self._kf is None or now - self._seen >= self.RECHECK:
+                self._seen = now
+                stamp = self._file_stamp()
+                if self._kf is None or stamp != self._stamp:
+                    kf = KeyFile.load(self.path)
+                    if self._kf is not None:
+                        self._forget()  # rotated: new data keys, maybe a new master key
+                    self._kf, self._stamp = kf, stamp
+            return self._kf
+
+    def unlock(self) -> str:
+        """"open" once the source's key passes keys.json's check, "locked" when the source has no key yet. Raises
+        CryptoError when keys.json is unusable, the source is broken, or the key isn't this hub's."""
+        with self._lock:
+            kf = self.keyfile()
+            if self._mk is not None and kf.check(self._mk):
+                return "open"
+            mk = self.source.fetch()
+            if mk is None:
+                self._mk = None
+                return "locked"
+            if not kf.check(mk):
+                self._mk = None
+                raise CryptoError(f"the key from {self.source.describe()} isn't this hub's master key: keys.json's check "
+                                  "value doesn't open with it")
+            self._mk = Secret(mk)
+            return "open"
+
+    def space_keys(self, space: str) -> SpaceKeys:
+        with self._lock:
+            kf = self.keyfile()
+            if self._mk is None or not kf.check(self._mk):
+                if self.unlock() == "locked":
+                    raise Locked("the reference's sealed spaces are locked: the hub waits for its key")
+            sk = self._spaces.get(space)
+            if sk is None:
+                sk = self._spaces[space] = kf.space_keys(self._mk, space)
+            return sk
+
+    def lock(self) -> None:
+        """Forget the master key and every space key (E3's locked hub calls this); stores drop what they decrypted."""
+        with self._lock:
+            self._mk = None
+            self._forget()
+
+    @property
+    def is_open(self) -> bool:
+        return self._mk is not None
+
+
+# ---------- serve.py keys ----------
+
+KEYS_USAGE = """usage: serve.py keys init [--no-passphrase] [--no-recovery] [--kdf-memory MIB]
+                                    make keys.json: a master key, keys for every sealed space, a passphrase slot and
+                                    a recovery key (shown once)
+       serve.py keys status         what keys.json holds and whether the key source has the key (no secrets)
+       serve.py keys add-space SPACE      keys for a space marked "encrypted" after init
+       serve.py keys add-passphrase [--kdf-memory MIB]
+       serve.py keys add-recovery
+       serve.py keys remove-slot ID
+       serve.py keys rotate --space SPACE  a new data key for new writes; old rows stay readable
+       serve.py keys rotate --master       a new master key: re-wraps every space key; new passphrase and recovery key
+Passphrases are read from the terminal (or one per line on stdin), never from the command line or the environment.
+"""
+
+
+class _Prompt:
+    """Reads secrets from the terminal without echo, or one per line from a pipe."""
+
+    def __init__(self, stdin, stderr):
+        self.stdin, self.stderr = stdin, stderr
+
+    def ask(self, label: str) -> str:
+        import getpass
+        if self.stdin.isatty():
+            return getpass.getpass(label)
+        self.stderr.write(label + "\n")
+        line = self.stdin.readline()
+        if not line:
+            raise SystemExit("keys: no more input")
+        return line.rstrip("\r\n")
+
+
+def _kdf_params(args: list) -> dict:
+    if "--kdf-memory" in args:
+        i = args.index("--kdf-memory")
+        try:
+            mib = int(args[i + 1])
+        except (IndexError, ValueError):
+            raise SystemExit("keys: --kdf-memory takes a number of MiB")
+        del args[i:i + 2]
+        return {"memory_kib": mib * 1024}
+    return {}
+
+
+def _master_key(kf: KeyFile, source: KeySource | None, prompt: _Prompt, out) -> Secret:
+    """MK for a command that changes keys.json: from the key source when it has it, else a passphrase or recovery key."""
+    if source is not None:
+        try:
+            mk = source.fetch()
+        except KeySourceError:
+            mk = None
+        if mk is not None and kf.check(mk):
+            return Secret(mk)
+    if not kf.slots:
+        raise SystemExit("keys: the key source has no key and keys.json has no unlock slot")
+    text = prompt.ask("Passphrase or recovery key: ")
+    mk = kf.unlock_recovery(text) if recovery_key(text) is not None else None
+    mk = mk or kf.unlock_passphrase(text)
+    if mk is None:
+        raise SystemExit("keys: that opens no slot of keys.json; nothing changed")
+    return mk
+
+
+def _new_passphrase(prompt: _Prompt) -> str:
+    a, b = prompt.ask("New passphrase: "), prompt.ask("Again: ")
+    if a != b:
+        raise SystemExit("keys: the two entries differ; nothing changed")
+    if len(a) < 12:
+        raise SystemExit("keys: use at least 12 characters (a few words works well); nothing changed")
+    return a
+
+
+def _show_recovery(out, sid: str, text: str) -> None:
+    out.write(f"\nRecovery key ({sid}). It is shown this once: print it or write it down, and keep it away from this "
+              f"machine. With it, the master key can be recovered if the passphrase is lost.\n\n    {text}\n\n")
+
+
+def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, stdout, stderr) -> int:
+    """`serve.py keys ...`. path: keys.json; sealed_spaces: the spaces the config marks encrypted; source: the configured
+    key source, or None."""
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help"):
+        stdout.write(KEYS_USAGE)
+        return 0 if args else 2
+    why = available()
+    if why:
+        stderr.write(f"keys: {why}\n")
+        return 1
+    cmd, rest = args[0], args[1:]
+    prompt, out, path = _Prompt(stdin, stderr), stdout, Path(path)
+    try:
+        if cmd == "init":
+            params = _kdf_params(rest)
+            flags = set(rest)
+            if flags - {"--no-passphrase", "--no-recovery"}:
+                raise SystemExit(KEYS_USAGE)
+            if {"--no-passphrase", "--no-recovery"} <= flags:
+                raise SystemExit("keys: with neither a passphrase nor a recovery key, the master key couldn't be recovered")
+            if path.exists():
+                raise SystemExit(f"keys: {path} exists already; nothing changed (rotate keys with `serve.py keys rotate`)")
+            mk = Secret(os.urandom(KEY_LEN))
+            kf = KeyFile.create(path, mk)
+            for sp in sealed_spaces:
+                kf.add_space(mk, sp)
+            if "--no-passphrase" not in flags:
+                kf.add_passphrase(mk, _new_passphrase(prompt), params)
+            shown = kf.add_recovery(mk) if "--no-recovery" not in flags else None
+            kf.save()
+            out.write(f"Made {path} (hub {kf.hub}): keys for {', '.join(sealed_spaces) or 'no space yet'}. Back it up with "
+                      "the stores: it is useless without the master key, and the stores are unreadable without it.\n")
+            if shown:
+                _show_recovery(out, *shown)
+            return 0
+        kf = KeyFile.load(path)
+        if cmd == "status":
+            out.write(f"keys.json: {path}\nhub: {kf.hub}\n")
+            for sp, v in sorted(kf.spaces.items()):
+                out.write(f"space {sp}: data keys {', '.join(sorted(v['dek'], key=int))}, writing with {v['current']}\n")
+            for sp in sealed_spaces:
+                if sp not in kf.spaces:
+                    out.write(f"space {sp}: marked encrypted, but keys.json holds no keys for it (serve.py keys add-space {sp})\n")
+            for s in kf.slots:
+                extra = f", argon2id {s['memory_kib'] // 1024} MiB, {s['iterations']} passes, {s['lanes']} lanes" \
+                    if s["type"] == "passphrase" else ""
+                out.write(f"slot {s['id']}: {s['type']}{extra}\n")
+            if source is None:
+                out.write("key source: none configured (encryption.key)\n")
+            else:
+                try:
+                    mk = source.fetch()
+                    state = "locked: no key yet" if mk is None else ("has the key" if kf.check(mk) else "WRONG KEY: not this hub's")
+                except KeySourceError as e:
+                    state = f"unreachable: {e}"
+                out.write(f"key source: {source.describe()}: {state}\n")
+            return 0
+        if cmd == "add-space" and len(rest) == 1:
+            mk = _master_key(kf, source, prompt, out)
+            kf.add_space(mk, rest[0])
+            kf.save()
+            out.write(f"Keys for space {rest[0]} added to {path}.\n")
+            return 0
+        if cmd == "add-passphrase":
+            params = _kdf_params(rest)
+            if rest:
+                raise SystemExit(KEYS_USAGE)
+            mk = _master_key(kf, source, prompt, out)
+            sid = kf.add_passphrase(mk, _new_passphrase(prompt), params)
+            kf.save()
+            out.write(f"Passphrase slot {sid} added. Remove an old one with `serve.py keys remove-slot ID`.\n")
+            return 0
+        if cmd == "add-recovery" and not rest:
+            mk = _master_key(kf, source, prompt, out)
+            shown = kf.add_recovery(mk)
+            kf.save()
+            _show_recovery(out, *shown)
+            return 0
+        if cmd == "remove-slot" and len(rest) == 1:
+            kf.remove_slot(rest[0])
+            kf.save()
+            out.write(f"Slot {rest[0]} removed.\n")
+            return 0
+        if cmd == "rotate" and len(rest) == 2 and rest[0] == "--space":
+            mk = _master_key(kf, source, prompt, out)
+            n = kf.rotate_dek(mk, rest[1])
+            kf.save()
+            out.write(f"Space {rest[1]} writes with data key {n} from now on; rows sealed before stay readable with the "
+                      "older keys. Re-encrypting them comes in a later version.\n")
+            return 0
+        if cmd == "rotate" and rest == ["--master"]:
+            old = _master_key(kf, source, prompt, out)
+            passphrase = _new_passphrase(prompt)
+            new = Secret(os.urandom(KEY_LEN))
+            dropped = kf.rewrap(old, new)
+            kf.add_passphrase(new, passphrase)
+            shown = kf.add_recovery(new)
+            kf.save()
+            out.write(f"New master key: every space key re-wrapped, {dropped} old slot(s) replaced by a new passphrase "
+                      "slot and recovery key. Wherever the old master key is kept for the hub (the host's keyring), "
+                      "replace it: the hub refuses the old one.\n")
+            _show_recovery(out, *shown)
+            return 0
+        if cmd == "rotate" and "--reencrypt" in rest:
+            raise SystemExit("keys: --reencrypt comes in a later version; old rows stay readable with their own data key")
+        stderr.write(KEYS_USAGE)
+        return 2
+    except CryptoError as e:
+        stderr.write(f"keys: {e}\n")
+        return 1
+    except SystemExit as e:
+        if isinstance(e.code, str):
+            stderr.write(e.code if e.code.endswith("\n") else e.code + "\n")
+            return 1
+        raise
+
+
+def private(path) -> bool:
+    """Whether a file is readable by its owner only (keys.json must be)."""
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode) & 0o077 == 0
+    except OSError:
+        return False

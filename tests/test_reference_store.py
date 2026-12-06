@@ -5,6 +5,7 @@ database (its tables are dropped before every test) and psycopg is importable; o
 """
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -580,11 +581,12 @@ class ReadOnlyStoreTest(unittest.TestCase):
             with mock.patch.dict(sys.modules, mods):
                 st = ref.open_store("postgresql://ro@127.0.0.1/db", read_only=True)
                 self.assertEqual(st.trgm, trgm)
-                self.assertEqual(len(log), 1)
+                self.assertEqual(len(log), 2)
                 self.assertIn("pg_extension", log[0])
+                self.assertIn("to_regclass('ref_schema')", log[1])  # a sealed layout is refused, never read as plain
                 self.assertEqual([q for q in log if any(w in q for w in ("CREATE", "INSERT", "UPDATE", "DELETE"))], [])
                 self.refused(st)  # raised before a connection was made: nothing was added to the log
-                self.assertEqual(len(log), 1)
+                self.assertEqual(len(log), 2)
         # Not read-only: the schema and the extension are set up as before.
         mods, log = self.fake_psycopg(True)
         with mock.patch.dict(sys.modules, mods):
@@ -651,6 +653,610 @@ class PgStoreTest(StoreContract, unittest.TestCase):
         self.st.put("fact", "kept", "Kept")
         again = ref.PgStore(PG_URL)  # a restart runs the setup again over existing tables
         self.assertEqual(again.get("fact", "kept")["title"], "Kept")
+
+
+# ---------- the sealed store (ref_sealed.py) and its keys (refcrypt.py) ----------
+
+import hashlib  # noqa: E402
+import hmac  # noqa: E402
+import io  # noqa: E402
+import socket  # noqa: E402
+
+import refcrypt  # noqa: E402  (imports no cryptography until something is sealed)
+import ref_sealed  # noqa: E402
+
+HAS_CRYPTO = not refcrypt.available()
+needs_crypto = unittest.skipUnless(HAS_CRYPTO, "the sealed store needs the cryptography package")
+FAST_KDF = {"memory_kib": 8 * 1024, "iterations": 1, "lanes": 1}  # tests only: a slot's own parameters open it
+
+
+def sealed_vault(d, spaces=("work",)):
+    """A throwaway master key, keys.json with keys for `spaces`, and a vault that has the key."""
+    mk = os.urandom(32)
+    kf = refcrypt.KeyFile.create(Path(d) / "keys.json", mk)
+    for sp in spaces:
+        kf.add_space(mk, sp)
+    kf.save()
+    return mk, refcrypt.Vault(Path(d) / "keys.json", refcrypt.StaticSource(mk))
+
+
+def sealed_store(rows, vault, space="work", **kw):
+    return ref_sealed.SealedStore(rows, space, lambda: vault.space_keys(space), vault=vault, **kw)
+
+
+class SealedContract(StoreContract):
+    """The whole store contract, against a sealed store; backdate and stamp write the clear columns as a database would."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.mk, self.vault = sealed_vault(self.dir)
+        super().setUp()
+
+    def _set(self, kind, id_, **cols):
+        tag = self.st._sk().tag("entry", kind, id_)
+        if isinstance(self.st.db, ref_sealed.MemoryRows):
+            self.st.db.entries[(kind, tag)].update(cols)
+            return
+        with self.st.db.tx(write=True) as t:
+            for k, v in cols.items():
+                t._x(f"UPDATE ref_entries SET {k}=? WHERE kind=? AND tag=?", (t._t(v), kind, tag))
+
+    def backdate(self, kind, id_, days):
+        at = ref._now() - timedelta(days=days, minutes=5)
+        self._set(kind, id_, verified_at=at, updated_at=at)
+
+    def stamp(self, kind, id_, at):
+        self._set(kind, id_, updated_at=at)
+
+    def test_a_spaces_store_keeps_links_whose_far_end_lives_elsewhere(self):
+        st = self.other(cross=True)
+        st.put("fact", "a", "A")
+        self.assertEqual(st.link("fact/a", "about", "fact/in-personal", to_space="personal")["to"], "fact/in-personal")
+        self.assertEqual(st.get("fact", "a")["links"][0]["to"], "fact/in-personal")
+        with self.assertRaises(ref.RefError):
+            st.link("fact/nowhere", "about", "fact/a")
+        self.st.put("fact", "a", "A")
+        with self.assertRaises(ref.RefError):
+            self.st.link("fact/a", "about", "fact/in-personal")  # not cross: both ends live here
+
+    def test_nothing_readable_reaches_the_rows(self):
+        self.st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body", {"zq": "canary field"}, {"by": "zq-canary-agent"})
+        self.st.put("fact", "zq-canary-id", "ZQ canary title 2", "ZQ canary body 2", version=1)
+        self.st.put("decision", "zq-canary-decision", "ZQ canary decision", "Go line: ZQ canary go")
+        self.st.link("fact/zq-canary-id", "zq-canary-rel", "decision/zq-canary-decision", {"by": "zq-canary-linker"})
+        self.assertEqual(self.st.get("fact", "zq-canary-id")["body"], "ZQ canary body 2")
+        raw = self.raw().lower()
+        for word in (b"canary", b"zq-c", b"zq c"):
+            self.assertNotIn(word, raw)
+
+
+@needs_crypto
+class SealedMemoryStoreTest(SealedContract, unittest.TestCase):
+    def store(self):
+        return sealed_store(ref_sealed.MemoryRows(), self.vault)
+
+    def other(self, cross=False):
+        return sealed_store(ref_sealed.MemoryRows(), self.vault, cross=cross)
+
+    def raw(self):
+        db = self.st.db
+        return repr((db.meta, db.entries, db.links, db.history)).encode()
+
+
+@needs_crypto
+class SealedSqliteStoreTest(SealedContract, unittest.TestCase):
+    def store(self):
+        return sealed_store(ref_sealed.SqliteRows(Path(self.dir) / "reference.sqlite3.work"), self.vault)
+
+    def other(self, cross=False):
+        return sealed_store(ref_sealed.SqliteRows(Path(self.dir) / f"reference.sqlite3.other{cross}"), self.vault, cross=cross)
+
+    def raw(self):
+        return b"".join(f.read_bytes() for f in Path(self.dir).glob("reference.sqlite3.work*"))
+
+    def test_the_file_is_private_and_survives_a_restart(self):
+        self.st.put("fact", "kept", "Kept", "body", {"a": 1})
+        path = Path(self.dir) / "reference.sqlite3.work"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        again = sealed_store(ref_sealed.SqliteRows(path), self.vault)
+        self.assertEqual((again.get("fact", "kept")["title"], again.get("fact", "kept")["fields"]), ("Kept", {"a": 1}))
+        ro = sealed_store(ref_sealed.SqliteRows(path, read_only=True), self.vault, read_only=True)
+        self.assertEqual(ro.get("fact", "kept")["title"], "Kept")
+        with self.assertRaises(ref.RefError) as cm:
+            ro.put("fact", "x", "t")
+        self.assertEqual(cm.exception.code, 403)
+
+    def test_concurrent_writers_get_a_conflict_not_a_lost_update(self):
+        self.st.put("fact", "race", "v1")
+        results = []
+
+        def write(n):
+            try:
+                results.append(self.st.put("fact", "race", f"w{n}", version=1)["version"])
+            except ref.RefError as e:
+                results.append(e.code)
+
+        ts = [threading.Thread(target=write, args=(n,)) for n in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(sorted(results), [2] + [409] * 7)
+
+    def test_a_sealed_store_and_a_plain_one_are_never_read_as_each_other(self):
+        sealed = Path(self.dir) / "reference.sqlite3.work"
+        self.st.put("fact", "x", "X")
+        for ro in (False, True):  # the plain store refuses the sealed layout before it creates or reads anything
+            with self.assertRaises(ref.LayoutRefused) as cm:
+                ref.SqliteStore(sealed, read_only=ro)
+            self.assertIn("doesn't mark its space \"encrypted\"", str(cm.exception))
+        plain = Path(self.dir) / "plain.sqlite3"
+        ref.SqliteStore(plain).put("fact", "p", "Plain")
+        before = plain.read_bytes()
+        with self.assertRaises(ref.LayoutRefused) as cm:
+            sealed_store(ref_sealed.SqliteRows(plain), self.vault)
+        self.assertIn("its store is a plain one", str(cm.exception))
+        self.assertEqual(plain.read_bytes(), before)
+        self.assertEqual(ref.SqliteStore(plain).get("fact", "p")["title"], "Plain")
+        # Another space's keys, another hub's keys: refused at open, before a row is read.
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.add_space(self.mk, "other")
+        kf.save()
+        self.vault.RECHECK = 0
+        with self.assertRaises(ref.LayoutRefused) as cm:
+            sealed_store(ref_sealed.SqliteRows(sealed), self.vault, "other")
+        self.assertIn("belongs to space 'work'", str(cm.exception))
+        d2 = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d2, ignore_errors=True)
+        _, other_hub = sealed_vault(d2)
+        with self.assertRaises(ref.LayoutRefused) as cm:
+            sealed_store(ref_sealed.SqliteRows(sealed), other_hub)
+        self.assertIn("another hub's keys", str(cm.exception))
+        # Same hub and space, other keys (keys.json replaced): the key check in ref_meta refuses it.
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.spaces.pop("work")
+        kf.add_space(self.mk, "work")
+        kf.save()
+        with self.assertRaises(ref.LayoutRefused) as cm:
+            sealed_store(ref_sealed.SqliteRows(sealed), self.vault)
+        self.assertIn("don't open its store", str(cm.exception))
+
+    def tamper(self, sql, args=()):
+        with self.st.db.tx(write=True) as t:
+            sql(t) if callable(sql) else t._x(sql, args)
+        self.st.drop_cache()
+
+    def test_a_row_moved_swapped_or_flipped_fails_to_open(self):
+        """Associated data binds every ciphertext to its space, table, column, kind, tag, version, state and DEK number."""
+        st = self.st
+        st.put("fact", "a", "A", "body a")
+        st.put("fact", "b", "B", "body b")
+        st.put("fact", "r", "Retired", "old", state="retired")
+        st.put("fact", "h", "H1", "first")
+        st.put("fact", "h", "H2", "second", version=1)
+        st.link("fact/a", "about", "fact/b")
+        tag = lambda i: st._sk().tag("entry", "fact", i)
+        snap = Path(self.dir) / "snap"
+
+        def flip(t, tg):
+            b = bytearray(t.entry("fact", tg)["body"])
+            b[20] ^= 1
+            return bytes(b)
+        shutil.copy(Path(self.dir) / "reference.sqlite3.work", snap)
+
+        def restore():
+            st.drop_cache()
+            shutil.copy(snap, Path(self.dir) / "reference.sqlite3.work")
+            for f in Path(self.dir).glob("reference.sqlite3.work-*"):
+                f.unlink()
+
+        cases = {
+            "head swapped between rows": ("UPDATE ref_entries SET head=(SELECT head FROM ref_entries WHERE tag=?) WHERE tag=?", (tag("b"), tag("a")), lambda: st.get("fact", "a")),
+            "head copied into body": ("UPDATE ref_entries SET body=head WHERE tag=?", (tag("a"),), lambda: st.get("fact", "a")),
+            "retired flipped to active": ("UPDATE ref_entries SET state='active' WHERE tag=?", (tag("r"),), lambda: st.search("retired")),
+            "version bumped": ("UPDATE ref_entries SET version=version+1 WHERE tag=?", (tag("a"),), lambda: st.get("fact", "a")),
+            "another dek number": ("UPDATE ref_entries SET dek=2 WHERE tag=?", (tag("a"),), lambda: st.get("fact", "a")),
+            "history put back as live": ("UPDATE ref_entries SET head=(SELECT sealed FROM ref_history WHERE tag=?), version=1 WHERE tag=?", (tag("h"), tag("h")), lambda: st.get("fact", "h")),
+            "a row moved to another id": ("UPDATE ref_entries SET tag=? WHERE tag=?", ("0" * 64, tag("a")), lambda: st.rows()),
+            "a history row renumbered": ("UPDATE ref_history SET version=7 WHERE tag=?", (tag("h"),), lambda: st.versions("fact", "h")),
+            "a link pointed elsewhere": ("UPDATE ref_links SET to_tag=?", (tag("h"),), lambda: st.get("fact", "a")),
+            "a flipped byte": (lambda t: t._x("UPDATE ref_entries SET body=? WHERE tag=?", (flip(t, tag("a")), tag("a"))), (), lambda: st.get("fact", "a")),
+        }
+        for why, (sql, args, read) in cases.items():
+            restore()
+            read()  # untouched, it opens
+            self.tamper(sql, args)
+            with self.assertRaises(refcrypt.CryptoError, msg=why):
+                read()
+        restore()
+        self.assertEqual(st.get("fact", "a")["links"][0]["to"], "fact/b")
+
+
+@unittest.skipUnless(PG_URL and HAS_CRYPTO, "set HIROBA_TEST_DATABASE_URL to a throwaway database (and install cryptography) to run these")
+class SealedPgStoreTest(SealedContract, unittest.TestCase):
+    SCHEMAS = ("hiroba_sealed_t", "hiroba_sealed_o")
+
+    def drop(self):
+        import psycopg
+        with psycopg.connect(PG_URL, autocommit=True) as c:
+            for s_ in self.SCHEMAS:
+                c.execute(f"DROP SCHEMA IF EXISTS {s_} CASCADE")
+
+    def store(self):
+        self.drop()
+        self.addCleanup(self.drop)
+        return sealed_store(ref_sealed.PgRows(PG_URL, self.SCHEMAS[0]), self.vault)
+
+    def other(self, cross=False):
+        return sealed_store(ref_sealed.PgRows(PG_URL, self.SCHEMAS[1]), self.vault, cross=cross)
+
+    def raw(self):
+        import psycopg
+        with psycopg.connect(PG_URL) as c:
+            rows = [c.execute(f"SELECT * FROM {self.SCHEMAS[0]}.{t}").fetchall() for t in ("ref_meta", "ref_entries", "ref_links", "ref_history")]
+        return repr(rows).encode()
+
+    def test_the_schema_is_the_spaces_own_and_a_plain_one_is_refused(self):
+        import psycopg
+        self.st.put("fact", "a", "A")
+        with self.assertRaises(ref.LayoutRefused):
+            ref.PgStore(PG_URL, schema=self.SCHEMAS[0], cross=True)
+        with self.assertRaises(ref.LayoutRefused):
+            ref.PgStore(PG_URL, read_only=True, schema=self.SCHEMAS[0], cross=True)
+        ref.PgStore(PG_URL, schema=self.SCHEMAS[1], cross=True).put("fact", "p", "Plain")
+        with self.assertRaises(ref.LayoutRefused):
+            self.other()
+        with psycopg.connect(PG_URL) as c:
+            cols = {r[0]: r[1] for r in c.execute("SELECT column_name, data_type FROM information_schema.columns "
+                                                  "WHERE table_schema=%s AND table_name='ref_entries'", (self.SCHEMAS[0],))}
+        self.assertEqual((cols["head"], cols["updated_at"]), ("bytea", "timestamp with time zone"))
+        self.assertNotIn("id", cols)
+
+
+@needs_crypto
+class RefcryptTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    # -- known answers --
+
+    def test_aes_gcm_and_argon2id_known_answers(self):
+        # NIST GCM test cases 13 and 14 (AES-256, zero key and nonce), in this store's framing: 0x01 | nonce | ct | tag.
+        self.assertEqual(refcrypt.seal(bytes(32), b"", b"", _nonce=bytes(12)), b"\x01" + bytes(12) + bytes.fromhex("530f8afbc74536b9a963b4f1c4cb738b"))
+        self.assertEqual(refcrypt.seal(bytes(32), bytes(16), b"", _nonce=bytes(12)),
+                         b"\x01" + bytes(12) + bytes.fromhex("cea7403d4d606b6e074ec5d3baf39d18" "d0d1c8a799996bf0265b98b5d48ab919"))
+        # RFC 9106, 5.3: Argon2id.
+        self.assertEqual(refcrypt.argon2id(b"\x01" * 32, b"\x02" * 16, 32, 3, 4, secret=b"\x03" * 8, ad=b"\x04" * 12).hex(),
+                         "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+
+    def test_associated_data_and_tags_are_pinned_byte_for_byte(self):
+        # Stored rows must open in every later version: the exact bytes of each associated data list and tag input.
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        self.assertEqual(refcrypt.wrap_ad("h1", "work", "dek", 2), b'["hiroba-wrap",1,"h1","work","dek",2]')
+        self.assertEqual(refcrypt.check_ad("h1"), b'["hiroba-check",1,"h1"]')
+        self.assertEqual(refcrypt.slot_ad("h1", "passphrase", "passphrase-1"), b'["hiroba-slot",1,"h1","passphrase","passphrase-1"]')
+        ad = refcrypt.row_ad("work", "ref_entries", "head", "fact", "t", 3, "active", 1)
+        self.assertEqual(ad, b'["hiroba-ref",1,"work","ref_entries","head","fact","t",3,"active",1]')
+        self.assertEqual(refcrypt.canon(["手順"]), b'["\\u624b\\u9806"]')
+        with self.assertRaises(TypeError):
+            refcrypt.canon([True])
+        key, ik = bytes(range(32)), bytes(range(32, 64))
+        sk = refcrypt.SpaceKeys("h1", "work", ik, {1: key}, 1)
+        dek, blob = sk.seal(b"hello", "ref_entries", "head", "fact", "t", 3, "active")
+        self.assertEqual((dek, blob[:1], len(blob)), (1, b"\x01", 1 + 12 + 5 + 16))
+        self.assertEqual(AESGCM(key).decrypt(blob[1:13], blob[13:], ad), b"hello")
+        self.assertEqual(sk.tag("entry", "fact", "x"),
+                         hmac.new(ik, b'["hiroba-tag","work","entry","fact","x"]', hashlib.sha256).hexdigest())
+        self.assertEqual(sk.meta_check(), hmac.new(ik, b'["hiroba-meta",1,"h1","work"]', hashlib.sha256).hexdigest())
+
+    def test_nonces_come_from_the_os_and_never_repeat(self):
+        blobs = {refcrypt.seal(bytes(32), b"same", b"ad")[1:13] for _ in range(2000)}
+        self.assertEqual(len(blobs), 2000)
+        with mock.patch.object(refcrypt.os, "urandom", lambda n: b"\x07" * n) as _:
+            self.assertEqual(refcrypt.seal(bytes(32), b"x", b"")[1:13], b"\x07" * 12)
+
+    # -- tamper --
+
+    def test_a_changed_or_moved_ciphertext_fails(self):
+        key = os.urandom(32)
+        ad = refcrypt.row_ad("work", "ref_entries", "body", "fact", "t", 1, "active", 1)
+        blob = refcrypt.seal(key, b"secret words", ad)
+        self.assertEqual(refcrypt.unseal(key, blob, ad), b"secret words")
+        others = [refcrypt.row_ad(*a) for a in (
+            ("personal", "ref_entries", "body", "fact", "t", 1, "active", 1), ("work", "ref_history", "body", "fact", "t", 1, "active", 1),
+            ("work", "ref_entries", "head", "fact", "t", 1, "active", 1), ("work", "ref_entries", "body", "rule", "t", 1, "active", 1),
+            ("work", "ref_entries", "body", "fact", "u", 1, "active", 1), ("work", "ref_entries", "body", "fact", "t", 2, "active", 1),
+            ("work", "ref_entries", "body", "fact", "t", 1, "retired", 1), ("work", "ref_entries", "body", "fact", "t", 1, "active", 2))]
+        for i, other in enumerate(others):
+            with self.assertRaises(refcrypt.CryptoError, msg=i):
+                refcrypt.unseal(key, blob, other)
+        for i in range(len(blob)):
+            bad = bytearray(blob)
+            bad[i] ^= 1
+            with self.assertRaises(refcrypt.CryptoError, msg=i):
+                refcrypt.unseal(key, bytes(bad), ad)
+        for bad in (blob[:-1], blob[:20], b"", b"\x02" + blob[1:]):
+            with self.assertRaises(refcrypt.CryptoError):
+                refcrypt.unseal(key, bad, ad)
+        with self.assertRaises(refcrypt.CryptoError):
+            refcrypt.unseal(os.urandom(32), blob, ad)
+
+    # -- keys.json --
+
+    def test_keys_json_holds_only_wrapped_keys_and_checks_the_master_key(self):
+        mk = os.urandom(32)
+        kf = refcrypt.KeyFile.create(self.dir / "keys.json", mk)
+        kf.add_space(mk, "work")
+        kf.add_passphrase(mk, "correct horse battery", FAST_KDF)
+        _, rtext = kf.add_recovery(mk)
+        kf.save()
+        path = self.dir / "keys.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        kf = refcrypt.KeyFile.load(path)
+        sk = kf.space_keys(mk, "work")
+        raw = path.read_bytes()
+        for secret in (mk, sk._ik, sk._deks[1], refcrypt.recovery_key(rtext)):
+            for form in (secret, secret.hex().encode(), refcrypt._b64(secret).encode()):
+                self.assertNotIn(form, raw)
+        self.assertTrue(kf.check(mk))
+        self.assertFalse(kf.check(os.urandom(32)))
+        self.assertFalse(kf.check(b"short"))
+        with self.assertRaises(refcrypt.CryptoError):
+            kf.space_keys(os.urandom(32), "work")  # caught by the check value, before anything is unwrapped
+        with self.assertRaises(refcrypt.KeyFileError):
+            kf.space_keys(mk, "nope")
+        # A wrapped key moved to another space or number doesn't open.
+        kf.add_space(mk, "other")
+        kf.spaces["other"]["ik"] = kf.spaces["work"]["ik"]
+        with self.assertRaises(refcrypt.CryptoError):
+            kf.space_keys(mk, "other")
+        kf.spaces["work"]["dek"]["2"] = kf.spaces["work"]["dek"]["1"]
+        with self.assertRaises(refcrypt.CryptoError):
+            kf.space_keys(mk, "work")
+
+    def test_slots_give_the_master_key_back_and_nothing_else(self):
+        mk = os.urandom(32)
+        kf = refcrypt.KeyFile.create(self.dir / "keys.json", mk)
+        sid = kf.add_passphrase(mk, "correct horse battery", FAST_KDF)
+        slot = next(s for s in kf.slots if s["id"] == sid)
+        self.assertEqual((slot["memory_kib"], slot["iterations"], slot["lanes"], slot["kdf"]), (8192, 1, 1, "argon2id"))
+        rid, rtext = kf.add_recovery(mk)
+        self.assertEqual((sid, rid), ("passphrase-1", "recovery-1"))
+        self.assertEqual(kf.unlock_passphrase("correct horse battery"), mk)
+        self.assertIsNone(kf.unlock_passphrase("wrong horse battery"))
+        self.assertEqual(kf.unlock_recovery(rtext), mk)
+        self.assertEqual(kf.unlock_recovery(rtext.lower().replace("-", " ")), mk)  # retyped loosely
+        self.assertIsNone(kf.unlock_recovery(refcrypt.recovery_text(os.urandom(32))))
+        self.assertIsNone(kf.unlock_recovery("not a key"))
+        self.assertEqual(len(rtext.replace("-", "")), 52)
+        # The default parameters are the ones measured on the Pi: 256 MiB, 3 passes, 4 lanes.
+        self.assertEqual(refcrypt.ARGON2_DEFAULT, {"memory_kib": 262144, "iterations": 3, "lanes": 4})
+        # A slot moved under another id doesn't open; the last slot can't be removed.
+        kf.slots[0]["id"] = "passphrase-9"
+        self.assertIsNone(kf.unlock_passphrase("correct horse battery"))
+        kf.remove_slot("passphrase-9")
+        with self.assertRaises(refcrypt.KeyFileError):
+            kf.remove_slot("recovery-1")
+        with self.assertRaises(refcrypt.CryptoError):
+            kf.add_passphrase(mk, "x", {"memory_kib": 1})
+
+    def test_rotation_new_dek_for_new_writes_and_a_new_master_key_rewraps(self):
+        mk = os.urandom(32)
+        kf = refcrypt.KeyFile.create(self.dir / "keys.json", mk)
+        kf.add_space(mk, "work")
+        kf.add_passphrase(mk, "correct horse battery", FAST_KDF)
+        kf.save()
+        vault = refcrypt.Vault(self.dir / "keys.json", refcrypt.StaticSource(mk))
+        vault.RECHECK = 0
+        st = sealed_store(ref_sealed.MemoryRows(), vault)
+        st.put("fact", "old", "Old", "sealed under DEK 1")
+        st.search("old")
+        self.assertEqual(len(st._cache), 1)
+        self.assertEqual(kf.rotate_dek(mk, "work"), 2)
+        kf.save()
+        st.put("fact", "new", "New", "sealed under DEK 2")
+        self.assertEqual(len(st._cache), 0)  # keys reloaded: what was decrypted under the old ones is gone
+        self.assertEqual({r["dek"] for r in st.db.entries.values()}, {1, 2})
+        self.assertEqual(st.get("fact", "old")["body"], "sealed under DEK 1")
+        # A new master key: the space keys are re-wrapped, the old slots go, the old key is refused.
+        new = os.urandom(32)
+        self.assertEqual(kf.rewrap(mk, new), 1)
+        kf.add_passphrase(new, "another passphrase", FAST_KDF)
+        kf.save()
+        with self.assertRaises(refcrypt.CryptoError):
+            st.get("fact", "old")  # the hub still holds the old key, which keys.json no longer takes
+        vault.source = refcrypt.StaticSource(new)
+        self.assertEqual(st.get("fact", "new")["body"], "sealed under DEK 2")
+        self.assertEqual(refcrypt.KeyFile.load(self.dir / "keys.json").unlock_passphrase("another passphrase"), new)
+
+    def test_a_row_whose_sealed_id_isnt_its_tag_is_refused(self):
+        # Beyond the associated data: what a row decrypts to must be the entry, link or version its clear columns name
+        # (a writer bug, or a row sealed for another id, never shows as this one).
+        _, vault = sealed_vault(self.dir)
+        st = sealed_store(ref_sealed.MemoryRows(), vault)
+        st.put("fact", "a", "A")
+        st.put("fact", "b", "B")
+        st.put("fact", "b", "B2", version=1)
+        st.link("fact/a", "about", "fact/b")
+        sk = st._sk()
+        ta, tb = sk.tag("entry", "fact", "a"), sk.tag("entry", "fact", "b")
+        row = st.db.entries[("fact", ta)]
+        _, row["head"] = sk.seal(json.dumps({"id": "b", "title": "B", "fields": {}, "source": {}}).encode(), "ref_entries", "head", "fact", ta, 1, "active")
+        st.drop_cache()
+        with self.assertRaises(refcrypt.CryptoError):
+            st.get("fact", "a")
+        link = next(iter(st.db.links.values()))
+        _, link["sealed"] = sk.seal(json.dumps({"from": "fact/a", "rel": "other", "to": "fact/b"}).encode(), "ref_links", "sealed",
+                                    "fact", link["tag"], 0, "", st._link_extra(link))
+        with self.assertRaises(refcrypt.CryptoError):
+            st.get("fact", "b")
+        h = st.db.history[("fact", tb)][1]
+        _, h["sealed"] = sk.seal(json.dumps({"kind": "fact", "id": "a", "version": 1}).encode(), "ref_history", "sealed", "fact", tb, 1, "")
+        with self.assertRaises(refcrypt.CryptoError):
+            st.versions("fact", "b")
+
+    def test_the_cache_is_bounded_keyed_by_version_and_dropped_on_lock(self):
+        _, vault = sealed_vault(self.dir)
+        st = sealed_store(ref_sealed.MemoryRows(), vault)
+        st.put("fact", "a", "A", "v1")
+        st.search("")
+        st.put("fact", "a", "A", "v2", version=1)
+        self.assertEqual(st.search("v2")[0]["snippet"], "v2")  # a new version is fetched, never the cached v1
+        with mock.patch.object(ref_sealed, "CACHE_MAX", 5):
+            for i in range(20):
+                st.put("fact", f"f{i}", "F", "x")
+            st.search("")
+            self.assertEqual(len(st._cache), 5)
+        # A decision's 64 KB body is never kept: a search holds its head and excerpt only.
+        st.put("decision", "d", "D", "Go line: x\n" + "y" * 60000, max_body=ref.MAX_CARD_BODY)
+        st.search("", kind="decision")
+        tag = st._sk().tag("entry", "decision", "d")
+        self.assertIsNone(st._cache[("work", "decision", tag, 1)]["body"])
+        self.assertEqual(len(st.get("decision", "d")["body"]), len("Go line: x\n") + 60000)
+        vault.lock()
+        self.assertEqual(len(st._cache), 0)
+        vault.source = refcrypt.StaticSource(None)
+        with self.assertRaises(refcrypt.Locked):
+            st.search("")
+        with self.assertRaises(refcrypt.Locked):  # locked at open: the store doesn't open (the hub retries)
+            sealed_store(ref_sealed.MemoryRows(), vault)
+
+    def test_a_damaged_or_missing_keys_json_is_refused_with_what_to_do(self):
+        path = self.dir / "keys.json"
+        with self.assertRaises(refcrypt.KeyFileError) as cm:
+            refcrypt.KeyFile.load(path)
+        self.assertIn("serve.py keys init", str(cm.exception))
+        mk = os.urandom(32)
+        kf = refcrypt.KeyFile.create(path, mk)
+        kf.add_space(mk, "work")
+        kf.save()
+        good = json.loads(path.read_text())
+        for why, bad in (("not json", "{"), ("format", {**good, "format": 2}), ("no hub", {**good, "hub": ""}),
+                         ("check", {**good, "check": "!!"}), ("dek", {**good, "spaces": {"work": {**good["spaces"]["work"], "current": 3}}}),
+                         ("slot", {**good, "slots": [{"id": "p", "type": "passphrase", "wrapped": "AA==", "salt": "AA==", "memory_kib": 1, "iterations": 1, "lanes": 1}]})):
+            path.write_text(bad if isinstance(bad, str) else json.dumps(bad))
+            with self.assertRaises(refcrypt.KeyFileError, msg=why) as cm:
+                refcrypt.KeyFile.load(path)
+            self.assertIn("damaged", str(cm.exception))
+
+    def test_secrets_never_print(self):
+        mk = refcrypt.Secret(os.urandom(32))
+        for s_ in (repr(mk), str(mk), f"{mk}", f"{mk!r}", repr([mk]), repr(refcrypt.SpaceKeys("h", "work", mk, {1: mk}, 1))):
+            self.assertNotIn(mk.hex(), s_)
+            self.assertNotIn(repr(bytes(mk)), s_)
+        kf = refcrypt.KeyFile.create(self.dir / "keys.json", mk)
+        for call in (lambda: kf.space_keys(mk, "work"), lambda: kf.add_space(os.urandom(32), "w"),
+                     lambda: refcrypt.unseal(mk, b"\x01" + bytes(40), b"")):
+            try:
+                call()
+            except refcrypt.CryptoError as e:
+                self.assertNotIn(mk.hex(), str(e) + repr(e.args))
+
+    # -- key sources --
+
+    def serve_socket(self, payloads):
+        """A unix socket that sends each payload to one connection, then closes it, as the host's socket unit does."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "k.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def run():
+            for p in payloads:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    c.sendall(p)
+        threading.Thread(target=run, daemon=True).start()
+        return path
+
+    def test_the_socket_source_reads_32_bytes_or_none_and_refuses_the_rest(self):
+        key = os.urandom(32)
+        path = self.serve_socket([key, b"", b"x" * 31, b"x" * 33, b"x" * 500])
+        src = refcrypt.source_from_spec("socket:" + path)
+        self.assertEqual(src.fetch(), key)
+        self.assertIsNone(src.fetch())  # no key on the host yet: locked
+        for n in (31, 33, "too many"):
+            with self.assertRaises(refcrypt.KeySourceError) as cm:
+                src.fetch()
+            self.assertIn(f"sent {n} bytes", str(cm.exception))
+        with self.assertRaises(refcrypt.KeySourceError) as cm:
+            refcrypt.SocketSource(str(self.dir / "nothing.sock")).fetch()
+        self.assertIn("can't reach the key socket", str(cm.exception))
+        for bad in ("file:/run/hiroba/mk", "socket:relative", "keychain", ""):
+            with self.assertRaises(ValueError):
+                refcrypt.source_from_spec(bad)
+
+    def test_the_vault_starts_locked_opens_when_the_key_comes_and_refuses_a_wrong_one(self):
+        mk, _ = sealed_vault(self.dir)
+        path = self.serve_socket([b"", b"", mk, os.urandom(32)])
+        vault = refcrypt.Vault(self.dir / "keys.json", refcrypt.SocketSource(path))
+        self.assertEqual(vault.unlock(), "locked")
+        with self.assertRaises(refcrypt.Locked):
+            vault.space_keys("work")
+        self.assertEqual(vault.space_keys("work").space, "work")  # asked again: the key came
+        vault.lock()
+        with self.assertRaises(refcrypt.CryptoError) as cm:
+            vault.unlock()
+        self.assertIn("isn't this hub's master key", str(cm.exception))
+
+    # -- serve.py keys --
+
+    def keys(self, *argv, stdin="", spaces=("work",), source=None):
+        out, err = io.StringIO(), io.StringIO()
+        code = refcrypt.cli(list(argv), self.dir / "keys.json", list(spaces), source, io.StringIO(stdin), out, err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_keys_cli_init_status_slots_and_rotation(self):
+        pw = "correct horse battery"
+        code, out, err = self.keys("init", "--kdf-memory", "8", stdin=f"{pw}\n{pw}\n")
+        self.assertEqual(code, 0, err)
+        rtext = re.search(r"\n    ([A-Z2-7-]{60,})\n", out).group(1)
+        path = self.dir / "keys.json"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        kf = refcrypt.KeyFile.load(path)
+        mk = kf.unlock_passphrase(pw)
+        self.assertEqual(kf.unlock_recovery(rtext), mk)
+        self.assertEqual(list(kf.spaces), ["work"])
+        self.assertEqual(self.keys("init", stdin=f"{pw}\n{pw}\n")[0], 1)  # never over an existing file
+        code, out, _ = self.keys("status", source=refcrypt.StaticSource(mk))
+        self.assertIn("space work: data keys 1, writing with 1", out)
+        self.assertIn("slot passphrase-1: passphrase, argon2id 8 MiB", out)
+        self.assertIn("key source: in memory: has the key", out)
+        self.assertNotIn(rtext, out)
+        self.assertIn("locked: no key yet", self.keys("status", source=refcrypt.StaticSource(None))[1])
+        self.assertIn("WRONG KEY", self.keys("status", source=refcrypt.StaticSource(os.urandom(32)))[1])
+        # Changes need the key: from the source, else a passphrase or the recovery key on stdin.
+        self.assertEqual(self.keys("rotate", "--space", "work", stdin="wrong guess\n")[0], 1)
+        code, out, err = self.keys("rotate", "--space", "work", stdin=rtext.lower() + "\n")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(refcrypt.KeyFile.load(path).spaces["work"]["current"], 2)
+        self.assertEqual(self.keys("add-space", "client", source=refcrypt.StaticSource(mk))[0], 0)
+        code, out, err = self.keys("add-passphrase", "--kdf-memory", "8", stdin=f"{pw}\nsecond passphrase\nsecond passphrase\n")
+        self.assertEqual((code, "passphrase-2" in out), (0, True), err)
+        self.assertEqual(self.keys("remove-slot", "passphrase-1")[0], 0)
+        self.assertEqual(refcrypt.KeyFile.load(path).unlock_passphrase("second passphrase"), mk)
+        code, out, err = self.keys("add-recovery", source=refcrypt.StaticSource(mk))
+        self.assertIn("recovery-2", out)
+        # A new master key: every space key re-wrapped; the old key and old slots no longer open it.
+        with mock.patch.object(refcrypt, "ARGON2_DEFAULT", FAST_KDF):
+            code, out, err = self.keys("rotate", "--master", source=refcrypt.StaticSource(mk), stdin="third passphrase\nthird passphrase\n")
+        self.assertEqual(code, 0, err)
+        kf = refcrypt.KeyFile.load(path)
+        new = kf.unlock_passphrase("third passphrase")
+        self.assertTrue(new and new != mk and not kf.check(mk))
+        self.assertEqual([s["id"] for s in kf.slots], ["passphrase-1", "recovery-1"])
+        self.assertEqual(set(kf.spaces), {"work", "client"})
+        kf.space_keys(new, "work")
+        self.assertIn("later version", self.keys("rotate", "--space", "work", "--reencrypt")[2])
+        self.assertIn("neither", self.keys("init", "--no-passphrase", "--no-recovery")[2])
 
 
 if __name__ == "__main__":
