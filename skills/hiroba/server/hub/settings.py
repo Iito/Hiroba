@@ -120,6 +120,7 @@ def migrate_lan() -> None:
 def default_settings() -> dict:
     return {
         "session_forget_days": ids.FORGET_DAYS,
+        "push_titles": True,
         "appearance": {"logo": default_logo()},
         "features": {k: v[2] for k, v in FEATURES.items()},
         "voice": {"sender": "", "tone": "persona", "language": "", "instructions": ""},
@@ -134,6 +135,8 @@ def load_settings() -> dict:
     out["other_machines"] = lan_open()
     out["session_forget_days"] = _forget_days_of(saved.get("session_forget_days")) or ids.FORGET_DAYS
     out["appearance"]["logo"] = logo_colour()
+    if isinstance(saved.get("push_titles"), bool):
+        out["push_titles"] = saved["push_titles"]
     for k in out["features"]:
         if isinstance(saved.get("features", {}).get(k), bool):
             out["features"][k] = saved["features"][k]
@@ -240,6 +243,10 @@ def clean_settings(body) -> dict:
         if not isinstance(body["other_machines"], bool):
             raise ValueError("other_machines must be true or false")
         cur["other_machines"] = body["other_machines"]
+    if "push_titles" in body:
+        if not isinstance(body["push_titles"], bool):
+            raise ValueError("push_titles must be true or false")
+        cur["push_titles"] = body["push_titles"]
     if "session_forget_days" in body:
         days = _forget_days_of(body["session_forget_days"])
         if days is None:

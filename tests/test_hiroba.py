@@ -5105,14 +5105,14 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / "backlog").mkdir(exist_ok=True)
         (self.tmp / "backlog" / "a task.md").write_text("x")  # task notes aren't waiting on anyone
         self.assertEqual(self.s.push_watch_once(), ["slack/reply to ana.md"])
-        self.assertEqual(sent[-1][1]["body"], "reply to ana")
-        self.assertEqual(sent[-1][1]["url"], "/slack/reply%20to%20ana.md")
+        self.assertEqual(sent[-1][1]["body"], "1 new card")  # the title comes later, from /api/push/latest
+        self.assertEqual(sent[-1][1]["url"], "/")
         self.assertEqual(self.s.push_watch_once(), [])  # once
         for n in ("a", "b"):
             (self.tmp / "decisions").mkdir(exist_ok=True)
             (self.tmp / "decisions" / f"[decision] {n}.md").write_text("## Decision\nx\n")
         self.s.push_watch_once()
-        self.assertEqual(sent[-1][1]["title"], "Hiroba · 2 new cards")
+        self.assertEqual(sent[-1][1]["body"], "2 new cards")
         self.assertEqual(len(sent), 2)
 
     @needs_crypto
@@ -8546,20 +8546,101 @@ class HirobaTest(unittest.TestCase):
         self.verdict(fr, "F2")
         self.assertEqual(st.index()["counts"].get("decision"), 1)  # only the report with questions
 
+    CANARY = "Zq9-canary-title"
+
+    def test_a_push_payload_carries_no_card_text(self):
+        push = importlib.import_module("hub.push")
+        one = self.put("findings/" + self.CANARY + " one.md", self.FINDINGS)
+        two = self.put("slack/" + self.CANARY + " two.md", "## Draft\nhi\n")
+        for new in ([one], [two], [one, two]):
+            raw = json.dumps(push.card_notice(new)).encode()
+            for bad in (self.CANARY, "canary", "findings", "Findings", "slack", "Slack", ".md", "high", "Draft"):
+                self.assertNotIn(bad.encode(), raw, (bad, new))
+        self.assertEqual(push.card_notice([one]), {"title": "Hiroba", "body": "1 new card", "url": "/", "tag": "hiroba-card"})
+        self.assertEqual(push.card_notice([one, two])["body"], "2 new cards")
+
+    @needs_crypto
+    def test_what_the_watcher_sends_has_no_title_or_path(self):
+        sent = self.fake_push()
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.s.push_watch_once()
+        self.put("slack/" + self.CANARY + ".md", "## Draft\nhi\n")
+        self.s.push_watch_once()
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn(b"canary", json.dumps(sent[0][1]).lower().encode())
+        self.assertNotIn(b"slack", json.dumps(sent[0][1]).lower().encode())
+
+    @needs_crypto
+    def test_push_latest_gives_the_reviewer_the_titles_and_no_one_else(self):
+        self.fake_push()
+        self.s.config.TOKEN = "secret-abc"
+        key = self.paired_key("laptop", "10.0.0.9")  # before the passcode: approving needs no sign-in yet
+        ck = self.signed_in()
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.s.push_watch_once()
+        self.put("slack/" + self.CANARY + ".md", "## Draft\nhi\n")
+        self.s.push_watch_once()
+        code, out = self.call("GET", "/api/push/latest", headers=ck)
+        self.assertEqual(code, 200)
+        d = json.loads(out.split("\r\n\r\n", 1)[1])
+        self.assertEqual(d["body"], self.CANARY)
+        self.assertEqual(d["url"], "/slack/" + self.CANARY + ".md")
+        self.assertIn("no-store", out)
+        # Not an agent token, not a paired machine's key, not a visitor with nothing; from this machine or another.
+        for ip in ("127.0.0.1", "10.0.0.9"):
+            for h in ({"Authorization": "Bearer secret-abc"}, {"Authorization": f"Bearer {key}"}, {}):
+                code, out = self.call("GET", "/api/push/latest", ip=ip, headers=h)
+                self.assertEqual(code, 401, (ip, h))
+                self.assertNotIn(self.CANARY, out)
+        # Cards that were deleted since leave nothing to show.
+        (self.tmp / "slack" / (self.CANARY + ".md")).unlink()
+        self.assertEqual(json.loads(self.call("GET", "/api/push/latest", headers=ck)[1].split("\r\n\r\n", 1)[1]), {})
+
+    @needs_crypto
+    def test_push_latest_survives_a_restart_and_follows_the_titles_setting(self):
+        self.fake_push()
+        ck = self.signed_in()
+        self.s.push_subscribe(self.PUSH_SUB, "Chrome on Mac")
+        self.s.push_watch_once()
+        self.put("slack/" + self.CANARY + ".md", "## Draft\nhi\n")
+        self.s.push_watch_once()
+        self.assertEqual(json.loads((self.tmp / ".review" / "push.json").read_text())["last"], ["slack/" + self.CANARY + ".md"])  # on disk, not in memory
+        get = lambda: json.loads(self.call("GET", "/api/push/latest", headers=ck)[1].split("\r\n\r\n", 1)[1])
+        self.assertTrue(self.s.load_settings()["push_titles"])  # on by default
+        self.assertIn(self.CANARY, get()["body"])
+        page = self.call("GET", "/settings/notifications", headers=ck)[1]
+        self.assertIn("id='pusht' onchange='pushTitles(this)' checked", page)
+        self.assertEqual(self.call("POST", "/api/settings", {"push_titles": "no"}, headers={**ck, **self.PAGE_FETCH})[0], 400)
+        self.assertEqual(self.call("POST", "/api/settings", {"push_titles": False}, headers={**ck, **self.PAGE_FETCH})[0], 200)
+        self.assertFalse(self.s.load_settings()["push_titles"])  # read back from settings.json
+        self.assertEqual(get(), {})
+        self.assertNotIn(self.CANARY, self.call("GET", "/api/push/latest", headers=ck)[1])
+        self.assertNotIn("id='pusht' onchange='pushTitles(this)' checked", self.call("GET", "/settings/notifications", headers=ck)[1])
+        self.assertEqual(self.call("POST", "/api/settings", {"push_titles": True}, headers={**ck, **self.PAGE_FETCH})[0], 200)
+        self.assertIn(self.CANARY, get()["body"])
+
+    def test_the_service_worker_shows_the_generic_push_then_fetches_titles_if_it_can(self):
+        sw = (SERVER / "static" / "sw.js").read_text()
+        self.assertIn("/api/push/latest", sw)
+        self.assertIn("credentials: 'same-origin'", sw)
+        push_part = sw[sw.index("addEventListener('push'"):sw.index("addEventListener('notificationclick'")]
+        self.assertIn("e.waitUntil(", push_part)
+        self.assertLess(push_part.index("showNotification"), push_part.index("titled(tag)"))  # generic first
+
     def test_push_labels_say_findings_and_report_with_their_counts(self):
         push = importlib.import_module("hub.push")
         f = self.put("findings/Review.md", self.FINDINGS)
-        self.assertEqual(push.card_notice([f])["title"], "Hiroba · Findings · 1 high")
+        self.assertEqual(push.card_detail([f])["title"], "Hiroba · Findings · 1 high")
         none = self.put("findings/Calm.md", "### F1. a\n### F2. b\n")
-        self.assertEqual(push.card_notice([none])["title"], "Hiroba · Findings")
+        self.assertEqual(push.card_detail([none])["title"], "Hiroba · Findings")
         r = self.put("reports/Why not teams.md", self.REPORT)
-        self.assertEqual(push.card_notice([r])["title"], "Hiroba · Report · 2 questions")
+        self.assertEqual(push.card_detail([r])["title"], "Hiroba · Report · 2 questions")
         one = self.put("reports/One.md", "**TL;DR:** x\n\n## Questions\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
-        self.assertEqual(push.card_notice([one])["title"], "Hiroba · Report · 1 question")
+        self.assertEqual(push.card_detail([one])["title"], "Hiroba · Report · 1 question")
         plain = self.put("reports/Plain.md", "**TL;DR:** quick\n\nbody\n")
-        self.assertEqual(push.card_notice([plain])["title"], "Hiroba · Report")
-        self.assertEqual(push.card_notice([r])["body"], "Why not teams")
-        self.assertEqual(push.card_notice([f, r])["title"], "Hiroba · 2 new cards")
+        self.assertEqual(push.card_detail([plain])["title"], "Hiroba · Report")
+        self.assertEqual(push.card_detail([r])["body"], "Why not teams")
+        self.assertEqual(push.card_detail([f, r])["title"], "Hiroba · 2 new cards")
 
     def test_board_py_finding_calls_the_hub(self):
         sys.path.insert(0, str(SERVER))

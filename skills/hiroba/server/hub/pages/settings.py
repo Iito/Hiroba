@@ -326,8 +326,8 @@ def passkeys_html() -> str:
 def notify_html() -> str:
     """Settings -> Notifications: the devices that get a push when a card lands, and turning it on here."""
     head = ("<h2 id='sec-notify'>Notifications</h2><p class='meta'>A notification on your phone or computer when an agent "
-            "puts a new card in the inbox. The message is encrypted for your device: the push service (Apple, Google, "
-            "Mozilla) only carries it.</p>")
+            "puts a new card in the inbox. The push itself says only \"Hiroba, 1 new card\", because Web Push encryption "
+            "is not safe against a quantum computer later.</p>")
     if config.DEV:
         return head + ("<div class='card'><div class='row2 none'><div class='t'><span>This is a dev hub: it sends no "
                        "notifications. The real inbox does.</span></div></div></div>")
@@ -342,12 +342,18 @@ def notify_html() -> str:
         f"<button class='sm danger' onclick=\"pushAct('remove','{esc(x.get('id') or '')}')\">Remove</button></div>"
         for x in push_subs()
     ) or "<div class='row2 none'><div class='t'><span>No device gets notifications yet.</span></div></div>"
+    titles = ("<div class='row2'><div class='t'><b>Show card titles in notifications</b><span>After the notification arrives, "
+              "this device fetches the card's title from the hub over HTTPS and shows it. Off: the notification stays generic "
+              "and the hub gives no titles.</span></div>" + "<label class='sw2'><input type='checkbox' id='pusht' onchange='pushTitles(this)'"
+              + (" checked" if load_settings()["push_titles"] else "") + "><span></span></label></div>")
     https = ", ".join(f"<a href='https://{esc(h)}/settings#sec-notify'>https://{esc(h)}</a>" for h in sorted(config.HOST_NAMES))
     where = (f"Open Settings at {https} to turn them on." if https else
              "They need this inbox on an HTTPS name (a proxy; ADMIN.md, \"Behind an HTTPS proxy\") or opened as localhost.")
     add = ("<div class='row2'><div class='t'><b>This device</b><span id='pushm'>Checking…</span></div>"
            "<button class='sm pri' id='pushon' hidden onclick='pushOn()'>Turn on here</button></div>")
     js = ("<script>const PJ={method:'POST',headers:{'Content-Type':'application/json'}};"
+          "async function pushTitles(e){const m=document.getElementById('pushm');const r=await fetch('/api/settings',{...PJ,body:JSON.stringify({push_titles:e.checked})});"
+          "if(!r.ok){e.checked=!e.checked;m.textContent='Not saved: '+await r.text()}}"
           "async function pushAct(a,id){if(a==='remove'&&!confirm('Stop notifications on this device?'))return;"
           "const r=await fetch('/api/push/'+a,{...PJ,body:JSON.stringify({id})});"
           "if(a==='test'){const o=r.ok?await r.json():{};document.getElementById('pushm').textContent=r.ok?(o.sent?'Test sent':'Not sent: the push service refused it'):await r.text()}else if(r.ok)location.reload()}"
@@ -367,7 +373,7 @@ def notify_html() -> str:
           "const reg=await navigator.serviceWorker.getRegistration('/');const sub=reg&&await reg.pushManager.getSubscription();"
           "if(sub&&Notification.permission==='granted'){m.textContent='On for this device.';return}"
           "m.textContent='Off on this device.';b.hidden=false})()</script>")
-    return head + f"<div class='card'>{rows}{add}</div>" + js
+    return head + f"<div class='card'>{titles}{rows}{add}</div>" + js
 
 
 def lan_html() -> str:

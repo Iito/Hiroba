@@ -39,7 +39,7 @@ from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEW
                           reviewer_login, reviewer_required, reviewer_session)
 from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allowed, copy_allowed, update_busy, update_channel,
                         update_request, update_status, update_write_queued)
-from hub.push import (push_keys, push_remove, push_send, push_subscribe)
+from hub.push import (push_keys, push_latest, push_remove, push_send, push_subscribe)
 from hub.refs import (REL_RE, _ref, _ref_lock, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, ref_store)
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, prod_go, rebuild, resolved_line, set_resolution, unanswered)
@@ -490,6 +490,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, (HERE / "static" / "sw.js").read_bytes(), "text/javascript; charset=utf-8")
         if url.path == "/manifest.webmanifest":  # lets a phone add the inbox to its Home Screen (iOS push needs that)
             return self.send(200, json.dumps(manifest()).encode(), "application/manifest+json")
+        if url.path == "/api/push/latest":
+            # The details a push left out, for the service worker. Only the reviewer's signed-in browser: it is
+            # in neither AGENT_PATHS nor SHARED_GETS, so admit() turns an agent key away (401) and allowed()
+            # refuses a paired machine's key from an address the allowlist doesn't cover.
+            if not self.browser_ok():
+                return self.send(401, b"Sign in first.", "text/plain")
+            return self.send(200, json.dumps(push_latest(), ensure_ascii=False).encode(), "application/json", {"Cache-Control": "no-store"})
         if url.path == "/api/push/key":
             if config.DEV:
                 return self.send(403, b"dev hub: notifications are off", "text/plain")
