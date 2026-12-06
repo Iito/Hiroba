@@ -144,9 +144,16 @@ def handed_socket():
 def main() -> None:
     if config.SPACES_ERROR:  # a policy the hub can't follow as written: stop, never guess (hub/config.py, spaces)
         sys.exit(f"refusing to start: {config.SPACES_ERROR}")
-    same = refs.check_spaces()  # two spaces that turn out to be one store (the same file or table): stop
+    # Encryption configured: the package, keys.json and the key are checked before anything opens (design 7.7). No key
+    # yet only keeps the sealed spaces closed; anything else stops the hub. Nothing falls back to a plain store.
+    why, note = refs.check_sealed()
+    if why:
+        sys.exit(f"refusing to start: {why}")
+    if note:
+        print(f"note: {note}", flush=True)
+    same = refs.check_spaces()  # two spaces that are one store, or a store sealed where the config says plain (or the reverse)
     if same:
-        sys.exit(f"refusing to start: spaces share a store: {same}")
+        sys.exit(f"refusing to start: {same}")
     if config.SPACES_CONF and not reviewer_required():
         print(f"WARNING: {SPACES_OPEN}. Set a reviewer passcode: python3 serve.py set-passcode", flush=True)
     _load_versions()
@@ -196,13 +203,25 @@ def main() -> None:
 
 USAGE = """usage: serve.py              serve the inbox (settings from the environment and the config file)
        serve.py set-passcode  set the reviewer passcode (reads it from the terminal)
+       serve.py keys ...      the keys of the sealed (encrypted) reference spaces: serve.py keys --help
        serve.py --help        this text
 """
+
+
+def cli_keys(argv: list) -> int:
+    """serve.py keys: keys.json and its unlock slots (refcrypt.cli). Secrets come from the terminal or stdin only."""
+    import refcrypt
+    if config.SPACES_ERROR:
+        sys.exit(f"keys: {config.SPACES_ERROR}")
+    source = refcrypt.source_from_spec(config.ENCRYPTION["key"]) if config.ENCRYPTION.get("key") else None
+    return refcrypt.cli(argv, config.KEYS_FILE, config.sealed_spaces(), source, sys.stdin, sys.stdout, sys.stderr)
 
 if __name__ == "__main__":
     if sys.argv[1:] in (["--help"], ["-h"]):
         print(USAGE, end="")
     elif sys.argv[1:] == ["set-passcode"]:
         cli_set_passcode()
+    elif sys.argv[1:2] == ["keys"]:
+        sys.exit(cli_keys(sys.argv[2:]))
     else:
         main()

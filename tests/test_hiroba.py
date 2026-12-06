@@ -3739,13 +3739,21 @@ class HirobaTest(unittest.TestCase):
             parse({"personal": {}}, card_space="work")
         with self.assertRaises(ValueError):
             parse(None, card_space="work")
-        # Encryption isn't built yet: a space or a block asking for it stops the hub, never stores it plain.
-        for raw, enc in (({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, None),
-                         ({"personal": {"encrypted": "yes"}}, None), (None, {"key": "keychain"}), ({"personal": {}}, {})):
-            with self.assertRaises(ValueError) as cm:
+        # A sealed space needs the encryption block that says where the key comes from; neither is ever guessed, and a
+        # space the hub can't seal stops it rather than being stored plain.
+        sock = {"key": "socket:/run/hiroba/key.sock"}
+        for raw, enc, said in (({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, None, "no \"encryption\" block"),
+                               ({"personal": {"encrypted": "yes"}}, sock, "true or false"),
+                               (None, {"key": "keychain"}, "socket:/absolute/path"), ({"personal": {}}, {}, "socket:/absolute/path"),
+                               ({"personal": {}}, {**sock, "file": "/x"}, "unknown setting file"),
+                               ({"personal": {}}, "socket:/x", "must be an object")):
+            with self.assertRaises(ValueError, msg=(raw, enc)) as cm:
                 parse(raw, enc)
-            self.assertIn("can't encrypt", str(cm.exception))
-        self.assertIn("work", parse({"personal": {}, "work": {"encrypted": False, "reads": ["personal"]}})["spaces"])
+            self.assertIn(said, str(cm.exception))
+        conf = parse({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, sock)
+        self.assertEqual({k: v["encrypted"] for k, v in conf["spaces"].items()}, {"personal": False, "work": True})
+        self.assertEqual(parse(None, sock), {})  # keys only, nothing sealed yet
+        self.assertFalse(parse({"personal": {}, "work": {"encrypted": False, "reads": ["personal"]}})["spaces"]["work"]["encrypted"])
         # Postgres: each space its own schema in the hub's database unless it names its own.
         loc = self.s.config._space_loc
         self.assertEqual(loc("work", {"database_url": "", "schema": ""}, "postgresql://h/db"), ("pg", "postgresql://h/db", "hiroba_work"))
@@ -3754,8 +3762,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(loc("work", {"database_url": "", "schema": ""}, "sqlite")[1], str(self.s.ROOT / ".review" / "reference.sqlite3.work"))
 
     def test_a_hub_refuses_to_start_on_a_spaces_policy_it_cant_follow(self):
-        for cfg, said in (({"spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}}, "can't encrypt"),
-                          ({"spaces": {"personal": {}}, "encryption": {"key": "keychain"}}, "can't encrypt"),
+        for cfg, said in (({"spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}}, "no \"encryption\" block"),
+                          ({"spaces": {"personal": {}}, "encryption": {"key": "keychain"}}, "socket:/absolute/path"),
                           ({"spaces": {"personal": {}, "a": {"reads": ["b"]}, "b": {"reads": ["a"]}}}, "circle"),
                           ({"spaces": {"work": {}}}, "needs \"personal\"")):
             (self.tmp / "bad.json").write_text(json.dumps(cfg))
@@ -5709,10 +5717,27 @@ class HirobaTest(unittest.TestCase):
     SPACE_CANARY = ("zq-canary-id", "ZQ canary title", "ZQ canary body", "zq-canary-rule", "ZQ canary rule", "zq-canary-decision",
               "ZQ canary shadow", "acme-work")
 
-    def spaces_hub(self):
-        """personal and acme-work, a key for each on one Mac, and the shared token. Returns (personal, work) key callers."""
+    def seal_keys(self, *spaces):
+        """keys.json with keys for `spaces`, and the hub's vault holding the master key (as from its key source)."""
+        import refcrypt
+        mk = os.urandom(32)
+        kf = refcrypt.KeyFile.create(self.s.config.KEYS_FILE, mk)
+        for sp in spaces:
+            kf.add_space(mk, sp)
+        kf.save()
+        refs = sys.modules["hub.refs"]
+        refs._vault["v"] = refcrypt.Vault(self.s.config.KEYS_FILE, refcrypt.StaticSource(mk))
+        self.s.config.ENCRYPTION = {"key": "socket:/nonexistent"}
+        return mk, refs._vault["v"]
+
+    def spaces_hub(self, sealed=False):
+        """personal and acme-work, a key for each on one Mac, and the shared token. Returns (personal, work) key callers.
+        sealed: acme-work is encrypted (ref_sealed.SealedStore), its keys in keys.json and the hub holding the key."""
         self.ref_on()
-        self.spaces({"personal": {}, self.WORK: {"name": "Work", "reads": ["personal"]}})
+        if sealed:
+            self.seal_keys(self.WORK)
+        self.spaces({"personal": {}, self.WORK: {"name": "Work", "reads": ["personal"], **({"encrypted": True} if sealed else {})}},
+                    **({"encryption": {"key": "socket:/nonexistent"}} if sealed else {}))
         pk, wk = "p" * 64, "w" * 64
         self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
                              {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
@@ -5786,8 +5811,21 @@ class HirobaTest(unittest.TestCase):
                                                              "sha": self.sha(d["path"])}, headers=self.PAGE_FETCH)[0], 200)
 
     def test_spaces_no_byte_of_a_work_entry_reaches_a_personal_caller(self):
+        self.no_byte_reaches_personal(sealed=False)
+
+    @needs_crypto
+    def test_spaces_no_byte_of_a_sealed_work_entry_reaches_a_personal_caller(self):
+        # The same battery with acme-work sealed: what a personal caller gets is unchanged, and the work store is never
+        # opened for it.
+        self.no_byte_reaches_personal(sealed=True)
+        refs = sys.modules["hub.refs"]
+        import ref_sealed
+        self.assertIsInstance(refs._spaces_ref[self.WORK]["store"], ref_sealed.SealedStore)
+        self.assertNotIsInstance(self.s.ref_store(), ref_sealed.SealedStore)
+
+    def no_byte_reaches_personal(self, sealed):
         self.maxDiff = None
-        P, W = self.spaces_hub()
+        P, W = self.spaces_hub(sealed)
         self.assertEqual(P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared", "body": "personal words"})[0], 200)
         W("POST", "/api/ref/fact/work-only", {"as": "w-sess", "title": "Some work fact"})  # the work store is open and busy
         refs = sys.modules["hub.refs"]
@@ -6106,6 +6144,241 @@ class HirobaTest(unittest.TestCase):
         # With a passcode set, it goes away.
         cookie = self.signed_in()
         self.assertNotIn("spaces_open", self.api("/api/settings", **cookie)["exposure"])
+
+    # ---------- sealed spaces (E1, E2): encrypted stores, keys.json, the start checks of design 7.7 ----------
+
+    def sealed_sqlite_hub(self):
+        """personal (plain) and acme-work (sealed) in SQLite files, a key for each; returns (P, W, vault)."""
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s._ref.update(store=None, err="", tried=0.0)
+        self.s.config.REF_ASYNC = False
+        self.mk, vault = self.seal_keys(self.WORK)
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"], "encrypted": True}}, encryption={"key": "socket:/nonexistent"})
+        pk, wk = "p" * 64, "w" * 64
+        self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
+                             {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
+        return (lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9"),
+                lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9"), vault)
+
+    @needs_crypto
+    def test_sealed_a_sealed_space_works_through_the_api_and_its_file_holds_no_plaintext(self):
+        import refcrypt
+        P, W, vault = self.sealed_sqlite_hub()
+        refs = sys.modules["hub.refs"]
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p", "title": "Personal fact"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/zq-canary-id", {"as": "w", "title": "ZQ canary title", "body": "ZQ canary body"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/zq-canary-id", {"as": "w", "title": "ZQ canary title", "body": "ZQ canary body v2", "version": 1})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/link", {"as": "w", "from": "fact/zq-canary-id", "rel": "about", "to": "fact/p1"})[0], 201)
+        e = W("GET", "/api/ref/fact/zq-canary-id")[1]
+        self.assertEqual((e["body"], e["space"], e["links"][0]["to"]), ("ZQ canary body v2", self.WORK, "fact/p1"))
+        self.assertEqual([h["ref"] for h in W("GET", "/api/ref?q=canary")[1]], ["fact/zq-canary-id"])
+        self.assertEqual([v["version"] for v in W("GET", "/api/ref/fact/zq-canary-id/versions")[1]], [1])
+        self.assertEqual(W("GET", "/api/ref/index")[1]["counts"]["fact"], 2)
+        self.assertEqual(P("GET", "/api/ref/fact/zq-canary-id")[0], 404)
+        work = self.tmp / ".review" / f"reference.sqlite3.{self.WORK}"
+        raw = b"".join(f.read_bytes() for f in work.parent.glob(work.name + "*")).lower()
+        self.assertTrue(raw.startswith(b"sqlite format 3"))
+        for word in (b"canary", b"zq-c", b"p1\x00", b"about"):
+            self.assertNotIn(word, raw)
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(work)) as c:  # the link's far end is in personal, as the clear columns say
+            self.assertEqual(c.execute("SELECT to_space FROM ref_links").fetchall(), [("personal",)])
+        # Locked (the key forgotten, the source with none): every view holding the sealed space answers 503, never
+        # its plain part alone; a personal view is served; the key's return opens it again.
+        vault.lock()
+        vault.source = refcrypt.StaticSource(None)
+        self.assertEqual(W("GET", "/api/ref?q=canary")[0], 503)
+        self.assertEqual(W("GET", "/api/ref?q=personal")[0], 503)
+        self.assertEqual(P("GET", "/api/ref?q=personal")[1][0]["ref"], "fact/p1")
+        self.assertIsNone(refs._spaces_ref[self.WORK]["store"])
+        vault.source = refcrypt.StaticSource(self.mk)
+        refs._spaces_ref[self.WORK]["tried"] = 0.0  # the 30 s retry, now
+        self.assertEqual(W("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
+
+    @needs_crypto
+    def test_sealed_a_store_whose_layout_isnt_what_the_config_says_is_refused(self):
+        refs = sys.modules["hub.refs"]
+        import ref as refmod
+        P, W, vault = self.sealed_sqlite_hub()
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work"})[0], 200)
+        self.assertEqual(refs.check_spaces(), "")
+        # The same store, configured plain: refused at start, never read as plain, never written to.
+        work = self.tmp / ".review" / f"reference.sqlite3.{self.WORK}"
+        before = work.read_bytes()
+        refs.ref_reset()
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"]}})
+        self.assertIn(f"a store isn't what the config says: {self.WORK}: LayoutRefused", refs.check_spaces())
+        self.assertEqual(W("GET", "/api/ref/fact/w1")[0], 503)
+        self.assertEqual(work.read_bytes(), before)
+        # A plain store configured sealed: refused the same way.
+        work.unlink()
+        refmod.SqliteStore(work, cross=True).put("fact", "w1", "Work, plain")
+        refs.ref_reset()
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"], "encrypted": True}}, encryption={"key": "socket:/x"})
+        self.assertIn("its store is a plain one", refs.check_spaces())
+        self.assertEqual(W("GET", "/api/ref/fact/w1")[0], 503)
+        self.assertTrue(refs._spaces_ref[self.WORK]["refused"])
+
+    def key_socket(self, payload):
+        """A unix socket that sends payload() to each connection and closes it: the host's socket unit, in a thread."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        path = os.path.join(d, "k.sock")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(8)
+        self.addCleanup(srv.close)
+
+        def run():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    c.sendall(payload())
+        threading.Thread(target=run, daemon=True).start()
+        return path
+
+    def start_hub(self, cfg: dict, env=None, wait=15.0):
+        """serve.py on a free port with this config: (exit code, or None while it serves, everything it printed)."""
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        (self.tmp / "hub.json").write_text(json.dumps(cfg))
+        serve_env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "hub.json"),
+                     "HIROBA_DATABASE_URL": "sqlite", "HIROBA_PORT": str(port), "HIROBA_HOST": "127.0.0.1", **(env or {})}
+        p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=serve_env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        said = []
+        reader = threading.Thread(target=lambda: said.extend(iter(p.stdout.readline, "")), daemon=True)
+        reader.start()
+        deadline = time.time() + wait
+        while time.time() < deadline and p.poll() is None and not any("Serving" in l for l in said):
+            time.sleep(0.05)
+        code = p.poll()
+        if code is None:
+            p.terminate()
+            p.wait(10)
+        reader.join(5)
+        p.stdout.close()
+        return code, "".join(said)
+
+    def fake_cryptography(self, version=None):
+        """A folder to put first on PYTHONPATH: no cryptography at all (version None), or one too old."""
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        pkg = d / "cryptography"
+        if version is None:
+            pkg.mkdir()
+            (pkg / "__init__.py").write_text("raise ImportError('no cryptography here')\n")
+        else:
+            (pkg / "hazmat" / "primitives" / "ciphers").mkdir(parents=True)
+            (pkg / "__init__.py").write_text(f"__version__ = {version!r}\n")
+            for sub in ("hazmat", "hazmat/primitives", "hazmat/primitives/ciphers"):
+                (pkg / sub / "__init__.py").touch()
+            (pkg / "hazmat" / "primitives" / "ciphers" / "aead.py").write_text("AESGCM = None\n")
+        return {"PYTHONPATH": str(d)}
+
+    @needs_crypto
+    def test_sealed_a_hub_with_encryption_refuses_to_start_on_each_finding_of_the_fail_closed_table(self):
+        import refcrypt
+        import ref_sealed
+        mk = os.urandom(32)
+        keys = self.tmp / ".review" / "keys.json"
+        kf = refcrypt.KeyFile.create(keys, mk)
+        kf.add_space(mk, "work")
+        kf.save()
+        good_key = self.key_socket(lambda: mk)
+        cfg = lambda sock, enc=True: {"spaces": {"personal": {}, "work": {"reads": ["personal"], **({"encrypted": True} if enc else {})}},
+                                      "encryption": {"key": f"socket:{sock}"}}
+        refused = []
+
+        def refuses(why, said, c=None, env=None):
+            code, out = self.start_hub(c or cfg(good_key), env)
+            self.assertNotEqual(code, None, (why, out))
+            self.assertNotEqual(code, 0, why)
+            self.assertIn("refusing to start: ", out, why)
+            self.assertIn(said, out, why)
+            for secret in (mk.hex(), repr(mk)):
+                self.assertNotIn(secret, out, why)
+            refused.append(why)
+
+        refuses("cryptography missing", "needs the cryptography package", env=self.fake_cryptography())
+        refuses("cryptography too old", "needs cryptography 44 or newer; this is 43.0.3", env=self.fake_cryptography("43.0.3"))
+        refuses("a key that fails the check value", "isn't this hub's master key", cfg(self.key_socket(lambda: os.urandom(32))))
+        refuses("a key source that sends garbage", "sent 5 bytes", cfg(self.key_socket(lambda: b"hello")))
+        refuses("a key source that isn't there", "can't reach the key socket", cfg(str(self.tmp / "absent.sock")))
+        keys.chmod(0o644)
+        refuses("keys.json readable by others", "chmod 600")
+        keys.chmod(0o600)
+        good = keys.read_bytes()
+        keys.write_text("{\"format\": 1")
+        refuses("keys.json damaged", "is damaged: not JSON")
+        keys.unlink()
+        refuses("keys.json missing", "is missing: make it with `serve.py keys init`")
+        keys.write_bytes(good)
+        keys.chmod(0o600)
+        refuses("a sealed space without keys", "holds no keys for the sealed space client",
+                {**cfg(good_key), "spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": True},
+                                             "client": {"reads": ["personal"], "encrypted": True}}, "card_space": "work"})
+        # The store's layout against the config: a sealed store configured plain, a plain store configured sealed.
+        vault = refcrypt.Vault(keys, refcrypt.StaticSource(mk))
+        work = self.tmp / ".review" / "reference.sqlite3.work"
+        ref_sealed.SealedStore(ref_sealed.SqliteRows(work), "work", lambda: vault.space_keys("work"), cross=True).put("fact", "w", "W")
+        refuses("a sealed store configured plain", "a store isn't what the config says: work: LayoutRefused", cfg(good_key, enc=False))
+        refuses("a sealed store configured plain, no encryption block", "a store isn't what the config says: work",
+                {"spaces": cfg(good_key, enc=False)["spaces"]})
+        for f in work.parent.glob(work.name + "*"):
+            f.unlink()
+        import ref as refmod
+        refmod.SqliteStore(work, cross=True).put("fact", "w", "W")
+        refuses("a plain store configured sealed", "its store is a plain one")
+        self.assertEqual(len(refused), 12)
+        for f in work.parent.glob(work.name + "*"):
+            f.unlink()
+        # The key arrives: it serves. No key yet (0 bytes): it serves too, with the sealed spaces closed and a note.
+        code, out = self.start_hub(cfg(good_key))
+        self.assertIsNone(code, out)
+        self.assertIn("Serving", out)
+        code, out = self.start_hub(cfg(self.key_socket(lambda: b"")))
+        self.assertIsNone(code, out)
+        self.assertIn("note: the reference's sealed spaces are locked", out)
+
+    def test_sealed_a_hub_that_seals_nothing_starts_without_cryptography(self):
+        # No encryption anywhere: nothing of refcrypt runs and the cryptography package isn't needed, spaces or not.
+        for cfg in ({}, {"spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": False}}}):
+            code, out = self.start_hub(cfg, self.fake_cryptography())
+            self.assertIsNone(code, out)
+            self.assertNotIn("refusing", out)
+        self.assertFalse((self.tmp / ".review" / "keys.json").exists())
+
+    @needs_crypto
+    def test_sealed_serve_py_keys_reads_secrets_from_stdin_never_argv(self):
+        (self.tmp / "k.json").write_text(json.dumps({"spaces": {"personal": {}, "work": {"reads": ["personal"], "encrypted": True}},
+                                                     "encryption": {"key": f"socket:{self.tmp / 'none.sock'}"}}))
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "k.json")}
+        run = lambda *a, stdin="": subprocess.run([sys.executable, str(SERVER / "serve.py"), "keys", *a], env=env, input=stdin,
+                                                  capture_output=True, text=True, timeout=60)
+        r = run("init", "--kdf-memory", "8", stdin="a passphrase of words\na passphrase of words\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Recovery key (recovery-1)", r.stdout)
+        self.assertNotIn("a passphrase of words", r.stdout + r.stderr)
+        keys = self.tmp / ".review" / "keys.json"
+        self.assertEqual(keys.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sorted(json.loads(keys.read_text())["spaces"]), ["work"])
+        r = run("status")
+        self.assertIn("space work: data keys 1, writing with 1", r.stdout)
+        self.assertIn("unreachable: can't reach the key socket", r.stdout)
+        r = run("rotate", "--space", "work", stdin="a passphrase of words\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("writes with data key 2", r.stdout)
+        self.assertIn("rotate --space SPACE", run("--help").stdout)
+        self.assertIn("serve.py keys ...", subprocess.run([sys.executable, str(SERVER / "serve.py"), "--help"], env=env,
+                                                          capture_output=True, text=True, timeout=30).stdout)
 
     def test_spaces_two_spaces_that_are_one_store_opening_at_once_open_only_once(self):
         self.s.config.TOKEN = "secret-abc"

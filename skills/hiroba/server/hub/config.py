@@ -166,8 +166,9 @@ REF_ASYNC = True  # tests switch it off to see the write before the click return
 # A space is a named reference store with a list of spaces it may read (hub/refs.py's SpaceView is the gate). The
 # policy lives here, in the server's config.json, beside database_url: an admin decision, in a file the container
 # mounts read-only, so the running hub can't widen it. No "spaces" key: one implicit space, the base, exactly as
-# before. Encryption at rest comes in a later release; until then a space or block asking for it stops the hub,
-# so a store the admin asked to seal is never written in the clear.
+# before. A space with "encrypted": true has a sealed store (ref_sealed.py), and needs the "encryption" block, which
+# names where the hub gets its master key; a policy the hub can't follow stops it, so a store the admin asked to seal
+# is never written in the clear.
 BASE_SPACE = "personal"
 SPACE_ID = re.compile(r"^[a-z][a-z0-9-]{0,30}$")
 PG_SCHEMA = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -212,14 +213,30 @@ def _same_loc(a: tuple, b: tuple) -> bool:
 PG_RESERVED = re.compile(r"^(?:public|information_schema|pg_.*)$")
 
 
+ENCRYPTION_FIELDS = {"key"}
+
+
+def parse_encryption(raw) -> dict:
+    """The "encryption" block, checked: {} when there is none, else {"key": the key source}. Only a unix socket in this
+    version ("socket:/run/hiroba/key.sock": 32 bytes are the key, none means locked); refcrypt.source_from_spec reads it."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("\"encryption\" must be an object, e.g. {\"key\": \"socket:/run/hiroba/key.sock\"}")
+    extra = set(raw) - ENCRYPTION_FIELDS
+    if extra:
+        raise ValueError(f"encryption: unknown setting {', '.join(sorted(extra))} (it takes key)")
+    key = raw.get("key")
+    if not isinstance(key, str) or not key.startswith("socket:/"):
+        raise ValueError("encryption.key: \"socket:/absolute/path\", the unix socket that hands the hub its master key")
+    return {"key": key}
+
+
 def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None) -> dict:
     """The "spaces" block of config.json, checked: {} when there is none, else {"spaces": {id: {...}}, "card_space": id}.
-    Each space gets "closure": itself, then every space it may read, nearest first (reads order, depth first). Raises
-    ValueError with what to fix: the hub refuses to start rather than guess at a policy."""
-    if encryption is not None:
-        raise ValueError("\"encryption\" is set in the config, but this version of Hiroba can't encrypt the reference "
-                         "store yet. Remove the block, or wait for the release that seals spaces; the hub won't store "
-                         "in the clear what you asked to seal.")
+    Each space gets "closure": itself, then every space it may read, nearest first (reads order, depth first), and
+    "encrypted". Raises ValueError with what to fix: the hub refuses to start rather than guess at a policy."""
+    enc = parse_encryption(encryption)
     if raw is None:
         if card_space is not None:
             raise ValueError("\"card_space\" is set but \"spaces\" isn't: card_space names one of the spaces")
@@ -241,10 +258,11 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         if extra:
             raise ValueError(f"space {sid}: unknown setting {', '.join(sorted(extra))} "
                              f"(a space takes {', '.join(sorted(SPACE_FIELDS))})")
-        if sp.get("encrypted") not in (None, False):
-            raise ValueError(f"space {sid} has \"encrypted\": {json.dumps(sp['encrypted'])}, but this version of Hiroba "
-                             "can't encrypt the reference store yet. Remove it, or wait for the release that seals spaces; "
-                             "the hub won't store in the clear what you asked to seal.")
+        if sp.get("encrypted") not in (None, False, True):
+            raise ValueError(f"space {sid}: \"encrypted\" is true or false, not {json.dumps(sp['encrypted'])}")
+        if sp.get("encrypted") and not enc:
+            raise ValueError(f"space {sid} is \"encrypted\", but the config has no \"encryption\" block naming where the "
+                             "hub gets its key, e.g. \"encryption\": {\"key\": \"socket:/run/hiroba/key.sock\"}")
         name = sp.get("name", sid)
         if not isinstance(name, str) or not name.strip() or len(name) > 60:
             raise ValueError(f"space {sid}: name is 1-60 characters")
@@ -259,7 +277,8 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         if sp.get("schema") is not None and PG_RESERVED.match(sp["schema"]):
             raise ValueError(f"space {sid}: schema {sp['schema']} is the base space's or Postgres' own; pick another name")
         spaces[sid] = {"id": sid, "name": name.strip(), "reads": list(dict.fromkeys(reads)),
-                       "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or ""}
+                       "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or "",
+                       "encrypted": sp.get("encrypted") is True}
     if BASE_SPACE not in spaces:
         raise ValueError(f"\"spaces\" needs \"{BASE_SPACE}\", the base space: the store this hub has always had")
     base = spaces[BASE_SPACE]
@@ -314,8 +333,24 @@ def most_restricted(spaces: dict) -> str:
     return max(tops, key=lambda sid: (len(spaces[sid]["closure"]), -list(spaces).index(sid)))
 
 
+def sealed(space: str) -> bool:
+    """Whether a space's store is sealed (its "encrypted" is true). Read at call time: tests assign SPACES_CONF."""
+    return bool(SPACES_CONF) and bool(SPACES_CONF["spaces"].get(space, {}).get("encrypted"))
+
+
+def sealed_spaces() -> list:
+    return [sid for sid, sp in (SPACES_CONF or {}).get("spaces", {}).items() if sp.get("encrypted")]
+
+
+def encryption_on() -> bool:
+    """Whether the hub must check its keys at start (design 7.7): an "encryption" block, or any sealed space."""
+    return bool(ENCRYPTION) or bool(sealed_spaces())
+
+
+KEYS_FILE = REVIEW / "keys.json"
 try:
+    ENCRYPTION = parse_encryption(_cfg.get("encryption"))
     SPACES_CONF = parse_spaces(_cfg.get("spaces"), _cfg.get("encryption"), DATABASE_URL, _cfg.get("card_space"))
     SPACES_ERROR = ""
 except ValueError as e:
-    SPACES_CONF, SPACES_ERROR = {}, f"config {CONFIG_FILE}: {e}"
+    ENCRYPTION, SPACES_CONF, SPACES_ERROR = {}, {}, f"config {CONFIG_FILE}: {e}"
