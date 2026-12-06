@@ -11,7 +11,12 @@ sealed, so a hub that seals nothing runs without it. A key or a passphrase is ne
 repr (Secret hides its bytes), and the CLI reads passphrases from the terminal or stdin, never argv or the environment.
 
 The running hub gets MK from a key source (KeySource): 32 bytes, or "locked". SocketSource reads it from a unix socket
-(a systemd socket unit on the host pipes it from the kernel keyring: 32 bytes = the key, 0 bytes = no key yet).
+(a systemd socket unit on the host pipes it from the kernel keyring, or decrypts a TPM credential: 32 bytes = the key,
+0 bytes = no key yet). KeychainSource reads it from the macOS Keychain. No source ever falls back to a file.
+
+`python3 refcrypt.py derive KEYS_JSON` is the host's `hiroba-key unlock` step, run in a one-shot container of the hub's
+own image with no network: a passphrase (or recovery key) on stdin, the master key's 32 bytes on stdout, exit 1 when it
+opens no slot. It needs nothing but this file and cryptography.
 """
 from __future__ import annotations
 
@@ -21,9 +26,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -58,6 +66,11 @@ class KeyFileError(CryptoError):
 
 class KeySourceError(CryptoError):
     """The key source is broken (not "no key yet"): unreachable, or it sent something that isn't a key."""
+
+
+class WrongKey(CryptoError):
+    """The key source answered with a key that isn't this hub's (keys.json's check value doesn't open with it): most
+    often keys.json got a new master key (`serve.py keys rotate --master`) and the host still serves the old one."""
 
 
 class Secret(bytes):
@@ -456,13 +469,27 @@ class KeyFile:
 
 class KeySource:
     """Gives the master key: fetch() returns 32 bytes, or None for "no key yet" (locked); it raises KeySourceError when
-    the source itself is broken. E3 adds the Keychain and systemd-creds sources behind the same call."""
+    the source itself is broken. A TPM credential reaches the hub through the same socket as the keyring (the host's
+    socket unit decrypts it), so Linux has one source: SocketSource. KeychainSource is the Mac's."""
+
+    # What the admin runs to put the key where this source reads it ("" when nothing can, e.g. in memory).
+    unlock_hint = ""
 
     def fetch(self) -> Secret | None:
         raise NotImplementedError
 
     def describe(self) -> str:
         return type(self).__name__
+
+    def bind(self, hub: str) -> None:
+        """Told keys.json's hub id before the first fetch (the Keychain item's account is the hub id)."""
+
+    def store(self, mk: bytes) -> None:
+        """Put the master key where this source reads it. Only the Keychain can, from the hub's side: the host keyring
+        is filled on the host (hiroba-key unlock), never by the hub."""
+        raise KeySourceError(f"{self.describe()}: the hub can't store the key there")
+
+    can_store = False
 
 
 class StaticSource(KeySource):
@@ -522,11 +549,95 @@ class SocketSource(KeySource):
             buf[:] = b"\0" * n
 
 
+KEYCHAIN_SERVICE = "hiroba-master-key"
+KEYCHAIN_ACCOUNT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+class KeychainSource(KeySource):
+    """The macOS Keychain: a generic password (service hiroba-master-key, account = keys.json's hub id) in the login
+    keychain, holding the key as 64 hex digits. Read with `security find-generic-password -w`; written with `security -i`
+    and the command on stdin, so the key is never in an argument list. An item that isn't there is an error, not
+    "locked": a hub whose key lives in the Keychain doesn't start without it (design 7.7)."""
+
+    SECURITY = "/usr/bin/security"
+    NOT_FOUND = 44  # security's exit status for "The specified item could not be found in the keychain."
+    can_store = True
+    unlock_hint = "serve.py keys store"
+
+    def __init__(self, account: str = "", run=None):
+        if account and not KEYCHAIN_ACCOUNT.match(account):
+            raise ValueError("encryption.key: keychain:ACCOUNT takes letters, digits, '.', '_' and '-'")
+        self.account, self._fixed = account, bool(account)
+        self._run = run or subprocess.run
+
+    def describe(self) -> str:
+        return f"Keychain item {KEYCHAIN_SERVICE}" + (f" ({self.account})" if self.account else "")
+
+    def bind(self, hub: str) -> None:
+        if not self._fixed and KEYCHAIN_ACCOUNT.match(hub or ""):
+            self.account = hub
+
+    def _need_account(self) -> None:
+        if not self.account:
+            raise KeySourceError("the Keychain source has no account yet: keys.json's hub id names it")
+
+    def fetch(self):
+        self._need_account()
+        try:
+            r = self._run([self.SECURITY, "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", self.account, "-w"],
+                          capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise KeySourceError(f"can't run {self.SECURITY}: {type(e).__name__}") from None
+        if r.returncode == self.NOT_FOUND:
+            raise KeySourceError(f"the {self.describe()} isn't in the Keychain: put the master key there with "
+                                 "`serve.py keys store` (it asks for the passphrase or the recovery key)")
+        if r.returncode:
+            raise KeySourceError(f"security find-generic-password failed (exit {r.returncode}): is the login keychain "
+                                 "unlocked?")
+        out = bytearray(r.stdout.strip())
+        try:
+            if len(out) != 2 * KEY_LEN:
+                raise KeySourceError(f"the {self.describe()} doesn't hold a key (64 hex digits)")
+            try:
+                return Secret(bytes.fromhex(out.decode("ascii")))
+            except ValueError:
+                raise KeySourceError(f"the {self.describe()} doesn't hold a key (64 hex digits)") from None
+        finally:
+            out[:] = b"\0" * len(out)
+
+    def store(self, mk: bytes) -> None:
+        self._need_account()
+        if mk is None or len(mk) != KEY_LEN:
+            raise CryptoError("a master key is 32 bytes")
+        # -U updates an item that is there. The whole command goes on stdin: `security -i` reads it like a shell line.
+        cmd = (f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {self.account} -l \"Hiroba master key\" "
+               f"-w {bytes(mk).hex()}\n").encode()
+        try:
+            r = self._run([self.SECURITY, "-i"], input=cmd, capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise KeySourceError(f"can't run {self.SECURITY}: {type(e).__name__}") from None
+        finally:
+            cmd = None
+        if r.returncode:
+            raise KeySourceError(f"security add-generic-password failed (exit {r.returncode})")
+        try:  # what it stored is what it reads back
+            ok = hmac.compare_digest(bytes(self.fetch() or b""), bytes(mk))
+        except KeySourceError:
+            ok = False
+        if not ok:
+            raise KeySourceError(f"the {self.describe()} doesn't read back as the key just stored")
+
+
 def source_from_spec(spec: str) -> KeySource:
-    """The key source a config's encryption.key names. Only "socket:/absolute/path" in this version."""
+    """The key source a config's encryption.key names: "socket:/absolute/path" (Linux: the host's socket unit, fed by
+    the kernel keyring or a TPM credential) or "keychain:" (macOS; "keychain:ACCOUNT" names the item's account, else
+    keys.json's hub id does)."""
     if isinstance(spec, str) and spec.startswith("socket:") and spec[len("socket:"):].startswith("/"):
         return SocketSource(spec[len("socket:"):])
-    raise ValueError("encryption.key: \"socket:/absolute/path\" (a unix socket that hands the hub its master key)")
+    if isinstance(spec, str) and spec.startswith("keychain:"):
+        return KeychainSource(spec[len("keychain:"):])
+    raise ValueError("encryption.key: \"socket:/absolute/path\" (a unix socket that hands the hub its master key) or "
+                     "\"keychain:\" (the macOS Keychain)")
 
 
 # ---------- the vault: the running hub's keys ----------
@@ -547,6 +658,18 @@ class Vault:
         self._spaces: dict = {}
         self._lock = threading.RLock()
         self._listeners: list = []
+        # What the last answer of the source was, for the locked hub's strip, its 503 text and board.py doctor:
+        # "unknown" (not asked yet), "open", "locked" (no key yet), "wrong" (a key that isn't this hub's: keys.json got
+        # a new master key the host doesn't serve yet), "error" (the source is broken). locked_at: when it stopped
+        # being open (the start, for a hub that never had the key); was_open: whether this process ever had it.
+        self.state, self.locked_at, self.was_open, self.last_error = "unknown", time.time(), False, ""
+
+    def _set_state(self, state: str, err: str = "") -> None:
+        if state == "open":
+            self.was_open = True
+        elif self.state == "open":
+            self.locked_at = time.time()
+        self.state, self.last_error = state, err[:300]
 
     def on_forget(self, fn) -> None:
         """Call fn() whenever keys are forgotten or replaced (lock, rotation): a store drops its decrypted rows. Held weakly."""
@@ -585,21 +708,52 @@ class Vault:
 
     def unlock(self) -> str:
         """"open" once the source's key passes keys.json's check, "locked" when the source has no key yet. Raises
-        CryptoError when keys.json is unusable, the source is broken, or the key isn't this hub's."""
+        CryptoError when keys.json is unusable, the source is broken, or the key isn't this hub's (WrongKey)."""
         with self._lock:
-            kf = self.keyfile()
-            if self._mk is not None and kf.check(self._mk):
-                return "open"
-            mk = self.source.fetch()
-            if mk is None:
-                self._mk = None
-                return "locked"
-            if not kf.check(mk):
-                self._mk = None
-                raise CryptoError(f"the key from {self.source.describe()} isn't this hub's master key: keys.json's check "
-                                  "value doesn't open with it")
-            self._mk = Secret(mk)
+            try:
+                state = self._unlock()
+            except WrongKey as e:
+                self._set_state("wrong", str(e))
+                raise
+            except CryptoError as e:
+                self._set_state("error", str(e))
+                raise
+            self._set_state(state)
+            return state
+
+    def _unlock(self) -> str:
+        kf = self.keyfile()
+        if self._mk is not None and kf.check(self._mk):
             return "open"
+        self.source.bind(kf.hub)
+        mk = self.source.fetch()
+        if mk is None:
+            self._mk = None
+            return "locked"
+        if not kf.check(mk):
+            self._mk = None
+            raise WrongKey(f"the key from {self.source.describe()} isn't this hub's master key: keys.json's check "
+                           "value doesn't open with it (after `serve.py keys rotate --master`, give the host the new "
+                           "key: hiroba-key unlock, or serve.py keys store on a Mac)")
+        self._mk = Secret(mk)
+        return "open"
+
+    def recheck(self) -> str:
+        """While open: ask the source again, and forget the key when it now answers "no key" (`hiroba-key lock` on the
+        host). A broken source or another key changes nothing here: the hub keeps what it has. Returns the state."""
+        with self._lock:
+            if self._mk is None:
+                try:
+                    return self.unlock()
+                except CryptoError:
+                    return self.state
+            try:
+                mk = self.source.fetch()
+            except CryptoError:
+                return self.state
+            if mk is None:
+                self.lock()
+            return self.state
 
     def space_keys(self, space: str) -> SpaceKeys:
         with self._lock:
@@ -617,6 +771,7 @@ class Vault:
         with self._lock:
             self._mk = None
             self._forget()
+            self._set_state("locked")
 
     @property
     def is_open(self) -> bool:
@@ -635,6 +790,8 @@ KEYS_USAGE = """usage: serve.py keys init [--no-passphrase] [--no-recovery] [--k
        serve.py keys remove-slot ID
        serve.py keys rotate --space SPACE  a new data key for new writes; old rows stay readable
        serve.py keys rotate --master       a new master key: re-wraps every space key; new passphrase and recovery key
+       serve.py keys store          put the master key where the key source reads it (the macOS Keychain); on Linux
+                                    the host keyring gets it from `hiroba-key unlock` on the host
 Passphrases are read from the terminal (or one per line on stdin), never from the command line or the environment.
 """
 
@@ -701,6 +858,35 @@ def _show_recovery(out, sid: str, text: str) -> None:
               f"machine. With it, the master key can be recovered if the passphrase is lost.\n\n    {text}\n\n")
 
 
+def _serves(kf: KeyFile, source: KeySource | None) -> bool:
+    """Whether the key source hands out keys.json's current master key right now (never raises)."""
+    if source is None:
+        return False
+    try:
+        source.bind(kf.hub)
+        mk = source.fetch()
+    except CryptoError:
+        return False
+    return mk is not None and kf.check(mk)
+
+
+def _give_source(kf: KeyFile, source: KeySource | None, mk: bytes, out, err) -> None:
+    """After init or a new master key: the Keychain gets it at once; a host keyring is told what to run."""
+    if source is None:
+        return
+    if source.can_store:
+        source.bind(kf.hub)
+        try:
+            source.store(mk)
+        except CryptoError as e:
+            err.write(f"keys: keys.json is saved, but the key didn't reach the source: {e}. Run `serve.py keys store`.\n")
+            return
+        out.write(f"The master key is in the {source.describe()}.\n")
+        return
+    out.write(f"The hub reads the key from {source.describe()}: on the host, run `hiroba-key unlock` (with this "
+              "passphrase) so it gets the new key. Until then its sealed spaces stay closed.\n")
+
+
 def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, stdout, stderr) -> int:
     """`serve.py keys ...`. path: keys.json; sealed_spaces: the spaces the config marks encrypted; source: the configured
     key source, or None."""
@@ -736,6 +922,7 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
                       "the stores: it is useless without the master key, and the stores are unreadable without it.\n")
             if shown:
                 _show_recovery(out, *shown)
+            _give_source(kf, source, mk, out, stderr)
             return 0
         kf = KeyFile.load(path)
         if cmd == "status":
@@ -758,6 +945,16 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
                 except KeySourceError as e:
                     state = f"unreachable: {e}"
                 out.write(f"key source: {source.describe()}: {state}\n")
+            return 0
+        if cmd == "store" and not rest:
+            if source is None or not source.can_store:
+                raise SystemExit("keys: " + (f"the hub can't store the key in {source.describe()}: on the host, run "
+                                             "hiroba-key unlock" if source is not None else
+                                             "no key source configured (encryption.key)"))
+            mk = _master_key(kf, None, prompt, out)
+            source.bind(kf.hub)
+            source.store(mk)
+            out.write(f"The master key is in the {source.describe()}; the hub reads it there.\n")
             return 0
         if cmd == "add-space" and len(rest) == 1:
             mk = _master_key(kf, source, prompt, out)
@@ -793,6 +990,11 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
                       "older keys. Re-encrypting them comes in a later version.\n")
             return 0
         if cmd == "rotate" and rest == ["--master"]:
+            if _serves(kf, source):
+                stderr.write(f"keys: note: {source.describe()} serves the current master key. Once this is done the hub "
+                             "refuses it, and every sealed space stays closed (503) until it gets the new one"
+                             + ("; this command puts it in the Keychain itself.\n" if source.can_store else
+                                ": on the host, run `hiroba-key unlock` with the new passphrase right after.\n"))
             old = _master_key(kf, source, prompt, out)
             passphrase = _new_passphrase(prompt)
             new = Secret(os.urandom(KEY_LEN))
@@ -804,6 +1006,7 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
                       "slot and recovery key. Wherever the old master key is kept for the hub (the host's keyring), "
                       "replace it: the hub refuses the old one.\n")
             _show_recovery(out, *shown)
+            _give_source(kf, source, new, out, stderr)
             return 0
         if cmd == "rotate" and "--reencrypt" in rest:
             raise SystemExit("keys: --reencrypt comes in a later version; old rows stay readable with their own data key")
@@ -825,3 +1028,39 @@ def private(path) -> bool:
         return stat.S_IMODE(os.stat(path).st_mode) & 0o077 == 0
     except OSError:
         return False
+
+
+# ---------- python3 refcrypt.py derive KEYS_JSON: hiroba-key's one-shot container ----------
+
+def derive(path, stdin, stdout) -> int:
+    """One line on stdin (a passphrase or a recovery key), the master key's 32 raw bytes on stdout once it passes
+    keys.json's check value. Exit 1, and nothing on stdout, when it opens no slot. Never prints a secret elsewhere."""
+    why = available()
+    if why:
+        sys.stderr.write(f"derive: {why}\n")
+        return 1
+    try:
+        kf = KeyFile.load(path)
+    except CryptoError as e:
+        sys.stderr.write(f"derive: {e}\n")
+        return 1
+    line = stdin.readline()
+    text = (line.decode("utf-8", "replace") if isinstance(line, bytes) else line).rstrip("\r\n")
+    if not text:
+        sys.stderr.write("derive: no passphrase on stdin\n")
+        return 1
+    mk = kf.unlock_recovery(text) if recovery_key(text) is not None else None
+    mk = mk or kf.unlock_passphrase(text)
+    text = None
+    if mk is None or not kf.check(mk):
+        sys.stderr.write("derive: that opens no slot of keys.json\n")
+        return 1
+    stdout.write(bytes(mk))
+    stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["derive"] and len(sys.argv) == 3:
+        sys.exit(derive(sys.argv[2], sys.stdin.buffer, sys.stdout.buffer))
+    sys.exit("usage: python3 refcrypt.py derive KEYS_JSON  (passphrase on stdin, the master key on stdout)")

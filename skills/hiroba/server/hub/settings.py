@@ -331,9 +331,12 @@ SPACES_OPEN = "spaces are on and this hub has no passcode: any process on this m
 def settings_api() -> dict:
     """What an agent reads before writing a draft: voice, enabled platforms and how to send there; and the hub's
     exposure, for board.py doctor."""
+    from hub import refs
     st = load_settings()
+    enc = refs.lock_status()  # a hub with encryption: its key source and state, for doctor (never a key)
     return {
         "exposure": exposure(),
+        **({"encryption": enc} if enc is not None else {}),
         **st,
         "tone_text": TONES[st["voice"]["tone"]],
         "platform_info": {k: {"label": v["label"], "color": v["color"], "format": v["format"], "folder": k + "/"}

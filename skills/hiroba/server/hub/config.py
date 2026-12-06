@@ -213,23 +213,31 @@ def _same_loc(a: tuple, b: tuple) -> bool:
 PG_RESERVED = re.compile(r"^(?:public|information_schema|pg_.*)$")
 
 
-ENCRYPTION_FIELDS = {"key"}
+ENCRYPTION_FIELDS = {"key", "hub"}
+KEYCHAIN_SPEC = re.compile(r"^keychain:[A-Za-z0-9._-]{0,64}$")
+HUB_NAME = re.compile(r"^[a-z0-9][a-z0-9-]{0,20}$")  # the host updater's name for a hub (updater.valid_hub_name)
 
 
 def parse_encryption(raw) -> dict:
-    """The "encryption" block, checked: {} when there is none, else {"key": the key source}. Only a unix socket in this
-    version ("socket:/run/hiroba/key.sock": 32 bytes are the key, none means locked); refcrypt.source_from_spec reads it."""
+    """The "encryption" block, checked: {} when there is none, else {"key": the key source, "hub": name}. The key source
+    is a unix socket on Linux ("socket:/config/key/mk.sock": the host's socket unit; 32 bytes are the key, none means
+    locked) or the macOS Keychain ("keychain:"); refcrypt.source_from_spec reads it. "hub", optional, is the host's
+    name for this hub (install.sh --container --name), only for what the locked hub tells you to run."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise ValueError("\"encryption\" must be an object, e.g. {\"key\": \"socket:/run/hiroba/key.sock\"}")
+        raise ValueError("\"encryption\" must be an object, e.g. {\"key\": \"socket:/config/key/mk.sock\"}")
     extra = set(raw) - ENCRYPTION_FIELDS
     if extra:
-        raise ValueError(f"encryption: unknown setting {', '.join(sorted(extra))} (it takes key)")
+        raise ValueError(f"encryption: unknown setting {', '.join(sorted(extra))} (it takes key and hub)")
     key = raw.get("key")
-    if not isinstance(key, str) or not key.startswith("socket:/"):
-        raise ValueError("encryption.key: \"socket:/absolute/path\", the unix socket that hands the hub its master key")
-    return {"key": key}
+    if not isinstance(key, str) or not (key.startswith("socket:/") or KEYCHAIN_SPEC.match(key)):
+        raise ValueError("encryption.key: \"socket:/absolute/path\", the unix socket that hands the hub its master key, "
+                         "or \"keychain:\" for the macOS Keychain")
+    hub = raw.get("hub")
+    if hub is not None and not (isinstance(hub, str) and HUB_NAME.match(hub)):
+        raise ValueError("encryption.hub: the hub's name on its host (lower-case letters, digits and -)")
+    return {"key": key, **({"hub": hub} if hub else {})}
 
 
 def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None) -> dict:

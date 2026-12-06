@@ -200,6 +200,23 @@ def fetch(url, token, body=None, timeout=2.0):
         return b""
 
 
+def fetch_status(url, token, timeout=2.0):
+    """(status, body) of a GET through urllib, an error status's body included; (0, b"") when nothing answered."""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read()
+        except Exception:
+            return e.code, b""
+    except Exception:
+        return 0, b""
+
+
 def _exit0(*_a):
     sys.exit(0)
 
@@ -487,20 +504,30 @@ def main():
         base = url or ("http://127.0.0.1:%s" % port)
         tok = token
         ix = ""
+        locked = False
         try:
             if clear:
-                out = b""
+                code, out = 0, b""
             elif own_key:
-                out = fetch(base + "/api/ref/index", tok, timeout=2)
+                code, out = fetch_status(base + "/api/ref/index", tok, timeout=2)
             else:
-                out = subprocess.run(
-                    ["curl", "-sf", "--max-time", "2", "-K", "-", base + "/api/ref/index"],
+                raw = subprocess.run(
+                    ["curl", "-s", "--max-time", "2", "-w", "\n%{http_code}", "-K", "-", base + "/api/ref/index"],
                     input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
-            ix = (json.loads(out).get("text") or "") if out.strip() else ""
+                out, _, tail = raw.rpartition(b"\n")
+                code = int(tail) if tail.strip().isdigit() else 0
+            # A hub waiting for its key says so in a 503: the rules can't be read now (design 8.5). Only that fixed
+            # prefix is looked at; the note below is this hook's own text.
+            locked = code == 503 and out.startswith(b"the reference is locked")
+            ix = (json.loads(out).get("text") or "") if code == 200 and out.strip() else ""
         except Exception:
             ix = ""
         ref = ""
+        if locked:
+            ref = (" Hiroba's reference is locked: the hub restarted and waits for its key, so its rules and facts "
+                   "can't be read right now. Until it opens, ask the user before anything a rule might cover "
+                   "(publishing, sending, deleting, anything on prod).")
         if ix:
             ref = (' Before asking another session something, look it up: ' + b + ' ref search <words>, then '
                    + b + ' ref get <kind/id>. When a question gets settled, record the answer: ' + b

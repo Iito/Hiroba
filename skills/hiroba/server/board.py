@@ -694,6 +694,33 @@ def _doctor_tls(say, url: str, cfg: dict, space: str) -> None:
     say("ok", f"TLS: {version}, {cipher}{pq}, to {u.hostname}")
 
 
+def _doctor_encryption(say, enc: dict) -> None:
+    """A hub with sealed spaces (its /api/settings "encryption"): the key source, locked or not, the cryptography
+    package, and disk swap on the hub's host. The hub never sends a key; neither does this."""
+    text = lambda k: str(enc.get(k) or "")[:300]
+    src, state = text("source"), text("state")
+    if enc.get("reachable"):
+        say("ok", f"encryption: the key source is reachable ({src})")
+    else:
+        say("fail", f"encryption: the hub can't get its key from {src}" + (f": {text('error')}" if enc.get("error") else ""),
+            "on the hub's host: hiroba-key status (ADMIN.md, \"Sealed spaces\")")
+    if state == "open":
+        say("ok", "encryption: unlocked, the sealed spaces are open")
+    elif state in ("locked", "wrong"):
+        pend = enc.get("pending") if isinstance(enc.get("pending"), int) else 0
+        say("warn" if state == "locked" else "fail", "encryption: " + (text("line") or "the reference is locked")
+            + (f" ({pend} click(s) wait to be written)" if pend else ""), text("line").split(". ", 1)[-1] if text("line") else "")
+    if not enc.get("cryptography_ok"):
+        say("fail", "encryption: the hub's cryptography package is missing or older than 44"
+            + (f" ({text('cryptography')})" if enc.get("cryptography") else ""), "pip install -U 'cryptography>=44,<47' on the hub")
+    else:
+        say("ok", f"encryption: cryptography {text('cryptography')}")
+    swap = [str(x)[:100] for x in enc.get("swap") or [] if isinstance(x, str)]
+    if swap:
+        say("warn", f"encryption: the hub's host swaps to disk ({', '.join(swap)}): memory holding the key can be written there",
+            "turn that swap off, or use zram (compressed memory) instead")
+
+
 def cmd_doctor(a, root: Path) -> None:
     """Each check prints ok / warn / fail and, when it isn't ok, the fix. Never prints a key."""
     fails = warns = 0
@@ -811,6 +838,12 @@ def cmd_doctor(a, root: Path) -> None:
                 if ex.get("ignored") else "")
         if isinstance(ex.get("spaces_open"), str):
             say("warn", f"hub: {ex['spaces_open']}", "set a reviewer passcode on the hub: python3 serve.py set-passcode")
+        try:
+            enc = json.loads(body).get("encryption")
+        except (ValueError, AttributeError):
+            enc = None
+        if isinstance(enc, dict):
+            _doctor_encryption(say, enc)
     mine = _plugin_version()
     code, body = _probe(url, "/api/update", token)
     if code == 200 and mine:

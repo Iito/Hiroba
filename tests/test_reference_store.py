@@ -1239,6 +1239,140 @@ class RefcryptTest(unittest.TestCase):
             vault.unlock()
         self.assertIn("isn't this hub's master key", str(cm.exception))
 
+    # -- the Keychain source (macOS), against a fake `security` --
+
+    class FakeSecurity:
+        """`security` as the Keychain answers: find-generic-password -w prints the item, add-generic-password (read
+        from stdin by -i) stores it. Records every argv and stdin."""
+
+        def __init__(self, stored=None):
+            self.items, self.calls = dict(stored or {}), []
+
+        def __call__(self, argv, input=None, capture_output=True, timeout=None):
+            import subprocess
+            self.calls.append((list(argv), input))
+            if argv[1] == "find-generic-password":
+                acct = argv[argv.index("-a") + 1]
+                if acct not in self.items:
+                    return subprocess.CompletedProcess(argv, 44, b"", b"not found")
+                return subprocess.CompletedProcess(argv, 0, self.items[acct] + b"\n", b"")
+            if argv[1:] == ["-i"]:
+                words = input.decode().split()
+                assert words[0] == "add-generic-password" and "-U" in words
+                self.items[words[words.index("-a") + 1]] = words[words.index("-w") + 1].encode()
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+            return subprocess.CompletedProcess(argv, 1, b"", b"?")
+
+    def test_the_keychain_source_reads_and_stores_the_key_never_in_argv(self):
+        mk = os.urandom(32)
+        fake = self.FakeSecurity()
+        src = refcrypt.source_from_spec("keychain:")
+        self.assertIsInstance(src, refcrypt.KeychainSource)
+        src._run = fake
+        with self.assertRaises(refcrypt.KeySourceError):  # no account yet: keys.json's hub id names it
+            src.fetch()
+        src.bind("abc123")
+        with self.assertRaises(refcrypt.KeySourceError) as cm:  # an absent item is an error, not "locked" (7.7)
+            src.fetch()
+        self.assertIn("serve.py keys store", str(cm.exception))
+        src.store(mk)
+        self.assertEqual(src.fetch(), mk)
+        for argv, data in fake.calls:  # the key went in on stdin only
+            self.assertNotIn(mk.hex(), " ".join(argv))
+        self.assertEqual(fake.calls[1][0], [refcrypt.KeychainSource.SECURITY, "-i"])
+        self.assertIn(mk.hex().encode(), fake.calls[1][1])
+        self.assertIn(["-s", "hiroba-master-key", "-a", "abc123"], [a[2:6] for a, _ in fake.calls if a[1] == "find-generic-password"])
+        for bad in (b"zz" * 32, b"ab" * 31, b""):
+            fake.items["abc123"] = bad
+            with self.assertRaises(refcrypt.KeySourceError) as cm:
+                src.fetch()
+            self.assertNotIn(bad.decode() or "x", str(cm.exception) if bad else "")
+        fixed = refcrypt.source_from_spec("keychain:mine")
+        fixed.bind("abc123")
+        self.assertEqual(fixed.account, "mine")
+        with self.assertRaises(ValueError):
+            refcrypt.source_from_spec("keychain:a b")
+
+    def test_the_vault_binds_the_keychain_account_to_the_hub_id(self):
+        mk, _ = sealed_vault(self.dir)
+        hub = refcrypt.KeyFile.load(self.dir / "keys.json").hub
+        src = refcrypt.KeychainSource()
+        src._run = self.FakeSecurity({hub: mk.hex().encode()})
+        vault = refcrypt.Vault(self.dir / "keys.json", src)
+        self.assertEqual(vault.unlock(), "open")
+        self.assertEqual(src.account, hub)
+
+    # -- the vault's state, for the locked hub --
+
+    def test_the_vault_records_locked_open_wrong_and_error(self):
+        mk, _ = sealed_vault(self.dir)
+
+        class Src(refcrypt.KeySource):
+            def __init__(s):
+                s.key, s.broken = None, False
+
+            def fetch(s):
+                if s.broken:
+                    raise refcrypt.KeySourceError("the key socket is gone")
+                return s.key
+        src = Src()
+        vault = refcrypt.Vault(self.dir / "keys.json", src)
+        vault.RECHECK = 0
+        self.assertEqual((vault.state, vault.was_open), ("unknown", False))
+        self.assertEqual(vault.unlock(), "locked")
+        self.assertEqual(vault.state, "locked")
+        src.key = mk
+        self.assertEqual(vault.unlock(), "open")
+        self.assertTrue(vault.was_open)
+        # recheck: the host still has the key: open; it took it away (hiroba-key lock): the hub forgets it.
+        self.assertEqual(vault.recheck(), "open")
+        src.broken = True
+        self.assertEqual(vault.recheck(), "open")  # a broken source while open changes nothing
+        src.broken = False
+        src.key = None
+        t0 = time.time()
+        self.assertEqual(vault.recheck(), "locked")
+        self.assertFalse(vault.is_open)
+        self.assertGreaterEqual(vault.locked_at, t0)
+        src.broken = True
+        with self.assertRaises(refcrypt.KeySourceError):
+            vault.unlock()
+        self.assertEqual(vault.state, "error")
+        # A new master key in keys.json (serve.py keys rotate --master) while the host still serves the old one: "wrong".
+        src.broken, src.key = False, mk
+        self.assertEqual(vault.unlock(), "open")
+        kf = refcrypt.KeyFile.load(self.dir / "keys.json")
+        kf.rewrap(mk, os.urandom(32))
+        time.sleep(0.01)
+        kf.save()
+        with self.assertRaises(refcrypt.WrongKey) as cm:
+            vault.space_keys("work")
+        self.assertIn("hiroba-key unlock", str(cm.exception))
+        self.assertEqual(vault.state, "wrong")
+
+    # -- refcrypt.py derive: hiroba-key's one-shot container --
+
+    def test_derive_gives_the_master_key_for_a_passphrase_or_recovery_key_and_nothing_else(self):
+        pw = "correct horse battery"
+        code, out, err = self.keys("init", "--kdf-memory", "8", stdin=f"{pw}\n{pw}\n")
+        self.assertEqual(code, 0, err)
+        rtext = re.search(r"\n    ([A-Z2-7-]{60,})\n", out).group(1)
+        mk = refcrypt.KeyFile.load(self.dir / "keys.json").unlock_passphrase(pw)
+        for typed in (pw, rtext.lower()):
+            o = io.BytesIO()
+            self.assertEqual(refcrypt.derive(self.dir / "keys.json", io.BytesIO(typed.encode() + b"\n"), o), 0)
+            self.assertEqual(o.getvalue(), bytes(mk))
+        for typed in (b"wrong passphrase\n", b"\n", b""):
+            o = io.BytesIO()
+            with mock.patch("sys.stderr", io.StringIO()) as e:
+                self.assertEqual(refcrypt.derive(self.dir / "keys.json", io.BytesIO(typed), o), 1)
+            self.assertEqual(o.getvalue(), b"")
+            self.assertNotIn("wrong passphrase", e.getvalue())
+        import subprocess
+        r = subprocess.run([sys.executable, str(SERVER / "refcrypt.py"), "derive", str(self.dir / "keys.json")],
+                           input=pw.encode() + b"\n", capture_output=True, timeout=60, cwd=str(SERVER))
+        self.assertEqual((r.returncode, r.stdout), (0, bytes(mk)))
+
     # -- serve.py keys --
 
     def keys(self, *argv, stdin="", spaces=("work",), source=None):
@@ -1289,6 +1423,38 @@ class RefcryptTest(unittest.TestCase):
         kf.space_keys(new, "work")
         self.assertIn("later version", self.keys("rotate", "--space", "work", "--reencrypt")[2])
         self.assertIn("neither", self.keys("init", "--no-passphrase", "--no-recovery")[2])
+
+
+    def test_keys_init_store_and_rotate_reach_the_keychain_and_warn_about_a_host_key(self):
+        pw = "correct horse battery"
+        fake = self.FakeSecurity()
+        src = refcrypt.KeychainSource()
+        src._run = fake
+        code, out, err = self.keys("init", "--kdf-memory", "8", stdin=f"{pw}\n{pw}\n", source=src)
+        self.assertEqual(code, 0, err)
+        kf = refcrypt.KeyFile.load(self.dir / "keys.json")
+        mk = kf.unlock_passphrase(pw)
+        self.assertEqual(fake.items[kf.hub], bytes(mk).hex().encode())  # init put it in the Keychain itself
+        self.assertIn("in the Keychain item", out)
+        fake.items.clear()
+        code, out, err = self.keys("store", stdin=f"{pw}\n", source=src)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(fake.items[kf.hub], bytes(mk).hex().encode())
+        # rotate --master: the source serves the current key, so it says what happens, and the Keychain gets the new one.
+        code, out, err = self.keys("rotate", "--master", source=src, stdin="third passphrase\nthird passphrase\n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("serves the current master key", err)
+        new = refcrypt.KeyFile.load(self.dir / "keys.json").unlock_passphrase("third passphrase")
+        self.assertEqual(fake.items[kf.hub], bytes(new).hex().encode())
+        # A host keyring behind a socket: the hub can't store there; it says to run hiroba-key unlock.
+        sock = refcrypt.StaticSource(new)
+        code, out, err = self.keys("rotate", "--master", source=sock, stdin="fourth passphrase\nfourth passphrase\n")
+        self.assertEqual(code, 0, err)
+        self.assertIn("hiroba-key unlock", err)
+        self.assertIn("hiroba-key unlock", out)
+        code, out, err = self.keys("store", stdin="fourth passphrase\n", source=sock)
+        self.assertEqual(code, 1)
+        self.assertIn("hiroba-key unlock", err)
 
 
 if __name__ == "__main__":

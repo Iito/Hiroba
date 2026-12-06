@@ -153,6 +153,49 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertFalse((self.root / ".review" / "ids.json").exists())
 
 
+    def test_the_session_start_note_says_when_the_reference_is_locked(self):
+        import http.server
+        import threading
+        answer = [b"the reference is locked: the hub restarted and waits for its key"]
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"ok": true}')
+
+            def do_GET(h):
+                h.send_response(503)
+                h.end_headers()
+                h.wfile.write(answer[0])
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        work, home = self.tmp / "w", self.tmp / "p"
+        work.mkdir()
+        home.mkdir()
+        cfgfile = self.tmp / "spaces.json"
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key",
+                                       "space_keys": {"work": {"token": "work-key", "paths": [str(work)]},
+                                                      "personal": {"paths": [str(home)]}}}))
+        self.env.update(HIROBA_CONFIG=str(cfgfile), CLAUDE_ENV_FILE=str(self.tmp / "claude-env"))
+        (self.bin / "curl").symlink_to(shutil.which("curl"))
+        # Both ways the hook asks: urllib with a space's own key, curl with the top-level key.
+        for sid, cwd in (("l1", work), ("l2", home)):
+            ctx = self.ctx_of(self.run_hook({"session_id": sid, "hook_event_name": "SessionStart", "cwd": str(cwd)}))
+            self.assertIn("Hiroba's reference is locked", ctx, cwd)
+            self.assertIn("ask the user before anything a rule might cover", ctx)
+            self.assertNotIn("look it up", ctx)
+        # Any other 503 (the database is down) is not a lock: no note, as before.
+        answer[0] = b"reference store unavailable right now; try again shortly"
+        ctx = self.ctx_of(self.run_hook({"session_id": "l3", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertNotIn("locked", ctx)
+
     def test_a_session_keeps_the_key_of_the_space_its_folder_maps_to(self):
         import http.server
         import threading

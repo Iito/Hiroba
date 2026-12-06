@@ -886,9 +886,12 @@ def check_min_base(tip: str) -> None:
 # What the copy leaves out, and leaves alone on the dev side (rsync protects excluded paths from --delete):
 # the dev hub's own passcode and sessions, its device bindings, push subscriptions and keys, the updater's
 # request and status (a copied request.json would start the dev updater), the polls file, a local reference
-# database, the push watcher's cursor, and half-written temp files.
+# database, the push watcher's cursor, and half-written temp files. And no production key material (design 8.6): the
+# real hub's keys.json (wrapped keys, useless alone, but never the dev hub's to hold), the clicks it queued for its own
+# unlock, and its space sorting. The dev hub makes a throwaway key of its own to try encryption.
 COPY_EXCLUDES = ["/.review/reviewer.json", "/.review/devices.json", "/.review/push.json", "/.review/vapid.json",
-                 "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp"]
+                 "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp",
+                 "/.review/keys.json", "/.review/ref_pending.jsonl", "/.review/space_sort.json"]
 
 
 def sync_cards() -> None:

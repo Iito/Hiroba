@@ -1167,7 +1167,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<div class='qt'>1.</div>", page)  # no ". " for a question with no title
         # Code in an option or question title shows as code, escaped, on the card and in the Inbox.
         self.assertIn("Helper crate, named in <code>## This repository</code>", page)
-        self.assertIn("One crate, <code>crates/mobile-sys</code>", self.call("GET", "/")[1])
+        self.assertIn("One crate, <code>crates/mobile-sys</code>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertEqual(importlib.import_module("hub.pages.base").esc_code("a <b> `x<y` and ``co`de``"), "a &lt;b&gt; <code>x&lt;y</code> and <code>co`de</code>")
 
     LONG_OPT = "Keep the old cache layer for one more release and migrate the readers behind a flag first, then drop it once the dashboards stay green for a week without any manual restarts or hotfixes"
@@ -1186,7 +1186,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(html.escape(self.LONG_OPT, quote=True), page.split("<button class='opt", 1)[1])
         btn = re.search(r"<button class='opt[^>]*data-l='1a'.*?</button>", page, re.S).group(0)
         self.assertIn(">" + html.escape(self.LONG_OPT, quote=True) + "<", btn)  # the visible text, not only the tooltip
-        self.assertIn(html.escape(self.LONG_OPT, quote=True), self.call("GET", "/")[1])
+        self.assertIn(html.escape(self.LONG_OPT, quote=True), self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         css = (SERVER / "static" / "app.css").read_text()
         self.assertRegex(css, r"button\.opt\{[^}]*white-space:normal")
 
@@ -1357,7 +1357,7 @@ class HirobaTest(unittest.TestCase):
         for src in self.SAMPLES.glob("*/*.md"):
             code, out = self.call("GET", "/" + urllib.parse.quote(f"{src.parent.name}/{src.name}"))
             self.assertEqual(code, 200, src.name)
-        today = self.call("GET", "/")[1]
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertEqual(self.call("GET", "/")[0], 200)
         self.assertIn("SAMPLE - Decision pick one", today)
         self.assertIn("SAMPLE - Findings review", today)
@@ -1435,7 +1435,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]], ["dismissed", "reopened"])
 
     def test_today_lists_pending_cards_with_inline_actions(self):
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<title>Inbox (3) · Hiroba</title>", page)
         self.assertLess(page.index("Decisions (2)"), page.index("Messages to send (1)"))
         self.assertIn("data-path='decisions/[decision] pr 8.md'", page)
@@ -1491,8 +1491,8 @@ class HirobaTest(unittest.TestCase):
             self.assertEqual(page.count("<span class='lbl'>Inbox</span>"), 1, url)
             self.assertNotIn("<span class='lbl'>Today</span>", page, url)
             self.assertNotIn("All cards", page, url)
-        self.assertIn("<span class='lbl'>Inbox</span><span class='pill n'>3</span>", self.call("GET", "/")[1])
-        self.assertIn("<span class='lbl'>Slack</span><span class='pill n'>1</span>", self.call("GET", "/")[1])
+        self.assertIn("<span class='lbl'>Inbox</span><span class='pill n'>3</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertIn("<span class='lbl'>Slack</span><span class='pill n'>1</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_a_platform_page_is_the_listing_with_the_same_status_row(self):
         page = self.call("GET", "/slack")[1]
@@ -1507,7 +1507,7 @@ class HirobaTest(unittest.TestCase):
         self.put("slack/[reply] budget.md", "Destination: x\n\n## Draft\n\nforecast slipped\n")
         rel = "slack/[reply] fix.md"
         self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
-        lane = self.call("GET", "/")[1]
+        lane = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertNotIn(">24 h</a>", lane)  # no time ranges on the lane
         every = self.call("GET", "/?q=forecast")[1]  # a search with no status looks through every card
         self.assertIn("<a class='on' href='/?q=forecast'>All ", every)
@@ -1532,14 +1532,14 @@ class HirobaTest(unittest.TestCase):
     def test_today_drops_handled_cards_and_marks_picked_up_clicks(self):
         rel = "slack/[reply] fix.md"
         self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertNotIn("Messages to send", page)
         self.assertIn("<span class='q'>…</span>", page)
         (self.tmp / ".review" / ".watch_cursor").write_text("1\n")
-        self.assertIn("<span class='ok'>✓</span>", self.call("GET", "/")[1])
+        self.assertIn("<span class='ok'>✓</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         for f in list((self.tmp / "decisions").iterdir()):
             f.unlink()
-        self.assertIn("Nothing needs you.", self.call("GET", "/")[1])
+        self.assertIn("Nothing needs you.", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_today_ticks_a_click_once_its_owner_has_read_past_it(self):
         mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
@@ -1547,13 +1547,13 @@ class HirobaTest(unittest.TestCase):
         self.s.set_owner(mine, "alpha", owner_id=a)
         for rel in (mine, free):
             self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "q", "sha": self.sha(rel)})
-        ticks = lambda: self.call("GET", "/")[1].count("<span class='ok'>✓</span>")
+        ticks = lambda: self.call("GET", "/", headers=self.PAGE_FETCH)[1].count("<span class='ok'>✓</span>")
         self.assertEqual(ticks(), 0)
         self.api("/api/wait?as=beta&after=2&timeout=0")  # beta has read both lines, but line 1 is alpha's
         self.assertEqual(ticks(), 1)
         self.api("/api/wait?as=alpha&after=1&timeout=0")
         self.assertEqual(ticks(), 2)
-        self.assertIn("→ alpha</span>", self.call("GET", "/")[1])
+        self.assertIn("→ alpha</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     # ---------- ported from the live server: prod go confirmation, board, claims ----------
 
@@ -1564,7 +1564,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_go_card_needs_a_confirm_step(self):
         rel = self.go_card()
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("PROD GO", page)
         self.assertIn("Prod gos (1)", page)
         self.assertLess(page.index("Prod gos (1)"), page.index("Decisions (2)"))
@@ -1620,7 +1620,7 @@ class HirobaTest(unittest.TestCase):
                                      "**2. When.**\n\n- **(a) Now.** x\n- **(b) Later.** y\n")
         full = "decisions/[decision] all recommended.md"
         (self.tmp / full).write_text((self.tmp / part).read_text() + "\n**Recommendation: (a).**\n")
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         card = lambda rel: re.search(rf"<article [^>]*data-path='{re.escape(rel)}'.*?</article>", page, re.S).group(0)
         self.assertNotIn("★ Recommended", card(part))  # it would send "1:b", which the hub refuses
         self.assertIn("data-rec=''", card(part))
@@ -1813,7 +1813,7 @@ class HirobaTest(unittest.TestCase):
             opts = bool(self.s.parse_decision((self.tmp / rel).read_text())["options"])
             if not opts:  # a card with options has Pick an option, which the page script labels the same way
                 self.assertIn("✓ Authorize" if want else "✓ Go ahead", page, line)
-            kind = re.search(rf"<article class='c (\w+)'[^>]*data-path='{re.escape(rel)}'", self.call("GET", "/")[1])
+            kind = re.search(rf"<article class='c (\w+)'[^>]*data-path='{re.escape(rel)}'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
             self.assertEqual(kind.group(1), "go" if want else "decision", line)
             go = {"path": rel, "action": "chose", "note": "a" if opts else "go", "sha": self.sha(rel)}
             if want:
@@ -1917,7 +1917,7 @@ class HirobaTest(unittest.TestCase):
         for title in titles:
             code, _ = self.call("POST", "/api/draft", {"platform": "slack", "title": title, "content": "x"}, headers=auth)
             self.assertEqual(code, 201, title)
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         # The title is escaped in the attribute and quoted in the link, never raw.
         self.assertIn("data-path='slack/Dana&#x27;s note, v2.md'", page)
         self.assertIn("href='/slack/Dana%27s%20note%2C%20v2.md'", page)
@@ -2220,7 +2220,7 @@ class HirobaTest(unittest.TestCase):
             paths.append(json.loads(out.split("\r\n\r\n", 1)[1])["path"])
             self.assertTrue((self.tmp / paths[-1]).exists())
         self.assertEqual(len({p.lower() for p in paths}), 2)  # two titles, two files
-        home = self.call("GET", "/")[1]
+        home = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         for rel in paths:
             self.assertIn("data-path='" + rel + "'", home)       # in the listing, escaped but not mangled
             self.assertIn("href='/" + urllib.parse.quote(rel) + "'", home)
@@ -2334,9 +2334,9 @@ class HirobaTest(unittest.TestCase):
         # A kubectl "--type merge" flag is not a go line either (a past bug): with none, the title is used.
         rel = "decisions/[go] mesh mode.md"
         (self.tmp / rel).write_text("Destination: prd\n\n## Commands\n\n```\nkubectl patch cm config-network --type merge -p '{\"mesh-compatibility-mode\":\"disabled\"}'\n```\n")
-        self.assertIn("data-goline='mesh mode'", self.call("GET", "/")[1])
+        self.assertIn("data-goline='mesh mode'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         (self.tmp / rel).write_text("Go line to type in my tab: `go for the mesh mode on prd`\n\nkubectl --type merge -p '{\"x\":1}'\n")
-        self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/")[1])
+        self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_a_go_line_is_read_to_the_end_of_its_line(self):
         from hub.pages.today import go_line
@@ -2376,7 +2376,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", "/api/summary", token="wrong")[0], 401)
         code, d = self.agent("GET", "/api/summary")
         self.assertEqual(code, 200, d)
-        need = int(re.search(r"<b>(\d+)</b> <span>need you", self.call("GET", "/")[1]).group(1))
+        need = int(re.search(r"<b>(\d+)</b> <span>need you", self.call("GET", "/", headers=self.PAGE_FETCH)[1]).group(1))
         self.assertEqual(d["inbox"]["need_you"], need)
         self.assertEqual({k: d["inbox"][k] for k in ("go", "decisions", "drafts", "older")},
                          {"go": 1, "decisions": 2, "drafts": 1, "older": 1})
@@ -2398,9 +2398,9 @@ class HirobaTest(unittest.TestCase):
 
     def test_today_and_the_board_show_each_cards_owner(self):
         rel = "decisions/[decision] pr 7.md"
-        self.assertNotIn("class='own'", self.call("GET", "/")[1])
+        self.assertNotIn("class='own'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.s.set_owner(rel, "alpha")
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         card = page[page.index(f"data-path='{rel}'"):]
         card = card[:card.index("</article>")]
         self.assertIn("<span class='own' title='posted by alpha'>alpha</span>", card)
@@ -2411,7 +2411,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<td>alpha</td>", board)
         # "Card claims" off hides the chip; the click log still names the owner.
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"claims": False}})[0], 200)
-        self.assertNotIn("class='own'", self.call("GET", "/")[1])
+        self.assertNotIn("class='own'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "", "sha": self.sha(rel)})
         self.assertEqual(self.log()[-1]["owner"], "alpha")
 
@@ -2426,7 +2426,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("holds <a", page)  # the default session's pane
         self.assertNotIn("secret prompt", page)  # prompts are off by default
         self.assertNotIn("secret prompt", self.call("GET", "/api/board")[1])
-        today = self.call("GET", "/")[1]
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertNotIn("Sessions · <a href='/board'>board</a>", today)  # the strip lives on the Sessions page
 
     def test_card_owner_is_who_posted_it_else_the_claim_else_the_status_card(self):
@@ -2511,26 +2511,26 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("jira", st["enabled_platforms"])
         # board off: page 404s and leaves the menu
         self.assertEqual(self.call("GET", "/board")[0], 404)
-        self.assertNotIn("href='/board'", self.call("GET", "/")[1])
+        self.assertNotIn("href='/board'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         # a switched-off platform with pending drafts stays in the menu; the sender shows in previews
         self.assertFalse(st["platforms"]["slack"]["enabled"])
-        self.assertIn("href='/slack'><span class='sw' style='background:", self.call("GET", "/")[1])
+        self.assertIn("href='/slack'><span class='sw' style='background:", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         draft = self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1]
         self.assertIn("data-sender='Sam'", draft)
         self.assertNotIn("<h3>History", draft)
         (self.tmp / "slack" / "[reply] fix.md").unlink()  # nothing pending any more: now it leaves the menu
-        self.assertNotIn("href='/slack'", self.call("GET", "/")[1])
+        self.assertNotIn("href='/slack'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         for bad in ({"features": {"nope": True}}, {"voice": {"tone": "shouty"}}, {"platforms": {"fax": {"bogus": 1}}},
                     {"features": {"board": "yes"}}, {"platforms": {"slack": {"enabled": 1}}}):
             self.assertEqual(self.call("POST", "/api/settings", bad)[0], 400, bad)
         self.assertEqual(self.call("POST", "/api/settings", {"features": {"board": True}}, ip="10.0.0.6")[0], 401)
 
     def test_enabled_platforms_get_tabs_before_their_first_draft(self):
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<span class='lbl'>GitHub</span>", page)  # on by default, no github/ folder yet
         self.assertNotIn("<span class='lbl'>Jira</span>", page)  # off by default
         self.call("POST", "/api/settings", {"platforms": {"jira": {"enabled": True, "label": "Jira Cloud", "color": "#123456"}}})
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<span class='sw' style='background:#123456'></span><span class='lbl'>Jira Cloud</span>", page)
         code, tab = self.call("GET", "/jira")
         self.assertEqual(code, 200)
@@ -2541,7 +2541,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"discord": {"label": "Discord", "color": "#5865f2", "format": "markdown"}}})[0], 200)
         (self.tmp / "discord").mkdir()
         (self.tmp / "discord" / "[post] hi.md").write_text("Destination: #general\n\n## Draft (markdown)\n\nhi\n\n## Discord (markdown)\n\n**hi**\n")
-        today = self.call("GET", "/")[1]
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<span class='lbl'>Discord</span>", today)
         self.assertIn("--pc:#5865f2", today)  # its card takes its color
         self.assertIn(">DISCORD</span>", today)
@@ -2553,7 +2553,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/settings", {"platforms": {"discord": {"remove": True}}})[0], 200)
         self.assertNotIn("discord", self.api("/api/settings")["platforms"])
         # its folder still has a draft, so it keeps a tab, with a color of its own
-        self.assertIn("<span class='lbl'>Discord</span>", self.call("GET", "/")[1])
+        self.assertIn("<span class='lbl'>Discord</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertNotEqual(self.s.pinfo("discord")[1], "#6e7781")
         for bad in ({"platforms": {"others": {"remove": True}}}, {"platforms": {"decisions": {"label": "x"}}},
                     {"platforms": {"Bad Key": {"label": "x"}}}, {"platforms": {"jira": {"color": "red"}}},
@@ -2645,7 +2645,7 @@ class HirobaTest(unittest.TestCase):
             self.assertRegex(self.call("GET", path)[1], r"<script src='/_static/standalone\.js\?v=[0-9a-f]{10}'></script>", path)
         self.assertEqual(self.call("GET", "/_static/standalone.js")[0], 200)
         # The pages carry the code in files now, not inline.
-        self.assertIn("today.js?v=", self.call("GET", "/")[1])
+        self.assertIn("today.js?v=", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertIn("app.js?v=", self.call("GET", "/board")[1])
         self.assertIn("passkey.js?v=", self.call("GET", "/settings")[1])
 
@@ -3122,7 +3122,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("see <a href='https://github.com/o/r/pull/42' target='_blank' rel='noopener'>#42</a>", page)
             self.assertNotIn("[#42](", page)
         # The Today bubble is the exact text Accept sends: full URLs, Slack's <url|label> intact.
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("&lt;<a href='https://github.com/o/r/pull/42' target='_blank' rel='noopener'>"
                       "https://github.com/o/r/pull/42</a>|#42&gt;", page)
         self.assertNotIn("[#42](https://github.com/o/r/pull/42)", page)
@@ -3146,7 +3146,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((d["lines"], len(d["clicks"])), (3, 3))
         # Today's "picked up" ticks compare line numbers with the watch cursor.
         (self.tmp / ".review" / ".watch_cursor").write_text("3\n")
-        self.assertEqual(self.call("GET", "/")[1].count("<span class='ok'>✓</span>"), 3)
+        self.assertEqual(self.call("GET", "/", headers=self.PAGE_FETCH)[1].count("<span class='ok'>✓</span>"), 3)
 
     def test_watch_sh_neither_skips_nor_repeats_after_a_separator_in_a_note(self):
         url = self.live()
@@ -4109,7 +4109,7 @@ class HirobaTest(unittest.TestCase):
             self.assertNotRegex(grid, row(n))
         self.assertIn("quiet: <b>2</b>", page)
         self.assertIn("idle: <b>1</b>", page)
-        today = self.call("GET", "/")[1]
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertNotIn("short-idle", today)  # the Inbox has no sessions strip
         self.assertNotIn("left-open", today)
 
@@ -4190,7 +4190,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(self.call("POST", "/api/save", {"path": 123, "sha": "", "content": ""})[0], (400, 404))
 
     def test_html_pages_carry_clickjacking_and_csp_headers(self):
-        resp = self.call("GET", "/")[1]
+        resp = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("X-Frame-Options: DENY", resp)
         self.assertIn("Content-Security-Policy:", resp)
         self.assertIn("frame-ancestors 'none'", resp)
@@ -4288,7 +4288,7 @@ class HirobaTest(unittest.TestCase):
                             self.assertTrue(skip, f"{f.name}: {node.name}.{fn.name} runs node without a skip")
 
     def test_today_has_no_time_chips_and_the_chip_row_wraps(self):
-        today, inbox = self.call("GET", "/")[1], self.call("GET", "/?show=all")[1]
+        today, inbox = self.call("GET", "/", headers=self.PAGE_FETCH)[1], self.call("GET", "/?show=all")[1]
         for label in ("24 h", "7 days", "Any time"):
             self.assertNotIn(f">{label}</a>", today)
             self.assertIn(f">{label}</a>", inbox)
@@ -4449,7 +4449,7 @@ class HirobaTest(unittest.TestCase):
         a, b = self.id_of("alpha"), self.id_of("beta")
         self.s.board.set_status(self.tmp, a, blocker="need the prod key", from_cwd=False, label="alpha")
         self.s.post_message(a, b, "which branch?")
-        self.assertNotIn("Blocked or unanswered", self.call("GET", "/")[1])  # both are fresh
+        self.assertNotIn("Blocked or unanswered", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # both are fresh
         st = self.tmp / ".sessions" / "by-id" / f"{a}.json"
         d = json.loads(st.read_text())
         self.s.board.set_status(self.tmp, a, blocker="need the prod key", label="alpha")  # said again: the clock doesn't restart
@@ -4458,7 +4458,7 @@ class HirobaTest(unittest.TestCase):
         log = self.tmp / ".messages" / "log.jsonl"
         old = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - 16 * 60))
         log.write_text(json.dumps({**json.loads(log.read_text()), "ts": old}) + "\n")
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<h2>Blocked or unanswered over 15 min (2)</h2>", page)
         self.assertIn("<span class='kind'>BLOCKED</span><span class='t'>alpha</span>", page)
         self.assertIn("<span class='kind'>UNREAD</span><span class='t'>beta</span>", page)
@@ -4467,7 +4467,7 @@ class HirobaTest(unittest.TestCase):
         self.s.note_poll(b, "msg", 1)  # beta read it
         self.s.board.set_status(self.tmp, a, clear_blocker=True, label="alpha")
         self.assertNotIn("blocker_since", json.loads(st.read_text()))
-        self.assertNotIn("Blocked or unanswered", self.call("GET", "/")[1])
+        self.assertNotIn("Blocked or unanswered", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_a_blocker_leaves_today_once_its_card_is_answered_or_its_session_goes_a_day_without_a_status(self):
         self.beat("alpha")
@@ -4487,7 +4487,7 @@ class HirobaTest(unittest.TestCase):
             d.pop("card", None)
             d.update(blocker_since=time.time() - 16 * 60, ts=time.time() - status_age, **({"card": card} if card is not None else {}))
             st.write_text(json.dumps(d))
-            return "<span class='kind'>BLOCKED</span><span class='t'>alpha</span>" in self.call("GET", "/")[1]
+            return "<span class='kind'>BLOCKED</span><span class='t'>alpha</span>" in self.call("GET", "/", headers=self.PAGE_FETCH)[1]
 
         def answered_ago(seconds):
             d = json.loads(state.read_text())
@@ -4532,7 +4532,7 @@ class HirobaTest(unittest.TestCase):
         two_days = time.time() - 2 * 86400
         os.utime(old, (two_days, two_days))
         (self.tmp / "decisions" / "[go] Deploy now.md").write_text("Destination: prod\n\nGo line: \"deploy v2\"\n")
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         fresh, _, folded = page.partition("Older, still pending (1)")
         self.assertIn("Prod gos (1)", fresh)
         self.assertIn("Deploy now", fresh)
@@ -4553,7 +4553,7 @@ class HirobaTest(unittest.TestCase):
             page = self.call("GET", "/settings/version")[1]
         self.assertIn("ADMIN.md", page)
         self.assertNotIn("runs as a service", page)
-        self.assertNotIn("chanstrip", self.call("GET", "/")[1])
+        self.assertNotIn("chanstrip", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.s.set_passcode("correct horse")
         cookie = self.cookie_for("correct horse")
         self.assertEqual(self.call("POST", "/api/update/check", {}, ip="10.0.0.5", headers=cookie)[0], 409)
@@ -4718,7 +4718,7 @@ class HirobaTest(unittest.TestCase):
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
         self.assertIn("Approvals aren't protected", self.call("GET", "/settings/reviewer")[1])
-        self.assertNotIn("id='signin'", self.call("GET", "/")[1])
+        self.assertNotIn("id='signin'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_settings_lists_other_browsers_and_this_one_only_once(self):
         cookie = self.signed_in()
@@ -5181,24 +5181,24 @@ class HirobaTest(unittest.TestCase):
             out = self.call("GET", path)[1]
             self.assertIn("<div id='chanstrip' role='note'>MAIN · abc1234</div>", out, path)
             self.assertNotIn("devstrip", out, path)
-        self.assertIn(f"Hiroba v{v} · MAIN · abc1234</div>", self.call("GET", "/")[1])
+        self.assertIn(f"Hiroba v{v} · MAIN · abc1234</div>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.channel_ready("branch", branch="feat/<b>x", running=run)
         out = self.call("GET", "/settings")[1]
         self.assertNotIn("feat/<b>x", out)
         self.assertIn("<div id='chanstrip' role='note'>BRANCH · abc1234</div>", out)  # a name the hub wouldn't accept is left out
         self.channel_ready("branch", branch="next-0.22", running=run)
-        out = self.call("GET", "/")[1]
+        out = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<div id='chanstrip' role='note'>BRANCH next-0.22 · abc1234</div>", out)
         self.assertIn(f"Hiroba v{v} · BRANCH next-0.22 · abc1234</div>", out)
         # Releases: no strip, the usual linked footer.
         self.channel_ready("releases", running=run)
-        out = self.call("GET", "/")[1]
+        out = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertNotIn("chanstrip", out)
         self.assertIn(f"releases/tag/v{v}", out)
         # A dev hub keeps its orange strip alone, even off Releases.
         self.s.config.DEV = True
         self.channel_ready("branch", branch="next-0.22", running=run)
-        out = self.call("GET", "/")[1]
+        out = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("<div id='devstrip' role='note'>DEV · next-0.22 @ abc1234</div>", out)
         self.assertNotIn("chanstrip", out)
         # The dev strip escapes the branch, drops it when missing, and falls back to plain DEV on a damaged status file.
@@ -5208,9 +5208,9 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<div id='devstrip' role='note'>DEV · feat/&lt;b&gt;x @ abcdef1</div>", out)
         self.assertNotIn("feat/<b>x", out)
         (upd / "status.json").write_text(json.dumps({"running": {"sha": "abcdef1234567890"}}))
-        self.assertIn("role='note'>DEV · abcdef1</div>", self.call("GET", "/")[1])
+        self.assertIn("role='note'>DEV · abcdef1</div>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         (upd / "status.json").write_text("not json")
-        self.assertIn("role='note'>DEV</div>", self.call("GET", "/")[1])
+        self.assertIn("role='note'>DEV</div>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_a_hostile_status_never_breaks_or_injects_into_the_settings_page(self):
         boom = "<img src=x onerror=alert(1)>"
@@ -5258,7 +5258,7 @@ class HirobaTest(unittest.TestCase):
         st = self.ref_on()
         code, d = self.agent("POST", "/api/ref/propose", {"as": "coordinator", "ref": "rule/x", "title": "X", "body": "Do x."})
         rel = d["card"]
-        today = self.call("GET", "/")[1]
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn(">Save</button>", today)
         self.assertIn(">Drop</button>", today)
         page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
@@ -5622,7 +5622,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("showNotification", out)
         code, out = self.call("GET", "/manifest.webmanifest")
         self.assertIn('"display": "standalone"', out)
-        self.assertIn("rel='manifest'", self.call("GET", "/")[1])
+        self.assertIn("rel='manifest'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_only_the_signed_in_reviewer_can_message_sessions_as_the_user(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5786,7 +5786,7 @@ class HirobaTest(unittest.TestCase):
         code, d = self.agent("GET", "/api/ref?q=heavy")
         self.assertEqual((code, d[0]["ref"]), (200, "fact/build-box"))
         self.assertTrue((self.tmp / ".review" / "reference.sqlite3").exists())
-        self.assertIn("href='/ref'", self.call("GET", "/")[1])
+        self.assertIn("href='/ref'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_reference_store_can_be_turned_off(self):
         self.s.config.TOKEN = "secret-abc"
@@ -5795,7 +5795,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.agent("GET", "/api/ref?q=x")[0], 503)
         self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 503)
         self.assertIn("reference store is off", self.call("GET", "/ref")[1])
-        self.assertNotIn("href='/ref'", self.call("GET", "/")[1])
+        self.assertNotIn("href='/ref'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         rel = "decisions/[decision] pr 7.md"  # clicks work as before
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
 
@@ -6292,6 +6292,120 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(W("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
 
     @needs_crypto
+    def test_locked_hub_says_so_queues_the_clicks_and_opens_without_a_restart(self):
+        import refcrypt
+        refs = sys.modules["hub.refs"]
+        P, W, vault = self.sealed_sqlite_hub()
+        self.assertEqual(P("POST", "/api/ref/fact/p1", {"as": "p", "title": "Personal fact"})[0], 200)
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work fact"})[0], 200)
+        self.assertEqual(refs.key_state(), "")
+        self.assertNotIn("lockstrip", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        code, d = W("POST", "/api/ref/propose", {"as": "w-sess", "ref": "rule/work-rule", "title": "Work rule", "body": "Do it."})
+        self.assertEqual(code, 201)
+        # The host takes the key away (hiroba-key lock): the watcher's next look makes the hub forget it.
+        vault.source = refcrypt.StaticSource(None)
+        self.assertEqual(refs.watch_once(now=time.monotonic() + 10 * refs.OPEN_POLL), "locked")
+        self.assertFalse(vault.is_open)
+        code, body = self.call("GET", "/api/ref?q=work", headers={"Authorization": "Bearer " + "w" * 64})
+        self.assertEqual(code, 503)
+        self.assertTrue(body.endswith("the reference is locked: the hub restarted and waits for its key"), body[-200:])
+        for m, path, b in (("GET", "/api/ref/index", None), ("GET", "/api/ref/fact/w1", None), ("POST", "/api/ref/fact/w2", {"as": "w", "title": "x"})):
+            self.assertEqual(W(m, path, b), (503, "the reference is locked: the hub restarted and waits for its key"), path)
+        self.assertEqual(P("GET", "/api/ref/fact/p1")[0], 200)  # a view of plain stores only is served
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("id='lockstrip'", page)
+        self.assertRegex(page, r"Reference locked since \d\d:\d\d\. On [^:<]+: hiroba-key unlock<")
+        enc = self.api("/api/settings")["encryption"]
+        self.assertEqual((enc["state"], enc["reachable"], enc["source"]), ("locked", True, "in memory"))
+        self.assertTrue(enc["cryptography"])
+        self.assertNotIn(self.mk.hex(), json.dumps(enc))
+        self.assertEqual(self.call("GET", "/login")[0], 200)  # what the updater's health check asks: a locked hub is up
+        said = []
+        sys.modules["board"]._doctor_encryption(lambda level, what, fix="": said.append((level, what, fix)), {**enc, "swap": ["/var/swap"]})
+        self.assertIn(("ok", "encryption: the key source is reachable (in memory)", ""), said)
+        self.assertTrue(any(l == "warn" and "Reference locked since" in w and "hiroba-key unlock" in f for l, w, f in said), said)
+        self.assertTrue(any(l == "warn" and "swaps to disk (/var/swap)" in w for l, w, _ in said), said)
+        self.assertTrue(any(l == "ok" and w.startswith("encryption: cryptography ") for l, w, _ in said), said)
+        said.clear()
+        sys.modules["board"]._doctor_encryption(lambda level, what, fix="": said.append((level, what, fix)),
+                                                {"source": "socket /config/key/mk.sock", "state": "error", "reachable": False,
+                                                 "error": "can't reach the key socket", "cryptography_ok": False, "cryptography": "43.0.0"})
+        self.assertEqual([l for l, _, _ in said], ["fail", "fail"])
+        # A click on a card whose entry goes to the locked space: logged as always, its entry waits in the queue.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": d["card"], "action": "accepted", "sha": self.sha(d["card"])})[0], 200)
+        self.assertEqual(self.log()[-1]["action"], "accepted")
+        pending = [json.loads(l) for l in refs.REF_PENDING.read_text().splitlines()]
+        self.assertEqual([(e["path"], e["action"], e["space"], e["sha"]) for e in pending],
+                         [(d["card"], "accepted", self.WORK, self.sha(d["card"]))])
+        self.assertEqual(refs.REF_PENDING.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.api("/api/settings")["encryption"]["pending"], 1)
+        # The card changes on disk after the click: what is written at unlock is the card that was clicked.
+        (self.tmp / d["card"]).write_text("changed after the click\n")
+        # The key comes back: the next look opens the sealed space and writes the queued entry. No restart.
+        vault.source = refcrypt.StaticSource(self.mk)
+        self.assertEqual(refs.watch_once(), "open")
+        self.assertFalse(refs.REF_PENDING.exists())
+        e = W("GET", "/api/ref/rule/work-rule")[1]
+        self.assertEqual((e["title"], e["space"], e["source"]["card"]), ("Work rule", self.WORK, d["card"]))
+        self.assertEqual(W("GET", "/api/ref/fact/w1")[0], 200)
+        self.assertNotIn("lockstrip", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertNotIn("line", self.api("/api/settings")["encryption"])
+        # The key goes between the view and the call: the store's own Locked answers with the same text, not a bare 503.
+        vault._mk = None
+        vault.source = refcrypt.StaticSource(None)
+        self.assertEqual(W("GET", "/api/ref/fact/w1"), (503, "the reference is locked: the hub restarted and waits for its key"))
+
+    @needs_crypto
+    def test_locked_hub_after_a_new_master_key_says_what_to_run(self):
+        import refcrypt
+        refs = sys.modules["hub.refs"]
+        P, W, vault = self.sealed_sqlite_hub()
+        self.assertEqual(W("POST", "/api/ref/fact/w1", {"as": "w", "title": "Work fact"})[0], 200)
+        vault.RECHECK = 0
+        # serve.py keys rotate --master: keys.json has a new master key, the host still serves the old one.
+        kf = refcrypt.KeyFile.load(self.s.config.KEYS_FILE)
+        kf.rewrap(self.mk, os.urandom(32))
+        time.sleep(0.01)
+        kf.save()
+        self.assertEqual(refs.watch_once(), "wrong")
+        self.assertEqual(W("GET", "/api/ref/fact/w1")[1], refs.LOCKED_MSG["wrong"])
+        self.assertIn("keys.json has a new master key). On ", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertIn("hiroba-key unlock", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+
+    @needs_crypto
+    def test_sealed_a_keychain_key_that_isnt_there_stops_the_hub(self):
+        import refcrypt
+        refs = sys.modules["hub.refs"]
+        self.sealed_sqlite_hub()
+        src = refcrypt.KeychainSource()
+        src._run = lambda argv, **kw: subprocess.CompletedProcess(argv, 44, b"", b"")
+        refs._vault["v"] = refcrypt.Vault(self.s.config.KEYS_FILE, src)
+        why, note = refs.check_sealed()
+        self.assertIn("isn't in the Keychain", why)
+        self.assertEqual(note, "")
+        hub = refcrypt.KeyFile.load(self.s.config.KEYS_FILE).hub
+        src._run = lambda argv, **kw: subprocess.CompletedProcess(argv, 0, self.mk.hex().encode() + b"\n", b"")
+        self.assertEqual(refs.check_sealed(), ("", ""))
+        self.assertEqual(src.account, hub)
+        self.assertIn("On this Mac: serve.py keys store", refs.unlock_hint())
+
+    def test_the_encryption_block_takes_a_socket_or_the_keychain_and_a_hub_name(self):
+        parse = self.s.config.parse_encryption
+        self.assertEqual(parse({"key": "keychain:"}), {"key": "keychain:"})
+        self.assertEqual(parse({"key": "socket:/config/key/mk.sock", "hub": "dev"}), {"key": "socket:/config/key/mk.sock", "hub": "dev"})
+        for bad in ({"key": "file:/run/hiroba/mk"}, {"key": "keychain:a b"}, {"key": "socket:/x", "hub": "Dev Hub"},
+                    {"key": "socket:/x", "hub": 3}, {"key": "socket:/x", "extra": 1}):
+            with self.assertRaises(ValueError):
+                parse(bad)
+
+    def test_disk_swap_is_read_from_proc_swaps_without_zram(self):
+        refs = sys.modules["hub.refs"]
+        f = self.tmp / "swaps"
+        f.write_text("Filename\tType\tSize\tUsed\tPriority\n/dev/zram0 partition 1 0 100\n/var/swap file 102396 0 -2\n")
+        self.assertEqual(refs.disk_swap(str(f)), ["/var/swap"])
+        self.assertEqual(refs.disk_swap(str(self.tmp / "none")), [])
+
+    @needs_crypto
     def test_sealed_a_store_whose_layout_isnt_what_the_config_says_is_refused(self):
         refs = sys.modules["hub.refs"]
         import ref as refmod
@@ -6431,7 +6545,10 @@ class HirobaTest(unittest.TestCase):
         import ref as refmod
         refmod.SqliteStore(work, cross=True).put("fact", "w", "W")
         refuses("a plain store configured sealed", "its store is a plain one")
-        self.assertEqual(len(refused), 12)
+        # A TPM credential that doesn't decrypt: the host's socket says so instead of a key, and the hub stops (7.7).
+        refuses("a credential that doesn't decrypt", "sent 42 bytes",
+                cfg(self.key_socket(lambda: b"error: the TPM credential did not decrypt\n")))
+        self.assertEqual(len(refused), 13)
         for f in work.parent.glob(work.name + "*"):
             f.unlink()
         # The key arrives: it serves. No key yet (0 bytes): it serves too, with the sealed spaces closed and a note.
@@ -7714,7 +7831,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("from you", page)
         detail = self.call("GET", "/ref/rule/no-force-push")[1]
         self.assertIn("History (2)", detail)
-        self.assertIn("href='/ref'", self.call("GET", "/")[1])  # in the menu once a database is set
+        self.assertIn("href='/ref'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # in the menu once a database is set
         # Promote a decision: the rule links back to it.
         rel = "decisions/[decision] pr 7.md"
         self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})
@@ -10324,7 +10441,7 @@ class HirobaTest(unittest.TestCase):
         p = sp.params({"q": ["needle " + "x" * 5000]})
         self.assertEqual(len(p["q"]), sp.QUERY_MAX)
         self.assertEqual(self.call("GET", "/?q=" + "y" * 100000)[0], 200)
-        self.assertIn(f"maxlength='{sp.QUERY_MAX}'", self.call("GET", "/")[1])
+        self.assertIn(f"maxlength='{sp.QUERY_MAX}'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertEqual(self.sfind("needle " + "z" * 5000)[0], [])  # the cut word does not match
 
     def test_search_never_reads_outside_the_drafts_folder(self):
@@ -10354,8 +10471,8 @@ class HirobaTest(unittest.TestCase):
             self.assertNotRegex(html, r"\son(click|submit|input|change|keydown)=", url)
             self.assertRegex(html, rf"href='{action}\?q=forecast&amp;(show=all&amp;)?sort=urgency'", url)  # chips are links
         self.assertIn("href='/?q=forecast&amp;type=drafts'", self.call("GET", "/?q=forecast")[1])
-        self.assertIn("href='/?sort=urgency'", self.call("GET", "/")[1])
-        self.assertNotIn("<mark>", self.call("GET", "/")[1])  # Today and the listing are unchanged without a query
+        self.assertIn("href='/?sort=urgency'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertNotIn("<mark>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # Today and the listing are unchanged without a query
         self.assertIn("class='tabs'", self.call("GET", "/slack?show=all")[1])
         self.assertIn("data-act='accepted'", self.call("GET", "/?q=forecast")[1])  # a pending result keeps its buttons
 
@@ -10671,14 +10788,14 @@ class HirobaTest(unittest.TestCase):
         os.utime(self.tmp / rel, (t, t))
 
     def lane(self, html=None):
-        html = html or self.call("GET", "/")[1]
+        html = html or self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         return html[html.index("<div id='lane'"):html.index("<div id='rail'")]
 
     def test_today_shows_open_findings_and_hides_closed_ones(self):
         rel = self.put("findings/Review.md", self.FINDINGS)
         gone = self.put("findings/Finished.md", self.CLOSED)
         self.old(rel, 5)  # a review waits for you however old it is: no "Older" fold for it
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         lane = self.lane(page)
         self.assertIn("Findings (2 open · 1 high · oldest 5d)", lane)
         self.assertNotIn("Older, still pending", lane)
@@ -10704,12 +10821,12 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("1 being fixed", lane)
         self.verdict(rel, "F3", "later")
         self.assertNotIn("Findings (", self.lane())  # nothing undecided: the card leaves Today
-        self.assertIn("<title>Inbox (3) · Hiroba</title>", self.call("GET", "/")[1])  # only setUp's cards still need you
-        self.assertIn("<b>2</b> <span>findings open</span>", self.call("GET", "/")[1])  # decided but not closed: still open
+        self.assertIn("<title>Inbox (3) · Hiroba</title>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # only setUp's cards still need you
+        self.assertIn("<b>2</b> <span>findings open</span>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # decided but not closed: still open
         # Recent clicks name the finding with its verdict word (the condition after | left out), a question, a reopen.
         self.verdict(rel, "F3", "x", action="asked")
         self.verdict(rel, "F3", "", action="reopened")
-        feed = self.call("GET", "/")[1]
+        feed = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         feed = feed[feed.index("class='box feed'"):]
         self.assertIn("<b>F2: fix</b>", feed)
         self.assertIn("<b>F3: asked</b>", feed)
@@ -10726,7 +10843,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn(f"data-path='{rel}' data-sha='{self.sha(rel)}'", lane)
         # today.js asks finding.js for the body; those bodies are what /api/decision takes
         self.assertIn("findingBody(card.dataset.path,row.dataset.item,row.dataset.fsha,act,", self.read_static("today.js"))
-        self.assertIn("/_static/finding.js", self.call("GET", "/")[1])
+        self.assertIn("/_static/finding.js", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         for act, note, want in (("fix", "", ("verdict", "fix")), ("later", "after 18:00", ("verdict", "later | after 18:00")),
                                 ("wontfix", "", ("verdict", "wontfix")), ("ask", "why?", ("asked", "why?")), ("undo", "", ("reopened", ""))):
             body = self.finding_body(rel, "F2", row.group(1), act, note)
@@ -10761,7 +10878,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<summary>3 more to decide</summary>", lane)  # one card has 9 undecided: six rows, three folded
         self.assertIn("To read (7)", lane)
         self.assertIn("<summary>2 more reports</summary>", lane)
-        self.assertIn("<title>Inbox (10) · Hiroba</title>", self.call("GET", "/")[1])  # three cards from setUp, seven findings cards; no report asks anything
+        self.assertIn("<title>Inbox (10) · Hiroba</title>", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # three cards from setUp, seven findings cards; no report asks anything
 
     def test_today_orders_findings_cards_high_first_then_oldest(self):
         a = self.put("findings/A normal old.md", "### F1. a\n")
@@ -10775,7 +10892,7 @@ class HirobaTest(unittest.TestCase):
         plain = self.put("reports/Plain.md", "**TL;DR:** nothing to ask\n\nbody\n")
         asks = self.put("reports/Why not teams.md", self.REPORT)
         self.old(plain, 4)
-        page = self.call("GET", "/")[1]
+        page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         lane = self.lane(page)
         self.assertIn("To read (2)", lane)
         self.assertIn("about 1 min · 2 questions", lane)
@@ -11409,7 +11526,7 @@ class HirobaTest(unittest.TestCase):
                 f"### F2. plain\n**Fixed:** {evil} {script}\n")
         rel = self.put("findings/Evil.md", text)
         rep = self.put("reports/Evil.md", f"**TL;DR:** {evil} {script}\n\nbody {evil}\n")
-        pages = {"today": self.call("GET", "/")[1], "card": self.page_of(rel), "report": self.page_of(rep),
+        pages = {"today": self.call("GET", "/", headers=self.PAGE_FETCH)[1], "card": self.page_of(rel), "report": self.page_of(rep),
                  "findings tab": self.call("GET", "/findings")[1], "reports tab": self.call("GET", "/reports")[1]}
         for name, page in pages.items():
             self.assertNotIn(evil, page, name)
@@ -11520,7 +11637,7 @@ class HirobaTest(unittest.TestCase):
             self.assertIn("/_static/favicon-orange.svg", out, path)
             self.assertIn("/_static/apple-touch-icon-orange.png", out, path)
             self.assertIn("name='theme-color' content='#f97316'", out, path)
-        self.assertIn("Inbox (", self.call("GET", "/")[1])
+        self.assertIn("Inbox (", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertEqual(self.call("GET", "/api/board", headers=self.PAGE_FETCH)[0], 200)  # the board page's own poll: no key needed
         rel = "decisions/[decision] pr 7.md"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 200)
@@ -11621,14 +11738,14 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual([i["src"].split("?")[0] for i in m["icons"]], ["/_static/apple-touch-icon-orange.png", "/_static/favicon-orange.svg"])
         for src in [i["src"] for i in m["icons"]]:
             self.assertEqual(self.call("GET", src)[0], 200, src)
-        self.assertIn("favicon-orange.svg", self.call("GET", "/")[1])
+        self.assertIn("favicon-orange.svg", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertIn("#f97316", self.call("GET", "/favicon.ico")[1])
-        self.assertIn("DEV", self.call("GET", "/")[1])  # the strip stays
+        self.assertIn("DEV", self.call("GET", "/", headers=self.PAGE_FETCH)[1])  # the strip stays
         # The user can change either: cream on a dev hub, orange on a normal one.
         self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "cream"}})[0], 200)
         self.assertEqual(self.api("/api/settings", **self.PAGE_FETCH)["appearance"]["logo"], "cream")
-        self.assertIn("favicon-cream.svg", self.call("GET", "/")[1])
-        self.assertIn("<div id='devstrip'", self.call("GET", "/")[1])
+        self.assertIn("favicon-cream.svg", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertIn("<div id='devstrip'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.s.config.DEV = False
         self.assertEqual(self.call("POST", "/api/settings", {"appearance": {"logo": "orange"}})[0], 200)
         self.assertEqual(self.manifest_of()["theme_color"], "#f97316")
@@ -11639,7 +11756,7 @@ class HirobaTest(unittest.TestCase):
             page = self.call("GET", path)[1]
             self.assertRegex(page, r"<link rel='icon' type='image/svg\+xml' href='/_static/favicon-cream\.svg\?v=\w+'>", path)
             self.assertRegex(page, r"<link rel='apple-touch-icon' href='/_static/apple-touch-icon-cream\.png\?v=\w+'>", path)
-        self.assertRegex(self.call("GET", "/")[1], r"<img class='logo' src='/_static/logo-cream\.svg\?v=\w+' alt=''>")
+        self.assertRegex(self.call("GET", "/", headers=self.PAGE_FETCH)[1], r"<img class='logo' src='/_static/logo-cream\.svg\?v=\w+' alt=''>")
         for name, ctype in (("logo.svg", "image/svg+xml"), ("favicon.svg", "image/svg+xml"), ("logo-blue.svg", "image/svg+xml"),
                             ("apple-touch-icon.png", "image/png"), ("apple-touch-icon-pink.png", "image/png"),
                             ("preview.js", "text/javascript")):
@@ -11677,8 +11794,8 @@ class HirobaTest(unittest.TestCase):
         # A bad saved value is ignored, not trusted.
         (self.tmp / ".review" / "settings.json").write_text(json.dumps({"appearance": {"logo": "<script>"}}))
         self.assertEqual(self.api("/api/settings")["appearance"]["logo"], "cream")
-        self.assertNotIn("<script>", self.call("GET", "/")[1].split("<body")[0])
-        self.assertIn("favicon-cream.svg", self.call("GET", "/")[1])
+        self.assertNotIn("<script>", self.call("GET", "/", headers=self.PAGE_FETCH)[1].split("<body")[0])
+        self.assertIn("favicon-cream.svg", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
 
     def test_every_colour_makes_a_valid_svg_and_png(self):
         import xml.etree.ElementTree as ET
