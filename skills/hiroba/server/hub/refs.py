@@ -210,7 +210,16 @@ def check_spaces() -> str:
     """At start: open every space's store and say which turned out to be another's, or whose layout isn't what the
     config says ("" when none; else what to print after "refusing to start: "). One that can't be reached now is not an error here; it is retried on use, and checked
     again when it opens."""
-    if not spaces_on() or not ref_on():
+    if not ref_on():
+        return ""
+    if not spaces_on():
+        # One store, the base's, and nothing marked sealed: one read-only look at its layout, so a sealed store
+        # configured as plain (the spaces block dropped) stops the hub here instead of answering 503 (design 7.7).
+        import ref as refmod
+        try:
+            refmod.refuse_sealed_at(config.DATABASE_URL, ROOT)
+        except refmod.LayoutRefused as e:
+            return f"a store isn't what the config says: {config.BASE_SPACE}: LayoutRefused: {e}"
         return ""
     bad = []
     if _store(config.BASE_SPACE) is None and _ref.get("refused"):
