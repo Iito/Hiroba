@@ -6414,10 +6414,18 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual((code, out), (403, "forbidden: another session owns this card; only its session marks its findings"))
         self.assertIn("zq-canary-sess owns", W("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x",
                                                                          "as": "zq-canary-two"})[1])
+        # Work's card can't be overwritten from personal: the answer a title that exists gets, naming nobody.
         code, out = P("POST", "/api/draft", {"platform": "findings", "title": "zq findings", "as": "p-sess", "overwrite": True,
                                              "content": "Destination: x\n\n## F1. Something\n\nDetail.\n"})
-        self.assertEqual((code, out["owner"], out["owner_id"]), (201, "another session", ""))
+        self.assertEqual((code, out), (409, "a draft with that title already exists"))
         self.assertEqual(self.s.card_owners()[d["path"]][2], "zqcv")  # and it stays work's
+        # A path work only claimed is not there for personal: its post owns the card, as on a path nobody claims.
+        self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "decisions/acme-secret.md"})[0], 200)
+        for title in ("acme-secret", "nobody-claims"):
+            code, out = P("POST", "/api/draft", {"platform": "decisions", "title": title, "content": CARD, "as": "p-sess"})
+            self.assertEqual((code, out["owner"]), (201, "p-sess"), title)
+        # The card is personal's now: a post outranks a claim, for everyone.
+        self.assertEqual(self.s.card_owners()["decisions/acme-secret.md"][0], "p-sess")
 
     def test_spaces_a_work_key_sees_personal_sessions_acts_only_as_its_own_and_messages_go_up_not_down(self):
         P, W = self.sessions_hub()

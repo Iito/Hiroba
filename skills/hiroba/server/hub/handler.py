@@ -27,7 +27,7 @@ from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read
 from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
-from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
+from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
@@ -959,6 +959,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"],
                              "by": rec.get("name") or rec["id"]})
 
+    @staticmethod
+    def sees_poster(rel: str, scope) -> bool:
+        """Whether the session that posted card `rel` (owners.json) is one `scope` sees; True for a card with no known
+        poster session."""
+        o = load_owners().get(rel)
+        rec = ids.get(ROOT, o.get("owner_id")) if isinstance(o, dict) and isinstance(o.get("owner_id"), str) and o["owner_id"] else None
+        return rec is None or scope.sees(rec)
+
     def owner_label(self, held: tuple) -> str:
         """The name of a card's owner (a card_owners() entry) as this caller may read it: on a hub with spaces, an owner
         session it can't see (or one that never resolved to a session, whose space is unknown) is "another session"."""
@@ -1728,6 +1736,11 @@ class Handler(BaseHTTPRequestHandler):
         # Same guards as resolve(), minus the exists() check: no traversal, no dotfile, must be .md.
         if not target.is_relative_to(ROOT) or any(p.startswith(".") for p in rel.parts) or target.suffix.lower() != ".md":
             return self.send(400, b"bad request", "text/plain")
+        scope = self.session_scope()
+        if scope is not None and body.get("overwrite") and target.exists() and not self.sees_poster(rel.as_posix(), scope):
+            # A card posted by a session this caller can't see is not its to take over: the same answer as a title that
+            # exists, which it already knows, and nothing about who posted it.
+            return self.send(409, b"a draft with that title already exists", "text/plain")
         with LOCK:  # an overwrite is a read-modify-write of a card /api/finding may be writing to
             if target.exists() and not body.get("overwrite"):
                 return self.send(409, b"a draft with that title already exists", "text/plain")
@@ -1748,7 +1761,12 @@ class Handler(BaseHTTPRequestHandler):
             # keep that owner. A weak "working" link (just a status --card mention) doesn't block a
             # real post. Names aren't authenticated, so this is integrity for distinct names, not
             # proof of identity.
-            held = card_owners().get(rel.as_posix())
+            # Only a claim or status of a session this caller sees counts against its post: one it can't see is not
+            # there for it, so its post wins (and nothing says that someone else had the path).
+            def seen(_rel, oid):
+                r = ids.get(ROOT, oid) if oid else None
+                return r is not None and scope.sees(r)
+            held = card_owners(keep=None if scope is None else seen).get(rel.as_posix())
             mine = ids.ids_of(ROOT, rec)
             if held and (held[2] not in mine if held[2] else held[0] not in ids.names_of(rec)) and held[1] in ("posted", "claimed"):
                 label = self.owner_label(held)
