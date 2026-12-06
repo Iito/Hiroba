@@ -1618,7 +1618,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as e:
                 return self.send(400, str(e).encode(), "text/plain")
         card = str(body.get("card") or "").strip()
-        if path != "/api/status" and (not card or len(card) > 300):
+        if path != "/api/status" and (not card or len(card) > 300 or board.CONTROL.search(card)):
             return self.send(400, b"bad request: card", "text/plain")
         rec = self.actor(body.get("as"), body.get("sid"), body.get("host"))
         if rec is None:

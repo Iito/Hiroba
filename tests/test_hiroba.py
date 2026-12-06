@@ -6562,6 +6562,21 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(board_py.read(board_py.claim_file(self.tmp, "p-claim"))["owner"], "p-sess")
         self.assertEqual(board_py.read(board_py.claim_file(self.tmp, "zq-canary-claim", "acme-work")), {})  # released
         self.assertEqual(P("POST", "/api/release", {"as": "p-sess", "card": "zq-canary-claim"})[1]["result"], "released")
+        # No card names another space's claim file: a control character is refused, and a space's file hashes a NUL
+        # first, which no card of the base can hold.
+        self.assertEqual(W("POST", "/api/claim", {"as": "zqcv", "card": "zq-canary-claim", "note": "ZQ canary note"})[0], 200)
+        for card in ("acme-work\u0000zq-canary-claim", "\u0000[\"acme-work\", \"zq-canary-claim\"]", "a\nb", "x\u007f"):
+            for path in ("/api/claim", "/api/release"):
+                self.assertEqual(P("POST", path, {"as": "p-sess", "card": card}), (400, "bad request: card"), (path, card))
+        with self.assertRaises(ValueError):
+            board_py.claim(self.tmp, "acme-work\u0000zq-canary-claim", "x", from_cwd=False)
+        work_file = board_py.claim_file(self.tmp, "zq-canary-claim", "acme-work")
+        self.assertEqual(board_py.read(work_file)["note"], "ZQ canary note")
+        # The file name alone keeps them apart as well, even for a card that got past the check.
+        self.assertNotEqual(board_py.claim_file(self.tmp, "acme-work\u0000zq-canary-claim"), work_file)
+        for card in ('["acme-work", "zq-canary-claim"]', "acme-work/zq-canary-claim", "acme-work zq-canary-claim"):
+            self.assertNotEqual(board_py.claim_file(self.tmp, card), work_file)
+            self.assertEqual(P("POST", "/api/claim", {"as": "p-sess", "card": card})[1]["claim"]["owner"], "p-sess")
 
     def test_spaces_clicks_reach_only_the_waiters_that_see_the_cards_space(self):
         P, W = self.sessions_hub()

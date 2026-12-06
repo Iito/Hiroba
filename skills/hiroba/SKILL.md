@@ -386,7 +386,7 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | Call | Body or query | Replies |
 |---|---|---|
 | `POST /api/status` | `as` (id or name), optional `sid`, `task`, `card`, `points` (list), `blocker`, `clear_blocker` | `200` the saved status, with `id` |
-| `POST /api/claim` | `as`, `card` (root-relative path), optional `ttl` (`30m`, `2h`), `note` | `200 {claimed: true, claim}`, `409 {claimed: false, claim}` with the holder; a claim carries `owner` and `owner_id` |
+| `POST /api/claim` | `as`, `card` (root-relative path), optional `ttl` (`30m`, `2h`), `note` | `200 {claimed: true, claim}`, `409 {claimed: false, claim}` with the holder; a claim carries `owner` and `owner_id`; `400` a card with a control character |
 | `POST /api/release` | `as`, `card` | `200 {result: released \| not_claimed}`, `409` held by someone else |
 | `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host`, and the details `agent`, `agent_version`, `model`, `effort`, `mode`, `client`, `os`, `via` (`hook` or `self`; a missing or unknown one counts as `self`; `hook` is the client's own label, not proof the value came from a hook) | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
 | `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session; the first two forms also take the details above | `200 {id, name, names, kind, host, state, created, agent, agent_version, model, effort, mode, client}` |

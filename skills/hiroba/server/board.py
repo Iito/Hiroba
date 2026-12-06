@@ -73,11 +73,23 @@ def card_id(root: Path, card: str, from_cwd: bool = True) -> str:
     return card.lstrip("/")
 
 
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
 def claim_file(root: Path, rel: str, space: str = "") -> Path:
     # Hashed name: a card string never becomes a path, so it can't escape .claims. On a hub with spaces a space other
     # than the base keeps its claims apart (the hub passes `space`), so a claim of one space can't be found from a space
-    # that can't see it.
-    return root / ".claims" / (hashlib.sha1((f"{space}\0{rel}" if space else rel).encode()).hexdigest()[:16] + ".json")
+    # that can't see it. Its name hashes a NUL and then the JSON of [space, card]: a card has no control character
+    # (claim and release refuse one), so no card of the base, which hashes the card alone, can name another space's file.
+    key = "\0" + json.dumps([space, rel], ensure_ascii=False) if space else rel
+    return root / ".claims" / (hashlib.sha1(key.encode()).hexdigest()[:16] + ".json")
+
+
+def card_ok(rel: str) -> str:
+    """rel, or ValueError for a card with a control character (it could name another space's claim file)."""
+    if CONTROL.search(rel):
+        raise ValueError("a card has no control characters")
+    return rel
 
 
 def ttl_seconds(s: str) -> int:
@@ -161,8 +173,8 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
     (no owner_id), when its owner is a name in `aka`. On a hub with spaces the hub passes the
     session's `space` ("" for the base) and the spaces it `reads` (the base as ""): the claim is kept
     in its space, and a live claim of any of those spaces holds the card."""
+    rel = card_ok(card_id(root, card, from_cwd))
     (root / ".claims").mkdir(parents=True, exist_ok=True)
-    rel = card_id(root, card, from_cwd)
     f = claim_file(root, rel, space)
     now = int(time.time())
     new = {"card": rel, "owner": label or who, "owner_id": who, "since": now, "expires": now + ttl, "note": note or ""}
@@ -192,7 +204,7 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
 def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=(), space: str = "", reads=()) -> tuple:
     """("released" | "not_claimed" | "held", claim). `space` and `reads` as for claim: a session releases
     only its own space's claim, and is told "held" for a live one of a space it reads."""
-    rel = card_id(root, card, from_cwd)
+    rel = card_ok(card_id(root, card, from_cwd))
     f = claim_file(root, rel, space)
     with ids._lock(root):
         cur = read(f)
@@ -783,8 +795,11 @@ def cmd_claim(a, root: Path) -> None:
             _fail(code, d)
         ok, c = code == 200, d["claim"]
     else:
-        ok, c = claim(root, a.card, who["id"], ttl, a.note or "", label=who["name"] or who["id"],
-                      aka=tuple(who.get("names") or ()))
+        try:
+            ok, c = claim(root, a.card, who["id"], ttl, a.note or "", label=who["name"] or who["id"],
+                          aka=tuple(who.get("names") or ()))
+        except ValueError as e:
+            sys.exit(str(e))
     if ok:
         print(f"claimed {c['card']} until {_hhmm(c['expires'])}")
         return
@@ -829,7 +844,10 @@ def cmd_release(a, root: Path) -> None:
             _fail(code, d)
         res, c = d["result"], d["claim"]
     else:
-        res, c = release(root, a.card, who["id"], aka=tuple(who.get("names") or ()))
+        try:
+            res, c = release(root, a.card, who["id"], aka=tuple(who.get("names") or ()))
+        except ValueError as e:
+            sys.exit(str(e))
     if res == "not_claimed":
         print("not claimed")
     elif res == "held":
