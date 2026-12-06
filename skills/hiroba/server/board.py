@@ -79,9 +79,11 @@ def card_id(root: Path, card: str, from_cwd: bool = True) -> str:
     return card.lstrip("/")
 
 
-def claim_file(root: Path, rel: str) -> Path:
-    # Hashed name: a card string never becomes a path, so it can't escape .claims.
-    return root / ".claims" / (hashlib.sha1(rel.encode()).hexdigest()[:16] + ".json")
+def claim_file(root: Path, rel: str, space: str = "") -> Path:
+    # Hashed name: a card string never becomes a path, so it can't escape .claims. On a hub with spaces a space other
+    # than the base keeps its claims apart (the hub passes `space`), so a claim of one space can't be found from a space
+    # that can't see it.
+    return root / ".claims" / (hashlib.sha1((f"{space}\0{rel}" if space else rel).encode()).hexdigest()[:16] + ".json")
 
 
 def ttl_seconds(s: str) -> int:
@@ -163,15 +165,19 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
 
 
 def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from_cwd: bool = True,
-          label: str | None = None, aka=()) -> tuple:
+          label: str | None = None, aka=(), space: str = "", reads=()) -> tuple:
     """(True, claim) if the session `who` (its hub id) holds the card now; (False, current claim) if
     someone else does. A claim is mine when its owner_id is `who`, or, for one written before ids
-    (no owner_id), when its owner is a name in `aka`."""
+    (no owner_id), when its owner is a name in `aka`. On a hub with spaces the hub passes the
+    session's `space` ("" for the base) and the spaces it `reads` (the base as ""): the claim is kept
+    in its space, and a live claim of any of those spaces holds the card."""
     (root / ".claims").mkdir(parents=True, exist_ok=True)
     rel = card_id(root, card, from_cwd)
-    f = claim_file(root, rel)
+    f = claim_file(root, rel, space)
     now = int(time.time())
     new = {"card": rel, "owner": label or who, "owner_id": who, "since": now, "expires": now + ttl, "note": note or ""}
+    if space:
+        new["space"] = space
     # Read, decide and write under the registry's file lock (shared by the hub and every CLI on this
     # machine), and write by rename: two sessions claiming at once can't both be told they hold it.
     with ids._lock(root):
@@ -179,37 +185,33 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if f.exists() and not cur:
             return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
         mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
-        refused = bool(cur) and not mine and cur.get("expires", 0) >= now
-        if not refused:
-            if mine:
-                new["since"] = cur.get("since", now)
-            if metricslog.is_card(root, rel) or (mine and cur.get("is_card") is True):
-                new["is_card"] = True  # metrics: its release or expiry is named by the card even once the file is gone
-            write(f, new)
-    # Metrics after the lock is let go, naming a card path or else only a salted hash of the key.
-    what = metricslog.claim_target(root, rel, True if new.get("is_card") else None)
-    gone_what = metricslog.claim_target(root, rel, True if cur.get("is_card") is True else None)
-    if refused:
-        metricslog.log(root, "claim.refused", now, session=who, holder=cur.get("owner_id") or "", since=cur.get("since"),
-                       **gone_what)
-        return False, cur
-    if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
-        metricslog.log(root, "claim.expired", cur["expires"], session=cur.get("owner_id") or "", since=cur.get("since"),
-                       **gone_what)
+        if cur and not mine and cur.get("expires", 0) >= now:
+            return False, cur
+        for sp in reads:  # a space this one reads: its live claim holds the card here too, and says who has it
+            other = read(claim_file(root, rel, sp))
+            if other and other.get("owner_id") != who and other.get("expires", 0) >= now:
+                return False, other
+        if mine:
+            new["since"] = cur.get("since", now)
+        write(f, new)
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
         metricslog.log(root, "claim.taken", now, session=who, ttl=ttl, since=now, **what)
     return True, new
 
 
-def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> tuple:
-    """("released" | "not_claimed" | "held", claim)."""
+def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=(), space: str = "", reads=()) -> tuple:
+    """("released" | "not_claimed" | "held", claim). `space` and `reads` as for claim: a session releases
+    only its own space's claim, and is told "held" for a live one of a space it reads."""
     rel = card_id(root, card, from_cwd)
-    f = claim_file(root, rel)
+    f = claim_file(root, rel, space)
     with ids._lock(root):
         cur = read(f)
         if not cur:
-            return "not_claimed", {}
+            now = time.time()
+            other = next((c for c in (read(claim_file(root, rel, sp)) for sp in reads)
+                          if c and c.get("owner_id") != who and c.get("expires", 0) >= now), None)
+            return ("held", other) if other else ("not_claimed", {})
         if not (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka):
             return "held", cur
         f.unlink()

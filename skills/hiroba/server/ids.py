@@ -464,18 +464,20 @@ def _mint(root: Path, data: dict, born, now, *, sid, host, kind, name, owner) ->
 
 
 def _fold_named(data: dict, rec: dict, n: str, caller, devices, root, now, events: list,
-                forget_days=None) -> None:
+                forget_days=None, scope=None) -> None:
     for r in data["sessions"].values():
         if (r.get("kind") == "name" and r is not rec and not r.get("merged") and r.get("sid") == n
-                and is_live(root, r, now, forget_days) and may_act(r, caller, devices)):
+                and is_live(root, r, now, forget_days) and may_act(r, caller, devices) and _owns(scope, r)):
             r["merged"] = rec["id"]
             r["ended"] = now
             events.append("merged")
 
 
 def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=None,
-           alias="", born=None, now=None, forget_days=None) -> tuple:
-    """Register a host session id, or return its record. Returns (record, events)."""
+           alias="", born=None, now=None, forget_days=None, scope=None) -> tuple:
+    """Register a host session id, or return its record. Returns (record, events). With a `scope` (the hub's
+    pairing.Scope of the caller, on a hub with spaces) an existing record must be of the caller's own space, or one
+    of a space it reads that it takes over as an unowned session (it moves up into the caller's space)."""
     now = int(time.time()) if now is None else int(now)
     if not _sid_ok(sid):
         raise IdError(400, "bad", "'sid' must be 1 to 64 letters, digits, '_' or '-'")
@@ -493,8 +495,15 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
             rec = _mint(root, data, born, now, sid=sid, host=host, kind=kind, name=name, owner=caller)
             events.append("new")
         else:
+            if _seen(scope, rec) is None:  # outside the caller's view: named nowhere, not even in this error
+                raise IdError(403, "not-yours", "that session id belongs to another machine")
             if not may_act(rec, caller, devices):
                 raise IdError(403, "not-yours", f"{label(rec)} belongs to another machine")
+            if not _owns(scope, rec):  # of a space the caller reads: only an unowned one, which it takes over
+                owner = rec.get("owner", "shared")
+                gone = owner.startswith("dev:") and devices is not None and owner[4:] not in devices
+                if not ((owner == "shared" or gone) and caller.startswith("dev:")):
+                    raise IdError(403, "not-yours", f"{label(rec)} belongs to another space")
             if host and host != rec.get("host", ""):
                 rec["host"] = host   # a label, not part of the identity: a renamed machine keeps its id
             owner = rec.get("owner", "shared")
@@ -522,7 +531,7 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
                 rec["name"] = alias
         for n in (name, alias):
             if n:
-                _fold_named(data, rec, n, caller, devices, root, now, events, forget_days)
+                _fold_named(data, rec, n, caller, devices, root, now, events, forget_days, scope)
         if now - _num(rec.get("seen")) > SEEN_EVERY:
             rec["seen"] = now
     # History, after the registry lock is gone and never in the way of the registration itself.
@@ -538,27 +547,31 @@ def retired_ids(root: Path) -> set:
 
 
 def actor(root, raw, sid=None, host=None, caller="local", devices=None, mint=True,
-          born=None, now=None, forget_days=None, touch=True) -> dict:
+          born=None, now=None, forget_days=None, touch=True, scope=None) -> dict:
     """Who is calling: resolve an id, a host session id or a name to a record the caller may act as.
     Only mint=True (a keyed, writing call) may write an alias, fold a named session or register a
-    name; mint=False reads. touch=False also skips the `seen` stamp (a caller with no key)."""
+    name; mint=False reads. touch=False also skips the `seen` stamp (a caller with no key).
+    With a `scope` (see ensure) a session outside the caller's view is not there at all, and one of
+    another space it reads is refused: a caller acts only as sessions of its own space."""
     now = int(time.time()) if now is None else int(now)
     mark = (lambda r: _touched(root, r, now)) if touch else (lambda r: r)
-    rec = get(root, raw) if _key(raw) else None
+    rec = _seen(scope, get(root, raw) if _key(raw) else None)
     if rec is not None:
         if not may_act(rec, caller, devices):
             raise IdError(403, "not-yours", f"{label(rec)} belongs to another machine")
+        _own_space(scope, rec)
         return mark(rec)
     n = norm(raw)
     if sid:
-        rec = by_sid(root, sid)
+        rec = _seen(scope, by_sid(root, sid))
         if rec is not None:
             if not may_act(rec, caller, devices):
                 raise IdError(403, "not-yours", f"{label(rec)} belongs to another machine")
+            _own_space(scope, rec)
             if mint and n and n not in RESERVED and not is_id(n) and n not in names_of(rec):
                 rec, _ = ensure(root, rec["sid"], host=rec.get("host", ""), kind=rec["kind"],
                                 caller=caller, devices=devices, alias=n, born=born, now=now,
-                                forget_days=forget_days)
+                                forget_days=forget_days, scope=scope)
             return mark(rec)
     if not n or n in RESERVED:
         raise IdError(400, "bad", "'as' must be a session id or name")
@@ -567,14 +580,14 @@ def actor(root, raw, sid=None, host=None, caller="local", devices=None, mint=Tru
         raise IdError(410, "ended", f"the session id {n} was retired; it is never reissued")
     mine = [r for r in load(root)["sessions"].values()
             if r.get("kind") != "name" and not r.get("merged") and is_live(root, r, now, forget_days)
-            and may_act(r, caller, devices)]
+            and may_act(r, caller, devices) and _owns(scope, r)]
     for hits in ([r for r in mine if r.get("name") == n], [r for r in mine if n in names_of(r)]):
         if len(hits) == 1:
             return mark(hits[0])
         if len(hits) > 1:
             raise IdError(409, "ambiguous", _ambiguous(root, n, hits, now),
                           [public(root, r, now, forget_days) for r in hits])
-    found = _named(root, load(root), n, caller, devices, now, forget_days)
+    found = _named(root, load(root), n, caller, devices, now, forget_days, scope)
     if found is not None:
         return mark(found)
     if is_id(n) and len(n) == 4:   # looks like an id this registry would issue: never a name
@@ -582,19 +595,36 @@ def actor(root, raw, sid=None, host=None, caller="local", devices=None, mint=Tru
     if not mint:
         raise IdError(404, "unknown", f"no session is called {n}")
     with _txn(root) as data:
-        found = _named(root, data, n, caller, devices, now, forget_days)   # another caller may have just minted it
+        found = _named(root, data, n, caller, devices, now, forget_days, scope)   # another caller may have just minted it
         if found is not None:
             return found
         rec = _mint(root, data, born, now, sid=n, host="", kind="name", name=n, owner=caller)
     return rec
 
 
-def _named(root, data: dict, n: str, caller, devices, now, forget_days):
+def _named(root, data: dict, n: str, caller, devices, now, forget_days, scope=None):
     for r in data["sessions"].values():
         if (r.get("kind") == "name" and not r.get("merged") and r.get("sid") == n
-                and is_live(root, r, now, forget_days) and may_act(r, caller, devices)):
+                and is_live(root, r, now, forget_days) and may_act(r, caller, devices) and _owns(scope, r)):
             return r
     return None
+
+
+# ---- spaces: a caller's scope (the hub's pairing.Scope; None everywhere but a hub with spaces) ----
+
+def _seen(scope, rec):
+    """rec, or None when it is outside the caller's view: then every lookup goes on as if it didn't exist."""
+    return rec if rec is None or scope is None or scope.sees(rec) else None
+
+
+def _owns(scope, rec) -> bool:
+    return scope is None or scope.owns(rec)
+
+
+def _own_space(scope, rec) -> None:
+    """Refuse acting as a session of a space the caller only reads: it writes to its own space alone."""
+    if not _owns(scope, rec):
+        raise IdError(403, "not-yours", f"{label(rec)} belongs to another space")
 
 
 def _touched(root: Path, rec: dict, now) -> dict:
@@ -623,13 +653,14 @@ def _when(ts, now) -> str:
     return time.strftime("%b %d", t).replace(" 0", " ")
 
 
-def recipient(root, raw, now=None, forget_days=None) -> tuple:
-    """Who gets a message. Never mints, never writes, never checks ownership. (record, via)."""
+def recipient(root, raw, now=None, forget_days=None, scope=None) -> tuple:
+    """Who gets a message. Never mints, never writes, never checks ownership. (record, via). With a
+    `scope` only the sessions the sender sees are found, named or offered as close matches."""
     now = int(time.time()) if now is None else int(now)
     k = _key(raw)
     if k in ("*", "user"):
         return {"id": k, "name": k}, "id"
-    rec = get(root, k) if k else None
+    rec = _seen(scope, get(root, k) if k else None)
     if rec is not None:
         if not is_live(root, rec, now, forget_days):
             b = _beat(root, rec) or {}
@@ -641,7 +672,7 @@ def recipient(root, raw, now=None, forget_days=None) -> tuple:
                           f"(more than {days} days) and is treated as gone; nothing was sent")
         return rec, "id"
     n = norm(raw)
-    live = [r for r in load(root)["sessions"].values() if is_live(root, r, now, forget_days)]
+    live = [r for r in load(root)["sessions"].values() if is_live(root, r, now, forget_days) and _seen(scope, r) is not None]
     for hits, via in (([r for r in live if r.get("name") == n], "name"),
                       ([r for r in live if n in names_of(r)], "was")):
         if n and len(hits) == 1:
