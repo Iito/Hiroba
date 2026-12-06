@@ -5657,8 +5657,13 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(want[0], 200)
         self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "canary-id-zq"}), want)
         self.assertEqual(self.agent("POST", "/api/ref/get", {"ref": "fact/canary-id-zq"}), want)
-        # The id is normalized the way the GET's is.
-        self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "Canary ID ZQ"}), want)
+        # The id is read the way the GET's path is: percent-encoded first, so awkward ids give the same answer.
+        for raw in ("Canary ID ZQ", "node:22 box", "me@host+1"):
+            st.put("fact", importlib.import_module("hub.refs").ref_parse("fact/" + urllib.parse.quote(raw, safe="/"))[1], "Odd", "x", source={"by": "t"})
+            got = self.agent("GET", "/api/ref/fact/" + urllib.parse.quote(raw))
+            self.assertEqual(got[0], 200, raw)
+            self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": raw}), got, raw)
+            self.assertEqual(self.agent("POST", "/api/ref/get", {"ref": "fact/" + raw}), got, raw)
         # Not found keeps the GET's shape; a bad request is a 400.
         self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "nope"}), self.agent("GET", "/api/ref/fact/nope"))
         self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "nope"})[0], 404)
@@ -5727,7 +5732,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("quokka&", page)
         self.assertNotIn("?q=", page.replace("/ref?q=quokka", ""))
         self.assertIn("href='/ref?kind=fact'", page)
-        self.assertIn("onsubmit='refSearch();return false'", page)
+        self.assertIn("onsubmit='if(window.refSearch)refSearch();return false'", page)
         self.assertNotIn("action='/ref'", page)
 
     def test_board_py_looks_up_by_post_and_falls_back_to_get_on_a_hub_without_the_route(self):
@@ -5796,6 +5801,52 @@ class HirobaTest(unittest.TestCase):
             self.board_cli(env, "ref", "search", "quokka")
             self.board_cli(env, "ref", "get", "fact/canary-id-zq")
         self.assertEqual(paths, ["/api/ref/search", "/api/ref/get"])
+
+    def test_board_py_reads_an_id_that_needs_percent_encoding_the_way_set_wrote_it(self):
+        self.ref_on()
+        env, _ = self.cli_env(self.live())
+        for raw in ("fact/node:22 box", "fact/me@host+1"):
+            self.board_cli(env, "ref", "set", raw, "--as", "a", "--title", "Odd", "--body", "x")
+            got = self.agent("GET", "/api/ref/" + urllib.parse.quote(raw, safe="/"))
+            self.assertEqual(got[0], 200, raw)
+            self.assertEqual(self.agent("POST", "/api/ref/get", {"ref": raw}), got, raw)
+            self.assertEqual(json.loads(self.board_cli(env, "ref", "get", raw, "--json").stdout), got[1], raw)
+            self.board_cli(env, "ref", "set", raw, "--as", "a", "--version", "1", "--field", "k=v")  # the --version read
+
+    def test_the_log_cleaning_is_linear_and_ends_only_at_whitespace(self):
+        log_safe = importlib.import_module("hub.handler").log_safe
+        for line in ("GET " + "/" * 64000 + " HTTP/1.1", "GET " + "/a" * 32000 + " HTTP/1.1", "GET " + "/ref/" * 13000 + " HTTP/1.1",
+                     "GET /a" + "?" * 64000 + " HTTP/1.1", "GET " + "/a?" * 21000 + " HTTP/1.1", "x" + "'/" * 32000):
+            t = time.monotonic()
+            log_safe(line)
+            self.assertLess(time.monotonic() - t, 0.1, line[:12])
+        self.assertEqual(log_safe('"GET /ref/fact/it\'s-x HTTP/1.1" 200 -'), '"GET /ref/- HTTP/1.1" 200 -')
+        self.assertEqual(log_safe('"GET /api/inbox?q=a\'secret HTTP/1.1" 200 -'), '"GET /api/inbox HTTP/1.1" 200 -')
+        self.assertEqual(log_safe('"GET /api/ref/fact/a"b HTTP/1.1" 200 -'), '"GET /api/ref/- HTTP/1.1" 200 -')
+
+    def test_the_pages_search_escapes_titles_honours_retired_and_follows_the_feature_and_the_store(self):
+        st = self.ref_on()
+        st.put("fact", "xss-zq", "<img src=x onerror=alert(1)> zq", "zq", source={"by": "test"})
+        st.put("fact", "gone-zq", "Retired zq", "zq", state="retired", source={"by": "test"})
+        cookie = self.signed_in()
+        search = lambda **b: self.call("POST", "/api/refui/search", {"q": "zq", **b}, headers=cookie)
+        html_ = json.loads(search()[1].split("\r\n\r\n", 1)[1])["html"]
+        self.assertNotIn("<img", html_)
+        self.assertIn("&lt;img", html_)
+        self.assertNotIn("Retired zq", html_)
+        self.assertIn("Retired zq", json.loads(search(retired=True)[1].split("\r\n\r\n", 1)[1])["html"])
+        # The markup: the form never falls back to a GET with the words in the URL, before the script has loaded.
+        page = self.call("GET", "/ref", headers=cookie)[1]
+        self.assertIn("method='post' onsubmit='if(window.refSearch)refSearch();return false'", page)
+        # The Reference off: 404, as the page itself.
+        self.s.save_settings({"features": {"reference": False}})
+        self.assertEqual(search()[0], 404)
+        self.s.save_settings({"features": {"reference": True}})
+        # A store that fails: 503, and the connection is dropped to be made again.
+        with mock.patch.object(st, "search", side_effect=RuntimeError("down")):
+            self.assertEqual(search()[0], 503)
+        self.assertIsNone(self.s._ref["store"])
+        self.assertEqual(search()[0], 200)
 
     def test_the_request_log_never_records_a_query_nor_a_reference_word_or_id(self):
         st = self.ref_on()

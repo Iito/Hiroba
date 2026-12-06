@@ -164,12 +164,14 @@ def public_address(ip: str) -> bool:
 # What the request log never records: a query string, or anything after /api/ref/, /api/refui/ or /ref/ (the words
 # searched for and the ids read say what the reference holds). Applied to the whole line, so a malformed request
 # that the server quotes back is cleaned too.
-_LOG_REF = re.compile(r"(/api/refui/|/api/ref/|/ref/)[^\s\"']*")
-_LOG_QUERY = re.compile(r"(/[^\s\"'?]*)\?[^\s\"']*")
+# Both end only at whitespace (a quote inside an id or a query must not end the match), and the query pattern is
+# anchored after whitespace or a quote with possessive runs, so a long line of slashes costs linear time.
+_LOG_REF = re.compile(r"(/api/refui/|/api/ref/|/ref/)\S*")
+_LOG_QUERY = re.compile(r"(?<![^\s\"'])([^\s\"'?]*+)\?\S*+")
 
 
 def log_safe(line: str) -> str:
-    return _LOG_QUERY.sub(r"\1", _LOG_REF.sub(r"\1-", line))
+    return _LOG_QUERY.sub(lambda m: m.group(1) if "/" in m.group(1) else m.group(0), _LOG_REF.sub(r"\1-", line))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1117,7 +1119,9 @@ class Handler(BaseHTTPRequestHandler):
         flag = lambda v: v is True or v == 1 or v == "1"
         if path == "/api/ref/get":
             k, i = body.get("kind"), body.get("id")
-            kind, id_ = ref_parse(f"{k}/{i}" if isinstance(k, str) and isinstance(i, str) else body.get("ref"))
+            raw = f"{k}/{i}" if isinstance(k, str) and isinstance(i, str) else body.get("ref")
+            # What the GET route sees: board.py sends the id percent-encoded in the path, and the hub reads it as sent.
+            kind, id_ = ref_parse(urllib.parse.quote(raw, safe="/") if isinstance(raw, str) else raw)
             if not kind:
                 return self.send(400, b"bad request: expected kind and id", "text/plain")
             return self.ref_call(st.get, kind, id_)
@@ -1186,6 +1190,8 @@ class Handler(BaseHTTPRequestHandler):
         """The Reference page's writes: the user's own, so any kind, rules included."""
         import ref as refmod
         if path == "/api/refui/search":  # the page's search box: a read, so a read-only hub answers it too
+            if not feature("reference"):
+                return self.send(404, b"the Reference page is off", "text/plain")
             st = self.ref_ready()
             q, kind = body.get("q", ""), body.get("kind") or ""
             if st is None or not isinstance(q, str) or not isinstance(kind, str):
@@ -1195,6 +1201,8 @@ class Handler(BaseHTTPRequestHandler):
                                  decision_cap=None)
             except Exception as e:
                 print(f"reference store error: {e}", flush=True)
+                with _ref_lock:
+                    _ref["store"], _ref["tried"] = None, 0.0  # reconnect on the next call, as ref_call does
                 return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
             return self.send_json(200, {"html": ref_rows(hits, q)})
         if config.read_only():

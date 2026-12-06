@@ -85,7 +85,7 @@ def ref_page(q: str = "", kind: str = "", retired: bool = False) -> bytes:
         "<div class='meta'>What agents look up before asking each other. Facts come from agents; "
         "rules and decisions only from you.</div>"
         + (READ_ONLY_NOTE if ro else "")
-        + f"<form id='rf-search' class='rf-search' onsubmit='refSearch();return false'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
+        + f"<form id='rf-search' class='rf-search' method='post' onsubmit='if(window.refSearch)refSearch();return false'><input name='q' value='{esc(q)}' placeholder='Search: build box, go card, release…' autofocus>"
         f"<input type='hidden' name='kind' value='{esc(kind)}'><input type='hidden' name='retired' value='{'1' if retired else ''}'>"
         + f"<button>Search</button></form><div class='tabs'>{tabs}</div><div id='rf-err' class='blk' style='display:none'></div>"
         f"<div id='rf-rows'>{rows}</div>{new}</div>{_js('ref.js')}"
