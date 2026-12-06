@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import html
+import http.server
 import importlib
 import io
 import json
@@ -17,7 +18,9 @@ import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
 from unittest import mock
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -2709,6 +2712,14 @@ class HirobaTest(unittest.TestCase):
             def log_message(h, *a):
                 pass
         srv = self.s.ThreadingHTTPServer(("127.0.0.1", port), Quiet)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def live_logging(self):
+        """Like live(), but with the hub's own request log (log_message) left in place."""
+        srv = self.s.ThreadingHTTPServer(("127.0.0.1", 0), self.s.Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
@@ -5626,6 +5637,204 @@ class HirobaTest(unittest.TestCase):
         with mock.patch.object(st, "search", strip):
             out = cli("zebra")
         self.assertEqual((out.count("decision/ship-zebra-"), out.count("more decision")), (3, 0), out)
+
+    def test_post_search_and_post_get_answer_what_the_gets_answer(self):
+        st = self.ref_on()
+        st.put("fact", "canary-id-zq", "Canary title zq", "The canary body mentions quokka.", source={"by": "test"})
+        st.put("decision", "ship-quokka-1", "Ship quokka 1", source={"by": "user"})
+        for n in range(2, 6):
+            st.put("decision", f"ship-quokka-{n}", f"Ship quokka {n}", source={"by": "user"})
+        st.put("fact", "old-quokka", "Old quokka", "gone", state="retired")
+        for q, body in (("quokka", {"q": "quokka"}), ("quokka&all=1", {"q": "quokka", "all": 1}),
+                        ("quokka&all=1", {"q": "quokka", "all": True}), ("quokka&kind=decision&limit=2", {"q": "quokka", "kind": "decision", "limit": 2}),
+                        ("quokka&retired=1", {"q": "quokka", "retired": True}), ("kind=rule", {"kind": "rule"})):
+            want = self.agent("GET", "/api/ref?q=" + q if not q.startswith("kind") else "/api/ref?" + q)
+            self.assertEqual(want[0], 200)
+            self.assertEqual(self.agent("POST", "/api/ref/search", body), want, body)
+        self.assertEqual(len(self.agent("POST", "/api/ref/search", {"q": "quokka"})[1]), 4)  # the cap: 3 decisions + the fact
+        self.assertEqual(len(self.agent("POST", "/api/ref/search", {"q": "quokka", "all": True})[1]), 6)  # all=1: every decision
+        want = self.agent("GET", "/api/ref/fact/canary-id-zq")
+        self.assertEqual(want[0], 200)
+        self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "canary-id-zq"}), want)
+        self.assertEqual(self.agent("POST", "/api/ref/get", {"ref": "fact/canary-id-zq"}), want)
+        # The id is normalized the way the GET's is.
+        self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "Canary ID ZQ"}), want)
+        # Not found keeps the GET's shape; a bad request is a 400.
+        self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "nope"}), self.agent("GET", "/api/ref/fact/nope"))
+        self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "nope"})[0], 404)
+        for body in ({}, {"kind": "nonsense", "id": "x"}, {"kind": "fact"}):
+            self.assertEqual(self.agent("POST", "/api/ref/get", body)[0], 400, body)
+        for body in ({"q": 5}, {"kind": ["x"]}, {"limit": "many"}, {"limit": True}, {"limit": [1]}):
+            self.assertEqual(self.agent("POST", "/api/ref/search", body)[0], 400, body)
+        # Neither route writes or registers anyone, and an entry named "search" or "get" is still no way to the write path.
+        self.assertEqual(self.agent("POST", "/api/ref/search", {"q": "x", "as": "someone-new"})[0], 200)
+        self.assertEqual(self.agent("GET", "/api/board")[1]["sessions"], [])
+
+    def test_post_search_and_post_get_are_held_to_a_key_like_the_gets(self):
+        st = self.ref_on()
+        st.put("fact", "canary-id-zq", "Canary title zq", "quokka", source={"by": "test"})
+        cookie = self.signed_in()
+        for path, body in (("/api/ref/search", {"q": "quokka"}), ("/api/ref/get", {"kind": "fact", "id": "canary-id-zq"})):
+            # No key, a wrong key: 401, from this machine and from another one, and no answer leaks.
+            for ip in ("127.0.0.1", "10.0.0.5"):
+                self.assertEqual(self.call("POST", path, body, ip=ip)[0], 401, (path, ip))
+                code, out = self.call("POST", path, body, ip=ip, headers={"Authorization": "Bearer wrong"})
+                self.assertEqual(code, 401, (path, ip))
+                self.assertNotIn("canary", out)
+            # A signed-in browser alone is no key here, as for the GETs: the pages use /api/refui/search.
+            self.assertEqual(self.call("POST", path, body, headers=cookie)[0], 401, path)
+            self.assertEqual(self.call("GET", "/api/ref/index", headers=cookie)[0], 401, path)
+        self.s.config.DEV = True  # a dev hub answers no agent, as for the GETs
+        for path, body in (("/api/ref/search", {"q": "quokka"}), ("/api/ref/get", {"kind": "fact", "id": "canary-id-zq"})):
+            self.assertEqual(self.agent("POST", path, body)[0], 403, path)
+        self.s.config.DEV = False
+        # allowed_ips: the shared token is refused outside it, a paired machine's key is not, on the GET and the POST alike.
+        key = "k" * 64
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(key.encode()), "ip": "10.0.0.9"}])
+        self.only_from("10.0.0.5")
+        paired = {"Authorization": f"Bearer {key}"}
+        self.assertEqual(self.call("GET", "/api/ref?q=quokka", ip="10.0.0.77", headers=paired)[0], 200)
+        self.assertEqual(self.call("POST", "/api/ref/search", {"q": "quokka"}, ip="10.0.0.77", headers=paired)[0], 200)
+        self.assertEqual(self.call("POST", "/api/ref/get", {"kind": "fact", "id": "canary-id-zq"}, ip="10.0.0.77", headers=paired)[0], 200)
+        shared = {"Authorization": "Bearer secret-abc"}
+        self.assertEqual(self.call("GET", "/api/ref?q=quokka", ip="10.0.0.77", headers=shared)[0], 403)
+        for path, body in (("/api/ref/search", {"q": "quokka"}), ("/api/ref/get", {"kind": "fact", "id": "canary-id-zq"})):
+            self.assertEqual(self.call("POST", path, body, ip="10.0.0.77", headers=shared)[0], 403, path)
+            self.assertEqual(self.call("POST", path, body, ip="10.0.0.77")[0], 403, path)
+        self.assertTrue(self.s.is_agent_path("/api/ref/search") and self.s.is_agent_path("/api/ref/get"))
+        # A read-only hub answers both reads, and still refuses a write.
+        self.s.config.ALLOW_FROM = None
+        with mock.patch.object(self.s.config, "read_only", lambda: True):
+            self.assertEqual(self.agent("POST", "/api/ref/search", {"q": "quokka"})[0], 200)
+            self.assertEqual(self.agent("POST", "/api/ref/get", {"kind": "fact", "id": "canary-id-zq"})[0], 200)
+            self.assertEqual(self.agent("POST", "/api/ref/fact/x", {"as": "a", "title": "t"})[0], 403)
+
+    def test_the_reference_pages_search_runs_by_post_for_the_signed_in_reviewer_only(self):
+        st = self.ref_on()
+        st.put("fact", "canary-id-zq", "Canary title zq", "quokka", source={"by": "test"})
+        body = {"q": "quokka", "kind": "", "retired": False}
+        self.assertEqual(self.call("POST", "/api/refui/search", body, ip="10.0.0.5")[0], 401)  # nobody
+        self.assertEqual(self.agent("POST", "/api/refui/search", body, ip="10.0.0.5")[0], 401)  # a key is no reviewer
+        cookie = self.signed_in()
+        code, out = self.call("POST", "/api/refui/search", body, headers=cookie)
+        self.assertEqual(code, 200)
+        self.assertIn("href='/ref/fact/canary-id-zq'", json.loads(out.split("\r\n\r\n", 1)[1])["html"])
+        self.assertEqual(self.call("POST", "/api/refui/search", {"q": 5}, headers=cookie)[0], 400)
+        with mock.patch.object(self.s.config, "read_only", lambda: True):  # a read, so a read-only hub answers it
+            self.assertEqual(self.call("POST", "/api/refui/search", body, headers=cookie)[0], 200)
+        # The page builds no URL from the words typed: its tabs name a kind only, its form posts through the script.
+        page = self.call("GET", "/ref?q=quokka", headers=cookie)[1]
+        self.assertNotIn("quokka&", page)
+        self.assertNotIn("?q=", page.replace("/ref?q=quokka", ""))
+        self.assertIn("href='/ref?kind=fact'", page)
+        self.assertIn("onsubmit='refSearch();return false'", page)
+        self.assertNotIn("action='/ref'", page)
+
+    def test_board_py_looks_up_by_post_and_falls_back_to_get_on_a_hub_without_the_route(self):
+        self.ref_on().put("fact", "canary-id-zq", "Canary title zq", "quokka", source={"by": "test"})
+        env, _ = self.cli_env(self.live())
+        out = self.board_cli(env, "ref", "search", "quokka").stdout
+        self.assertIn("fact/canary-id-zq", out)
+        self.assertIn("Canary title zq", self.board_cli(env, "ref", "get", "fact/canary-id-zq").stdout)
+        # A stub hub that has only the GET routes, as 0.24 and older: the POST answers each way an older hub does.
+        seen = []
+
+        def stub(post_code, post_body):
+            class H(http.server.BaseHTTPRequestHandler):
+                def reply(h, code, body):
+                    raw = body if isinstance(body, bytes) else json.dumps(body).encode()
+                    h.send_response(code)
+                    h.send_header("Content-Length", str(len(raw)))
+                    h.end_headers()
+                    h.wfile.write(raw)
+
+                def do_POST(h):
+                    h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                    seen.append(("POST", h.path))
+                    h.reply(post_code, post_body)
+
+                def do_GET(h):
+                    seen.append(("GET", h.path))
+                    h.reply(200, [{"ref": "fact/x", "title": "T", "snippet": "", "state": "active"}] if h.path.startswith("/api/ref?")
+                            else {"kind": "fact", "id": "x", "title": "T", "version": 1, "state": "active", "source": {}})
+
+                def log_message(h, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return f"http://127.0.0.1:{srv.server_address[1]}"
+        for code, body in ((404, b"not found"), (405, b""), (400, {"error": "bad", "message": "'as' must be a session id or name", "candidates": []}),
+                           (403, b"The reference is read-only on this hub.")):
+            seen.clear()
+            env, _ = self.cli_env(stub(code, body))
+            self.assertIn("fact/x  T", self.board_cli(env, "ref", "search", "zq", "word").stdout, code)
+            self.assertEqual(seen, [("POST", "/api/ref/search"), ("GET", "/api/ref?q=zq+word")], code)
+            # A real answer to the same call: the GET, and this run asks the POST nothing more. One run, two lookups.
+            seen.clear()
+            code2 = subprocess.run([sys.executable, "-c", (
+                "import sys; sys.path.insert(0, %r); import board; "
+                "a=board._ref_read('/api/ref/search', {'q':'a'}, '/api/ref?q=a'); b=board._ref_read('/api/ref/get', {'ref':'fact/x'}, '/api/ref/fact/x'); "
+                "print(a[0], b[0])") % str(SERVER)], env=env, capture_output=True, text=True, timeout=20).stdout.split()
+            self.assertEqual(code2, ["200", "200"], code)
+            self.assertEqual(seen, [("POST", "/api/ref/search"), ("GET", "/api/ref?q=a"), ("GET", "/api/ref/fact/x")], code)
+        # A "no such entry" from a hub that has the route is an answer, not a missing route: no second try.
+        seen.clear()
+        env, _ = self.cli_env(stub(404, b"no such entry"))
+        r = self.board_cli(env, "ref", "get", "fact/nope", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(seen, [("POST", "/api/ref/get")])
+        # And the words and the id are in no URL the real hub sees from board.py.
+        real = self.live()
+        seen.clear()
+        paths = []
+        orig = self.s.Handler.do_POST
+        with mock.patch.object(self.s.Handler, "do_GET", lambda h: (paths.append(h.path), None)[1] or None), \
+                mock.patch.object(self.s.Handler, "do_POST", lambda h: (paths.append(h.path), orig(h))[1]):
+            env, _ = self.cli_env(real)
+            self.board_cli(env, "ref", "search", "quokka")
+            self.board_cli(env, "ref", "get", "fact/canary-id-zq")
+        self.assertEqual(paths, ["/api/ref/search", "/api/ref/get"])
+
+    def test_the_request_log_never_records_a_query_nor_a_reference_word_or_id(self):
+        st = self.ref_on()
+        st.put("fact", "canary-id-zq", "Canary title zq", "quokka", source={"by": "test"})
+        url = self.live_logging()
+        key = {"Authorization": "Bearer secret-abc", "Content-Type": "application/json"}
+
+        def fetch(method, path, body=None):
+            req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None, headers=key)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+        err = io.StringIO()
+        with mock.patch.object(sys, "stderr", err):
+            self.assertEqual(fetch("GET", "/api/ref?q=canaryword&kind=fact"), 200)
+            self.assertEqual(fetch("GET", "/api/ref/fact/canary-id-zq"), 200)
+            self.assertEqual(fetch("GET", "/api/ref/fact/canary-id-zq/versions"), 200)
+            self.assertEqual(fetch("GET", "/ref/fact/canary-id-zq?utm=canaryquery"), 200)
+            self.assertEqual(fetch("GET", "/ref?q=canaryword"), 200)
+            self.assertEqual(fetch("POST", "/api/ref/get", {"kind": "fact", "id": "canary-id-zq"}), 200)
+            self.assertEqual(fetch("POST", "/api/ref/fact/canary-id-zq", {"as": "a", "title": "t", "version": 1}), 200)
+            self.assertEqual(fetch("POST", "/api/refui/verify", {"ref": "fact/canary-id-zq"}), 200)
+            self.assertEqual(fetch("GET", "/api/ref/fact/canary-id-zq?x=1#canaryfrag"), 200)
+            self.assertEqual(fetch("GET", "/api/inbox?as=canaryname&after=0&timeout=0"), 200)
+            self.assertEqual(fetch("GET", "/api/ref/index"), 200)
+        log = err.getvalue()
+        for canary in ("canary", "quokka", "utm=", "?q"):
+            self.assertNotIn(canary, log)
+        # A normal path still logs: the client, method, first segments, status and size.
+        self.assertIn('127.0.0.1 "GET /api/ref/- HTTP/1.1" 200', log)
+        self.assertIn('"POST /api/ref/- HTTP/1.1" 200', log)
+        self.assertIn('"GET /api/inbox HTTP/1.1" 200', log)
+        self.assertIn('"GET /ref HTTP/1.1" 200', log)
+        self.assertIn('"POST /api/refui/- HTTP/1.1"', log)
+        self.assertEqual(importlib.import_module("hub.handler").log_safe("""code 400, message Bad request syntax ('GET /api/ref?q=canary HTTP/1.1')"""),
+                         """code 400, message Bad request syntax ('GET /api/ref HTTP/1.1')""")
+        self.assertEqual(importlib.import_module("hub.handler").log_safe("why? ok"), "why? ok")
 
     def test_the_index_hint_starts_with_the_rule_ids_and_never_their_titles(self):
         st = self.ref_on()
