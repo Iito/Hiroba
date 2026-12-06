@@ -22,25 +22,10 @@ interface Options {
   follow?: Record<string, { id: string; name: string }>;
   /** False: the config file is missing, as on a machine with nothing set up. */
   config?: boolean;
-  /** This machine's key in the Keychain (/usr/bin/security) for the hub, or in agent-keys.json beside the config. */
-  keychain?: string;
-  keyFile?: string;
-  /** No "token" in config.json: the key lives only in the store (0.24.0's pairing). */
-  noLegacy?: boolean;
-  /** The hub is on this machine (no url) and keeps this local agent key in <root>/.review/local-agent/key. */
-  localKey?: string;
-  /** Something else answers on the hub's port: it can't prove it holds the local key. */
-  squatter?: boolean;
-  /** The url config.json gives, instead of none. */
-  url?: string;
-  /** The first long poll drops (the hub restarts): a connection error, not an answer. */
-  dropOnce?: boolean;
-  /** The proof is the real hub's answer for another port, relayed by a squatter. */
-  relayedFrom?: number;
-  /** Every POST /api/session fails to connect, by the host's fetch or by curl. */
-  dropPost?: boolean;
-  /** The first long poll by curl gets no answer (the hub restarts). */
-  curlDropOnce?: boolean;
+  /** The config file's contents instead of the default url and token. */
+  configText?: string;
+  /** Other files the module may read, by path. */
+  files?: Record<string, string>;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -164,11 +149,8 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   });
   on("fs.read", (_$, e) => {
     if (e.path === "/home/t/.config/hiroba/config.json" && opts.config !== false)
-      return { value: JSON.stringify(opts.localKey !== undefined ? { port: 8790, root: "~/drafts", token: "hub-shared", ...(opts.url !== undefined ? { url: opts.url } : {}) }
-        : opts.noLegacy === true ? { url: "http://HUB.test:8790/" } : { url: "http://hub.test:8790/", token: "k-123" }) };
-    if (e.path === "/home/t/drafts/.review/local-agent/key" && opts.localKey !== undefined) return { value: `${opts.localKey}\n` };
-    if (e.path === "/home/t/.config/hiroba/agent-keys.json" && opts.keyFile !== undefined)
-      return { value: JSON.stringify({ keys: { "http://hub.test:8790": opts.keyFile } }) };
+      return { value: opts.configText ?? JSON.stringify({ url: "http://hub.test:8790/", token: "k-123" }) };
+    if (opts.files?.[e.path] !== undefined) return { value: opts.files[e.path] };
     if (e.path === "/home/t/.claude/state/session-titles/s1.applied") return { value: "Alpha\n" };
     return { deny: "ENOENT" };
   });
@@ -700,4 +682,25 @@ test("cut off from the LAN, the version goes through curl too", async ($, on) =>
   expect(rig.reports[0]?.via).toBe("curl");
   expect(rig.reports[0]?.auth).toMatch(/Bearer k-123/);
   expect(rig.reports[0]?.body["agent_version"]).toBe("2.1.332");
+});
+
+test("with spaces, the module waits with the key of the space the heartbeat chose for this session", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123",
+    spaces: { work: { token: "k-work", paths: ["/w"] }, personal: { paths: ["/p"] } } });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "work\n" } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer k-work");
+});
+
+test("with spaces but no space chosen for the session, the module keeps the top-level key", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", spaces: { work: { token: "k-work" } } });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "personal" } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer k-123");
 });

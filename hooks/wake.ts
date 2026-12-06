@@ -120,140 +120,26 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
   }
 };
 
-/** keystore.py's SERVICE: the store's name for Hiroba agent keys. */
-const KEY_SERVICE = "dev.hiroba.agent-key";
-/** How long a store answer stands before it is asked again: a pairing or a `board.py key forget` shows within this. */
-const KEY_TTL_MS = 60_000;
-
-/** keystore.py's account(): the hub url with its scheme and host in lower case and no trailing slash. */
-export const accountOf = (url: string): string => {
-  const u = url.trim().replace(/\/+$/, "");
-  const at = u.indexOf("://");
-  if (at < 0) return u;
-  const rest = u.slice(at + 3);
-  const cut = rest.indexOf("/");
-  const host = cut < 0 ? rest : rest.slice(0, cut);
-  return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
-};
-
-const storeKeys = new Map<string, { key: string; at: number }>();
-
 /**
- * This machine's key for the hub at `url` from the OS secret store, else the key file next to the config: the same
- * places keystore.py writes. Read through the store's own command line tool (no prompt for an item it created), the
- * key on its stdout only, never in an argument. At most one read a minute per hub.
+ * The key of the space this session works in, when config.json lists spaces: the heartbeat hook chose it from the
+ * session's folder at its start (board.py's space_key) and wrote its name to <state>/hiroba/space/<sid>, so this
+ * module waits with the key the hub bound the session to. "" means the top-level token.
  */
-const storedKey = async ($: EngineInterface, url: string, file: string): Promise<string> => {
-  const account = accountOf(url);
-  const now = Date.now();
-  const known = storeKeys.get(account);
-  if (known !== undefined && now - known.at < KEY_TTL_MS) return known.key;
-  let key = "";
-  if (((await $.env.get("HIROBA_KEYSTORE")) ?? "").trim().toLowerCase() !== "off") {
-    const tries = [
-      ["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-a", account, "-w"],
-      ["secret-tool", "lookup", "service", KEY_SERVICE, "account", account],
-    ];
-    for (const argv of tries) {
-      try {
-        const run = await $.process.run(argv, { timeoutMs: 2_000 }); // a hook has 5 s in all
-        if (run.exitCode === 0 && run.stdout.trim() !== "") {
-          key = run.stdout.trim();
-          break;
-        }
-      } catch {
-        // not this platform's tool
-      }
-    }
-  }
-  if (key === "") {
-    try {
-      const kept: unknown = JSON.parse(await readText($, file.replace(/[^/\\]*$/, "agent-keys.json")));
-      const keys = typeof kept === "object" && kept !== null ? (kept as Record<string, unknown>)["keys"] : undefined;
-      const found = typeof keys === "object" && keys !== null ? (keys as Record<string, unknown>)[account] : undefined;
-      if (typeof found === "string") key = found;
-    } catch {
-      key = "";
-    }
-  }
-  storeKeys.set(account, { key, at: now });
-  return key;
-};
-
-/** A url naming this machine by loopback (keystore.py's here(), without the host name: no program runs for it). */
-export const isLoopback = (url: string): boolean => {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
-  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
-  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
-};
-
-/** A loopback url with its host made 127.0.0.1, where the hub listens ("localhost" may resolve to ::1, where it
- * doesn't, and anyone may). keystore.py's pin(). Any other url as it is. */
-export const pinLoopback = (url: string): string =>
-  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
-
-const hex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
-
-/** HMAC-SHA256 (RFC 2104) over crypto.subtle.digest, the one hash this environment has. */
-export const hmacSha256Hex = async (key: string, message: string): Promise<string> => {
-  const enc = new TextEncoder();
-  let k = enc.encode(key);
-  if (k.length > 64) k = new Uint8Array(await crypto.subtle.digest("SHA-256", k));
-  const pad = (x: number) => {
-    const out = new Uint8Array(64);
-    for (let i = 0; i < 64; i++) out[i] = (k[i] ?? 0) ^ x;
-    return out;
-  };
-  const m = enc.encode(message);
-  const inner = new Uint8Array(64 + m.length);
-  inner.set(pad(0x36));
-  inner.set(m, 64);
-  const ih = new Uint8Array(await crypto.subtle.digest("SHA-256", inner));
-  const outer = new Uint8Array(64 + 32);
-  outer.set(pad(0x5c));
-  outer.set(ih, 64);
-  return hex(await crypto.subtle.digest("SHA-256", outer));
-};
-
-/** keystore.py's proof(): what the hub answers to GET /api/local-proof?nonce=..., bound to the port it was asked at. */
-export const localProof = (key: string, nonce: string, port: number): Promise<string> =>
-  hmacSha256Hex(key, `hiroba local-agent proof v2\n${nonce}\n${port}`);
-
-/** The port a url targets (keystore.py's _port_of). */
-export const portOf = (url: string): number => {
-  const u = new URL(url);
-  return u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
-};
-
-const proofs = new Map<string, { ok: boolean; at: number }>();
-
-/**
- * Whether whatever answers at `url` holds the local agent key, asked before the key is sent: a program squatting on
- * the hub's port while the hub is down can't answer. Asked at every check (a yes is never reused); a no stands for a
- * minute (the hub may start). The question carries no key.
- */
-const proven = async ($: EngineInterface, url: string, key: string): Promise<boolean> => {
-  const id = `${url} ${key}`;
-  const known = proofs.get(id);
-  // A no stands for a minute; a yes is never reused: the hub may have stopped since, and something else taken its
-  // port, with no error seen here. Each check proves again before the key goes out.
-  if (known !== undefined && !known.ok && Date.now() - known.at < KEY_TTL_MS) return false;
-  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)).buffer as ArrayBuffer);
-  let ok = false;
+const spaceToken = async ($: EngineInterface, home: string, parsed: Record<string, unknown>): Promise<string> => {
+  const spaces = parsed["spaces"];
+  if (typeof spaces !== "object" || spaces === null) return "";
+  const state = (await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`;
+  let sid = "";
   try {
-    const ask = `${url}/api/local-proof?nonce=${nonce}`;
-    // By curl, whatever the engine: no redirect (no -L; a squatter on this port could send the question on to the real
-    // hub) and no proxy. keyedHere says why not $.http.fetch.
-    const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
-    const text = run.exitCode === 0 ? run.stdout : "";
-    const proof: unknown = text !== "" ? (JSON.parse(text) as Record<string, unknown>)["proof"] : undefined;
-    const want = await localProof(key, nonce, portOf(url)); // a proof relayed from another port doesn't match
-    ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
+    sid = await $.session.id();
   } catch {
-    ok = false;
+    sid = "";
   }
-  proofs.set(id, { ok, at: Date.now() });
-  return ok;
+  const pinned = /^[\w.-]{1,128}$/.test(sid) ? (await readText($, `${state}/hiroba/space/${sid}`)).trim() : "";
+  const name = pinned || ((await $.env.get("HIROBA_SPACE")) ?? "").trim();
+  const entry: unknown = name === "" ? undefined : (spaces as Record<string, unknown>)[name];
+  const token = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
+  return typeof token === "string" ? token : "";
 };
 
 const configOf = async ($: EngineInterface): Promise<Config> => {
@@ -268,20 +154,9 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   }
   const port = typeof parsed["port"] === "number" ? parsed["port"] : 8790;
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
-  const url = pinLoopback((configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, ""));
-  const legacy = typeof parsed["token"] === "string" ? parsed["token"] : "";
-  const env = (await $.env.get("HIROBA_TOKEN")) ?? "";
-  // keystore.py's order: the OS store for a hub elsewhere, the hub's local agent key for one on this machine (read
-  // every check, so a rotation is picked up at the next one), else a token left in config.json.
-  const isHere = configured === "" || isLoopback(configured);
-  const root = (await $.env.get("HIROBA_ROOT")) || (typeof parsed["root"] === "string" ? parsed["root"] : "") || `${home}/Documents/drafts`;
-  // keystore.lookup(): for this machine's hub a key goes only to a listener that proved it holds the local key (the
-  // local key, or HIROBA_TOKEN when set); HIROBA_TOKEN goes unproven only when there is no local key to prove with.
-  // What pair kept and config.json's token never go there.
-  const read = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
-  const token = isHere
-    ? (read === "" ? env : (await proven($, url, read)) ? (env !== "" ? env : read) : "")
-    : (env !== "" ? env : (await storedKey($, configured, file)) || legacy);
+  const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
+  const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
+  const token = (await $.env.get("HIROBA_TOKEN")) ?? ((await spaceToken($, home, parsed)) || top);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };

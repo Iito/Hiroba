@@ -307,67 +307,82 @@ def held_msg(cur: dict) -> str:
 
 def remote() -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
-    another machine: every command goes over HTTP instead of touching local files. The key: HIROBA_TOKEN, else
-    the secret store for that url, else a "token" left in config.json (keystore.lookup)."""
+    another machine: every command goes over HTTP instead of touching local files. The token is the key of the
+    space this session works in (space_key)."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    return url, keystore.lookup(url, cfg, _config_path())[0]
-
-
-# Settings only serve.py reads: a config.json with one of them is the hub's own, and its "token" is the hub's shared token.
-HUB_FIELDS = ("allowed_ips", "allowed_macs", "database_read_only", "database_url", "dev", "host", "hostnames",
-              "trusted_proxies", "watch_cursor")
-
-
-def _own_url(url: str) -> bool:
-    """Whether a url names this machine: loopback, its own host name, or a name or address that resolves to one of
-    its own addresses (hub.net reads them the way the hub does)."""
-    import socket
-    import urllib.parse
-    if _same_machine(url):
-        return True
-    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
-    if not host:
-        return False
     try:
-        from hub import net
-        if host in net.own_names():
-            return True
-        mine = net.own_addresses()
-    except Exception:  # noqa: BLE001  no hub package next to this file: judge by loopback alone
-        return False
+        return url, space_key(cfg)[1]
+    except SpaceError as e:
+        sys.exit(f"hiroba: {e}")
+
+
+# ---------- spaces: which of this machine's keys a session uses ----------
+# A hub with spaces gives each paired key one space (personal, work, ...), and a key only reads its space and the
+# ones that space may read. A machine with more than one key lists them in config.json:
+#   "token": "<the base key>",
+#   "spaces": {"work": {"token": "<work key>", "paths": ["~/work", "~/Projects/acme-*"]}, "personal": {"paths": ["~/Projects"]}},
+#   "default_space": "work"
+# The key is chosen by HIROBA_SPACE, else the longest of those paths the real working folder is in, else
+# default_space, else the top-level token. A space without a token of its own uses the top-level one. The hooks
+# (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy of space_key: keep them the same (a test checks).
+# This keeps a confused agent in its space; it is no wall against a hostile one, which can read this file.
+
+class SpaceError(Exception):
+    """config.json names a space it has no entry for, or two spaces claim the same folder: nothing is sent."""
+
+
+def space_key(cfg: dict, cwd: str | None = None, env=None) -> tuple:
+    """(space, token, why) for a session working in `cwd` (default: this process's folder). space is "" when config.json
+    lists no spaces, or none applies (the top-level token). Raises SpaceError instead of guessing."""
+    import fnmatch
+    env = os.environ if env is None else env
+    if env.get("HIROBA_TOKEN"):
+        return "", env["HIROBA_TOKEN"], "HIROBA_TOKEN"
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    spaces = cfg.get("spaces")
+    if not isinstance(spaces, dict) or not spaces:
+        return "", top, ""
+
+    def key(name: str, why: str) -> tuple:
+        sp = spaces.get(name)
+        if not isinstance(sp, dict):
+            if name == "personal" and sp is None:  # the base space: the top-level token is its key
+                return name, top, why
+            raise SpaceError(f'{why} names the space "{name}", which config.json\'s "spaces" doesn\'t list')
+        tok = sp.get("token")
+        return name, tok if isinstance(tok, str) and tok else top, why
+
+    want = (env.get("HIROBA_SPACE") or "").strip()
+    if want:
+        return key(want, "HIROBA_SPACE")
     try:
-        found = {a[4][0].split("%")[0] for a in socket.getaddrinfo(host, None)}
-    except (OSError, UnicodeError):
-        return False
-    return bool(found & mine)
-
-
-def _hub_config(cfg: dict, url: str) -> str:
-    """Why this config.json is the hub's own (serve.py reads its "token" as the shared token), or "" when it isn't:
-    a setting only the hub reads, a root that holds the hub's data, or a url that names this machine."""
-    fields = [k for k in HUB_FIELDS if k in cfg]
-    if fields:
-        return f"it has {', '.join(fields)}, settings only the hub reads"
-    root = cfg.get("root")
-    if isinstance(root, str) and root and (Path(root).expanduser() / ".review").is_dir():
-        return f"its root {root} holds a hub's data (.review)"
-    if url and _own_url(url):
-        return f"{url} is this machine"
-    return ""
-
-
-def _same_machine(url: str) -> bool:
-    """A url naming this machine by its loopback address: the hub runs here, and needs no key from its own agents."""
-    import urllib.parse
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host == "localhost":
-        return True
-    import ipaddress
-    try:  # an address, not a name that starts like one ("127.0.0.1.evil.example")
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        here = Path(os.path.realpath(cwd or os.getcwd())).parts
+    except OSError:
+        here = ()
+    hits = []  # (depth, space, path as written)
+    for name, sp in spaces.items():
+        paths = sp.get("paths") if isinstance(sp, dict) else None
+        for raw in [paths] if isinstance(paths, str) else paths if isinstance(paths, list) else []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parts = Path(os.path.expanduser(raw.strip())).parts
+            glob = next((i for i, x in enumerate(parts) if re.search(r"[*?[]", x)), len(parts))
+            # Symlinks resolved up to the first wildcard, as the working folder's are: /tmp and /private/tmp are one.
+            pat = (*Path(os.path.realpath(os.path.join(*parts[:glob]))).parts, *parts[glob:]) if glob else parts
+            if pat and len(here) >= len(pat) and all(fnmatch.fnmatchcase(h, q) for h, q in zip(here, pat)):
+                hits.append((len(pat), name, raw.strip()))
+    if hits:
+        deepest = max(h[0] for h in hits)
+        names = list(dict.fromkeys(h[1] for h in hits if h[0] == deepest))
+        if len(names) > 1:
+            if cfg.get("default_space") in names:
+                return key(cfg["default_space"], "default_space")
+            raise SpaceError(f"this folder is in the paths of the spaces {' and '.join(names)}: list it under one, or set HIROBA_SPACE")
+        return key(names[0], "the path " + next(h[2] for h in hits if h[0] == deepest))
+    if isinstance(cfg.get("default_space"), str) and cfg["default_space"]:
+        return key(cfg["default_space"], "default_space")
+    return "", top, ""
 
 
 RETRY_FOR = 5.0
@@ -487,6 +502,42 @@ def _plugin_version() -> str:
         return ""
 
 
+def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes) -> None:
+    """Which space this folder works in, and the space the hub gives each key in config.json (never the key)."""
+    spaces = cfg.get("spaces") if isinstance(cfg.get("spaces"), dict) else {}
+    try:
+        hub_space = json.loads(index).get("space")
+    except (ValueError, AttributeError):
+        hub_space = None
+    if not spaces and hub_space is None:
+        return  # no spaces on either side: nothing to report
+    if hub_space is None:
+        say("warn", "config.json lists spaces, but the hub has none: every key reads and writes the one store",
+            "set \"spaces\" in the hub's config (ADMIN.md, \"Spaces\"), or drop them here")
+        return
+    say("ok", f"this folder works in the space {hub_space}" + (f" (chosen by {why})" if why else " (the top-level key)"))
+    if space and space != hub_space:
+        say("fail", f"this folder maps to the space {space}, but its key is a {hub_space} key",
+            f"pair a key for it: board.py pair --space {space}, saved under spaces.{space}.token")
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    keys = [("top-level key", top)] + [(f"key of {n}", sp["token"]) for n, sp in spaces.items()
+                                        if isinstance(sp, dict) and isinstance(sp.get("token"), str) and sp["token"]]
+    for label, tok in keys:
+        if not tok:
+            continue
+        code, body = _probe(url, "/api/ref/index", tok)
+        try:
+            got = json.loads(body).get("space") if code == 200 else None
+        except (ValueError, AttributeError):
+            got = None
+        if got is None:
+            say("warn", f"the hub didn't take the {label} ({code})", "pair this machine again for that space")
+        elif label.startswith("key of ") and label[7:] != got:
+            say("fail", f"the {label} is a {got} key on the hub", f"pair again: board.py pair --space {label[7:]}")
+        else:
+            say("ok", f"the {label} works in the space {got}")
+
+
 def cmd_doctor(a, root: Path) -> None:
     """Each check prints ok / warn / fail and, when it isn't ok, the fix. Never prints a key."""
     fails = warns = 0
@@ -529,7 +580,12 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn", f"{cfg_path} holds a key and is mode {mode:o}", f"chmod 600 {cfg_path}")
         else:
             say("ok", f"config {cfg_path}" + (f" (mode {mode:o})" if secret else ""))
-    url, token = remote()
+    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    try:
+        space, token, why = space_key(cfg)
+    except SpaceError as e:
+        space, token, why = "", "", ""
+        say("fail", str(e), 'fix "spaces" or "default_space" in the config, or set HIROBA_SPACE')
     local = not url
     if local:
         url = f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}"
@@ -618,6 +674,7 @@ def cmd_doctor(a, root: Path) -> None:
         except (ValueError, AttributeError):
             n = 0
         say("ok", f"reference store: {n} entries")
+        _doctor_spaces(say, url, cfg, space, why, body)
     elif code == 503:
         say("warn", f"reference store: {body.decode(errors='replace')[:120]}", "ADMIN.md, \"Reference store setup\"")
     code, body = _probe(url, "/api/settings", token)
@@ -1305,27 +1362,10 @@ def cmd_pair(a, root: Path) -> None:
     if not url:
         sys.exit("pass --url http://<inbox host>:8790, the inbox to pair with")
     name = a.name or re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
-    # Where the key will go, settled before the hub is asked: an approved key that can't be kept is a wasted pairing.
-    if not a.key_file and keystore.backend() is None and not keystore.plaintext_config_ok():
-        sys.exit(f"Nowhere safe to keep this machine's key: {keystore.missing()}.\n"
-                 f"Fix that and run board.py pair again, or pass --key-file to keep it in "
-                 f"{keystore.key_file(_config_path())} (plain text, mode 600; board.py doctor will warn).")
-    hub_cfg = _hub_config(_config(), url)
-    if hub_cfg and not a.key_file and keystore.backend() is None:
-        sys.exit(f"{_config_path()} is the hub's own config ({hub_cfg}): its \"token\" is the hub's shared token, and "
-                 "pairing would replace it. Pass --key-file, or point HIROBA_CONFIG at a file of this machine's own.")
-    if not a.key_file and keystore.backend() is not None:
-        try:
-            keystore.probe(_config_path())  # a write, read and delete that really work, before the hub is asked
-        except keystore.StoreError as e:
-            sys.exit(f"The secret store doesn't work here: {e}.\nFix that and run board.py pair again, or pass "
-                     f"--key-file to keep the key in {keystore.key_file(_config_path())} (plain text, mode 600).")
-    elif a.key_file:
-        try:
-            keystore.probe(_config_path(), use_file=True)
-        except (keystore.StoreError, OSError) as e:
-            sys.exit(f"can't write {keystore.key_file(_config_path())}: {e}")
-    code, d = http("POST", "/api/pair/start", {"name": name}, url=url, token="")
+    space = (a.space or "").strip()
+    if space and not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", space):
+        sys.exit("--space is a space id: lowercase letters, digits and dashes, starting with a letter")
+    code, d = http("POST", "/api/pair/start", {"name": name, **({"space": space} if space else {})}, url=url, token="")
     if code != 201:
         _fail(code, d)
     mins = max(1, round((d["expires"] - time.time()) / 60))
@@ -1345,6 +1385,11 @@ def cmd_pair(a, root: Path) -> None:
         if r["status"] != "approved":
             sys.exit(f"pairing {r['status']}")
         break
+    got = r.get("space") if isinstance(r.get("space"), str) and re.fullmatch(r"[a-z][a-z0-9-]{0,30}", r["space"]) else ""
+    if space and not got and space != "personal":
+        # A hub that gives keys no space would hand back a base key: filed under "work", it would put work in personal.
+        sys.exit(f"the inbox approved a key without a space, so it isn't saved as the key of {space}: "
+                 "the hub has no spaces (or is older). Pair without --space for its one key.")
     cfgp = _config_path()
     if keystore.backend() is None and not a.key_file:  # Windows, as before 0.24.0: the key in config.json
         _config_edit(lambda cfg: cfg.update(url=url, token=r["token"]))
@@ -1371,90 +1416,27 @@ def _config_edit(change) -> None:
     BOM) and moved over the old one in one step."""
     cfgp = _config_path()
     cfg = _config()
-    change(cfg)
+    if space:
+        # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
+        spaces = cfg.get("spaces") if isinstance(cfg.get("spaces"), dict) else {}
+        entry = spaces.get(got or space) if isinstance(spaces.get(got or space), dict) else {}
+        cfg.update(url=url, spaces={**spaces, (got or space): {**entry, "token": r["token"]}})
+    else:
+        cfg.update(url=url, token=r["token"])
     cfgp.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfgp.with_name(f"{cfgp.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as h:
         json.dump(cfg, h, indent=1)
     os.replace(tmp, cfgp)
-
-
-def cmd_key(a, root: Path) -> None:
-    """Where this machine's agent key lives (never the key itself), and moving or removing it."""
-    cfgp = _config_path()
-    cfg = _config()
-    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    legacy = cfg.get("token") if isinstance(cfg.get("token"), str) and cfg.get("token") else ""
-    if a.key_cmd == "status":
-        key, where = keystore.lookup(url, cfg, cfgp)
-        if not url or keystore.here(url):
-            lk = keystore.local_key_file(cfg)
-            print(("no hub url" if not url else f"hub {url}") + ": the hub runs on this machine; its agents send "
-                  + (f"the local agent key the hub keeps in {lk}" if where == "local-key" else
-                     f"{keystore.describe(where, cfgp)}" if key else f"nothing yet (no readable {lk}: start the hub)"))
-            if legacy:
-                print(f"{cfgp} has a \"token\": the hub's shared token, which serve.py reads there; it is not moved"
-                      if not url or _hub_config(cfg, url) else f"also: a \"token\" in {cfgp}: board.py key forget removes it")
-            return
-        print(f"hub {url} (account {keystore.account(url)})")
-        b = keystore.backend()
-        print(f"secret store: {b.title if b else 'none (' + keystore.missing() + ')'}")
-        if b is not None:
-            try:
-                b.get(keystore.account(url))
-            except keystore.StoreError as e:
-                print(f"secret store error: {e}")
-        print(f"key: {keystore.describe(where, cfgp)}" if key else
-              "key: none: the user pairs this machine with board.py pair")
-        why = _hub_config(cfg, url) if legacy else ""
-        if why:
-            print(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, and stays there")
-        elif legacy and where != "config":
-            print(f"also: a \"token\" in {cfgp}, unused while the key above exists: board.py key migrate, or forget")
-        elif where == "config" and b is not None:
-            print("move it out of the plain file: board.py key migrate")
-        return
-    if not url:
-        sys.exit("no hub url: the hub runs on this machine and its own agents need no key. A \"token\" in "
-                 f"{cfgp} is the hub's shared token (serve.py reads it there): leave it")
-    if a.key_cmd == "migrate":
-        if not legacy:
-            k, where = keystore.stored(url, cfgp)
-            sys.exit(f"nothing to move: {cfgp} holds no \"token\"" + (f"; the key is in {keystore.describe(where, cfgp)}" if k else ""))
-        why = _hub_config(cfg, url)
-        if why:
-            sys.exit(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, which serve.py "
-                     "reads there, so it stays.")
-        if not a.key_file and keystore.backend() is None:
-            sys.exit(f"Nowhere safe to move it: {keystore.missing()}. Fix that, or pass --key-file to keep it in "
-                     f"{keystore.key_file(cfgp)} (plain text, mode 600).")
-        held, where = keystore.stored(url, cfgp)
-        if held and held != legacy:
-            sys.exit(f"{keystore.describe(where, cfgp)} already holds a different key for {url}, the one board.py uses. "
-                     f"Remove \"token\" from {cfgp} by hand, or run board.py key forget first to move this one in.")
-        try:
-            where = keystore.save(url, legacy, cfgp, use_file=a.key_file)
-        except keystore.StoreError as e:
-            sys.exit(f"the key stays in {cfgp}: {e}")
-        # Only a token that is still the one just moved goes: a newer one written meanwhile stays for the next migrate.
-        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
-        print(f"moved the key for {url} from {cfgp} to {keystore.describe(where, cfgp)}")
-        return
-    try:  # forget
-        gone = keystore.forget(url, cfgp)
-    except keystore.StoreError as e:
-        sys.exit(str(e))
-    why = _hub_config(cfg, url) if legacy else ""
-    if legacy and not why:
-        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
-        gone.append("config")
-    elif why:
-        print(f"left \"token\" in {cfgp}: it is the hub's own config ({why}), and serve.py reads it there")
-    print(f"removed the key for {url} from " + ", ".join(keystore.describe(g, cfgp) for g in gone) if gone else
-          f"no key for {url} was kept here")
-    if gone:
-        print("The hub still knows the machine: revoke it in Settings -> Machines to cut its key there too.")
+    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}"
+          + (f" (the key of the space {got})" if got else ""))
+    if space and got and got != space:
+        print(f"Note: you asked for {space}; the reviewer gave the key the space {got}, and it is saved under that name.")
+    if got and not space:
+        print(f"Note: the hub gave this key the space {got}; it is this machine's top-level key.")
+    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
+        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
 
 
 def _text(v: str | None) -> str | None:
@@ -1675,14 +1657,7 @@ def main() -> None:
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
-    p.add_argument("--key-file", action="store_true",
-                   help="keep the key in agent-keys.json next to config.json (plain text, mode 600), for a machine with no secret store")
-    k = sub.add_parser("key", help="where this machine's agent key lives (never the key), moving it out of config.json, removing it")
-    ks = k.add_subparsers(dest="key_cmd", required=True)
-    ks.add_parser("status", help="where the key for the hub lives: the Keychain, the Secret Service, a key file, config.json")
-    x = ks.add_parser("migrate", help="move a \"token\" out of config.json into the secret store")
-    x.add_argument("--key-file", action="store_true", help="into agent-keys.json instead (plain text, mode 600), with no secret store")
-    ks.add_parser("forget", help="remove the key for the hub from this machine")
+    p.add_argument("--space", help="ask for a key of this space (a hub with spaces), saved under spaces.<space> in config.json")
     rf = sub.add_parser("ref", help="the shared reference: look up before asking, record what got settled")
     rs = rf.add_subparsers(dest="ref_cmd", required=True)
     x = rs.add_parser("search", help="ranked matches: kind/id, title, snippet")
