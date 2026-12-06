@@ -4,6 +4,20 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.25.0-beta.1 (on `dev/0.25.0`, not released)
+
+The first beta of 0.25.0, which will bring spaces (work and personal) and an encrypted reference store. This beta closes two leaks first. The version files stay at the last release until 0.25.0: the installer reads only plain `X.Y.Z` versions.
+
+### Notifications
+- Push notifications no longer carry any card text. The push says only "Hiroba" and "1 new card" or "3 new cards": Web Push encrypts with P-256 ECDH (RFC 8291), which a quantum computer could break later on recorded traffic.
+- After a notification arrives, the browser fetches the titles from the hub over its own HTTPS connection with its sign-in (`GET /api/push/latest`, the signed-in reviewer only) and replaces the notification with the usual wording. Each push carries a random batch id, so a push delivered late never shows a later batch. If the fetch fails, or the notification was already dismissed, the generic text stays.
+- Settings → Notifications has a new switch, "Show card titles in notifications", on by default. Off, the browser never asks.
+
+### Reference store
+- `POST /api/ref/search` and `POST /api/ref/get` take the words and the id in the request body, with the same replies and access rules as the GET routes. `board.py ref search` and `ref get` use them, and fall back to the GET routes once on an older hub.
+- The Reference page searches by POST, so the words never appear in the address bar.
+- The hub's request log no longer records query strings, or anything after `/api/ref/`, `/api/refui/` and `/ref/`. Writes (`ref set`, `ref verify`) and entry pages still carry ids in their URLs: the hub's log hides them, a proxy's log does not.
+
 ## Unreleased
 
 Nothing here is marked BREAKING: no setting, file or call an agent or admin used has gone away. Four behaviours do change, and each entry says so: Postgres search results, kind words in a search, a decision answer that skips a question, and more cards that need Confirm prod go.
