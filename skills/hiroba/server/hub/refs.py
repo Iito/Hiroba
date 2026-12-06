@@ -510,7 +510,14 @@ def card_space(rel: str) -> str:
     o = load_owners().get(rel)
     oid = o.get("owner_id") if isinstance(o, dict) else ""
     rec = ids.get(ROOT, oid) if isinstance(oid, str) and oid else None
-    return session_space(rec) if isinstance(rec, dict) else owner_space(None)  # the poster's pinned space, else card_space
+    if isinstance(rec, dict):
+        return session_space(rec)  # the poster's pinned space
+    # No poster: card_space, or a space that claims the card if it reads card_space and every other claimant's (a
+    # session that can't see a claimant may post the card without owning it, and it never takes the card down).
+    spaces, dflt = config.SPACES_CONF["spaces"], owner_space(None)
+    cands = list(dict.fromkeys([*(claim_space(c) for c in live_claims(rel)), dflt]))
+    top = [c for c in cands if c in spaces and all(o in spaces[c]["closure"] for o in cands)]
+    return top[0] if top else dflt
 
 
 def ref_index_text(st, limit: int = 15) -> str:
@@ -542,4 +549,4 @@ def ref_index_text(st, limit: int = 15) -> str:
 
 # Upward names (refs is below drafts/sessions): bound at the end so the import cycle resolves, only called at run time.
 from hub.drafts import parse_report, questions_section, resolved_line  # noqa: E402
-from hub.sessions import agent_name  # noqa: E402
+from hub.sessions import agent_name, claim_space, live_claims  # noqa: E402
