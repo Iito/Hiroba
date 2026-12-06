@@ -291,7 +291,7 @@ def remote() -> tuple:
 
 RETRY_FOR = 5.0
 # Safe to send twice: the same answer, no second side effect. A message or a new draft isn't.
-SAFE_TO_REPEAT = {"/api/ref", "/api/ref/index", "/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
+SAFE_TO_REPEAT = {"/api/ref", "/api/ref/index", "/api/ref/search", "/api/ref/get", "/api/status", "/api/claim", "/api/release", "/api/beat", "/api/board", "/api/inbox", "/api/pair/poll"}
 
 
 def may_retry(path: str, reason) -> bool:
@@ -997,6 +997,31 @@ def _ref_url(r: str) -> str:
     return "/api/ref/" + urllib.parse.quote(r.strip("/"), safe="/")
 
 
+_REF_GET_ONLY = [False]  # set once a hub shows it has no POST read route: the rest of this run goes straight to GET
+
+
+def _no_post_read(code: int, d) -> bool:
+    """Whether an answer to POST /api/ref/search or /api/ref/get is a hub older than the route. 404 or 405 (a hub with
+    the route answers 404 only as "no such entry"); 0.24 and older read the path as a write, and answer a body with no
+    "as" with 400 "'as' must be...", or 403 on a read-only hub."""
+    if code in (404, 405):
+        return d != "no such entry"
+    if code == 400 and isinstance(d, dict):
+        return str(d.get("message", "")).startswith("'as' must be")
+    return code == 403 and d == "The reference is read-only on this hub."
+
+
+def _ref_read(post_path: str, body: dict, get_path: str) -> tuple:
+    """A reference lookup with its words or id in a POST body, so they stay out of the hub's log and a proxy's. A hub
+    older than the route gets the GET instead, once, and this run remembers it."""
+    if not _REF_GET_ONLY[0]:
+        code, d = http("POST", post_path, body)
+        if not _no_post_read(code, d):
+            return code, d
+        _REF_GET_ONLY[0] = True
+    return http("GET", get_path)
+
+
 def _checked(e: dict) -> str:
     """"  checked 12d ago" for an entry an agent writes; a rule or a decision has no age worth showing."""
     days = e.get("checked_days")
@@ -1009,8 +1034,10 @@ def cmd_ref(a, root: Path) -> None:
     import urllib.parse
     op = a.ref_cmd
     if op == "search":
-        q = urllib.parse.urlencode({k: v for k, v in (("q", " ".join(a.query)), ("kind", a.kind or ""), ("limit", a.limit)) if v})
-        code, d = http("GET", "/api/ref?" + q)
+        words, kind = " ".join(a.query), a.kind or ""
+        q = urllib.parse.urlencode({k: v for k, v in (("q", words), ("kind", kind), ("limit", a.limit)) if v})
+        code, d = _ref_read("/api/ref/search", {k: v for k, v in (("q", words), ("kind", kind), ("limit", a.limit)) if v},
+                            "/api/ref?" + q)
         if code != 200:
             _fail(code, d)
         if a.json:
@@ -1047,7 +1074,7 @@ def cmd_ref(a, root: Path) -> None:
             _fail(code, d)
         return print(json.dumps(d, ensure_ascii=False) if a.json else d.get("text", ""))
     if op == "get":
-        code, d = http("GET", _ref_url(a.ref))
+        code, d = _ref_read("/api/ref/get", {"ref": a.ref.strip("/")}, _ref_url(a.ref))
         if code != 200:
             _fail(code, d)
         if a.json:
@@ -1069,7 +1096,7 @@ def cmd_ref(a, root: Path) -> None:
     if op == "set":
         cur = None
         if a.version is not None:
-            code, cur = http("GET", _ref_url(a.ref))
+            code, cur = _ref_read("/api/ref/get", {"ref": a.ref.strip("/")}, _ref_url(a.ref))
             if code != 200:
                 _fail(code, cur)
         fields = dict((cur or {}).get("fields") or {})
