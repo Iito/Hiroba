@@ -452,13 +452,15 @@ def _taken(root: Path, data: dict) -> tuple:
     return taken, names
 
 
-def _mint(root: Path, data: dict, born, now, *, sid, host, kind, name, owner) -> dict:
+def _mint(root: Path, data: dict, born, now, *, sid, host, kind, name, owner, space=None) -> dict:
     taken, names = _taken(root, data)
     m0, c0 = (born or (lambda: log_lines(root)))()
     id_ = new_id(taken, names)
     rec = {"id": id_, "kind": kind, "host": host, "sid": sid, "name": name,
            "names": [{"name": name, "ts": now, "how": "title"}] if name and kind != "name" else [],
            "owner": owner, "created": now, "seen": now, "m0": m0, "c0": c0}
+    if space:  # a hub with spaces: the space it is registered in, for its whole life (see _space_of)
+        rec["space"] = space
     data["sessions"][id_] = rec
     return rec
 
@@ -492,18 +494,19 @@ def ensure(root, sid, host="", kind="claude", name="", caller="local", devices=N
                  if r.get("kind") != "name" and not r.get("merged") and r.get("sid") == sid]
         rec = max(found, key=lambda r: _num(r.get("created"))) if found else None
         if rec is None:
-            rec = _mint(root, data, born, now, sid=sid, host=host, kind=kind, name=name, owner=caller)
+            rec = _mint(root, data, born, now, sid=sid, host=host, kind=kind, name=name, owner=caller,
+                        space=_space_of(scope))
             events.append("new")
         else:
             if _seen(scope, rec) is None:  # outside the caller's view: named nowhere, not even in this error
                 raise IdError(403, "not-yours", "that session id belongs to another machine")
             if not may_act(rec, caller, devices):
                 raise IdError(403, "not-yours", f"{label(rec)} belongs to another machine")
-            if not _owns(scope, rec):  # of a space the caller reads: only an unowned one, which it takes over
-                owner = rec.get("owner", "shared")
-                gone = owner.startswith("dev:") and devices is not None and owner[4:] not in devices
-                if not ((owner == "shared" or gone) and caller.startswith("dev:")):
-                    raise IdError(403, "not-yours", f"{label(rec)} belongs to another space")
+            # Of a space the caller only reads: never its own, not even one whose key is gone. A key takes over an
+            # unowned session (below) only in its own space, so a revoked or re-paired key moves no session.
+            _own_space(scope, rec)
+            if scope is not None and not rec.get("space"):
+                rec["space"] = scope.home  # one registered before spaces, pinned now (it is the caller's own)
             if host and host != rec.get("host", ""):
                 rec["host"] = host   # a label, not part of the identity: a renamed machine keeps its id
             owner = rec.get("owner", "shared")
@@ -598,7 +601,7 @@ def actor(root, raw, sid=None, host=None, caller="local", devices=None, mint=Tru
         found = _named(root, data, n, caller, devices, now, forget_days, scope)   # another caller may have just minted it
         if found is not None:
             return found
-        rec = _mint(root, data, born, now, sid=n, host="", kind="name", name=n, owner=caller)
+        rec = _mint(root, data, born, now, sid=n, host="", kind="name", name=n, owner=caller, space=_space_of(scope))
     return rec
 
 
@@ -619,6 +622,11 @@ def _seen(scope, rec):
 
 def _owns(scope, rec) -> bool:
     return scope is None or scope.owns(rec)
+
+
+def _space_of(scope):
+    """The space a record minted for this caller is pinned to: its home on a hub with spaces, else none."""
+    return scope.home if scope is not None else None
 
 
 def _own_space(scope, rec) -> None:
