@@ -6024,6 +6024,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
         self.assertIsNone(refs._store("w"))
         self.assertIn("name of the database role", refs._spaces_ref["w"]["err"])
+        self.assertTrue(refs._spaces_ref["w"]["same"])  # a configuration error, not "down": the hub won't start on it
         conf = parse({"personal": {}, "w": {"reads": ["personal"]}}, hub_url=pg)
         conf["spaces"]["w"]["database_url"] = pg.replace("127.0.0.1", "localhost")  # another name for the same server
         self.s.config.SPACES_CONF = conf
@@ -6093,6 +6094,54 @@ class HirobaTest(unittest.TestCase):
         # With a passcode set, it goes away.
         cookie = self.signed_in()
         self.assertNotIn("spaces_open", self.api("/api/settings", **cookie)["exposure"])
+
+    def test_spaces_two_spaces_that_are_one_store_opening_at_once_open_only_once(self):
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        self.assertIsNotNone(self.s.ref_store())
+        refs = sys.modules["hub.refs"]
+        (self.tmp / "one.sqlite3").touch()
+        os.link(self.tmp / "one.sqlite3", self.tmp / "same.sqlite3")
+        self.s.config.SPACES_CONF = self.s.config.parse_spaces(
+            {"personal": {}, "a": {"database_url": f"sqlite:{self.tmp / 'one.sqlite3'}", "reads": ["personal"]},
+             "b": {"database_url": f"sqlite:{self.tmp / 'same.sqlite3'}", "reads": ["personal"]}}, card_space="a")
+        # Both read their identity before either compares: the overlap that per-space locks allow.
+        import ref as refmod
+        gate, real = threading.Barrier(2, timeout=5), refmod.SqliteStore.identity
+
+        def identity(st):
+            got = real(st)
+            if st.path != str(self.s.ROOT / ".review" / "reference.sqlite3"):
+                try:
+                    gate.wait()
+                except threading.BrokenBarrierError:
+                    pass
+            return got
+        opened = {}
+        with mock.patch.object(refmod.SqliteStore, "identity", identity):
+            ts = [threading.Thread(target=lambda sp=sp: opened.__setitem__(sp, refs._store(sp))) for sp in ("a", "b")]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(10)
+        self.assertEqual(sorted(k for k, v in opened.items() if v is not None).__len__(), 1, opened)
+        refused = next(k for k, v in opened.items() if v is None)
+        self.assertTrue(refs._spaces_ref[refused]["same"])
+        self.assertIn("is the store of", refs._spaces_ref[refused]["err"])
+
+    def test_spaces_a_schema_named_like_the_role_stops_the_hub_not_just_the_space(self):
+        # Without a database to hand: Postgres refusing the schema is a configuration error, so the start check fails.
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "memory:"
+        self.assertIsNotNone(self.s.ref_store())
+        refs = sys.modules["hub.refs"]
+        import ref as refmod
+        conf = self.s.config.parse_spaces({"personal": {}, "w": {"reads": ["personal"]}})
+        self.s.config.SPACES_CONF = conf
+        with mock.patch.object(self.s.config, "_space_loc", lambda sid, sp, url: ("pg", "postgresql://h/db", "hiroba")
+                               if sid == "w" else ("memory", sid)), \
+                mock.patch.object(refmod, "PgStore", side_effect=refmod.SchemaRefused(500, "schema hiroba is the name of the database role: pick another")):
+            self.assertIn("w: SameStore: schema hiroba is the name of the database role", refs.check_spaces())
 
     def test_spaces_decisions_and_proposals_land_in_their_space(self):
         P, W = self.spaces_hub()

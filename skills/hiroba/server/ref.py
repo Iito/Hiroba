@@ -99,6 +99,11 @@ class RefError(Exception):
         self.code = code
 
 
+class SchemaRefused(RefError):
+    """A schema a space's store may never use (one named like the database role): a configuration error, never "the
+    database is down", so the hub refuses to start on it (hub/refs.py)."""
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -436,7 +441,7 @@ class PgStore:
                 # A schema named like the role is the one Postgres searches first by default ("$user"): another store
                 # without a pinned search_path would read this space's tables. Never a space's.
                 if c.execute("SELECT current_user").fetchone()[0] == schema:
-                    raise RefError(500, f"schema {schema} is the name of the database role: pick another")
+                    raise SchemaRefused(500, f"schema {schema} is the name of the database role: pick another")
                 if not read_only:
                     c.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
         if schema is not None or cross:
