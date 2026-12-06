@@ -321,7 +321,7 @@ def remote() -> tuple:
         sys.exit(f"hiroba: {e}")
 
 
-SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"port": n}
+SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"host", "port"}
 
 
 def hub_with_spaces(root: Path) -> str:
@@ -332,9 +332,16 @@ def hub_with_spaces(root: Path) -> str:
         mark = json.loads((root / SPACES_MARK).read_text())
     except (OSError, ValueError):
         return ""
+    # The address and port the hub itself says it listens on: an agent's HIROBA_PORT is no say in it.
     port = mark.get("port") if isinstance(mark, dict) else None
     port = port if isinstance(port, int) and not isinstance(port, bool) and 0 < port < 65536 else 8790
-    return f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or port}"
+    host = mark.get("host") if isinstance(mark, dict) else None
+    host = host.strip() if isinstance(host, str) else ""
+    if host in ("", "0.0.0.0"):  # every address: this machine's own
+        host = "127.0.0.1"
+    elif host == "::":
+        host = "::1"
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}"
 
 
 # ---------- spaces: which of this machine's keys a session uses ----------

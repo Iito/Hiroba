@@ -6608,11 +6608,13 @@ class HirobaTest(unittest.TestCase):
         P, W = self.sessions_hub()
         self.seed_work_sessions(W)
         url = self.live()
-        with mock.patch.object(self.s.config, "PORT", int(url.rsplit(":", 1)[1])):
-            sys.modules["hub.sessions"].mark_spaces()  # what the hub writes at start
+        with mock.patch.object(self.s.config, "PORT", int(url.rsplit(":", 1)[1])), mock.patch.object(self.s.config, "HOST", "127.0.0.1"):
+            sys.modules["hub.sessions"].mark_spaces()  # what the hub writes at start: where it listens
+        self.assertEqual(json.loads((self.tmp / ".review" / "spaces.json").read_text()), {"host": "127.0.0.1", "port": int(url.rsplit(":", 1)[1])})
         cfg = self.tmp / "client.json"
         env = {k: v for k, v in os.environ.items() if not k.startswith(("HIROBA_", "CLAUDE_"))}
-        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(cfg), XDG_STATE_HOME=str(self.tmp / "state"))
+        # An agent's HIROBA_PORT names no other hub: the mark's address is the one.
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(cfg), XDG_STATE_HOME=str(self.tmp / "state"), HIROBA_PORT="1")
         run = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), *a], env=env, capture_output=True, text=True,
                                         timeout=60, cwd=str(self.tmp))
         claims = lambda: sorted(p.name for p in (self.tmp / ".claims").glob("*.json"))
@@ -6639,6 +6641,14 @@ class HirobaTest(unittest.TestCase):
         r = run("status", "--as", "zqcv", "--task", "x")  # a work session's id: as if it didn't exist
         self.assertNotIn("zq-canary", r.stdout + r.stderr)
         self.assertEqual(W("GET", "/api/board")[1]["stats"]["zq-canary-sess"]["task"], "ZQ canary task")
+        # A hub listening on one LAN address is reached there; one on every address, on this machine's loopback.
+        board_py, mark, root = sys.modules["board"], self.tmp / "m" / ".review" / "spaces.json", self.tmp / "m"
+        mark.parent.mkdir(parents=True)
+        for host, want in (("10.1.2.3", "http://10.1.2.3:9000"), ("0.0.0.0", "http://127.0.0.1:9000"), ("", "http://127.0.0.1:9000"),
+                           ("::", "http://[::1]:9000"), ("fd00::5", "http://[fd00::5]:9000")):
+            mark.write_text(json.dumps({"host": host, "port": 9000}))
+            with mock.patch.dict(os.environ, {"HIROBA_PORT": "1"}):
+                self.assertEqual(board_py.hub_with_spaces(root), want, host)
         # A hub without spaces takes the mark away, and board.py works on the folder as before.
         with mock.patch.object(self.s.config, "SPACES_CONF", {}):
             sys.modules["hub.sessions"].mark_spaces()

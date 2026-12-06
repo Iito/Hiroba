@@ -214,13 +214,13 @@ SPACES_MARK = config.REVIEW / "spaces.json"
 
 
 def mark_spaces() -> None:
-    """Tell board.py on this machine whether this hub has spaces (board.hub_with_spaces): with spaces it must come
-    through the API, where the hub holds it to its key's space, instead of the folder. Written at start, removed on a
-    hub without spaces."""
+    """Tell board.py on this machine whether this hub has spaces, and where it listens (board.hub_with_spaces): with
+    spaces it must come through the API, where the hub holds it to its key's space, instead of the folder. Written at
+    start, removed on a hub without spaces."""
     try:
         if config.SPACES_CONF:
             config.REVIEW.mkdir(parents=True, exist_ok=True)
-            SPACES_MARK.write_text(json.dumps({"port": config.PORT}))
+            SPACES_MARK.write_text(json.dumps({"host": config.HOST, "port": config.PORT}))
         else:
             SPACES_MARK.unlink(missing_ok=True)
     except OSError as e:
