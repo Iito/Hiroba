@@ -15,7 +15,7 @@ from hub import config, logo
 from hub.config import ROOT, SYSTEM_FOLDERS, _req
 from hub.drafts import drafts
 from hub.pairing import listening
-from hub.refs import ref_on
+from hub.refs import lock_line, ref_on
 from hub.settings import feature, logo_colour, pinfo, platform_table
 from hub.update import channel_label, update_status
 
@@ -204,7 +204,7 @@ def sidebar(active: str, items: list) -> str:
     pend = sum(1 for d in items if d["status"] == "pending")
     lg = f"<img class='logo' src='{logo_url()}' alt=''>"
     out = [
-        "<div id='topbar'>" + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
+        "<div id='topbar'>" + lock_strip() + deaf() + "<div id='mtop'><button class='navb' id='ho' aria-label='Show menu' title='Menu (m)'><svg width='18' height='18' viewBox='0 0 18 18' aria-hidden='true'><path d='M3 5h12M3 9h12M3 13h12' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'/></svg></button>"
         "<a class='brand' href='/'>" + lg + "<span class='txt'>Hiroba</span></a></div></div><div id='scrim'></div>"
         "<script>(function(){const b=document.body,k='navClosed',wide=()=>!matchMedia('(max-width:900px)').matches;"
         "try{if(localStorage.getItem(k)==='1')b.classList.add('nav-closed')}catch(e){}"
@@ -256,6 +256,12 @@ def page(title: str, body: str, active: str = "", attrs: str = "", items: list |
         f"<body {attrs}>{dev_strip()}{sidebar(active, items)}<main>{signed_out_banner() if banner else ''}{body}</main><div id='toast'></div>"
         f"{_js('marked.min.js')}{_js('preview.js')}{_js('finding.js')}{_js('app.js')}{_js('search.js')}{_js('standalone.js')}</body></html>"
     ).encode()
+
+
+def lock_strip() -> str:
+    """While the reference waits for its key (design 8.5): what happened and what to run, on every page."""
+    line = lock_line()
+    return f"<div id='lockstrip' role='status'>{esc(line)}</div>" if line else ""
 
 
 def signed_out_banner() -> str:

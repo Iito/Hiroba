@@ -1157,13 +1157,15 @@ class Handler(BaseHTTPRequestHandler):
             return None
         st = refs.view(space)
         if st is None:
-            self.ref_down()
+            self.ref_down(space)
         return st
 
-    def ref_down(self) -> None:
-        """503: the reference is off, or its database can't be reached right now."""
+    def ref_down(self, space=None) -> None:
+        """503: the reference is off, its database can't be reached right now, or (a view holding a sealed space) the
+        hub waits for its key: then it says so, and never serves the plain part of the view alone."""
+        locked = refs.locked_view(space) if space is not None else ""
         msg = "reference store is off: database_url is \"off\" in the server's config" if not ref_on() \
-            else "reference store unavailable right now; try again shortly"
+            else locked or "reference store unavailable right now; try again shortly"
         self.send(503, msg.encode(), "text/plain")
 
     def ref_reviewer(self) -> bool:
@@ -1234,7 +1236,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(403, refmod.READ_ONLY_MSG.encode(), "text/plain")  # the role is read-only: not an outage
             print(f"reference store error: {e}", flush=True)
             refs.ref_reset_failed()  # reconnect on the next call: the store that failed only
-            return self.send(503, b"reference store unavailable right now; try again shortly", "text/plain")
+            locked = refs.key_state() and type(e).__name__ in ("Locked", "WrongKey", "KeySourceError")
+            return self.send(503, refs.LOCKED_MSG[refs.key_state()].encode() if locked else
+                             b"reference store unavailable right now; try again shortly", "text/plain")
         if out is None:
             return self.send(404, b"no such entry", "text/plain")
         self.send_json(code, out)
@@ -1387,7 +1391,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(403, self.sealed_page_msg().encode(), "text/plain")
         st = refs.view(sp)
         if st is None:
-            return self.ref_down()
+            return self.ref_down(sp)
         pin = {"space": sp} if st.labelled else {}  # restore and history: the entry of that space, not a lower one
         kind, id_ = ref_parse(body.get("ref"))
         if not kind:
