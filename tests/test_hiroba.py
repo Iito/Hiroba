@@ -6112,7 +6112,8 @@ class HirobaTest(unittest.TestCase):
         self.s.config.DATABASE_URL = "sqlite"
         self.assertIsNotNone(self.s.ref_store())
         refs = sys.modules["hub.refs"]
-        (self.tmp / "one.sqlite3").touch()
+        import ref as refmod
+        refmod.SqliteStore(self.tmp / "one.sqlite3", cross=True)  # its schema made first: the race here is the identity check's
         os.link(self.tmp / "one.sqlite3", self.tmp / "same.sqlite3")
         self.s.config.SPACES_CONF = self.s.config.parse_spaces(
             {"personal": {}, "a": {"database_url": f"sqlite:{self.tmp / 'one.sqlite3'}", "reads": ["personal"]},
@@ -6138,7 +6139,7 @@ class HirobaTest(unittest.TestCase):
                 t.join(10)
         self.assertEqual(sorted(k for k, v in opened.items() if v is not None).__len__(), 1, opened)
         refused = next(k for k, v in opened.items() if v is None)
-        self.assertTrue(refs._spaces_ref[refused]["same"])
+        self.assertTrue(refs._spaces_ref[refused]["same"], refs._spaces_ref[refused]["err"])
         self.assertIn("is the store of", refs._spaces_ref[refused]["err"])
 
     def test_spaces_a_schema_named_like_the_role_stops_the_hub_not_just_the_space(self):
