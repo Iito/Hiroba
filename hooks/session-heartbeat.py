@@ -36,6 +36,101 @@ from pathlib import Path
 ID_RE = re.compile(r"(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}")  # ids.py's _ID_RE: what the hub issues
 
 
+# ---- spaces: a copy of board.py's space_key (the test suite checks the two agree) ----
+class SpaceError(Exception):
+    """config.json names a space it has no entry for, or two spaces claim the same folder: nothing is sent."""
+
+
+def space_key(cfg: dict, cwd: str | None = None, env=None) -> tuple:
+    """(space, token, why) for a session working in `cwd` (default: this process's folder). space is "" when config.json
+    lists no spaces, or none applies (the top-level token). Raises SpaceError instead of guessing."""
+    import fnmatch
+    env = os.environ if env is None else env
+    if env.get("HIROBA_TOKEN"):
+        return "", env["HIROBA_TOKEN"], "HIROBA_TOKEN"
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    spaces = cfg.get("spaces")
+    if not isinstance(spaces, dict) or not spaces:
+        return "", top, ""
+
+    def key(name: str, why: str) -> tuple:
+        sp = spaces.get(name)
+        if not isinstance(sp, dict):
+            if name == "personal" and sp is None:  # the base space: the top-level token is its key
+                return name, top, why
+            raise SpaceError(f'{why} names the space "{name}", which config.json\'s "spaces" doesn\'t list')
+        tok = sp.get("token")
+        return name, tok if isinstance(tok, str) and tok else top, why
+
+    want = (env.get("HIROBA_SPACE") or "").strip()
+    if want:
+        return key(want, "HIROBA_SPACE")
+    try:
+        here = Path(os.path.realpath(cwd or os.getcwd())).parts
+    except OSError:
+        here = ()
+    hits = []  # (depth, space, path as written)
+    for name, sp in spaces.items():
+        paths = sp.get("paths") if isinstance(sp, dict) else None
+        for raw in [paths] if isinstance(paths, str) else paths if isinstance(paths, list) else []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parts = Path(os.path.expanduser(raw.strip())).parts
+            glob = next((i for i, x in enumerate(parts) if re.search(r"[*?[]", x)), len(parts))
+            # Symlinks resolved up to the first wildcard, as the working folder's are: /tmp and /private/tmp are one.
+            pat = (*Path(os.path.realpath(os.path.join(*parts[:glob]))).parts, *parts[glob:]) if glob else parts
+            if pat and len(here) >= len(pat) and all(fnmatch.fnmatchcase(h, q) for h, q in zip(here, pat)):
+                hits.append((len(pat), name, raw.strip()))
+    if hits:
+        deepest = max(h[0] for h in hits)
+        names = list(dict.fromkeys(h[1] for h in hits if h[0] == deepest))
+        if len(names) > 1:
+            if cfg.get("default_space") in names:
+                return key(cfg["default_space"], "default_space")
+            raise SpaceError(f"this folder is in the paths of the spaces {' and '.join(names)}: list it under one, or set HIROBA_SPACE")
+        return key(names[0], "the path " + next(h[2] for h in hits if h[0] == deepest))
+    if isinstance(cfg.get("default_space"), str) and cfg["default_space"]:
+        return key(cfg["default_space"], "default_space")
+    return "", top, ""
+
+
+SPACE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
+
+
+def session_space(cfg, sid, cwd, event, home):
+    """(space, token, why, error) for this session. Chosen once, at SessionStart, from the session's folder, and kept
+    in <state>/hiroba/space/<sid> for its whole life: later hooks, the wake module (hooks/wake.ts) and, through
+    CLAUDE_ENV_FILE, its board.py commands use the same key, which the hub binds the session to."""
+    state = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
+    pin = os.path.join(state, "hiroba", "space", sid) if re.fullmatch(r"[\w.-]{1,128}", sid) else ""
+    env = os.environ
+    if pin and event != "SessionStart" and not env.get("HIROBA_SPACE") and not env.get("HIROBA_TOKEN"):
+        try:
+            with open(pin, encoding="utf-8") as fh:
+                env = dict(os.environ, HIROBA_SPACE=fh.read().strip())
+        except OSError:
+            pass
+    try:
+        space, token, why = space_key(cfg, cwd or None, env)
+    except SpaceError as e:
+        return "", "", "", str(e)
+    if pin and event == "SessionStart" and isinstance(cfg.get("spaces"), dict) and cfg["spaces"]:
+        try:
+            os.makedirs(os.path.dirname(pin), mode=0o700, exist_ok=True)
+            with open(pin, "w", encoding="utf-8") as fh:
+                fh.write(space if SPACE_RE.fullmatch(space) else "")
+        except OSError:
+            pass
+        envf = os.environ.get("CLAUDE_ENV_FILE")
+        if envf and SPACE_RE.fullmatch(space) and not os.environ.get("HIROBA_TOKEN"):
+            try:
+                with open(envf, "a", encoding="utf-8") as fh:
+                    fh.write("export HIROBA_SPACE=%s\n" % space)
+            except OSError:
+                pass
+    return space, token, why, ""
+
+
 def _exit0(*_a):
     sys.exit(0)
 
@@ -126,6 +221,11 @@ def main():
     # A url means the inbox runs on another machine: report there over HTTP (POST /api/beat) and keep
     # only a local cache for throttling. Otherwise write straight into the local inbox's folder.
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    space, token, why, space_err = session_space(cfg, sid, inp.get("cwd") or "", event, home)
+    if not url and token and token != (os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""):
+        # The hub's own machine with a key for another space: report over HTTP like any other machine, so the hub
+        # binds this session to that key (written straight into the folder, it would be bound to this machine).
+        url = "http://127.0.0.1:%s" % cfg.get("port", 8790)
     root = ""
     if url:
         state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
@@ -210,7 +310,6 @@ def main():
     obj.update(details(inp, event))  # the hub (or sync_sessions) folds these into the session's details
     hid, hname = prev.get("hid") or "", ""
     host = socket.gethostname().split(".")[0]  # not `hostname -s`: Git Bash's hostname has no -s
-    token = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
     if hid:
         obj["hid"] = hid
 
@@ -273,6 +372,12 @@ def main():
             shown = re.sub(r"[^a-z0-9]+", "-", (hname or name).lower()).strip("-")[:63].rstrip("-")
             lead = ("Hiroba: you are `%s`%s. `%s` is your address on the hub for this whole session; "
                     "renaming the session changes only the label. " % (hid, " (%s)" % shown if shown else "", hid))
+        if space_err:
+            lead += "Hiroba spaces: %s. Until that is fixed in config.json, this session has no key for the hub. " % space_err
+        elif isinstance(cfg.get("spaces"), dict) and cfg["spaces"]:
+            lead += (("Hiroba space: this session works in the space %s (chosen by %s); from another folder, run board.py "
+                      "with HIROBA_SPACE=%s. " % (space, why, space)) if SPACE_RE.fullmatch(space) else
+                     "Hiroba space: this session uses the top-level key. ")
         here = os.path.dirname(os.path.abspath(__file__))
         plugin_root = os.path.dirname(here)
         board = os.path.join(plugin_root, "skills", "hiroba", "server", "board.py")
@@ -280,7 +385,7 @@ def main():
         # The reference store's index, when the server has one: 2 s at most, and nothing on any error.
         port = cfg.get("port", 8790)
         base = url or ("http://127.0.0.1:%s" % port)
-        tok = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+        tok = token
         ix = ""
         try:
             r = subprocess.run(

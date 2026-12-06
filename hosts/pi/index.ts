@@ -11,9 +11,9 @@
  * still use a name with `board.py ... --as NAME`; the extension reports that name to the hub as an
  * alias, which folds it into this session. A hub with no session ids is followed by name, as before.
  */
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { join, parse as parsePath, sep } from "node:path";
 
 const FAILS_BEFORE_NOTICE = 3;
 const MAX_STARTS = 3;
@@ -56,7 +56,81 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
     cfg = {};
   }
   const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  return { url, token: String(process.env.HIROBA_TOKEN || cfg.token || "") };
+  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN };
+  return { url, token: await spaceToken(cfg, process.cwd()) };
+};
+
+/** A folder's parts: ["/", "Users", "me", "work"]. */
+const partsOf = (p: string): string[] => {
+  const root = parsePath(p).root;
+  return [root, ...p.slice(root.length).split(sep).filter((x) => x !== "")].filter((x) => x !== "");
+};
+
+/** fnmatch for one path part: *, ? and [...] (with ! for "not"). */
+const partMatches = (part: string, pattern: string): boolean => {
+  let rx = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const c = pattern[i] as string;
+    const close = c === "[" ? pattern.indexOf("]", i + 2) : -1;
+    if (c === "*") rx += ".*";
+    else if (c === "?") rx += ".";
+    else if (close > i) {
+      const body = pattern.slice(i + 1, close);
+      rx += "[" + (body.startsWith("!") ? "^" + body.slice(1) : body).replace(/\\/g, "\\\\") + "]";
+      i = close;
+    } else rx += c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${rx}$`, "s").test(part);
+};
+
+const realOr = async (p: string): Promise<string> => {
+  try {
+    return await realpath(p);
+  } catch {
+    return p;
+  }
+};
+
+/**
+ * The key of the space this session works in, chosen as board.py's space_key does (HIROBA_SPACE, else the deepest
+ * of the spaces' paths the real working folder is in, else default_space, else the top-level token), so the session
+ * this extension registers and the agent's board.py commands carry one key. A choice it can't make sends no key.
+ */
+export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => {
+  const top = typeof cfg.token === "string" ? cfg.token : "";
+  const spaces = cfg.spaces;
+  if (typeof spaces !== "object" || spaces === null || Object.keys(spaces).length === 0) return top;
+  const map = spaces as Record<string, unknown>;
+  const keyOf = (name: string): string | null => {
+    const sp = map[name];
+    if (typeof sp !== "object" || sp === null) return name === "personal" && sp === undefined ? top : null;
+    const t = (sp as Record<string, unknown>).token;
+    return typeof t === "string" && t !== "" ? t : top;
+  };
+  const want = (process.env.HIROBA_SPACE || "").trim();
+  if (want) return keyOf(want) ?? "";
+  const here = partsOf(await realOr(cwd));
+  const hits: { depth: number; name: string }[] = [];
+  for (const [name, sp] of Object.entries(map)) {
+    const raw = typeof sp === "object" && sp !== null ? (sp as Record<string, unknown>).paths : undefined;
+    for (const p of typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : []) {
+      if (typeof p !== "string" || p.trim() === "") continue;
+      const parts = partsOf(p.trim().replace(/^~(?=$|[\\/])/, homedir()));
+      const glob = parts.findIndex((x) => /[*?[]/.test(x));
+      const fixed = glob < 0 ? parts.length : glob;
+      const pat = fixed > 0 ? [...partsOf(await realOr(join(...parts.slice(0, fixed)))), ...parts.slice(fixed)] : parts;
+      if (pat.length > 0 && here.length >= pat.length && pat.every((q, i) => partMatches(here[i] as string, q)))
+        hits.push({ depth: pat.length, name });
+    }
+  }
+  const def = typeof cfg.default_space === "string" ? cfg.default_space : "";
+  if (hits.length > 0) {
+    const deepest = Math.max(...hits.map((h) => h.depth));
+    const names = [...new Set(hits.filter((h) => h.depth === deepest).map((h) => h.name))];
+    if (names.length > 1) return names.includes(def) ? (keyOf(def) ?? "") : "";
+    return keyOf(names[0] as string) ?? "";
+  }
+  return def ? (keyOf(def) ?? "") : top;
 };
 
 export default function hirobaWake(pi: any): void {

@@ -3871,6 +3871,129 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads((self.tmp / ".sessions" / "by-id" / f"{self.id_of('cli-mac')}.json").read_text())["task"], "paired")
 
+    def test_board_py_pair_with_a_space_files_the_key_under_that_space(self):
+        self.spaces()
+        url = self.live()
+        cfg = self.tmp / "client" / "config.json"
+        cfg.parent.mkdir()
+        cfg.write_text(json.dumps({"token": "base-key", "spaces": {"personal": {"paths": ["~/p"]}}}))
+        env = {k: v for k, v in os.environ.items() if k not in ("HIROBA_TOKEN", "HIROBA_URL", "HIROBA_SPACE")}
+        env["HIROBA_CONFIG"] = str(cfg)
+
+        def pair(space, pick=None, ip_ok=True):
+            sys.modules["hub.pairing"]._pair_asked.clear()
+            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac", "--space", space],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            pin = None
+            for _ in range(20):
+                m = re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline())
+                if m:
+                    pin = m.group(1)
+                    break
+            self.assertTrue(pin)
+            self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin, **({"space": pick} if pick else {})})[0], 200)
+            out, err = p.communicate(timeout=20)
+            self.assertEqual(p.returncode, 0, err)
+            return out
+
+        self.assertIn("(the key of the space work)", pair("work"))
+        saved = json.loads(cfg.read_text())
+        self.assertEqual((saved["token"], saved["spaces"]["personal"], len(saved["spaces"]["work"]["token"])),
+                         ("base-key", {"paths": ["~/p"]}, 64))
+        self.assertEqual(self.s.device_space(self.s.device_for_token(saved["spaces"]["work"]["token"])), "work")
+        # The reviewer gave it another space: it is filed under the space it got, and the note says so.
+        out = pair("work", pick="personal")
+        self.assertIn("the reviewer gave the key the space personal", out)
+        saved2 = json.loads(cfg.read_text())
+        self.assertEqual(saved2["spaces"]["work"], saved["spaces"]["work"])
+        self.assertEqual((saved2["spaces"]["personal"]["paths"], len(saved2["spaces"]["personal"]["token"])), (["~/p"], 64))
+        # A hub that hands back a key with no space (one older than spaces): never filed as the work key.
+        before = cfg.read_text()
+        with mock.patch.object(sys.modules["hub.pairing"], "approved_space", lambda asked, chosen: ""):
+            sys.modules["hub.pairing"]._pair_asked.clear()
+            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--space", "work"],
+                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            pin = next(m.group(1) for m in (re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline()) for _ in range(20)) if m)
+            self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin})[0], 200)
+            out, err = p.communicate(timeout=20)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("isn't saved as the key of work", err)
+        self.assertEqual(cfg.read_text(), before)
+        # A hub without spaces is never asked to give a space-labelled key: --space work stops before a PIN.
+        self.s.config.SPACES_CONF = {}
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--space", "work"], env=env,
+                           capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("this hub has no spaces", r.stderr)
+
+    def test_board_py_and_the_hooks_choose_a_sessions_key_by_space_folder_or_default(self):
+        import importlib.util
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import board
+        work, acme, proj, other = (self.tmp / "w" / "work"), (self.tmp / "w" / "acme-x" / "sub"), (self.tmp / "p" / "proj"), (self.tmp / "o")
+        for d in (work, acme, proj, other):
+            d.mkdir(parents=True)
+        (self.tmp / "link").symlink_to(self.tmp / "w")  # a symlinked folder is the folder it points at
+        cfg = {"token": "top", "default_space": "work",
+               "spaces": {"work": {"token": "kw", "paths": [str(self.tmp / "w" / "work"), str(self.tmp / "w" / "acme-*")]},
+                          "personal": {"paths": [str(self.tmp / "p"), str(self.tmp / "w")]}}}
+        cases = [  # (cwd, env, expected (space, token) or an error)
+            (work, {}, ("work", "kw")),
+            (acme, {}, ("work", "kw")),  # a wildcard covers one folder name, and what is under it
+            (self.tmp / "link" / "work", {}, ("work", "kw")),
+            (self.tmp / "w", {}, ("personal", "top")),  # the deepest path wins: ~/w is personal, ~/w/work is work
+            (proj, {}, ("personal", "top")),
+            (other, {}, ("work", "kw")),  # in no path: default_space, the safe default
+            (proj, {"HIROBA_SPACE": "work"}, ("work", "kw")),
+            (work, {"HIROBA_SPACE": "personal"}, ("personal", "top")),
+            (work, {"HIROBA_TOKEN": "env-key"}, ("", "env-key")),
+            (work, {"HIROBA_SPACE": "nope"}, board.SpaceError),
+        ]
+        hooks = []
+        for name in ("session-heartbeat.py", "wake-hook.py"):
+            spec = importlib.util.spec_from_file_location("hook_" + name.split("-")[0], ROOT / "hooks" / name)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            hooks.append(mod)
+        for cwd, env, want in cases:
+            for mod in (board, *hooks):
+                if want is board.SpaceError:
+                    with self.assertRaises(mod.SpaceError, msg=(mod.__name__, cwd, env)):
+                        mod.space_key(cfg, str(cwd), env)
+                else:
+                    self.assertEqual(mod.space_key(cfg, str(cwd), env)[:2], want, (mod.__name__, cwd, env))
+        no_default = {**cfg, "default_space": None}
+        self.assertEqual(board.space_key(no_default, str(other), {})[:2], ("", "top"))  # nothing applies: the top-level key
+        self.assertEqual(board.space_key({"token": "top"}, str(work), {})[:2], ("", "top"))  # no spaces: as before
+        clash = {"token": "top", "spaces": {"a": {"token": "ka", "paths": [str(self.tmp / "p")]}, "b": {"paths": [str(self.tmp / "p")]}}}
+        with self.assertRaises(board.SpaceError):
+            board.space_key(clash, str(proj), {})  # two spaces claim one folder: no guess
+        self.assertEqual(board.space_key({**clash, "default_space": "a"}, str(proj), {})[:2], ("a", "ka"))
+        with self.assertRaises(board.SpaceError):
+            board.space_key({**cfg, "default_space": "gone"}, str(other), {})
+        # wake-hook.py (Codex, Gemini CLI, Vibe) waits with that key; with a map it can't follow, with none.
+        (self.tmp / "hook.json").write_text(json.dumps(cfg))
+        clean = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        for cwd, extra, want in ((work, {}, "kw"), (proj, {}, "top"), (work, {"HIROBA_SPACE": "nope"}, "")):
+            with mock.patch.dict(os.environ, {**clean, "HIROBA_CONFIG": str(self.tmp / "hook.json"), **extra}, clear=True), \
+                    mock.patch.object(os, "getcwd", return_value=str(cwd)):
+                self.assertEqual(hooks[1]._hub()[1], want, (cwd, extra))
+        # The copies in the hooks are the same function as board.py's.
+        src = lambda text: re.search(r"class SpaceError\(Exception\):.*?\n    return \"\", top, \"\"\n", text, re.S).group(0)
+        mine = src((SERVER / "board.py").read_text())
+        for name in ("session-heartbeat.py", "wake-hook.py"):
+            self.assertEqual(src((ROOT / "hooks" / name).read_text()), mine, name)
+        # board.py sends the chosen key, and refuses to run on a choice it can't make.
+        (self.tmp / "client.json").write_text(json.dumps({**cfg, "url": "http://127.0.0.1:9"}))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env.update(HIROBA_CONFIG=str(self.tmp / "client.json"), HIROBA_SPACE="nope")
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "list"], cwd=work, env=env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('names the space "nope"', r.stderr)
+
     def test_task_statuses_go_away_with_their_session(self):
         now = int(time.time())
         sess = self.tmp / ".sessions"

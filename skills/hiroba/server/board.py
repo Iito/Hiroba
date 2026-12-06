@@ -283,10 +283,82 @@ def held_msg(cur: dict) -> str:
 
 def remote() -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
-    another machine: every command goes over HTTP instead of touching local files."""
+    another machine: every command goes over HTTP instead of touching local files. The token is the key of the
+    space this session works in (space_key)."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    try:
+        return url, space_key(cfg)[1]
+    except SpaceError as e:
+        sys.exit(f"hiroba: {e}")
+
+
+# ---------- spaces: which of this machine's keys a session uses ----------
+# A hub with spaces gives each paired key one space (personal, work, ...), and a key only reads its space and the
+# ones that space may read. A machine with more than one key lists them in config.json:
+#   "token": "<the base key>",
+#   "spaces": {"work": {"token": "<work key>", "paths": ["~/work", "~/Projects/acme-*"]}, "personal": {"paths": ["~/Projects"]}},
+#   "default_space": "work"
+# The key is chosen by HIROBA_SPACE, else the longest of those paths the real working folder is in, else
+# default_space, else the top-level token. A space without a token of its own uses the top-level one. The hooks
+# (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy of space_key: keep them the same (a test checks).
+# This keeps a confused agent in its space; it is no wall against a hostile one, which can read this file.
+
+class SpaceError(Exception):
+    """config.json names a space it has no entry for, or two spaces claim the same folder: nothing is sent."""
+
+
+def space_key(cfg: dict, cwd: str | None = None, env=None) -> tuple:
+    """(space, token, why) for a session working in `cwd` (default: this process's folder). space is "" when config.json
+    lists no spaces, or none applies (the top-level token). Raises SpaceError instead of guessing."""
+    import fnmatch
+    env = os.environ if env is None else env
+    if env.get("HIROBA_TOKEN"):
+        return "", env["HIROBA_TOKEN"], "HIROBA_TOKEN"
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    spaces = cfg.get("spaces")
+    if not isinstance(spaces, dict) or not spaces:
+        return "", top, ""
+
+    def key(name: str, why: str) -> tuple:
+        sp = spaces.get(name)
+        if not isinstance(sp, dict):
+            if name == "personal" and sp is None:  # the base space: the top-level token is its key
+                return name, top, why
+            raise SpaceError(f'{why} names the space "{name}", which config.json\'s "spaces" doesn\'t list')
+        tok = sp.get("token")
+        return name, tok if isinstance(tok, str) and tok else top, why
+
+    want = (env.get("HIROBA_SPACE") or "").strip()
+    if want:
+        return key(want, "HIROBA_SPACE")
+    try:
+        here = Path(os.path.realpath(cwd or os.getcwd())).parts
+    except OSError:
+        here = ()
+    hits = []  # (depth, space, path as written)
+    for name, sp in spaces.items():
+        paths = sp.get("paths") if isinstance(sp, dict) else None
+        for raw in [paths] if isinstance(paths, str) else paths if isinstance(paths, list) else []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parts = Path(os.path.expanduser(raw.strip())).parts
+            glob = next((i for i, x in enumerate(parts) if re.search(r"[*?[]", x)), len(parts))
+            # Symlinks resolved up to the first wildcard, as the working folder's are: /tmp and /private/tmp are one.
+            pat = (*Path(os.path.realpath(os.path.join(*parts[:glob]))).parts, *parts[glob:]) if glob else parts
+            if pat and len(here) >= len(pat) and all(fnmatch.fnmatchcase(h, q) for h, q in zip(here, pat)):
+                hits.append((len(pat), name, raw.strip()))
+    if hits:
+        deepest = max(h[0] for h in hits)
+        names = list(dict.fromkeys(h[1] for h in hits if h[0] == deepest))
+        if len(names) > 1:
+            if cfg.get("default_space") in names:
+                return key(cfg["default_space"], "default_space")
+            raise SpaceError(f"this folder is in the paths of the spaces {' and '.join(names)}: list it under one, or set HIROBA_SPACE")
+        return key(names[0], "the path " + next(h[2] for h in hits if h[0] == deepest))
+    if isinstance(cfg.get("default_space"), str) and cfg["default_space"]:
+        return key(cfg["default_space"], "default_space")
+    return "", top, ""
 
 
 RETRY_FOR = 5.0
@@ -374,6 +446,42 @@ def _plugin_version() -> str:
         return ""
 
 
+def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes) -> None:
+    """Which space this folder works in, and the space the hub gives each key in config.json (never the key)."""
+    spaces = cfg.get("spaces") if isinstance(cfg.get("spaces"), dict) else {}
+    try:
+        hub_space = json.loads(index).get("space")
+    except (ValueError, AttributeError):
+        hub_space = None
+    if not spaces and hub_space is None:
+        return  # no spaces on either side: nothing to report
+    if hub_space is None:
+        say("warn", "config.json lists spaces, but the hub has none: every key reads and writes the one store",
+            "set \"spaces\" in the hub's config (ADMIN.md, \"Spaces\"), or drop them here")
+        return
+    say("ok", f"this folder works in the space {hub_space}" + (f" (chosen by {why})" if why else " (the top-level key)"))
+    if space and space != hub_space:
+        say("fail", f"this folder maps to the space {space}, but its key is a {hub_space} key",
+            f"pair a key for it: board.py pair --space {space}, saved under spaces.{space}.token")
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    keys = [("top-level key", top)] + [(f"key of {n}", sp["token"]) for n, sp in spaces.items()
+                                        if isinstance(sp, dict) and isinstance(sp.get("token"), str) and sp["token"]]
+    for label, tok in keys:
+        if not tok:
+            continue
+        code, body = _probe(url, "/api/ref/index", tok)
+        try:
+            got = json.loads(body).get("space") if code == 200 else None
+        except (ValueError, AttributeError):
+            got = None
+        if got is None:
+            say("warn", f"the hub didn't take the {label} ({code})", "pair this machine again for that space")
+        elif label.startswith("key of ") and label[7:] != got:
+            say("fail", f"the {label} is a {got} key on the hub", f"pair again: board.py pair --space {label[7:]}")
+        else:
+            say("ok", f"the {label} works in the space {got}")
+
+
 def cmd_doctor(a, root: Path) -> None:
     """Each check prints ok / warn / fail and, when it isn't ok, the fix. Never prints a key."""
     fails = warns = 0
@@ -416,7 +524,12 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn", f"{cfg_path} holds a key and is mode {mode:o}", f"chmod 600 {cfg_path}")
         else:
             say("ok", f"config {cfg_path}" + (f" (mode {mode:o})" if secret else ""))
-    url, token = remote()
+    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    try:
+        space, token, why = space_key(cfg)
+    except SpaceError as e:
+        space, token, why = "", "", ""
+        say("fail", str(e), 'fix "spaces" or "default_space" in the config, or set HIROBA_SPACE')
     local = not url
     if local:
         url = f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}"
@@ -452,6 +565,7 @@ def cmd_doctor(a, root: Path) -> None:
         except (ValueError, AttributeError):
             n = 0
         say("ok", f"reference store: {n} entries")
+        _doctor_spaces(say, url, cfg, space, why, body)
     elif code == 503:
         say("warn", f"reference store: {body.decode(errors='replace')[:120]}", "ADMIN.md, \"Reference store setup\"")
     code, body = _probe(url, "/api/settings", token)
@@ -953,7 +1067,10 @@ def cmd_pair(a, root: Path) -> None:
     if not url:
         sys.exit("pass --url http://<inbox host>:8790, the inbox to pair with")
     name = a.name or re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
-    code, d = http("POST", "/api/pair/start", {"name": name}, url=url, token="")
+    space = (a.space or "").strip()
+    if space and not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", space):
+        sys.exit("--space is a space id: lowercase letters, digits and dashes, starting with a letter")
+    code, d = http("POST", "/api/pair/start", {"name": name, **({"space": space} if space else {})}, url=url, token="")
     if code != 201:
         _fail(code, d)
     mins = max(1, round((d["expires"] - time.time()) / 60))
@@ -973,9 +1090,20 @@ def cmd_pair(a, root: Path) -> None:
         if r["status"] != "approved":
             sys.exit(f"pairing {r['status']}")
         break
+    got = r.get("space") if isinstance(r.get("space"), str) and re.fullmatch(r"[a-z][a-z0-9-]{0,30}", r["space"]) else ""
+    if space and not got and space != "personal":
+        # A hub that gives keys no space would hand back a base key: filed under "work", it would put work in personal.
+        sys.exit(f"the inbox approved a key without a space, so it isn't saved as the key of {space}: "
+                 "the hub has no spaces (or is older). Pair without --space for its one key.")
     cfgp = _config_path()
     cfg = _config()
-    cfg.update(url=url, token=r["token"])
+    if space:
+        # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
+        spaces = cfg.get("spaces") if isinstance(cfg.get("spaces"), dict) else {}
+        entry = spaces.get(got or space) if isinstance(spaces.get(got or space), dict) else {}
+        cfg.update(url=url, spaces={**spaces, (got or space): {**entry, "token": r["token"]}})
+    else:
+        cfg.update(url=url, token=r["token"])
     cfgp.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfgp.with_name(cfgp.name + ".tmp")
     # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
@@ -983,7 +1111,12 @@ def cmd_pair(a, root: Path) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as h:
         json.dump(cfg, h, indent=1)
     os.replace(tmp, cfgp)
-    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}")
+    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}"
+          + (f" (the key of the space {got})" if got else ""))
+    if space and got and got != space:
+        print(f"Note: you asked for {space}; the reviewer gave the key the space {got}, and it is saved under that name.")
+    if got and not space:
+        print(f"Note: the hub gave this key the space {got}; it is this machine's top-level key.")
     if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
         print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
 
@@ -1194,6 +1327,7 @@ def main() -> None:
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
+    p.add_argument("--space", help="ask for a key of this space (a hub with spaces), saved under spaces.<space> in config.json")
     rf = sub.add_parser("ref", help="the shared reference: look up before asking, record what got settled")
     rs = rf.add_subparsers(dest="ref_cmd", required=True)
     x = rs.add_parser("search", help="ranked matches: kind/id, title, snippet")

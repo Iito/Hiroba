@@ -257,10 +257,73 @@ def _cursor(name: str, kind: str, default: int, alts=()) -> int:
     return default
 
 
+# ---- spaces: a copy of board.py's space_key (the test suite checks the two agree) ----
+class SpaceError(Exception):
+    """config.json names a space it has no entry for, or two spaces claim the same folder: nothing is sent."""
+
+
+def space_key(cfg: dict, cwd: str | None = None, env=None) -> tuple:
+    """(space, token, why) for a session working in `cwd` (default: this process's folder). space is "" when config.json
+    lists no spaces, or none applies (the top-level token). Raises SpaceError instead of guessing."""
+    import fnmatch
+    env = os.environ if env is None else env
+    if env.get("HIROBA_TOKEN"):
+        return "", env["HIROBA_TOKEN"], "HIROBA_TOKEN"
+    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
+    spaces = cfg.get("spaces")
+    if not isinstance(spaces, dict) or not spaces:
+        return "", top, ""
+
+    def key(name: str, why: str) -> tuple:
+        sp = spaces.get(name)
+        if not isinstance(sp, dict):
+            if name == "personal" and sp is None:  # the base space: the top-level token is its key
+                return name, top, why
+            raise SpaceError(f'{why} names the space "{name}", which config.json\'s "spaces" doesn\'t list')
+        tok = sp.get("token")
+        return name, tok if isinstance(tok, str) and tok else top, why
+
+    want = (env.get("HIROBA_SPACE") or "").strip()
+    if want:
+        return key(want, "HIROBA_SPACE")
+    try:
+        here = Path(os.path.realpath(cwd or os.getcwd())).parts
+    except OSError:
+        here = ()
+    hits = []  # (depth, space, path as written)
+    for name, sp in spaces.items():
+        paths = sp.get("paths") if isinstance(sp, dict) else None
+        for raw in [paths] if isinstance(paths, str) else paths if isinstance(paths, list) else []:
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            parts = Path(os.path.expanduser(raw.strip())).parts
+            glob = next((i for i, x in enumerate(parts) if re.search(r"[*?[]", x)), len(parts))
+            # Symlinks resolved up to the first wildcard, as the working folder's are: /tmp and /private/tmp are one.
+            pat = (*Path(os.path.realpath(os.path.join(*parts[:glob]))).parts, *parts[glob:]) if glob else parts
+            if pat and len(here) >= len(pat) and all(fnmatch.fnmatchcase(h, q) for h, q in zip(here, pat)):
+                hits.append((len(pat), name, raw.strip()))
+    if hits:
+        deepest = max(h[0] for h in hits)
+        names = list(dict.fromkeys(h[1] for h in hits if h[0] == deepest))
+        if len(names) > 1:
+            if cfg.get("default_space") in names:
+                return key(cfg["default_space"], "default_space")
+            raise SpaceError(f"this folder is in the paths of the spaces {' and '.join(names)}: list it under one, or set HIROBA_SPACE")
+        return key(names[0], "the path " + next(h[2] for h in hits if h[0] == deepest))
+    if isinstance(cfg.get("default_space"), str) and cfg["default_space"]:
+        return key(cfg["default_space"], "default_space")
+    return "", top, ""
+
+
 def _hub() -> tuple:
+    """(url, key). The key is that of the space this folder works in, as board.py chooses it, so the session and its
+    board.py commands use one key. A spaces map the hook can't follow sends no key at all, never the wrong one."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "http://127.0.0.1:%s" % cfg.get("port", 8790)).rstrip("/")
-    return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    try:
+        return url, space_key(cfg)[1]
+    except SpaceError:
+        return url, ""
 
 
 def _post_session(body: dict, timeout: float = 3.0):

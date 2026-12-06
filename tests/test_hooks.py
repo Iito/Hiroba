@@ -153,6 +153,82 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertFalse((self.root / ".review" / "ids.json").exists())
 
 
+    def test_a_session_keeps_the_key_of_the_space_its_folder_maps_to(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                seen.append((h.path, h.headers.get("Authorization")))
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"ok": true}')
+
+            def do_GET(h):
+                seen.append((h.path, h.headers.get("Authorization")))
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"text": "Reference store: 1 fact."}')
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        work, home = self.tmp / "w", self.tmp / "p"
+        work.mkdir()
+        home.mkdir()
+        cfgfile = self.tmp / "spaces.json"
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key",
+                                       "spaces": {"work": {"token": "work-key", "paths": [str(work)]},
+                                                  "personal": {"paths": [str(home)]}}}))
+        envfile = self.tmp / "claude-env"
+        self.env.update(HIROBA_CONFIG=str(cfgfile), CLAUDE_ENV_FILE=str(envfile))
+        (self.bin / "curl").symlink_to(shutil.which("curl"))  # the heartbeat reports to a hub with curl
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("Hiroba space: this session works in the space work (chosen by the path %s)" % work, ctx)
+        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=work\n")  # its board.py commands use the same key
+        self.assertEqual((self.tmp / ".local" / "state" / "hiroba" / "space" / "a1").read_text(), "work")
+        # The hub's own machine with a work key reports over HTTP, so the hub binds the session to that key.
+        self.assertEqual({a for _, a in seen}, {"Bearer work-key"})
+        self.assertIn("/api/beat", [p for p, _ in seen])
+        self.assertIn("/api/ref/index", [p for p, _ in seen])
+        # Later hooks keep the session's key, wherever it has wandered.
+        seen.clear()
+        self.run_hook({"session_id": "a1", "hook_event_name": "Stop", "cwd": str(home)})
+        for _ in range(50):
+            if seen:
+                break
+            time.sleep(0.1)
+        self.assertEqual(seen, [("/api/beat", "Bearer work-key")])
+        # A personal folder: the top-level key, written straight into the hub's folder as before.
+        seen.clear()
+        envfile.unlink()
+        ctx = self.ctx_of(self.run_hook({"session_id": "b2", "hook_event_name": "SessionStart", "cwd": str(home)}))
+        self.assertIn("works in the space personal", ctx)
+        self.assertEqual(envfile.read_text(), "export HIROBA_SPACE=personal\n")
+        self.assertEqual(self.state("b2")["sid"], "b2")
+        self.assertEqual({a for _, a in seen}, {"Bearer top-key"})
+        # A map it can't follow: no key goes anywhere, and the session is told why.
+        seen.clear()
+        envfile.unlink()
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key", "default_space": "gone",
+                                       "spaces": {"work": {"token": "work-key", "paths": [str(work)]}}}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "c3", "hook_event_name": "SessionStart", "cwd": str(self.tmp)}))
+        self.assertIn('Hiroba spaces: default_space names the space "gone"', ctx)
+        self.assertFalse(envfile.exists())
+        self.assertFalse((self.tmp / ".local" / "state" / "hiroba" / "space" / "c3").exists())
+        self.assertNotIn("Bearer top-key", {a for _, a in seen})
+        # No spaces in the config: the note and the key are what they were.
+        cfgfile.write_text(json.dumps({"port": srv.server_address[1], "token": "top-key"}))
+        ctx = self.ctx_of(self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertNotIn("space", ctx.split("Session board:")[0])
+        self.assertFalse(envfile.exists())
+
+
 def load_wake_hook():
     import importlib.util
     spec = importlib.util.spec_from_file_location("wake_hook_under_test", DI_HOOKS / "wake-hook.py")

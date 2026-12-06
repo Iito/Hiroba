@@ -285,6 +285,16 @@ One inbox server is the hub for agent sessions on every machine: they share the 
 
 A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Connecting agent machines"). **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks. The hub refuses every other machine (403, even with a key) until the user turns on Settings → Machines → Other machines; that is the user's switch, never yours. With a `url` in `~/.config/hiroba/config.json` (or `HIROBA_URL`), every `board.py` command goes to that hub.
 
+**Spaces.** A hub may keep separate reference stores (spaces, such as `personal` and `work`), and each key works in one space. A machine with several keys lists them, and the folders each covers, in its config:
+
+```json
+"token": "<personal key>",
+"spaces": {"work": {"token": "<work key>", "paths": ["~/work", "~/Projects/acme-*"]}, "personal": {"paths": ["~/Projects"]}},
+"default_space": "work"
+```
+
+`board.py` and the hooks use the key of `HIROBA_SPACE` if set, else of the space whose path holds the real working folder (the deepest one), else of `default_space`, else the top-level `token`. The session-start note says which space you are in. If you run `board.py` from a folder outside your project, prefix it with `HIROBA_SPACE=<that space>`, or the hub refuses the session as another machine's.
+
 ### Presence and claims
 
 The same `board.py status / claim / release / list` commands as above; see "Session board and claims". The board shows the machine name next to a remote session.

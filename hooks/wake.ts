@@ -118,6 +118,28 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
   }
 };
 
+/**
+ * The key of the space this session works in, when config.json lists spaces: the heartbeat hook chose it from the
+ * session's folder at its start (board.py's space_key) and wrote its name to <state>/hiroba/space/<sid>, so this
+ * module waits with the key the hub bound the session to. "" means the top-level token.
+ */
+const spaceToken = async ($: EngineInterface, home: string, parsed: Record<string, unknown>): Promise<string> => {
+  const spaces = parsed["spaces"];
+  if (typeof spaces !== "object" || spaces === null) return "";
+  const state = (await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`;
+  let sid = "";
+  try {
+    sid = await $.session.id();
+  } catch {
+    sid = "";
+  }
+  const pinned = /^[\w.-]{1,128}$/.test(sid) ? (await readText($, `${state}/hiroba/space/${sid}`)).trim() : "";
+  const name = pinned || ((await $.env.get("HIROBA_SPACE")) ?? "").trim();
+  const entry: unknown = name === "" ? undefined : (spaces as Record<string, unknown>)[name];
+  const token = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
+  return typeof token === "string" ? token : "";
+};
+
 const configOf = async ($: EngineInterface): Promise<Config> => {
   const home = (await $.env.get("HOME")) ?? "";
   const file = (await $.env.get("HIROBA_CONFIG")) ?? `${home}/.config/hiroba/config.json`;
@@ -131,7 +153,8 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const port = typeof parsed["port"] === "number" ? parsed["port"] : 8790;
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
   const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
-  const token = (await $.env.get("HIROBA_TOKEN")) ?? (typeof parsed["token"] === "string" ? parsed["token"] : "");
+  const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
+  const token = (await $.env.get("HIROBA_TOKEN")) ?? ((await spaceToken($, home, parsed)) || top);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };
