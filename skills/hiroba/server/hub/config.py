@@ -356,6 +356,22 @@ def view_sealed(space) -> bool:
     return bool(sp) and any(sealed(s) for s in sp["closure"])
 
 
+def sealed_msg(what: str) -> str:
+    """What the reviewer's browser is told about `what` (a card, a session) of a sealed space over plain HTTP."""
+    names = ", ".join(f"https://{h}" for h in sorted(HOST_NAMES)) or "the hub's https name"
+    return f"This {what} is in a sealed space: it is shown only over HTTPS. Open {names}."
+
+
+def sealed_spaces() -> list:
+    return [sid for sid, sp in (SPACES_CONF or {}).get("spaces", {}).items() if sp.get("encrypted")]
+
+
+def encryption_on() -> bool:
+    """Whether the hub must check its keys at start (design 7.7): an "encryption" block, or any sealed space."""
+    return bool(ENCRYPTION) or bool(sealed_spaces())
+
+
+KEYS_FILE = REVIEW / "keys.json"
 try:
     ENCRYPTION = parse_encryption(_cfg.get("encryption"))
     SPACES_CONF = parse_spaces(_cfg.get("spaces"), _cfg.get("encryption"), DATABASE_URL, _cfg.get("card_space"))
