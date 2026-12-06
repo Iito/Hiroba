@@ -48,7 +48,7 @@ const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
 
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba", "wake");
 
-const configOf = async (): Promise<{ url: string; token: string }> => {
+const configOf = async (): Promise<{ url: string; token: string; blocked: string }> => {
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(await readFile(process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json"), "utf8"));
@@ -56,8 +56,28 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
     cfg = {};
   }
   const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN };
-  return { url, token: await spaceToken(cfg, process.cwd()) };
+  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN, blocked: "" };
+  const { space, token } = await spaceKey(cfg, process.cwd());
+  if (token !== "" && space !== "" && space !== "personal" && isClear(url))
+    return { url, token: "", blocked: `the key of the space ${space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
+  return { url, token, blocked: "" };
+};
+
+/**
+ * Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback. A port
+ * of board.py's clear_url: a key of a space other than personal never goes to such a url.
+ */
+export const isClear = (url: string): boolean => {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return true;
+  }
+  if (u.protocol === "https:") return false;
+  if (u.protocol !== "http:") return true;
+  const host = u.hostname.toLowerCase();
+  return !(host === "localhost" || host === "[::1]" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host));
 };
 
 /** A folder's parts: ["/", "Users", "me", "work"]. */
@@ -98,7 +118,10 @@ const realOr = async (p: string): Promise<string> => {
  * Only personal may use the top-level token; any other space needs its own key. A choice it can't make sends no key,
  * so the session this extension registers and the agent's board.py commands carry one key or none.
  */
-export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => {
+export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Promise<string> => (await spaceKey(cfg, cwd)).token;
+
+/** spaceToken with the space it chose ("" for the top-level token, or when it can't choose). */
+export const spaceKey = async (cfg: Record<string, unknown>, cwd: string): Promise<{ space: string; token: string }> => {
   const top = typeof cfg.token === "string" ? cfg.token : "";
   const map = (typeof cfg.space_keys === "object" && cfg.space_keys !== null ? cfg.space_keys : {}) as Record<string, unknown>;
   const def = typeof cfg.default_space === "string" ? cfg.default_space : "";
@@ -129,14 +152,14 @@ export const spaceToken = async (cfg: Record<string, unknown>, cwd: string): Pro
     const names = [...new Set(hits.filter((h) => h.depth === deepest).map((h) => h.name))];
     if (names.length > 1) {
       mapped = names.includes(want) ? want : names.includes(def) ? def : "";
-      if (mapped === "") return "";
+      if (mapped === "") return { space: "", token: "" };
     } else mapped = names[0] as string;
   } else mapped = def;
   if (want !== "" && want !== mapped) {
-    if (mapped !== "" && mapped !== "personal") return "";  // never leave a space for another
+    if (mapped !== "" && mapped !== "personal") return { space: "", token: "" };  // never leave a space for another
     mapped = want;
   }
-  return mapped === "" ? top : keyOf(mapped);
+  return mapped === "" ? { space: "", token: top } : { space: mapped, token: keyOf(mapped) };
 };
 
 export default function hirobaWake(pi: any): void {
@@ -195,7 +218,11 @@ export default function hirobaWake(pi: any): void {
 
   /** Registers (or returns) this session on the hub; a hub with no ids puts the extension in legacy mode. */
   const register = async (alias = ""): Promise<void> => {
-    const { url, token } = await configOf();
+    const { url, token, blocked } = await configOf();
+    if (blocked !== "") {
+      say(`hiroba: not delivering (${blocked})`); // nothing is sent
+      return;
+    }
     try {
       const answer = await fetch(`${url}/api/session`, {
         method: "POST",
@@ -265,7 +292,8 @@ export default function hirobaWake(pi: any): void {
     if (mode === "unknown") return 5_000;
     if (ident() === "") return 5_000;
     await load();
-    const { url, token } = await configOf();
+    const { url, token, blocked } = await configOf();
+    if (blocked !== "") return 60_000; // nothing is sent; register() said why
     const query = `as=${encodeURIComponent(ident())}&after=${saved.click}&mafter=${saved.msg}&timeout=${WAIT_SECONDS}&wake=1`;
     let page: any;
     try {
@@ -325,7 +353,8 @@ export default function hirobaWake(pi: any): void {
           label = "";
         } else {
           try {
-            const { url, token } = await configOf();
+            const { url, token, blocked } = await configOf();
+            if (blocked !== "") throw new Error(blocked);
             const answer = await fetch(`${url}/api/session?as=${encodeURIComponent(arg)}`, {
               headers: { Authorization: `Bearer ${token}` },
               signal: AbortSignal.timeout(5_000),

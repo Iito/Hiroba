@@ -258,6 +258,82 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertFalse(envfile.exists())
 
 
+    def test_a_space_key_goes_only_over_https_or_loopback_and_never_through_curl(self):
+        import http.server
+        import socket
+        import threading
+        seen = []
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                seen.append((h.path, h.headers.get("Authorization")))
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"id": "k7q2", "name": "w"}')
+
+            def do_GET(h):
+                seen.append((h.path, h.headers.get("Authorization")))
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(b'{"text": "Reference store: 1 fact."}')
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+        # A curl that only says it was run: a work key must never reach it.
+        log = self.tmp / "curl.log"
+        (self.bin / "curl").write_text("#!/bin/sh\necho \"$@\" >> %s\ncat > /dev/null\n" % log)
+        (self.bin / "curl").chmod(0o755)
+        (self.bin / "sh").symlink_to(shutil.which("sh"))
+        (self.bin / "cat").symlink_to(shutil.which("cat"))
+        work, home = self.tmp / "w", self.tmp / "p"
+        work.mkdir()
+        home.mkdir()
+        cfgfile = self.tmp / "tls.json"
+        conf = {"url": "http://127.0.0.1:%d" % port, "token": "top-key",
+                "space_keys": {"work": {"token": "work-key", "paths": [str(work)]}, "personal": {"paths": [str(home)]}}}
+        cfgfile.write_text(json.dumps(conf))
+        self.env.update(HIROBA_CONFIG=str(cfgfile))
+        wait = lambda: next((True for _ in range(50) if seen or time.sleep(0.1)), False)
+        # Loopback: the work key goes, through Python, for the start (beat and index) and for a later beat in the background.
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("Hiroba: you are `k7q2`", ctx)
+        self.assertIn("Reference store: 1 fact.", ctx)
+        self.assertEqual(sorted(seen), [("/api/beat", "Bearer work-key"), ("/api/ref/index", "Bearer work-key")])
+        seen.clear()
+        self.run_hook({"session_id": "a1", "hook_event_name": "Stop", "cwd": str(work)})
+        wait()
+        self.assertEqual(seen, [("/api/beat", "Bearer work-key")])
+        self.assertFalse(log.exists())
+        # The personal key keeps curl, as before.
+        self.run_hook({"session_id": "b2", "hook_event_name": "SessionStart", "cwd": str(home)})
+        self.assertIn("/api/beat", log.read_text())
+        log.unlink()
+        # A plain http url that isn't loopback: the work key goes nowhere, not even to curl, and the note says why.
+        try:
+            socket.getaddrinfo("localhost.", port)  # names loopback, but isn't one of the loopback names: a test of the rule
+            name = "localhost."
+        except OSError:
+            name = "192.0.2.1"
+        cfgfile.write_text(json.dumps({**conf, "url": "http://%s:%d" % (name, port)}))
+        seen.clear()
+        ctx = self.ctx_of(self.run_hook({"session_id": "c3", "hook_event_name": "SessionStart", "cwd": str(work)}))
+        self.assertIn("the key of the space work goes only over HTTPS or to this machine, and the hub's url is http://%s:%d" % (name, port), ctx)
+        self.assertNotIn("Hiroba: you are", ctx)
+        self.assertNotIn("Reference store", ctx)
+        self.run_hook({"session_id": "c3", "hook_event_name": "Stop", "cwd": str(work)})
+        time.sleep(1)
+        self.assertEqual(seen, [])
+        self.assertFalse(log.exists())
+        # The personal key to the same url goes as it always did (through curl).
+        self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(home)})
+        self.assertIn("/api/beat", log.read_text())
+
     def test_a_session_with_no_safe_key_leaves_no_pin_and_no_trace_on_a_hub_with_spaces(self):
         import socket as so
         with so.socket() as x:

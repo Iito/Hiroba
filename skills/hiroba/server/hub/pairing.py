@@ -96,11 +96,12 @@ def _prune_pairs(now: float) -> None:
             PAIRS.pop(k)
 
 
-def pair_start(name: str, ip: str, space: str = "") -> dict | int | None:
+def pair_start(name: str, ip: str, space: str = "", clear: bool = False) -> dict | int | None:
     """A pending pairing and its PIN; or the seconds to wait when this address asked within PAIR_COOLDOWN; or None
     when PAIR_MAX requests are already pending. One pending request per address: a new one replaces it. `space` is
     the space the machine asks a key for (board.py pair --space): only a wish, shown on the PIN form, where the
-    reviewer approves it or picks another."""
+    reviewer approves it or picks another. `clear`: the request came over plain HTTP from another machine, so its
+    key would come back in the clear, and pair_approve gives it no key that works in or reads a sealed space."""
     with PAIR:
         now = time.time()
         _prune_pairs(now)
@@ -120,7 +121,8 @@ def pair_start(name: str, ip: str, space: str = "") -> dict | int | None:
         while pin in taken:
             pin = f"{secrets.randbelow(10 ** 6):06d}"
         rid = secrets.token_hex(16)
-        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": "", "space": space}
+        PAIRS[rid] = {"name": name, "ip": ip, "pin": pin, "ts": now, "status": "pending", "token": "", "space": space,
+                      "clear": clear}
         return {"id": rid, "pin": f"{pin[:3]}-{pin[3:]}", "expires": int(now + PAIR_TTL)}
 
 
@@ -164,6 +166,9 @@ def pair_approve(pin: str, space=None) -> dict | None:
         if not hit:
             return None
         sp = approved_space(hit.get("space", ""), space)
+        if hit.get("clear") and config.view_sealed(sp or config.BASE_SPACE):
+            raise ValueError(f"the machine asked over plain HTTP, and a key of {sp or config.BASE_SPACE} goes only over "
+                             "HTTPS. Have it pair again with --url set to the hub's https name")
         token = secrets.token_hex(32)
         # Re-pairing the same machine (same name, address and space) replaces its old key; one machine may hold a key
         # per space.

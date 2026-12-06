@@ -62,7 +62,9 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     if (next === undefined) await clock.sleep(25_000);
     return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
   };
+  const runs: string[] = [];
   on("process.run", async (_$, e) => {
+    runs.push(e.argv.join(" "));
     if (e.argv.includes("POST") && String(e.argv.at(-1)).endsWith("/api/session")) {
       const body = JSON.parse(String(e.argv[e.argv.indexOf("--data-binary") + 1]));
       reports.push({ via: "curl", auth: e.init?.stdin ?? "", body });
@@ -132,7 +134,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, runs };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -488,12 +490,59 @@ test("cut off from the LAN, the version goes through curl too", async ($, on) =>
 test("with spaces, the module waits with the key of the space the heartbeat chose for this session", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
-  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123",
+  const configText = JSON.stringify({ url: "https://hub.test/", token: "k-123",
     space_keys: { work: { token: "k-work", paths: ["/w"] }, personal: { paths: ["/p"] } } });
   const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "work\n" } });
   await $.session.start(start);
   await clock.advance(1_000);
   expect(rig.auth[0]).toBe("Bearer k-work");
+});
+
+test("a work key never goes to a plain http url on another machine: nothing is sent, and it says why", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const configText = JSON.stringify({ url: "http://hub.test:8790/", token: "k-123",
+    space_keys: { work: { token: "k-work", paths: ["/w"] } } });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, { configText, files: { "/home/t/.local/state/hiroba/space/s1": "work\n" } });
+  await $.session.start(start);
+  await clock.advance(16_000);
+  expect([...rig.lookups, ...rig.urls, ...rig.signals, ...rig.reports.map((r) => r.auth), ...rig.runs]).toEqual([]);
+  expect(rig.status.at(-1)).toMatch(/^hiroba: not delivering \(the key of the space work goes only over HTTPS or to this machine/);
+});
+
+test("a personal session's key still goes to a plain http url", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const keys = { work: { token: "k-work", paths: ["/w"] } };
+  const plain = hub(on, clock, [empty(0, 0)], "host", undefined, {
+    configText: JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", space_keys: keys }),
+    files: { "/home/t/.local/state/hiroba/space/s1": "personal" } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(plain.auth[0]).toBe("Bearer k-123");
+});
+
+test("a work key on loopback is sent, through the host", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, {
+    configText: JSON.stringify({ url: "http://127.0.0.1:8790/", token: "k-123", space_keys: { work: { token: "k-work" } } }),
+    files: { "/home/t/.local/state/hiroba/space/s1": "work" } });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer k-work");
+});
+
+test("cut off from the LAN, a work key never falls back to curl", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "curl", undefined, {
+    configText: JSON.stringify({ url: "https://hub.test/", token: "k-123", space_keys: { work: { token: "k-work" } } }),
+    files: { "/home/t/.local/state/hiroba/space/s1": "work" } });
+  await $.session.start(start);
+  await clock.advance(16_000);
+  expect(rig.runs).toEqual([]);
+  expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox can't be reached)");
 });
 
 test("with spaces but no space chosen for the session, the module keeps the top-level key", async ($, on) => {

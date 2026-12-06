@@ -241,7 +241,9 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         if extra:
             raise ValueError(f"space {sid}: unknown setting {', '.join(sorted(extra))} "
                              f"(a space takes {', '.join(sorted(SPACE_FIELDS))})")
-        if sp.get("encrypted") not in (None, False):
+        if sp.get("encrypted") is not None and not isinstance(sp["encrypted"], bool):
+            raise ValueError(f"space {sid}: encrypted is true or false")
+        if sp.get("encrypted"):
             raise ValueError(f"space {sid} has \"encrypted\": {json.dumps(sp['encrypted'])}, but this version of Hiroba "
                              "can't encrypt the reference store yet. Remove it, or wait for the release that seals spaces; "
                              "the hub won't store in the clear what you asked to seal.")
@@ -259,7 +261,8 @@ def parse_spaces(raw, encryption=None, hub_url: str = "sqlite", card_space=None)
         if sp.get("schema") is not None and PG_RESERVED.match(sp["schema"]):
             raise ValueError(f"space {sid}: schema {sp['schema']} is the base space's or Postgres' own; pick another name")
         spaces[sid] = {"id": sid, "name": name.strip(), "reads": list(dict.fromkeys(reads)),
-                       "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or ""}
+                       "database_url": sp.get("database_url") or "", "schema": sp.get("schema") or "",
+                       "encrypted": sp.get("encrypted") is True}
     if BASE_SPACE not in spaces:
         raise ValueError(f"\"spaces\" needs \"{BASE_SPACE}\", the base space: the store this hub has always had")
     base = spaces[BASE_SPACE]
@@ -312,6 +315,19 @@ def most_restricted(spaces: dict) -> str:
     read_by = {r for sp in spaces.values() for r in sp["closure"][1:]}
     tops = [sid for sid in spaces if sid not in read_by] or list(spaces)
     return max(tops, key=lambda sid: (len(spaces[sid]["closure"]), -list(spaces).index(sid)))
+
+
+def sealed(space) -> bool:
+    """Whether `space` is sealed: "encrypted": true in its entry of the hub's "spaces". False on a hub without spaces."""
+    sp = SPACES_CONF["spaces"].get(space) if SPACES_CONF and isinstance(space, str) else None
+    return bool(sp and sp.get("encrypted"))
+
+
+def view_sealed(space) -> bool:
+    """Whether a caller working in `space` reads a sealed space: its own, or one it reads. Such a caller is served only
+    over HTTPS or on this machine's loopback (hub/handler.py's tls_or_loopback)."""
+    sp = SPACES_CONF["spaces"].get(space) if SPACES_CONF and isinstance(space, str) else None
+    return bool(sp) and any(sealed(s) for s in sp["closure"])
 
 
 try:

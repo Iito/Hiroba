@@ -155,6 +155,51 @@ def old_space_map(cfg) -> bool:
     return isinstance(sp, dict) and any(isinstance(v, dict) and ("token" in v or "paths" in v) for v in sp.values())
 
 
+# ---- a key of a space other than personal: only over HTTPS or to this machine, and never through curl ----
+# A copy of board.py's clear_url (the test suite checks the two agree). macOS's curl may not offer the hybrid key
+# exchange the hub's proxy prefers, so such a key goes through Python's urllib, as board.py sends it.
+def clear_url(url):
+    """Whether a key sent to `url` would cross a network in the clear: neither https:// nor this machine's loopback."""
+    import ipaddress
+    import urllib.parse
+    try:
+        u = urllib.parse.urlsplit(url)
+        scheme, host = u.scheme.lower(), (u.hostname or "").lower()
+    except ValueError:
+        return True
+    if scheme == "https":
+        return False
+    if scheme != "http":
+        return True
+    if host == "localhost":
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
+# Run detached for a beat that mustn't hold up the turn: the request arrives on stdin (the key never in argv).
+_SEND = ("import json,sys,urllib.request\n"
+         "d=json.loads(sys.stdin.read())\n"
+         "r=urllib.request.Request(d['url'],data=d['body'].encode('utf-8'),method='POST',"
+         "headers={'Authorization':'Bearer '+d['token'],'Content-Type':'application/json'})\n"
+         "try:\n urllib.request.urlopen(r,timeout=d['timeout']).read()\nexcept Exception:\n pass\n")
+
+
+def fetch(url, token, body=None, timeout=2.0):
+    """The hub's answer (bytes) to a GET, or a POST of `body` (a str), through urllib; b"" on any failure."""
+    import urllib.request
+    req = urllib.request.Request(url, data=body.encode("utf-8") if body is not None else None,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read() if 200 <= r.status < 300 else b""
+    except Exception:
+        return b""
+
+
 def _exit0(*_a):
     sys.exit(0)
 
@@ -250,6 +295,12 @@ def main():
         # The hub's own machine with a key for another space: report over HTTP like any other machine, so the hub
         # binds this session to that key (written straight into the folder, it would be bound to this machine).
         url = "http://127.0.0.1:%s" % cfg.get("port", 8790)
+    # A key of a space other than personal goes only over HTTPS or to this machine's loopback, and through urllib.
+    own_key = SPACE_RE.fullmatch(space or "") is not None and space != "personal"
+    clear = ""
+    if url and own_key and clear_url(url):
+        clear = ("the key of the space %s goes only over HTTPS or to this machine, and the hub's url is %s: nothing "
+                 "was sent. Ask the user to set \"url\" in config.json to the hub's https name" % (space, url))
     root = ""
     if url:
         state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
@@ -343,7 +394,7 @@ def main():
     if hid:
         obj["hid"] = hid
 
-    if url:
+    if url and not clear:
         body_obj = dict(obj)
         body_obj["host"] = host
         body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
@@ -356,16 +407,19 @@ def main():
             # The only event that waits for the hub: its reply carries this session's id. A hub
             # without ids answers {"ok": true}, which leaves hid as it was.
             try:
-                cmd[cmd.index("--max-time") + 1] = "2"
-                r = subprocess.run(cmd, input=hdr, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4)
-                reply = json.loads(r.stdout) if r.stdout.strip() else {}
+                if own_key:
+                    out = fetch(url + "/api/beat", token, body, timeout=2)
+                else:
+                    cmd[cmd.index("--max-time") + 1] = "2"
+                    out = subprocess.run(cmd, input=hdr, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4).stdout
+                reply = json.loads(out) if out.strip() else {}
                 # into the session's context and its board.py commands: only an id the hub could issue
                 if isinstance(reply, dict) and isinstance(reply.get("id"), str) and ID_RE.fullmatch(reply["id"]):
                     hid = reply["id"]
                     hname = re.sub(r"[^a-z0-9]+", "-", str(reply.get("name") or "").lower()).strip("-")[:63]
             except Exception:
                 pass
-    elif event == "SessionStart" and not muted:
+    elif not url and event == "SessionStart" and not muted:
         try:
             sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                             "skills", "hiroba", "server"))
@@ -386,13 +440,18 @@ def main():
     except Exception:
         pass
 
-    if url and event != "SessionStart":
+    if url and not clear and event != "SessionStart":
         # In the background with its own stdio: a slow or absent inbox never holds up the turn.
         try:
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            if own_key:
+                send = [sys.executable, "-I", "-c", _SEND]
+                hdr = json.dumps({"url": url + "/api/beat", "token": token, "body": body, "timeout": 3}).encode("utf-8")
+            else:
+                send = cmd
+            proc = subprocess.Popen(send, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL, start_new_session=True)
             proc.stdin.write(hdr)
-            proc.stdin.close()  # don't wait: it runs on, detached, until --max-time
+            proc.stdin.close()  # don't wait: it runs on, detached, until its time limit
         except Exception:
             return
 
@@ -407,6 +466,9 @@ def main():
         if space_err:  # never name a space the session holds no key for: say it has none, and why
             lead += ("Hiroba: this session has no key for the hub, so it isn't on the board and can't use the reference: "
                      "%s. Ask the user to fix config.json; never fall back to another key. " % space_err)
+        elif clear:  # board.py refuses the same key to the same url, so the session is told once, here
+            lead += ("Hiroba: this session isn't on the board and can't use the reference: %s; never fall back to "
+                     "another key or to curl. " % clear)
         elif why == "HIROBA_TOKEN" and (cfg.get("space_keys") or cfg.get("default_space")):
             lead += "Hiroba space: HIROBA_TOKEN overrides space_keys: this session uses that key, whatever its folder. "
         elif cfg.get("space_keys") or cfg.get("default_space"):
@@ -426,11 +488,16 @@ def main():
         tok = token
         ix = ""
         try:
-            r = subprocess.run(
-                ["curl", "-sf", "--max-time", "2", "-K", "-", base + "/api/ref/index"],
-                input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
-            ix = (json.loads(r.stdout).get("text") or "") if r.stdout.strip() else ""
+            if clear:
+                out = b""
+            elif own_key:
+                out = fetch(base + "/api/ref/index", tok, timeout=2)
+            else:
+                out = subprocess.run(
+                    ["curl", "-sf", "--max-time", "2", "-K", "-", base + "/api/ref/index"],
+                    input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
+            ix = (json.loads(out).get("text") or "") if out.strip() else ""
         except Exception:
             ix = ""
         ref = ""
