@@ -5537,10 +5537,18 @@ class HirobaTest(unittest.TestCase):
                    ({"ALL_PROXY": "socks5://p:1080"}, "http://127.0.0.1:8790", True),
                    ({"http_proxy": "http://p:3128"}, "https://hub.example.jp", False),
                    ({"http_proxy": "http://p:3128", "NO_PROXY": "127.0.0.1,localhost"}, "http://127.0.0.1:8790", False),
-                   ({"http_proxy": "http://p:3128", "no_proxy": "*"}, "http://localhost:8790", False),
-                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1:8790"}, "http://127.0.0.1:8790", False),
-                   ({"http_proxy": "http://p:3128", "no_proxy": ".local,localhost"}, "http://127.0.0.1:8790", True),
-                   ({"http_proxy": "http://p:3128", "no_proxy": "::1"}, "http://[::1]:8790", False)]
+                   ({"http_proxy": "http://p:3128", "no_proxy": " LOCALHOST "}, "http://localhost:8790", False),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "::1"}, "http://[::1]:8790", False),
+                   # Fail closed on what runtimes read differently: "*", host:port, a suffix, a range, an empty list,
+                   # and the two spellings disagreeing.
+                   ({"http_proxy": "http://p:3128", "no_proxy": "*"}, "http://localhost:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1:8790"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": ".0.0.1,localhost"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.0/8"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "NO_PROXY": ""}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1", "NO_PROXY": "localhost"}, "http://127.0.0.1:8790", True),
+                   ({"http_proxy": "http://p:3128", "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}, "http://127.0.0.1:8790", False),
+                   ({"https_proxy": "http://p:3128"}, "http://127.0.0.1:8790", False)]
         cfg = self.tmp / "pi.json"
         work, home = self.tmp / "w", self.tmp / "p"
         work.mkdir()
@@ -5607,9 +5615,9 @@ console.log(JSON.stringify(out));
         class Sink(http.server.BaseHTTPRequestHandler):
             def do_GET(h):
                 got.append((h.server.server_port, h.path, h.headers.get("Authorization")))
-                if h.path.startswith("/to/"):  # a redirect to the url after /to/
+                if "/to/" in h.path:  # a redirect to the url after /to/
                     h.send_response(302)
-                    h.send_header("Location", urllib.parse.unquote(h.path[4:]))
+                    h.send_header("Location", urllib.parse.unquote(h.path.split("/to/", 1)[1]))
                     h.end_headers()
                     return
                 h.send_response(200)
@@ -5676,6 +5684,12 @@ console.log(JSON.stringify(out));
             got.clear()
             with mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg)}):
                 self.assertEqual(board.http("GET", "/api/ref/index", fatal=False)[0], None)
+                # Pairing sends no key, but the poll's reply carries the new one: past the proxy too.
+                for m, path in (("POST", "/api/pair/start"), ("GET", "/api/pair/poll?id=x&timeout=0")):
+                    self.assertEqual(board.http(m, path, {} if m == "POST" else None, url=f"http://127.0.0.1:{closed}",
+                                                token="", fatal=False)[0], None)
+                self.assertEqual(board.http("GET", "/api/pair/to/" + urllib.parse.quote(f"http://127.0.0.1:{other}/x", safe=""),
+                                            url=f"http://127.0.0.1:{hub}", token="", fatal=False)[0], 302)
                 self.assertEqual(board._probe(f"http://127.0.0.1:{closed}", "/api/ref/index", "w" * 64)[0], None)
                 self.assertEqual(mods[2].ask("k7q2", 2.0), "the inbox can't be reached")
                 self.assertIsNone(mods[2].register("codex", "s1"))

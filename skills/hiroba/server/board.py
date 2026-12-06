@@ -573,7 +573,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
     else:
-        space = ""  # a key passed in (pairing sends none)
+        # Pairing sends no key, but its poll's reply carries the new one, maybe of a space: past any proxy over plain
+        # http, and across no redirect to elsewhere, as a space's key goes (key_urlopen).
+        space = "(pairing)" if path.startswith("/api/pair/") else ""
     urlopen = key_urlopen(url, space)
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
