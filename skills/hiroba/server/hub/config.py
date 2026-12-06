@@ -347,6 +347,12 @@ def view_sealed(space) -> bool:
     return bool(sp) and any(sealed(s) for s in sp["closure"])
 
 
+def sealed_msg(what: str) -> str:
+    """What the reviewer's browser is told about `what` (a card, a session) of a sealed space over plain HTTP."""
+    names = ", ".join(f"https://{h}" for h in sorted(HOST_NAMES)) or "the hub's https name"
+    return f"This {what} is in a sealed space: it is shown only over HTTPS. Open {names}."
+
+
 def sealed_spaces() -> list:
     return [sid for sid, sp in (SPACES_CONF or {}).get("spaces", {}).items() if sp.get("encrypted")]
 

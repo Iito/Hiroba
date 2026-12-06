@@ -30,7 +30,7 @@ from hub.net import (local_host, own_addresses, own_names)
 from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
-from hub.pairing import (device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
+from hub.pairing import (ClearScope, device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
                          session_scope, session_space,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
@@ -640,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, json.dumps({k: listening(k) for k in listeners_seen(self.session_scope())}).encode(), "application/json")
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
-            s = sha(target.read_bytes()) if target is not None and target.is_file() else ""
+            s = sha(target.read_bytes()) if target is not None and target.is_file() and not self.card_sealed(rel) else ""
             return self.send(200, json.dumps({"sha": s}).encode(), "application/json")
         if url.path.startswith("/images/") and IMAGE_NAME.fullmatch(url.path[len("/images/"):]):
             name = url.path[len("/images/"):]
@@ -657,6 +657,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(404, page("Not found", "<div class='empty'>Not found. It may have been sent and removed.</div>"))
         elif target.is_dir():
             self.send(200, self.listing(rel, urllib.parse.parse_qs(url.query)))
+        elif target.suffix.lower() == ".md" and self.card_sealed(rel):
+            self.send(403, page("HTTPS only", f"<div class='empty'>{esc(config.sealed_msg('card'))}</div>"))
         elif target.suffix.lower() == ".md":
             self.send(200, self.draft(target, rel))
         else:
@@ -687,6 +689,7 @@ class Handler(BaseHTTPRequestHandler):
     def _post(self):
         path = urllib.parse.urlparse(self.path).path
         _req.refresh = ""  # set per GET; a kept-alive thread mustn't carry it into a POST's reply
+        _req.scope = None  # likewise: set below for this request (hub/drafts.drafts reads it)
         if not self.same_site():
             return
         if path.startswith("/api/pair/") and config.DEV:
@@ -697,6 +700,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.pair_start_req()
         if not self.allowed() or not self.admit(path, False) or self.sealed_in_clear():
             return
+        _req.scope = self.session_scope()
         if path == "/api/image" and self.body_size() > IMAGE_JSON_MAX:
             return self.send(413, b"image too large: at most 5 MB", "text/plain")
         body = self.read_json(limit=IMAGE_JSON_MAX if path == "/api/image" else 2 * 1024 * 1024)
@@ -851,6 +855,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"bad request", "text/plain")
         if target is None or target.is_dir() or target.suffix.lower() != ".md":
             return self.send(404, b"not found", "text/plain")
+        # A card of a sealed space over plain HTTP: no click, no edit (the answer and the card's text would cross the
+        # LAN, and a click writes to that space's reference store), a retried approval of a removed card included.
+        if self.card_sealed(rel):
+            return self.send(403, config.sealed_msg("card").encode(), "text/plain")
         # A [go] card is a prod change: the page asks Go, then Confirm prod go, and the server holds
         # it to that, so one stray POST can't authorize it. Checked before anything else, a retry included.
         if approves and rel.name.lower().startswith("[go]") and body.get("confirmed") is not True:
@@ -1137,9 +1145,11 @@ class Handler(BaseHTTPRequestHandler):
             timeout = min(max(0.0, float(q.get("timeout", ["0"])[0])), 60)
         except ValueError:
             return self.send(400, b"bad request", "text/plain")
-        r = pair_poll(q.get("id", [""])[0][:64], self.client_ip(), timeout)
+        r = pair_poll(q.get("id", [""])[0][:64], self.client_ip(), timeout, clear=not self.tls_or_loopback())
         if r is None:
             return self.send(404, b"no such pairing request from this address", "text/plain")
+        if r == "sealed":  # approved, but its key would come back in the clear: kept for a poll over HTTPS
+            return self.send(403, self.SEALED_KEY_MSG, "text/plain")
         self.send_json(200, r)
 
     # ----- reference store -----
@@ -1200,14 +1210,32 @@ class Handler(BaseHTTPRequestHandler):
             return None
         sessions.stamp_spaces()  # the records from before spaces get their space first (once per process)
         if self.ref_reviewer():
-            return None
+            hidden = self.sealed_hidden()
+            return ClearScope(None, [s for s in config.SPACES_CONF["spaces"] if s not in hidden]) if hidden else None
         return key_scope(None if config.DEV else device_for_token(self.bearer()))
+
+    def sealed_hidden(self) -> frozenset:
+        """The sealed spaces this request may not see: every one, over plain HTTP from the LAN (not tls_or_loopback);
+        none over HTTPS, on loopback, or on a hub with no sealed space. A key of such a space is refused outright
+        (sealed_in_clear); this is for the reviewer's browser, whose pages leave those spaces out (ClearScope)."""
+        if not config.SPACES_CONF:
+            return frozenset()
+        sealed = frozenset(s for s in config.SPACES_CONF["spaces"] if config.sealed(s))
+        return sealed if sealed and not self.tls_or_loopback() else frozenset()
+
+    def card_sealed(self, rel) -> bool:
+        """Whether card `rel` is of a space this request may not see (sealed_hidden): its page, its clicks and its
+        edits are then refused, since the card's text, the reviewer's answer and what the click writes to the space's
+        reference store (refs.ref_on_click) would cross the LAN in the clear."""
+        scope = self.session_scope()
+        return isinstance(scope, ClearScope) and refs.card_space(Path(rel).as_posix()) not in scope.spaces
+
 
     def space_gone(self) -> bool:
         """Answer 403 and return True for a key whose space the hub no longer holds: it sees no session, and it
         registers or acts as none (one it made would land in card_space, a space it was never given)."""
         scope = self.session_scope()
-        if scope is None or scope.home is not None:
+        if scope is None or scope.home is not None or isinstance(scope, ClearScope):
             return False
         self.send(403, b"this key's space isn't on this hub: pair the machine again", "text/plain")
         return True

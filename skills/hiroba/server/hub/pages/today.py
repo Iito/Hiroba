@@ -17,10 +17,10 @@ from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
-from hub.store import card_owners, jsonl_lines, load_state, sha, stats_of
+from hub.store import card_owners, click_space, jsonl_lines, load_state, sha, stats_of
 from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, esc_code, href, linkify, sess_href, sidebar,
                             signed_out_banner)
-from hub.pages.board import is_quiet, session_state
+from hub.pages.board import is_quiet, session_state, view_scope
 from hub.pages import search
 
 
@@ -294,11 +294,14 @@ def _feed() -> str:
         cursor = 0
     seen = {k: v.get("click", 0) for k, v in polls().items()}  # how far each named session has read
     anyone = max([0, *seen.values()])
+    scope = view_scope()  # over plain HTTP with a sealed space: none of its clicks
     out = []
     for n in range(len(lines), max(0, len(lines) - 12), -1):
         try:
             e = json.loads(lines[n - 1])
         except Exception:
+            continue
+        if scope is not None and click_space(e) not in scope.spaces:
             continue
         owner = e.get("owner") or ""
         # Picked up: watch.sh's shared cursor passed it, or its owner did (anyone, when nobody owns it).
@@ -388,7 +391,7 @@ def stuck(sessions: list, now: float) -> list:
 def urgency_context() -> tuple:
     """(owners, blocked) for search's urgency order outside Today: card_owners() and the names of the
     sessions in "Blocked or unanswered over 15 min"."""
-    bd = board_data()
+    bd = board_data(view_scope())
     who = card_owners(bd["claims"], stats_of(bd)) if feature("claims") else {}
     live = []
     for id_, sx in bd["sessions"].items():
@@ -413,7 +416,7 @@ def today_page(qs: dict | None = None) -> bytes:
     open_high = sum(1 for d in open_cards for f in d["findings"] if not f["closed"] and f["severity"] == "high")
     rank = {"go": 0, "decision": 1, "draft": 2, "rec": 3, "resolved": 4}
     pend.sort(key=lambda d: (rank[_kind(d)], -d["mtime"]))
-    bd = board_data()
+    bd = board_data(view_scope())
     who = card_owners(bd["claims"], stats_of(bd)) if feature("claims") else {}
     now = bd["now"]
     sess = []

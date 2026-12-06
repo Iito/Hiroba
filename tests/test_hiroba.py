@@ -6817,12 +6817,74 @@ class HirobaTest(unittest.TestCase):
         pairing._pair_asked.clear()
         d = start(self.WORK, ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
+        # Asked over HTTPS, then polled over plain HTTP from the same address: the key isn't handed out, and the request
+        # waits for a poll over HTTPS, which gets it once.
+        poll = lambda ip="10.0.0.9", **kw: self.jcall("GET", f"/api/pair/poll?id={d['id']}&timeout=0", ip=ip, **kw)
+        for _ in range(2):
+            self.assertEqual(poll(), (403, self.SEALED_MSG))
+        over_tls = lambda: poll(ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
+        code, r = over_tls()
+        self.assertEqual((code, r["status"], r["space"], len(r["token"])), (200, "approved", self.WORK, 64))
+        self.assertEqual(over_tls()[0], 404)
         d = start(self.WORK, ip="127.0.0.1")
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
         # A personal request over plain HTTP that the reviewer turns into a sealed space's key: refused too.
         pairing._pair_asked.clear()
         d = start("personal", ip="10.0.0.11")
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"], "space": self.WORK})[0], 400)
+
+    def test_sealed_the_reviewer_over_plain_http_sees_nothing_of_a_sealed_space_and_clicks_none_of_its_cards(self):
+        P, W = self.sessions_hub()
+        self.seed_work_sessions(W)  # work's sessions, messages, claims, clicks and cards, written before it is sealed
+        work_card = next(r for r, o in self.s.load_owners().items() if o.get("space") == self.WORK)
+        cookie = self.signed_in()
+        browser = {**cookie, **self.PAGE_FETCH}
+        asks = ["/", "/?show=all", "/?show=all&q=canary", "/decisions", "/board", "/board/messages", "/board/inbox",
+                "/board/claims", "/board/backlog", "/board/zq-canary-sess", "/api/board", "/api/listening",
+                "/api/wait?who=agent&after=0&timeout=0", f"/api/sha?path={urllib.parse.quote(work_card)}"]
+        body = lambda out: out.split("\r\n\r\n", 1)[1]
+        battery = lambda ip, hdr: {p: self.call("GET", p, ip=ip, headers=hdr) for p in asks}
+        traces = lambda got: sorted({w for p, (_, out) in got.items() for w in self.SESS_CANARY if w not in p.lower()
+                                     and re.search(rf"\b{re.escape(w)}\b", body(out).lower())})
+        # Nothing sealed yet: the reviewer's browser on the LAN sees work's traces (the battery reaches them).
+        self.assertIn("zq canary task", traces(battery("10.0.0.6", browser)))
+        self.seal(self.WORK)
+        lan = battery("10.0.0.6", browser)
+        self.assertEqual(traces(lan), [])
+        self.assertEqual({p: c for p, (c, _) in lan.items() if c != 200}, {"/board/zq-canary-sess": 404})  # its name finds none
+        self.assertIn("p-sess", body(lan["/api/board"][1]))  # personal's world is all there
+        self.assertIn("p card", body(lan["/"][1]))
+        self.assertIn("personal hello", body(lan["/board/messages"][1]))
+        self.assertEqual(json.loads(body(lan[asks[-1]][1])), {"sha": ""})
+        # A work session's or card's own address: 403, saying where to open it.
+        for path, what in (("/board/zqcv", "session"), ("/" + urllib.parse.quote(work_card), "card"),
+                           ("/decisions/%5Bdecision%5D%20pr%207.md", "card")):  # no poster: card_space, the sealed one
+            code, out = self.call("GET", path, ip="10.0.0.6", headers=browser)
+            self.assertEqual(code, 403, path)
+            self.assertIn(f"This {what} is in a sealed space: it is shown only over HTTPS.", out)
+            self.assertNotIn("ZQ canary", out)
+        # No click, no edit, no approval of a work card over plain HTTP (a click writes to work's reference store):
+        # nothing is recorded. A personal card is answered as before.
+        n = len(self.log())
+        for path, b in (("/api/decision", {"action": "chose", "note": "x"}), ("/api/decision", {"action": "accepted"}),
+                        ("/api/decision", {"action": "verdict", "item": "F1", "note": "fix"}), ("/api/save", {"content": "x"})):
+            code, out = self.call("POST", path, {"path": work_card, "sha": self.sha(work_card), **b}, ip="10.0.0.6", headers=browser)
+            self.assertEqual((code, body(out)[:43]), (403, "This card is in a sealed space: it is shown"), (path, b))
+        self.assertEqual(len(self.log()), n)
+        self.assertNotEqual((self.tmp / work_card).read_text(), "x")
+        mine = next(r for r, o in self.s.load_owners().items() if o.get("space") == "personal")
+        self.assertEqual(self.call("POST", "/api/save", {"path": mine, "content": CARD + "\nedited\n", "sha": self.sha(mine)},
+                                   ip="10.0.0.6", headers=browser)[0], 200)
+        self.assertEqual(len(self.log()), n + 1)
+        # The reviewer's words go to sessions it can see only.
+        code, out = self.call("POST", "/api/say", {"to": "zqcv", "body": "hi"}, ip="10.0.0.6", headers=browser)
+        self.assertEqual(code, 404)
+        self.assertNotIn("zq-canary-sess", out)
+        # The same browser on loopback, or through the proxy over HTTPS: every space, as before.
+        self.assertIn("zq canary task", traces(battery("127.0.0.1", browser)))
+        self.proxied()
+        self.assertIn("zq canary task", traces(battery("172.17.0.2", {**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})))
+        self.assertEqual(self.call("GET", "/board/zqcv", ip="172.17.0.2", headers={**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})[0], 200)
 
     @needs_crypto
     def test_sealed_the_https_gate_on_a_real_sealed_store_never_opens_it_and_a_locked_one_still_503s(self):

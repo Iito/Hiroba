@@ -7,7 +7,7 @@ from pathlib import Path
 
 from hub.config import ROOT, _req
 from hub.drafts import drafts
-from hub.messages import msg_state, polls, recent_messages
+from hub.messages import msg_space, msg_state, polls, recent_messages
 from hub.sessions import board_data
 from hub.settings import load_settings
 from hub.store import card_owners, stats_of
@@ -110,6 +110,24 @@ def owner_cell(label: str, oid: str = "", extra: str = "") -> str:
 
 LABEL = {"waiting": "needs you", "working": "working", "idle": "idle", "stale": "stale", "ended": "ended"}
 ORDER = {"waiting": 0, "working": 1, "idle": 2, "stale": 3, "quiet": 4, "ended": 5}
+def view_scope():
+    """The scope the reviewer's page is built for: None (every space), or over plain HTTP on a hub with a sealed space
+    a pairing.ClearScope that leaves the sealed spaces out (hub/handler's session_scope, kept in _req.scope)."""
+    return getattr(_req, "scope", None)
+
+
+def message_seen(m: dict) -> bool:
+    """Whether a line of the message log may be on this page: always, but over plain HTTP with a sealed space
+    (view_scope) not one sent from a sealed space nor one to a session of it."""
+    scope = view_scope()
+    if scope is None:
+        return True
+    if msg_space(m) not in (None, *scope.spaces):
+        return False
+    to = ids.get(ROOT, m["to_id"]) if isinstance(m.get("to_id"), str) and m["to_id"] not in ("", "*", "user") else None
+    return to is None or scope.sees(to)
+
+
 PANES = (("messages", "Messages"), ("inbox", "Inbox"), ("backlog", "Backlog"), ("claims", "Claims"))
 # /board/<slug> for these shows the part of the old board that is not a session. None is an id (ids.is_id wants
 # 4 to 6 characters and a digit, and "inbox" and "claims" fail the letters), so a session id never lands on one.
@@ -200,7 +218,7 @@ def list_html(rows: list, panes: list, cur: str) -> str:
 def layout(cur: str, title: str, pane: str, home: bool, active: str = "") -> str:
     """The Sessions pages' body: the list, and beside it the pane (on a phone, one of the two: /board is the
     list, /board/<x> is the pane with a way back). `title` is empty for a session, whose page has its own header."""
-    d = board_data()
+    d = board_data(view_scope())
     f = load_settings()["features"]
     items = drafts()
     rows = session_rows(d)
@@ -214,7 +232,7 @@ def layout(cur: str, title: str, pane: str, home: bool, active: str = "") -> str
 
 def pane_html(slug: str) -> tuple | None:
     """(title, html) of one of the non-session panes, or None when it is off or has nothing to show."""
-    d = board_data()
+    d = board_data(view_scope())
     f = load_settings()["features"]
     items = drafts()
     if slug not in {p[0] for p in pane_rows(d, f, items)}:
@@ -223,7 +241,7 @@ def pane_html(slug: str) -> tuple | None:
     owner_of = card_owners(claims, stats_of(d))
     if slug == "messages":
         seen = {k: v.get("msg", 0) for k, v in polls().items()}  # how far each session has read
-        msgs = "".join(message_html(m, seen) for m in recent_messages())
+        msgs = "".join(message_html(m, seen) for m in recent_messages() if message_seen(m))
         msgs = msgs or "<div class='empty'>No messages yet. Sessions send them with <code>board.py send</code>.</div>"
         people = sorted(((i, sx["name"]) for i, sx in d["sessions"].items() if sx["state"] not in ("ended", "stale")),
                         key=lambda t: (t[1] or t[0], t[0]))
@@ -249,7 +267,7 @@ def pane_html(slug: str) -> tuple | None:
 def board_page() -> bytes:
     """/board: the list, and the default session beside it."""
     from hub.pages.session import session_pane   # session.py imports this module
-    cur = default_session(session_rows(board_data()))
+    cur = default_session(session_rows(board_data(view_scope())))
     rec = ids.get(ROOT, cur) if cur else None
     pane = session_pane(rec) if rec is not None else "<div class='empty'>No session has reported yet.</div>"
     return page("Sessions", layout(cur, "", pane, True), "board", "", drafts())
