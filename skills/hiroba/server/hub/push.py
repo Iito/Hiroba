@@ -147,34 +147,42 @@ def _card_label(plat: str, rel: str) -> str:
     return "Report" + (f" · {n} question{'s' if n != 1 else ''}" if n else "")
 
 
-def card_notice(new: list) -> dict:
+def card_notice(new: list, batch: str = "") -> dict:
     """What goes through the push service: a count and generic words, nothing from a card. Web Push's
     payload encryption (RFC 8291) is P-256 ECDH, which a quantum attacker could break after the fact, so no
-    title, path or label may ride in it. The service worker fetches the details over the hub's own TLS."""
+    title, path or label may ride in it. The service worker fetches the details over the hub's own TLS.
+    "more" tells the worker whether to ask (the titles setting); "id" is a random batch id the worker hands back,
+    so a late push never shows a later batch's titles. Neither is derived from a card."""
     n = len(new)
-    return {"title": "Hiroba", "body": f"{n} new card{'s' if n != 1 else ''}", "url": "/", "tag": "hiroba-card"}
+    return {"title": "Hiroba", "body": f"{n} new card{'s' if n != 1 else ''}", "url": "/", "tag": "hiroba-card",
+            "more": bool(load_settings().get("push_titles", True)), "id": batch}
 
 
-def card_detail(new: list) -> dict:
+def card_detail(new: list, total: int = 0) -> dict:
     """What the notification says once the worker has the details: the card's title for one, a count and the first few for several."""
     names = [Path(r).stem for r in sorted(new)]
-    if len(new) == 1:
+    total = max(total, len(new))  # the batch may have been longer than the paths kept
+    if total == 1:
         plat = Path(new[0]).parts[0] if len(Path(new[0]).parts) > 1 else ""
         label = "Decision" if plat == "decisions" else (load_settings()["platforms"].get(plat, {}).get("label") or plat or "Draft")
         if card_type(plat):
             label = _card_label(plat, new[0])
         return {"title": f"Hiroba · {label}", "body": names[0][:180], "url": "/" + urllib.parse.quote(new[0]), "tag": "hiroba-card"}
-    return {"title": f"Hiroba · {len(new)} new cards", "body": ", ".join(names[:4])[:180] + ("…" if len(names) > 4 else ""),
+    return {"title": f"Hiroba · {total} new cards", "body": ", ".join(names[:4])[:180] + ("…" if total > 4 else ""),
             "url": "/", "tag": "hiroba-card"}
 
 
-def push_latest() -> dict:
+def push_latest(batch: str = "") -> dict:
     """What the service worker fetches after a push: the details of the cards last announced, over the hub's own
-    connection. {} when the reviewer chose never to show titles, or when nothing is left to show."""
+    connection. {} when the reviewer chose never to show titles, when the batch id is not the latest (a late push must
+    not show a later batch), or when nothing is left to show."""
     if not load_settings().get("push_titles", True):
         return {}
-    last = [r for r in _json_load(PUSH, {}).get("last", []) if isinstance(r, str) and (ROOT / r).is_file()]
-    return card_detail(last) if last else {}
+    rec = _json_load(PUSH, {}).get("last", {})
+    if not isinstance(rec, dict) or not batch or rec.get("id") != batch:
+        return {}
+    last = [r for r in rec.get("paths", []) if isinstance(r, str) and (ROOT / r).is_file()]
+    return card_detail(last, int(rec.get("total") or 0)) if last else {}
 
 
 def push_watch_once() -> list:
@@ -182,6 +190,7 @@ def push_watch_once() -> list:
     if config.DEV or not push_subs():
         return []
     now = _card_paths()
+    batch = secrets.token_hex(8)
     with _push_lock:
         d = _json_load(PUSH, {})
         seen = set(d.get("seen", []))
@@ -189,10 +198,10 @@ def push_watch_once() -> list:
         if sorted(now) != d.get("seen"):  # write only on a change: an idle pass every 5 s must not touch the disk
             d["seen"] = sorted(now)  # deleted cards drop out, so the list never grows past what exists
             if new:  # what /api/push/latest answers with; saved in the write this pass makes anyway
-                d["last"] = new[:20]
+                d["last"] = {"id": batch, "total": len(new), "paths": new[:20]}
             _json_save_private(PUSH, d)
     if new:
-        push_send(card_notice(new))
+        push_send(card_notice(new, batch))
     return new
 
 

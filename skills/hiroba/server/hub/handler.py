@@ -496,7 +496,7 @@ class Handler(BaseHTTPRequestHandler):
             # refuses a paired machine's key from an address the allowlist doesn't cover.
             if not self.browser_ok():
                 return self.send(401, b"Sign in first.", "text/plain")
-            return self.send(200, json.dumps(push_latest(), ensure_ascii=False).encode(), "application/json", {"Cache-Control": "no-store"})
+            return self.send(200, json.dumps(push_latest(urllib.parse.parse_qs(url.query).get("id", [""])[0]), ensure_ascii=False).encode(), "application/json", {"Cache-Control": "no-store"})
         if url.path == "/api/push/key":
             if config.DEV:
                 return self.send(403, b"dev hub: notifications are off", "text/plain")
