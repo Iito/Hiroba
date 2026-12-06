@@ -4,6 +4,28 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.25.0-beta.2 (on `dev/0.25.0`, not released)
+
+Spaces, without encryption yet. Everything here is opt-in: a hub with no `"spaces"` in its config answers byte for byte as before, except that a card name with a control character is now refused.
+
+### Spaces
+- `"spaces"` in the hub's config splits the reference store: `personal` is the base, and another space (say `work`) can read it. Each space has its own SQLite file (`reference.sqlite3.<space>`) or Postgres schema (`hiroba_<space>`). A key reads its own space and the ones it reads, and writes only to its own. To a personal key a work entry is absent: same replies, same errors, same counts, and the work store is never opened.
+- The hub checks that every space's store really is its own (the same file or table under another name, a hard link, an alias url), pins the base Postgres store to `public`, and refuses to start on a shared store. A failing space's store no longer holds up the others.
+- The hub refuses to start when a space asks for `"encrypted": true` or the config has an `"encryption"` block: encryption comes in a later beta, and the hub won't store in the clear what was asked to be sealed. With two spaces nobody reads, it needs `"card_space"`.
+- On a hub with spaces and no reviewer passcode, the hub warns at start, on Settings → Machines and in `board.py doctor` that any process on its machine can read every space.
+
+### Keys and pairing
+- `board.py pair --space work` asks for a key of that space; Settings → Machines shows each request's and each machine's space, and the PIN form can approve another. One machine can hold a key per space.
+- An agent machine lists its keys under `"space_keys"` in its config.json, with the folders each space covers. board.py, the hooks and the Pi extension pick the key by folder, else `default_space`, else the top-level token. A space other than personal uses only its own key; `HIROBA_SPACE` may narrow a folder's space but never widen it. When no key can be chosen safely, nothing is sent and the session-start note says why.
+
+### Sessions, messages and cards
+- On a hub with spaces, a key sees only the sessions of its space and the spaces it reads: the board, `board.py list`, claims, messages, inbox, waits, `/api/summary` and `/api/listening`. A session keeps the space it was registered in, even when its key is revoked or re-paired.
+- Claims are kept per space, so a personal session is never told that a work session holds a name.
+- Messages carry their sender's space. A message or reply from work to a personal session is refused (`"error": "down"`) until the work-vocabulary check arrives.
+- A card belongs to the space of whoever posted it. Its clicks and decision go there, only that space may overwrite it or mark its findings, and a decision is saved in that space's store.
+- On a hub with spaces, the board, the session pages and the Inbox are the reviewer's, and `board.py` on the hub's own machine goes through the hub's API.
+- Known residual: message numbers and inbox cursors are shared, so a personal key can tell that activity happened elsewhere, never what or where.
+
 ## 0.25.0-beta.1 (on `dev/0.25.0`, not released)
 
 The first beta of 0.25.0, which will bring spaces (work and personal) and an encrypted reference store. This beta closes two leaks first. The version files stay at the last release until 0.25.0: the installer reads only plain `X.Y.Z` versions.
