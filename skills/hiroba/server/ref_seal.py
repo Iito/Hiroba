@@ -67,13 +67,17 @@ def staging_names(loc: tuple) -> set:
 
 
 # ---------- the hub must be stopped ----------
-# A running hub holds a shared lock (flock) on .review/hub.lock in its folder, and on one file per store it is
-# configured with in this user's state folder, from its start until it exits; a seal or a retire takes the same files
-# exclusively, so it is refused while any hub holds one, and a hub that starts meanwhile waits for it to end. The
-# store's file is there for a shell whose HIROBA_ROOT or HIROBA_PORT aren't the service's: it names the store, not the
-# folder. The port probe (hub_answers) stays as a second signal, for a hub older than these locks.
+# A running hub holds, from its start until it exits, a shared lock on:
+# - .review/hub.lock in its folder (flock);
+# - one file per store it is configured with, in this user's state folder (flock): it names the store, not the
+#   folder, for a shell whose HIROBA_ROOT or HIROBA_PORT aren't the service's;
+# - for a Postgres store, an advisory lock in the database itself, keyed on (database, schema), held on a connection
+#   of its own per database: it reaches other users, containers and other machines on the same database.
+# A seal or a retire takes the same locks exclusively, so it is refused while any hub holds one, and a hub that starts
+# meanwhile waits for it to end. The port probe (hub_answers) stays as a further signal, for a hub older than these.
 
 HUB_LOCK = Path(".review") / "hub.lock"
+PG_LOCK_WAIT = 5.0  # how often a hub whose advisory lock connection dropped tries again
 
 
 def _store_name(loc: tuple) -> str:
@@ -90,59 +94,183 @@ def _store_name(loc: tuple) -> str:
 
 
 def lock_files(root, locs) -> list:
-    """The files a hub at `root` with stores at `locs` holds while it runs (see above). A SQLite file inside the folder
-    needs none of its own: another folder means another file."""
+    """The files a hub at `root` with stores at `locs` holds while it runs (see above): the folder's, and one per
+    SQLite or Postgres store, wherever it lives."""
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hiroba" / "stores"
-    top = os.path.realpath(root)
-    outside = lambda p: os.path.commonpath([top, os.path.realpath(p)]) != top  # noqa: E731
-    return [Path(root) / HUB_LOCK] + [state / f"{_store_name(loc)}.lock" for loc in locs
-                                      if loc[0] == "pg" or (loc[0] == "sqlite" and outside(loc[1]))]
+    return [Path(root) / HUB_LOCK] + [state / f"{_store_name(loc)}.lock" for loc in locs if loc[0] in ("sqlite", "pg")]
 
 
-def _lock_fd(path: Path):
-    """The lock file open (made if missing, mode 600), or None where it can't be (a read-only folder, no flock)."""
+def _flock():
     try:
-        import fcntl  # noqa: F401
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-    except (ImportError, OSError):
+        import fcntl
+        return fcntl
+    except ImportError:  # no flock here (Windows): the port probe and Postgres' own lock remain
         return None
 
 
-def hold_running(root, locs, say=print) -> list:
-    """The hub's side, at start: a shared lock on each lock file, kept (the open descriptors are returned, and the
-    caller keeps them) until the process ends. One held by a `serve.py keys` command (a seal or a retire running) is
-    waited for, after saying so."""
-    import fcntl
-    held = []
-    for path in lock_files(root, locs):
-        fd = _lock_fd(path)
-        if fd is None:
-            continue
+def _lock_fd(path: Path):
+    """(descriptor, problem). The lock file opened (made if missing, mode 600); read-only when it can't be opened for
+    writing (a file another user made, a sudo run's): flock works on either. (None, "") when it is missing and can't
+    be made (a folder this user can't write: nothing could hold it there either); (None, why) when it exists but
+    can't be opened at all."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600), ""
+    except OSError:
+        pass
+    try:
+        return os.open(path, os.O_RDONLY), ""
+    except FileNotFoundError:
+        return None, ""
+    except OSError as e:
+        return None, f"{path} exists but can't be opened ({e.strerror or e}): give it back to this user (or delete it)"
+
+
+def _pg_key(db: str, schema: str) -> int:
+    import hashlib
+    return int.from_bytes(hashlib.sha256(f"hiroba-store\0{db}\0{schema}".encode()).digest()[:8], "big", signed=True)
+
+
+def _pg_groups(locs) -> dict:
+    """{dsn: [schema, ...]}: one connection per database url, holding the lock of each of its stores."""
+    out = {}
+    for loc in locs:
+        if loc[0] == "pg" and (loc[2] or "public") not in out.setdefault(loc[1], []):
+            out[loc[1]].append(loc[2] or "public")
+    return out
+
+
+class PgHold:
+    """The hub's advisory locks on one database: a connection of its own, kept open, holding pg_advisory_lock_shared
+    for each of its stores. take() at start: waits while a seal or a retire holds one (after saying so); a database
+    that can't be reached now is left to the keeper thread. keep() runs in that thread: it checks the connection every
+    PG_LOCK_WAIT seconds and, when it dropped (a restart of Postgres), connects again and takes the locks again,
+    waiting for a seal in progress like a start does. Until then the hub runs without them: the database was gone,
+    so its stores were too, and the folder's and store's lock files still hold on this machine."""
+
+    def __init__(self, dsn: str, schemas: list, say=print):
+        self.dsn, self.schemas, self.say, self.conn = dsn, schemas, say, None
+
+    def take(self, wait: bool = True) -> bool:
         try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            say(f"waiting: a `serve.py keys` command (seal or retire) holds {path}; the hub starts once it ends")
-            fcntl.flock(fd, fcntl.LOCK_SH)
-        held.append(fd)
+            import psycopg
+        except ImportError:
+            return False
+        try:
+            c = psycopg.connect(self.dsn, autocommit=True, connect_timeout=5, application_name="hiroba hub lock")
+        except Exception:
+            return False
+        try:
+            db = c.execute("SELECT current_database()").fetchone()[0]
+            for sch in self.schemas:
+                k = _pg_key(db, sch)
+                if not c.execute("SELECT pg_try_advisory_lock_shared(%s)", (k,)).fetchone()[0]:
+                    self.say(f"waiting: a `serve.py keys` command (seal or retire) holds the lock of schema {sch} in "
+                             f"database {db}; the hub goes on once it ends")
+                    c.execute("SELECT pg_advisory_lock_shared(%s)", (k,))
+        except Exception:
+            with contextlib.suppress(Exception):
+                c.close()
+            return False
+        self.conn = c
+        return True
+
+    def alive(self) -> bool:
+        try:
+            self.conn.execute("SELECT 1")
+            return True
+        except Exception:
+            return False
+
+    def keep(self, stop) -> None:
+        told = False
+        while not stop.wait(PG_LOCK_WAIT):
+            if self.conn is not None and self.alive():
+                continue
+            if self.conn is not None:
+                with contextlib.suppress(Exception):
+                    self.conn.close()
+                self.conn = None
+            if self.take():
+                if told:
+                    self.say("reference: the hub's lock in the database is held again")
+                told = False
+            elif not told:
+                self.say("reference: the hub can't hold its lock in the database now (unreachable?): trying again; "
+                         "a `serve.py keys seal` elsewhere can't see this hub until then")
+                told = True
+
+    def close(self) -> None:
+        if self.conn is not None:
+            with contextlib.suppress(Exception):
+                self.conn.close()
+            self.conn = None
+
+
+def hold_running(root, locs, say=print) -> list:
+    """The hub's side, at start: a shared lock on each lock file, and the Postgres advisory locks (PgHold), all kept
+    (returned, and the caller keeps them) until the process ends. One held by a `serve.py keys` command (a seal or a
+    retire running) is waited for, after saying so. A lock file that exists but can't be opened, or a system without
+    flock, is said in a warning: that lock is off for this hub."""
+    fcntl = _flock()
+    held = []
+    if fcntl is None:
+        say("warning: no flock on this system: `serve.py keys seal` and `retire` can't see this hub by its lock files")
+    else:
+        for path in lock_files(root, locs):
+            fd, why = _lock_fd(path)
+            if fd is None:
+                if why:
+                    say(f"warning: {why}; until then `serve.py keys seal` and `retire` can't see this hub by it")
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                say(f"waiting: a `serve.py keys` command (seal or retire) holds {path}; the hub starts once it ends")
+                fcntl.flock(fd, fcntl.LOCK_SH)
+            held.append(fd)
+    for dsn, schemas in _pg_groups(locs).items():
+        h = PgHold(dsn, schemas, say)
+        h.take()
+        held.append(h)
     return held
 
 
-def hold_stopped(paths) -> list:
-    """The command's side: an exclusive lock on each file, or Refused naming the one a running hub holds (nothing
-    else held then). The descriptors are returned; closing them lets a waiting hub start."""
-    import fcntl
+def keep_running(held: list, stop) -> None:
+    """The hub's thread for the Postgres advisory locks hold_running took (or couldn't take yet)."""
+    import threading
+    for h in held:
+        if isinstance(h, PgHold):
+            threading.Thread(target=h.keep, args=(stop,), daemon=True).start()
+
+
+def hold_stopped(paths, pg_locs=()) -> list:
+    """The command's side: an exclusive lock on each file and, for each Postgres store in pg_locs, its advisory lock
+    (pg_try_advisory_lock, on a connection kept open), or Refused naming the one a running hub holds, or a lock file
+    that exists but can't be opened (nothing else held then). Returned; release() lets a waiting hub go on."""
+    fcntl = _flock()
     held = []
     try:
-        for path in paths:
-            fd = _lock_fd(path)
+        for path in paths if fcntl is not None else ():
+            fd, why = _lock_fd(path)
             if fd is None:
+                if why:
+                    raise Refused(f"can't take the lock a running hub would hold: {why}")
                 continue
             held.append(fd)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise Refused(f"a hub is running on this store (it holds {path})") from None
+        for dsn, schemas in _pg_groups(pg_locs).items():
+            import psycopg
+            c = psycopg.connect(dsn, autocommit=True, connect_timeout=5, application_name="hiroba keys")
+            held.append(c)
+            db = c.execute("SELECT current_database()").fetchone()[0]
+            for sch in schemas:
+                if not c.execute("SELECT pg_try_advisory_lock(%s)", (_pg_key(db, sch),)).fetchone()[0]:
+                    raise Refused(f"a hub is running on this store (it holds the lock of schema {sch} in database "
+                                  f"{db}; it may run on another machine or in a container)")
     except BaseException:
         release(held)
         raise
@@ -150,9 +278,9 @@ def hold_stopped(paths) -> list:
 
 
 def release(held: list) -> None:
-    for fd in held:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    for h in held:
+        with contextlib.suppress(Exception):
+            h.close() if hasattr(h, "close") else os.close(h)
     held.clear()
 
 
@@ -662,7 +790,7 @@ class Ops:
         Otherwise the lock files are held from here on (self.held), so a hub started meanwhile waits."""
         release(self.held)
         try:
-            self.held = hold_stopped(lock_files(self.root, [loc]))
+            self.held = hold_stopped(lock_files(self.root, [loc]), [loc])
         except Refused as e:
             raise Refused(f"{e}: stop it before {what} {self.STOP}, then run this again; nothing changed") from None
         at = hub_answers(self.host, self.port)
