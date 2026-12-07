@@ -161,11 +161,19 @@ def _us(v):
     return None if v is None else ref_sealed._us(v)
 
 
+def opened(store) -> dict:
+    """A sealed store's dump(), every row that doesn't open named in "unreadable" rather than stopping the read."""
+    bad = []
+    d = store.dump(bad)
+    d["unreadable"] = bad
+    return d
+
+
 def compare(plain: dict, dump: dict, newer_ok: bool = False) -> list:
     """Differences between the plain rows and a sealed store's dump(), at most 20 listed. newer_ok (the purge's check,
     after the hub has run on the sealed store): every plain entry and history row must still be there, an entry at its
-    version or a later one, and nothing else is compared."""
-    out = []
+    version or a later one, and nothing else is compared. A row that doesn't open (opened()) is always a difference."""
+    out = [f"{w}: doesn't open with these keys" for w in dump.get("unreadable", ())]
     ents, hist, links = dump["entries"], dump["history"], dump["links"]
     for e in plain["entries"]:
         k = (e["kind"], e["id"])
@@ -262,8 +270,8 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
     if os.path.lexists(kept) and _same_file(kept, live) and layout == 1:
         os.unlink(kept)  # a run stopped between keeping the plain file's name and the swap: the plain file is still live
     if layout == ref_sealed.LAYOUT:
-        _sealed_at_sqlite(live, space, keys).dump()  # opens with these keys, or LayoutRefused says whose it is
-        return {"state": "already", "kept": kept if os.path.lexists(kept) else ""}
+        bad = opened(_sealed_at_sqlite(live, space, keys))["unreadable"]  # LayoutRefused says whose it is
+        return {"state": "already", "kept": kept if os.path.lexists(kept) else "", "unreadable": bad}
     if layout is None:
         raise Refused(f"{live} holds no reference store")
     if os.path.lexists(kept):
@@ -299,7 +307,7 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
             s.execute("PRAGMA journal_mode=DELETE")  # no -wal file of its own follows it under the live name
         finally:
             s.close()
-        diff = compare(plain, _sealed_at_sqlite(stage, space, keys).dump())
+        diff = compare(plain, opened(_sealed_at_sqlite(stage, space, keys)))
         if diff:
             _rm_sqlite(stage)
             raise Refused("the sealed copy doesn't read back as the plain store; nothing changed:\n  " + "\n  ".join(diff))
@@ -319,7 +327,7 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
         raise
     finally:
         c.close()
-    after = compare(plain, _sealed_at_sqlite(live, space, keys).dump())
+    after = compare(plain, opened(_sealed_at_sqlite(live, space, keys)))
     if after:  # never expected: the file just checked, renamed
         raise Refused("after the swap the store doesn't read back as the plain one; the plain store is at " + kept +
                       ". Put it back under the live name before starting the hub:\n  " + "\n  ".join(after))
@@ -341,7 +349,7 @@ def purge_sqlite(path, space: str, keys) -> dict:
         plain = read_plain(c)
     finally:
         c.close()
-    diff = compare(plain, _sealed_at_sqlite(live, space, keys).dump(), newer_ok=True)
+    diff = compare(plain, opened(_sealed_at_sqlite(live, space, keys)), newer_ok=True)
     if diff:
         raise Refused("the sealed store lacks entries the plain copy has; nothing deleted:\n  " + "\n  ".join(diff))
     _rm_sqlite(kept)
@@ -385,8 +393,8 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         has_kept = _pg_schema_exists(g, kept)
         g.rollback()
     if layout == ref_sealed.LAYOUT:
-        _sealed_at_pg(dsn, live, space, keys).dump()
-        return {"state": "already", "kept": f"schema {kept}" if has_kept else ""}
+        bad = opened(_sealed_at_pg(dsn, live, space, keys))["unreadable"]
+        return {"state": "already", "kept": f"schema {kept}" if has_kept else "", "unreadable": bad}
     if layout is None:
         raise Refused(f"schema {live} holds no reference store: nothing to seal (a new sealed store is made when the hub "
                       "opens it)")
@@ -416,7 +424,7 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         step("read")
         _sealed_at_pg(dsn, stage, space, keys, read_only=False).restore(plain["entries"], plain["history"], plain["links"])
         step("copied")
-        diff = compare(plain, _sealed_at_pg(dsn, stage, space, keys).dump())
+        diff = compare(plain, opened(_sealed_at_pg(dsn, stage, space, keys)))
         if diff:
             raise Refused("the sealed copy doesn't read back as the plain store; nothing changed:\n  " + "\n  ".join(diff))
         step("checked")
@@ -449,7 +457,7 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         raise
     finally:
         g.close()
-    after = compare(plain, _sealed_at_pg(dsn, live, space, keys).dump())
+    after = compare(plain, opened(_sealed_at_pg(dsn, live, space, keys)))
     if after:
         raise Refused(f"after the swap the store doesn't read back as the plain one; the plain tables are in schema {kept}. "
                       "Move them back before starting the hub:\n  " + "\n  ".join(after))
@@ -474,7 +482,7 @@ def purge_pg(dsn: str, schema: str, space: str, keys) -> dict:
         raise Refused(f"schema {live} isn't sealed; nothing deleted")
     if plain is None:
         raise Refused(f"schema {kept} holds no plain store; nothing deleted")
-    diff = compare(plain, _sealed_at_pg(dsn, live, space, keys).dump(), newer_ok=True)
+    diff = compare(plain, opened(_sealed_at_pg(dsn, live, space, keys)), newer_ok=True)
     if diff:
         raise Refused("the sealed store lacks entries the plain copy has; nothing deleted:\n  " + "\n  ".join(diff))
     with _pg(dsn, autocommit=True) as c:
@@ -509,6 +517,14 @@ def plaintext_left(loc: tuple, kept: str, root, space: str) -> str:
 
 
 # ---------- the commands, as serve.py keys runs them ----------
+
+def _unreadable(rows: list) -> str:
+    """What to do about rows that don't open: named, never rewritten, and why the old key stays."""
+    shown = rows[:20] + ([f"... and {len(rows) - 20} more"] if len(rows) > 20 else [])
+    return (f"{len(rows)} row(s) don't open with these keys and were left as they are (every other row was handled):\n  "
+            + "\n  ".join(shown) + "\nEach keeps the data key it names in use, so that key can't be retired. Write the "
+            "entry again (a link: make it again), or delete the row; then run this again.\n")
+
 
 class Ops:
     """What `serve.py keys` needs from the hub's config to run seal, re-encrypt and retire (hub/refs.maintenance())."""
@@ -556,6 +572,9 @@ class Ops:
         if r["state"] == "already":
             out.write(f"Space {space}'s store is sealed already, and opens with these keys."
                       + (f" Its plain copy is kept at {r['kept']}: `--purge-plain` deletes it.\n" if r["kept"] else "\n"))
+            if r["unreadable"]:
+                out.write(_unreadable(r["unreadable"]))
+                return 1
             return 0
         lost = f" {r['lost']} link(s) point at an entry found in no space it reads; kept as they were." if r["lost"] else ""
         if r["state"] == "dry-run":
@@ -580,6 +599,9 @@ class Ops:
         out.write(f"Space {space}: {r['rewritten']} row(s) sealed again under data key {keys.current} in "
                   f"{time.monotonic() - t0:.1f} s (before: {', '.join(f'key {k}: {v}' for k, v in sorted(before.items())) or 'no rows'}; "
                   f"now: {use}).\n")
+        if r["unreadable"]:
+            out.write(_unreadable(r["unreadable"]))
+            return 1
         if r["left"]:
             out.write(f"{r['left']} row(s) are still under an older key (written meanwhile by a hub that hadn't read the "
                       "new key yet?): run this again.\n")

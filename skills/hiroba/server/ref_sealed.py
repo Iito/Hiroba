@@ -52,6 +52,12 @@ def _us(v) -> int:
 
 # ---------- the row backends ----------
 
+# A link row's columns. Made again, a link's row is replaced whole: its ciphertext's associated data binds the far end's
+# space and created_at (SealedStore._link_extra), so a column left at its old value would make the new ciphertext
+# unreadable. SealedStore.link passes the first created_at again, so a link keeps the time it was first made.
+LINK_COLS = ("tag", "from_kind", "from_tag", "to_space", "to_kind", "to_tag", "dek", "sealed", "created_at")
+
+
 class MemoryRows:
     """Rows in this process: the tests' backend, and a sealed "memory:" space."""
 
@@ -131,8 +137,7 @@ class MemoryRows:
 
     # -- links --
     def upsert_link(self, row):
-        cur = self.links.get(row["tag"])
-        self.links[row["tag"]] = {**row, "created_at": cur["created_at"]} if cur else dict(row)
+        self.links[row["tag"]] = {c: row[c] for c in LINK_COLS}  # the whole row, as the SQL backends' upsert writes it
 
     def delete_link(self, tag) -> bool:
         return self.links.pop(tag, None) is not None
@@ -332,10 +337,9 @@ class _SqlTx:
 
     # -- links --
     def upsert_link(self, row):
-        self._x("INSERT INTO ref_links (tag, from_kind, from_tag, to_space, to_kind, to_tag, dek, sealed, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (tag) DO UPDATE SET dek = excluded.dek, sealed = excluded.sealed",
-                (row["tag"], row["from_kind"], row["from_tag"], row["to_space"], row["to_kind"], row["to_tag"], row["dek"],
-                 row["sealed"], self._t(row["created_at"])))
+        self._x(f"INSERT INTO ref_links ({', '.join(LINK_COLS)}) VALUES ({', '.join('?' * len(LINK_COLS))}) "
+                f"ON CONFLICT (tag) DO UPDATE SET {', '.join(f'{c} = excluded.{c}' for c in LINK_COLS[1:])}",
+                tuple(self._t(row[c]) if c == "created_at" else row[c] for c in LINK_COLS))
 
     def delete_link(self, tag) -> bool:
         return self._x("DELETE FROM ref_links WHERE tag=?", (tag,)).rowcount > 0
@@ -678,7 +682,8 @@ class SealedStore:
             ends = [(fk, ftag)] if self.cross else [(fk, ftag), (tk, ttag)]
             if any(t.entry(k, g) is None for k, g in ends):
                 raise RefError(404, f"both ends must exist: {frm}, {to}")
-            # Linked again: the row keeps the created_at it was made with (upsert_link), which the seal binds.
+            # Linked again: the new row keeps the created_at the link was first made with, and takes the far end's
+            # space as it is now (it may have changed); upsert_link writes the whole row, all of it bound by the seal.
             cur = next((x for x in t.links_of(fk, ftag) if x["tag"] == ltag), None)
             l = {"tag": ltag, "from_kind": fk, "from_tag": ftag, "to_space": to_space, "to_kind": tk, "to_tag": ttag,
                  "created_at": _ts(cur["created_at"]) if cur else ref._now()}
@@ -745,29 +750,56 @@ class SealedStore:
                                ensure_ascii=False).encode(), "ref_links", "sealed", fk, row["tag"], 0, "", self._link_extra(row))
                 t.upsert_link(row)
 
-    def dump(self) -> dict:
+    @staticmethod
+    def where(table: str, r) -> str:
+        """A row named by its clear columns only (kind, a tag's first characters, a version): safe to print."""
+        if table == "ref_entries":
+            return f"entry {r['kind']}/<tag {r['tag'][:12]}>"
+        if table == "ref_history":
+            return f"history of {r['kind']}/<tag {r['tag'][:12]}> version {r['version']}"
+        return f"link from a {r['from_kind']} <tag {r['tag'][:12]}>"
+
+    def dump(self, unreadable: list | None = None) -> dict:
         """Every row opened, nothing from the cache: {"entries": {(kind, id): entry with datetimes}, "history": {(kind, id,
         version): (row, changed_at)}, "links": {(from, rel, to): {source, created_at, to_space}}}. Each ciphertext is
-        authenticated against its place, and each id against its tag, as a get, a versions and a link read do."""
+        authenticated against its place, and each id against its tag, as a get, a versions and a link read do. A row that
+        doesn't open raises CryptoError; with an unreadable list, it is named there (where()) and left out instead, so
+        one bad row is reported with every other one rather than stopping the whole read."""
+        crypto_error = ref_crypt().CryptoError
         sk = self._sk()
         with self.db.tx() as t:
             ents, hist, links = t.all_rows("ref_entries"), t.all_rows("ref_history"), t.all_rows("ref_links")
         out, ids = {"entries": {}, "history": {}, "links": {}}, {}
-        for r in ents:
+
+        def each(table, rows, open_one):
+            for r in rows:
+                try:
+                    open_one(r)
+                except crypto_error:
+                    if unreadable is None:
+                        raise
+                    unreadable.append(self.where(table, r))
+
+        def entry(r):
             head = self._head(sk, r)
-            ids[(r["kind"], r["tag"])] = head["id"]
             out["entries"][(r["kind"], head["id"])] = self._entry(r, head, self._body(sk, r))
-        for h in hist:
+            ids[(r["kind"], r["tag"])] = head["id"]
+
+        def history(h):
             id_ = ids.get((h["kind"], h["tag"]))
             d = json.loads(sk.unseal(h["sealed"], h["dek"], "ref_history", "sealed", h["kind"], h["tag"], h["version"], "",
                                      (_us(h["changed_at"]),)))
             if id_ is None or (d.get("kind"), d.get("id"), d.get("version")) != (h["kind"], id_, h["version"]):
-                raise ref_crypt().CryptoError("a sealed history row doesn't match its place")
+                raise crypto_error("a sealed history row doesn't match its place")
             out["history"][(h["kind"], id_, h["version"])] = (d, _ts(h["changed_at"]))
-        for l in links:
+
+        def link(l):
             d = self._link(sk, l)
             out["links"][(d["from"], d["rel"], d["to"])] = {"source": d["source"], "created_at": _ts(l["created_at"]),
                                                             "to_space": l["to_space"]}
+        each("ref_entries", ents, entry)
+        each("ref_history", hist, history)
+        each("ref_links", links, link)
         return out
 
     def dek_use(self) -> dict:
@@ -809,24 +841,38 @@ class SealedStore:
         """Seal again, under the current data key, every row (entries, history rows, links) still sealed under an older
         one, a batch per transaction, so an interrupted run loses nothing and the next run goes on from there. A row is
         rewritten only if it still holds what was read (another writer's newer row is already under the current key and
-        is left alone). Returns {"rewritten": n, "left": rows still under an older key when a pass made no progress}."""
+        is left alone). A row that doesn't open under the key it names is never rewritten: it is skipped, named in
+        "unreadable" (where()), and the rest go on, so one bad row doesn't stop every run; it keeps its old data key in use,
+        so that key can't be retired until the row is written again or deleted. Returns {"rewritten": n, "left": rows
+        still under an older key, "unreadable": [row names]}."""
         if self.read_only:
             raise RefError(403, READ_ONLY_MSG)
+        crypto_error = ref_crypt().CryptoError
         sk = self._sk()
-        done = 0
+        done, unreadable = 0, []
         for table in RESEALED:
+            skipped = set()
+            key = lambda r: tuple(r[c] for c in RESEALED[table]["key"])  # noqa: E731
             while True:
+                n = 0
                 with self.db.tx(write=True) as t:
-                    rows = t.stale(table, sk.current, batch)
-                    n = sum(t.reseal(table, r, self._reseal(sk, table, r, self._reopen(sk, table, r))) for r in rows)
+                    rows = [r for r in t.stale(table, sk.current, batch + len(skipped)) if key(r) not in skipped][:batch]
+                    for r in rows:
+                        try:
+                            new = self._reseal(sk, table, r, self._reopen(sk, table, r))
+                        except crypto_error:
+                            skipped.add(key(r))
+                            unreadable.append(self.where(table, r))
+                            continue
+                        n += t.reseal(table, r, new)
                 done += n
                 if progress:
                     progress(table, n)
-                if not rows or n == 0:
+                if not rows or (n == 0 and not any(key(r) in skipped for r in rows)):
                     break
         self.drop_cache()
         left = sum(v for k, v in self.dek_use().items() if k != sk.current)
-        return {"rewritten": done, "left": left}
+        return {"rewritten": done, "left": left, "unreadable": unreadable}
 
     def rows_of(self, clear: list, sk, t) -> list:
         """Entries for clear rows: from the cache at their version, else fetched and opened (a decision's head only)."""
