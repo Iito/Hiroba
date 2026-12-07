@@ -1982,6 +1982,202 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(ticks(), 2)
         self.assertIn("→ alpha</span>", self.call("GET", "/")[1])
 
+    # ---------- wait-time metrics (.review/metrics.jsonl, hub/metrics.py) ----------
+
+    def metric_events(self, ev=None):
+        got = self.s.metrics.metricslog.read(self.tmp)
+        return [e for e in got if ev is None or e["ev"] == ev]
+
+    def test_metrics_lines_hold_ids_and_times_never_text_and_writing_never_fails(self):
+        ml = self.s.metrics.metricslog
+        self.assertTrue(ml.log(self.tmp, "click.pickup", session="ab12", line=3, path="slack/x.md", note="secret note",
+                               body="secret body", text="secret text", prompt="secret prompt", token="secret token"))
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        self.assertNotIn("secret", raw)
+        e = json.loads(raw)
+        self.assertEqual(sorted(e), ["ev", "line", "path", "session", "ts"])
+        self.assertTrue(datetime.fromisoformat(e["ts"]))
+        # A root it cannot write to: False, never an exception.
+        blocked = self.tmp / "a-file"
+        blocked.write_text("x")
+        self.assertFalse(ml.log(blocked, "hub.start"))
+        # Past the size bound the log moves to metrics.jsonl.1 (one old file kept) and starts again; read() sees both.
+        with mock.patch.object(ml, "MAX_BYTES", 400):
+            for i in range(20):
+                ml.log(self.tmp, "msg.pickup", session="ab12", msg=i)
+        files = sorted(p.name for p in (self.tmp / ".review").glob("metrics.jsonl*"))
+        self.assertEqual(files, ["metrics.jsonl", "metrics.jsonl.1"])
+        self.assertLessEqual((self.tmp / ".review" / "metrics.jsonl").stat().st_size, 400)
+        msgs = [e["msg"] for e in self.metric_events("msg.pickup")]
+        self.assertEqual(msgs, list(range(msgs[0], 20)))
+        self.assertGreater(len(msgs), 3)
+
+    def test_metrics_switch_off_stops_writing(self):
+        ml = self.s.metrics.metricslog
+        self.assertTrue(self.s.load_settings()["features"]["metrics"])  # on by default
+        self.assertIn("Wait-time metrics", self.call("GET", "/settings/features")[1])
+        self.assertTrue(ml.log(self.tmp, "hub.start"))
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"metrics": False}})[0], 200)
+        self.assertFalse(ml.log(self.tmp, "hub.stop"))
+        self.s.metrics.note_view("slack/[reply] fix.md", "0" * 64)
+        self.assertEqual([e["ev"] for e in self.metric_events()], ["hub.start"])
+        self.call("POST", "/api/settings", {"features": {"metrics": True}})
+        self.assertTrue(ml.log(self.tmp, "hub.stop"))
+
+    def test_metrics_a_pickup_is_logged_once_the_sessions_cursor_passes_the_line(self):
+        mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
+        a, b = self.named("alpha", "beta")
+        self.s.set_owner(mine, "alpha", owner_id=a)
+        # A first cursor passes nothing: there is no earlier place it moved from.
+        self.api("/api/wait?as=alpha&after=0&mafter=0&timeout=0")
+        self.api("/api/wait?as=beta&after=0&mafter=0&timeout=0")
+        for rel in (mine, free):
+            self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "secret note", "sha": self.sha(rel)})
+        self.s.post_message({"id": a, "name": "alpha"}, {"id": b, "name": "beta"}, "secret body")
+        self.s.post_message({"id": a, "name": "alpha"}, {"id": "*", "name": "*"}, "secret broadcast")
+        self.assertEqual(self.metric_events("click.pickup"), [])
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")  # beta read both click lines, but line 1 is alpha's card
+        got = [(e["session"], e["line"], e["path"], e["action"]) for e in self.metric_events("click.pickup")]
+        self.assertEqual(got, [(b, 2, free, "asked")])
+        self.assertEqual([(e["session"], e["msg"], e["to"]) for e in self.metric_events("msg.pickup")], [(b, 1, "direct"), (b, 2, "*")])
+        self.api("/api/wait?as=alpha&after=2&mafter=2&timeout=0")  # alpha: both clicks; its own broadcast is not mail
+        got = [(e["session"], e["line"]) for e in self.metric_events("click.pickup")]
+        self.assertEqual(got, [(b, 2), (a, 1), (a, 2)])
+        self.assertEqual(len(self.metric_events("msg.pickup")), 2)
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")  # the same cursor again: nothing new
+        self.assertEqual(len(self.metric_events("click.pickup")), 3)
+        # A session whose first poll the hub sees already stands past both lines (an agent that kept its cursor
+        # through a hub's polls.json reset): when it read them is unknown, so nothing is logged for it.
+        self.s.POLLS.unlink()
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")
+        self.assertEqual((len(self.metric_events("click.pickup")), len(self.metric_events("msg.pickup"))), (3, 2))
+        e = self.metric_events("click.pickup")[0]
+        self.assertEqual(e["click_ts"], self.log()[1]["ts"])
+        self.assertEqual(e["sha"], self.log()[1]["sha"])
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        self.assertNotIn("secret", raw)
+        # /api/inbox moves the message cursor the same way.
+        self.s.post_message({"id": b, "name": "beta"}, {"id": a, "name": "alpha"}, "hi")
+        self.api("/api/inbox?as=alpha&after=2&timeout=0")  # its first cursor since the reset above
+        self.api("/api/inbox?as=alpha&after=3&timeout=0")
+        self.assertEqual(self.metric_events("msg.pickup")[-1]["session"], a)
+        self.assertEqual(self.metric_events("msg.pickup")[-1]["msg"], 3)
+
+    def test_metrics_card_post_view_seen_and_gone(self):
+        m = self.s.metrics
+        m.watch_once()  # the first scan: cards the hub has no version of yet are seen now
+        self.assertEqual(sorted(e["path"] for e in self.metric_events("card.seen")),
+                         ["decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md", "slack/[reply] fix.md"])
+        rel = "slack/[reply] fix.md"
+        for _ in range(2):  # the page, opened twice: one view of this version
+            self.assertEqual(self.call("GET", "/" + urllib.parse.quote(rel))[0], 200)
+        self.call("GET", "/")  # the Inbox lists it: not a view
+        views = self.metric_events("card.view")
+        self.assertEqual([(e["path"], e["sha"], e["by"]) for e in views], [(rel, self.sha(rel), "reviewer")])
+        (self.tmp / rel).write_text(DRAFT + "\nmore\n")
+        self.call("GET", "/" + urllib.parse.quote(rel))
+        self.assertEqual(len(self.metric_events("card.view")), 2)  # a new version is a new view
+        # Posted over the API: logged at the post, and the scan doesn't log it again.
+        self.s.config.TOKEN = "secret-abc"
+        code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": "Mine", "content": "## Draft\n\nhi", "as": "laptop"})
+        self.assertEqual(code, 201)
+        post = self.metric_events("card.post")
+        self.assertEqual([(e["path"], e["sha"], e["session"]) for e in post], [("github/Mine.md", self.sha("github/Mine.md"), d["owner_id"])])
+        (self.tmp / "slack" / "direct.md").write_text("## Draft\n\nwritten by hand")  # an agent writing the file itself
+        m.watch_once()
+        self.assertEqual([e["path"] for e in self.metric_events("card.seen")][3:], ["slack/direct.md"])
+        # Gone: logged by the scan that notices, with its last sha and last card-wide action.
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "", "sha": self.sha(rel)})
+        last = self.sha(rel)
+        (self.tmp / rel).unlink()
+        (self.tmp / "slack" / "direct.md").unlink()
+        m.watch_once()
+        gone = {e["path"]: e for e in self.metric_events("card.gone")}
+        self.assertEqual((gone[rel]["sha"], gone[rel]["last"]), (last, "accepted"))
+        self.assertNotIn("last", gone["slack/direct.md"])
+        m.watch_once()
+        self.assertEqual(len(self.metric_events("card.gone")), 2)
+
+    def test_metrics_overtaken_clicks_are_logged_without_their_note(self):
+        rel = "slack/[reply] fix.md"
+        old = self.sha(rel)
+        (self.tmp / rel).write_text(DRAFT + "\nrewritten\n")
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "secret", "sha": old})[0], 409)
+        e = self.metric_events("click.stale")[0]
+        self.assertEqual((e["path"], e["sha"], e["now_sha"], e["action"], e["by"]), (rel, old, self.sha(rel), "accepted", "reviewer"))
+        dec = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": dec, "action": "chose", "note": "a", "sha": self.sha(dec)})[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": dec, "action": "rejected", "note": "secret", "sha": self.sha(dec)})[0], 409)
+        self.assertEqual([(e["path"], e["action"]) for e in self.metric_events("click.refused")], [(dec, "rejected")])
+        self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
+
+    def test_metrics_session_state_blocker_and_claim_changes(self):
+        self.s.config.TOKEN = "secret-abc"
+        sid = self.hub_id("s1", name="remote-a")  # idle
+        for state in ("idle", "working", "working", "waiting", "ended"):
+            self.agent("POST", "/api/beat", {"sid": "s1", "name": "remote-a", "state": state})
+        got = [(e["session"], e["state"], e.get("prev")) for e in self.metric_events("session.state")]
+        self.assertEqual(got, [(sid, "idle", None), (sid, "working", "idle"), (sid, "waiting", "working"), (sid, "ended", "waiting")])
+        # A heartbeat file the local hook wrote: seen through the sync, at the beat's own time.
+        when = int(time.time()) - 100
+        self.beat("local-b", state="waiting", ts=when)
+        self.s.board_data()
+        self.s.board_data()
+        loc = [e for e in self.metric_events("session.state") if e["session"] != sid]
+        self.assertEqual([(e["state"], e["ts"]) for e in loc], [("waiting", self.s.metrics.metricslog.iso(when))])
+        # A blocker: set and cleared, never its text; a second status with the same blocker is no change.
+        for body in ({"blocker": "secret blocker"}, {"blocker": "secret blocker", "task": "t"}, {"clear_blocker": True}):
+            self.assertEqual(self.agent("POST", "/api/status", {"as": "remote-a", **body})[0], 200)
+        self.assertEqual([e["state"] for e in self.metric_events("session.blocker")], ["set", "cleared"])
+        # Claims: taken, refused, released, and one that ran out before someone else took it.
+        card = {"card": "decisions/[decision] pr 7.md"}
+        self.agent("POST", "/api/claim", {**card, "as": "remote-a"})
+        self.agent("POST", "/api/claim", {**card, "as": "remote-b"})
+        self.agent("POST", "/api/release", {**card, "as": "remote-a"})
+        self.agent("POST", "/api/claim", {**card, "as": "remote-a"})
+        f = self.s.board.claim_file(self.tmp, card["card"])
+        c = json.loads(f.read_text())
+        c["expires"] = int(time.time()) - 100
+        f.write_text(json.dumps(c))
+        self.agent("POST", "/api/claim", {**card, "as": "remote-b"})
+        evs = [(e["ev"], e["card"]) for e in self.metric_events() if e["ev"].startswith("claim.")]
+        self.assertEqual([x[0] for x in evs], ["claim.taken", "claim.refused", "claim.released", "claim.taken", "claim.expired", "claim.taken"])
+        self.assertEqual(self.metric_events("claim.expired")[0]["ts"], self.s.metrics.metricslog.iso(c["expires"]))
+        # A claim left to run out is logged by the watcher at its expiry; the reader counts one per claim.
+        c = json.loads(f.read_text())
+        c["expires"] = int(time.time()) - 50
+        f.write_text(json.dumps(c))
+        self.s.metrics.scan_claims(time.time())
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 2)
+        self.s.metrics._EXPIRED.clear()  # a restarted hub logs the same run-out claim again: the reader keeps one
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 3)
+        self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
+
+    def test_metrics_periods_with_no_agent_listening(self):
+        m, L = self.s.metrics, self.s.LISTENERS
+        m.listen_check(now=1000)  # nobody has polled since the hub started
+        m.listener_arrives(now=1010)
+        L["x"] = {"active": 1, "ts": 1010}
+        m.listen_check(now=1015)  # someone polls: nothing
+        L["x"] = {"active": 0, "ts": 1020}
+        m.listen_check(now=1050)  # within the minute a poll still counts for
+        m.listener_arrives(now=1100)  # a gap no watcher pass saw: logged whole, from its exact start
+        L["x"] = {"active": 0, "ts": 1150}
+        m.listen_check(now=1300)
+        m.listen_check(now=1400)
+        m.listener_arrives(now=1500)
+        got = [(e["ev"], e["ts"]) for e in self.metric_events()]
+        iso = m.metricslog.iso
+        self.assertEqual(got, [("listen.none", iso(1000)), ("listen.back", iso(1010)), ("listen.none", iso(1080)),
+                               ("listen.back", iso(1100)), ("listen.none", iso(1210)), ("listen.back", iso(1500))])
+        # A real long poll ends a period the same way.
+        L.clear()
+        m.listen_check(now=time.time() - 5)
+        self.api("/api/wait?after=0&timeout=0")
+        self.assertEqual(self.metric_events()[-1]["ev"], "listen.back")
+
     # ---------- ported from the live server: prod go confirmation, board, claims ----------
 
     def go_card(self):
@@ -9494,7 +9690,8 @@ class HirobaTest(unittest.TestCase):
                     mock.patch.object(self.s, "_load_versions"), mock.patch.object(self.s, "handed_socket", return_value=None), \
                     mock.patch.object(self.s.signal, "signal"):
                 self.s.main()
-            self.assertEqual(started, want, dev)
+            self.assertEqual([t for t in started if t is not self.s.metrics.watcher], want, dev)
+            self.assertIn(self.s.metrics.watcher, started)  # the metrics scan is local files only: a dev hub runs it too
 
     @property
     def lg(self):

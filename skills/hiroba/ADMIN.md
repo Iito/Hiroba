@@ -196,6 +196,21 @@ The hub seeds three default rules (`server/default_rules.json`) the first time t
 
 Each session has a page at `/board/<id>`, linked from its card on the board and from ids in messages. It shows the summary the agent wrote (or a line built from counters, marked "auto"), what the session is doing now, a details table (agent and version, model, effort, permission mode, machine and OS, directory, times, Hiroba client), a box to message it, and a timeline of its own history, newest first. The page is as open as `/board`: any allowed device can read it, so the table includes the permission mode, which tells that device which sessions run unguarded. Two things are gated: with a reviewer passcode set, message text in the timeline shows only to the signed-in reviewer (others see sender, recipient and time), and the compose box is the reviewer's, as everywhere. Details come from the host's hooks and show "not reported" where a host can't say; a value an agent reports about itself is tagged as such, field by field, and never replaces one a hook reported. A report with no `via` counts as the agent's own, and `via: "hook"` is only the client's label: the hub does not verify it, so anyone holding a key can send it. History starts when a hub is upgraded and is deleted with the session after `session_forget_days`. The hub never sends prompts, transcript text, environment or tokens to the page, and calls no model.
 
+### Wait-time metrics
+
+The hub logs how long things wait, so the numbers have a history before teams exist. One append-only file, `<root>/.review/metrics.jsonl`, one JSON line per event: `{"ts", "ev", ...}` with ids, card paths, shas, action and state names, session ids, line numbers and times. Never a note, a message's text, a card's text, a token, a prompt or a passcode: the writer keeps only a fixed list of field names. Writing never fails or slows a request (errors are dropped, nothing is fsynced). Past 20 MB the file moves to `metrics.jsonl.1` and starts again, so it takes at most about 40 MB. Settings → Features → **Wait-time metrics** (on by default) turns the logging off; what is already logged can still be read.
+
+What is logged, and where the hub sees it:
+
+- `click.pickup`, `msg.pickup`: a session's poll cursor passed a click or a message for it (`/api/wait`, `/api/inbox`). The cursor a session sends is the last line it handled, so this is when it had handled the item and polled again. Each item once per session; a broadcast once per session that reads it. A session's first cursor after its first poll, or after `polls.json` was reset, logs nothing: when it read those lines is unknown.
+- `card.post` (posted over `POST /api/draft`, exact), `card.seen` (a version the hub found in the folder before anything else logged it, within 20 s), `card.view` (the reviewer opened the card's page, once per version; the Inbox list is not a view), `card.gone` (the folder scan found the file gone, with its last sha and last action; an upper bound, up to 20 s late).
+- `click.stale`, `click.refused`: a click the hub refused because the card changed since the page loaded, or already had an answer.
+- `session.state` (a heartbeat's working, idle, waiting or ended changed, at the heartbeat's own time) and `session.blocker` (set or cleared, never its text).
+- `claim.taken`, `claim.refused`, `claim.released`, `claim.expired` (at the claim's own expiry). Claims and blockers are logged by `board.py`'s core, so a local `board.py` writes them too.
+- `listen.none`, `listen.back`: a stretch with no agent waiting for clicks, the Inbox's "No agent is listening" banner. `hub.start`, `hub.stop`.
+
+Pickups and the rest start with the upgrade; older card versions and clicks are in `versions.jsonl` and `decisions.jsonl`. A dev hub's copy of prod's cards brings `metrics.jsonl` along.
+
 ## Connecting agent machines
 
 **Pair each agent machine** (the easy way). On the machine, with this plugin installed (and Settings → Machines → **Other machines** turned on, on the hub, or the hub answers 403):

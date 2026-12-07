@@ -38,6 +38,7 @@ from pathlib import Path
 
 import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
+import metricslog  # metricslog.py next to this file: wait-time metrics (ids and times only)
 
 
 def _config_path() -> Path:
@@ -129,6 +130,7 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         pts.append({"ts": now, "text": p[:300]})
         evs.append(("point", p))
     d["points"] = pts[-5:]
+    was_blocked = bool(d.get("blocker"))
     if blocker:
         if blocker[:300] != d.get("blocker"):
             d["blocker_since"] = now  # when this blocker was first reported, not the last status call
@@ -143,6 +145,9 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         d["sid"] = sid
     d.update(id=who, name=label or who, ts=now)
     write(f, d)
+    if was_blocked != bool(d.get("blocker")):  # metrics: only the change, never the blocker's text
+        metricslog.log(root, "session.blocker", now, session=_survivor(root, who) or who,
+                       state="set" if d.get("blocker") else "cleared")
     if summary:   # meta + the `summary` event, written once here for the hub and the local CLI alike
         sessionlog.set_summary(root, _survivor(root, who), summary, now=now)
     if evs:
@@ -170,12 +175,18 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
             return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
         mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
         if cur and not mine and cur.get("expires", 0) >= now:
+            metricslog.log(root, "claim.refused", now, card=rel, session=who, holder=cur.get("owner_id") or "",
+                           since=cur.get("since"))
             return False, cur
         if mine:
             new["since"] = cur.get("since", now)
         write(f, new)
+    if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
+        metricslog.log(root, "claim.expired", cur["expires"], card=rel, session=cur.get("owner_id") or "",
+                       since=cur.get("since"))
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
+        metricslog.log(root, "claim.taken", now, card=rel, session=who, ttl=ttl, since=now)
     return True, new
 
 
@@ -191,6 +202,7 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> t
             return "held", cur
         f.unlink()
     sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
+    metricslog.log(root, "claim.released", card=cur.get("card") or rel, session=who, since=cur.get("since"))
     return "released", cur
 
 
