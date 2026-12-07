@@ -5606,6 +5606,7 @@ class HirobaTest(unittest.TestCase):
 
         class Hub(http.server.BaseHTTPRequestHandler):
             def do_GET(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))  # read first: a reply before it may reset
                 code, body = answer["now"]
                 h.send_response(code)
                 h.end_headers()
