@@ -733,6 +733,26 @@ class SealedContract(StoreContract):
         self.st.link("fact/a", "about", "fact/b", {"by": "second"})  # the row keeps its created_at; the seal binds it
         self.assertEqual([l["source"] for l in self.st.get("fact", "a")["links"]], [{"by": "second"}])
 
+    def test_a_link_made_again_after_its_far_end_moved_space_still_opens(self):
+        # fact/b first lives only in personal; then this space writes its own fact/b and the same link is made again:
+        # SpaceView passes to_space=work now. The row must take the new to_space its new ciphertext binds.
+        st = self.other(cross=True)
+        st.put("fact", "a", "A")
+        st.link("fact/a", "see", "fact/b", to_space="personal")
+        first = st.dump()["links"][("fact/a", "see", "fact/b")]
+        st.put("fact", "b", "B", "this space's b")
+        time.sleep(0.002)
+        st.link("fact/a", "see", "fact/b", {"by": "again"}, to_space="work")
+        st.drop_cache()
+        self.assertEqual([(l["to"], l["source"]) for l in st.get("fact", "a")["links"]], [("fact/b", {"by": "again"})])
+        again = st.dump()["links"][("fact/a", "see", "fact/b")]
+        self.assertEqual((again["to_space"], again["created_at"]), ("work", first["created_at"]))  # the first time kept
+        self.vault.RECHECK = 0
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.rotate_dek(self.mk, "work")
+        kf.save()
+        self.assertEqual(st.reencrypt()["left"], 0)  # every row opens, so the old data key can be retired
+
     def test_nothing_readable_reaches_the_rows(self):
         self.st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body", {"zq": "canary field"}, {"by": "zq-canary-agent"})
         self.st.put("fact", "zq-canary-id", "ZQ canary title 2", "ZQ canary body 2", version=1)
@@ -831,10 +851,12 @@ class SealedContract(StoreContract):
                     self.assertEqual(after[part][k], v, k)
         self.assertEqual(st.reencrypt()["rewritten"], 0)  # nothing left: a second run is a no-op
 
-    def test_reencrypt_never_rewrites_a_row_that_doesnt_open(self):
+    def test_reencrypt_never_rewrites_a_row_that_doesnt_open_and_goes_on_with_the_rest(self):
         st = self.st
         self.vault.RECHECK = 0
         st.put("fact", "a", "A", "one")
+        for i in "bcd":
+            st.put("fact", i, i.upper(), i)
         kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
         kf.rotate_dek(self.mk, "work")
         kf.save()
@@ -842,9 +864,24 @@ class SealedContract(StoreContract):
         with st.db.tx(write=True) as t:
             r = t.entry("fact", sk.tag("entry", "fact", "a"))
             t.update_entry({**r, "state": "retired"})  # the state flipped in the database: the seal says otherwise
+        bad = sk.tag("entry", "fact", "a")[:12]
+        cls = ref_sealed.MemoryRows if isinstance(st.db, ref_sealed.MemoryRows) else ref_sealed._SqlTx
+        real = cls.stale
+
+        def stale(t, table, current, n):  # the bad row first, in a batch of its own: the run must still go past it
+            return sorted(real(t, table, current, 100), key=lambda r: not r["tag"].startswith(bad))[:n]
+        for _ in range(2):  # again: the bad row is named again, never in the way of the others
+            with mock.patch.object(cls, "stale", stale):
+                r = st.reencrypt(batch=1)
+            self.assertEqual(r["unreadable"], [f"entry fact/<tag {bad}>"])
+            self.assertEqual((r["left"], st.dek_use()), (1, {1: 1, 2: 3}))  # never rewritten; the others were
         with self.assertRaises(refcrypt.CryptoError):
-            st.reencrypt()
-        self.assertEqual(st.dek_use(), {1: 1})
+            st.dump()
+        got = []
+        self.assertEqual(sorted(st.dump(got)["entries"]), [("fact", i) for i in "bcd"])
+        self.assertEqual(got, [f"entry fact/<tag {bad}>"])
+        self.assertIn(f"entry fact/<tag {bad}>: doesn't open with these keys", ref_seal.compare({"entries": [], "history": [], "links": []},
+                                                                                       ref_seal.opened(st)))
 
 
 @needs_crypto
@@ -1176,8 +1213,8 @@ class SealMoveContract:
         # The purge deletes the plain copy only while the sealed store holds every entry of it.
         real = ref_sealed.SealedStore.dump
 
-        def dump(self_):
-            d = real(self_)
+        def dump(self_, unreadable=None):
+            d = real(self_, unreadable)
             d["entries"].pop(("term", "space"))
             return d
         with mock.patch.object(ref_sealed.SealedStore, "dump", dump), self.assertRaises(ref_seal.Refused) as cm:
