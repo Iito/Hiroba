@@ -653,8 +653,9 @@ class Ops:
             raise Refused(f"another space's store is configured at {', '.join(sorted(clash))}, where sealing puts its copy")
         return loc
 
-    STOP = ("(docker compose -f container/compose.yml stop hiroba, or systemctl --user stop hiroba.socket "
-            "hiroba.service, or launchctl unload the hub's agent)")
+    STOP = ("(a container: docker compose -f container/compose.yml stop hiroba, then this command through docker compose "
+            "-f container/compose.yml run --rm hiroba python3 /app/serve.py keys ..., not docker exec; a service: "
+            "systemctl --user stop hiroba.socket hiroba.service, or launchctl unload the hub's agent)")
 
     def _stopped(self, what: str, loc: tuple) -> None:
         """Refused while a hub runs on this store: it holds the lock files (hold_running), or answers on its port.

@@ -7065,6 +7065,16 @@ console.log(JSON.stringify(out));
         p.stdout.close()
         return code, "".join(said)
 
+    def test_admin_md_never_runs_a_seal_or_a_retire_through_docker_exec(self):
+        # They need the hub stopped, and docker exec needs its container running: a one-off docker compose run instead.
+        text = (ROOT / "skills" / "hiroba" / "ADMIN.md").read_text()
+        execs = re.findall(r"docker exec[^`]*serve\.py keys (?:seal|retire)[^`]*", text)
+        self.assertTrue(execs)
+        for cmd in execs:
+            self.assertRegex(cmd, r"keys seal .*--(dry-run|purge-plain)", cmd)
+        self.assertRegex(text, r"docker compose -f container/compose\.yml run --rm hiroba python3 /app/serve\.py keys seal")
+        self.assertRegex(text, r"docker compose -f container/compose\.yml run --rm hiroba python3 /app/serve\.py keys retire")
+
     def test_sealed_a_running_hub_holds_its_lock_file_and_a_hub_started_during_a_seal_waits(self):
         # serve.py itself: while it serves, a seal (exclusive) is refused on its folder's lock file, whatever port
         # the shell knows; started while a seal holds it, the hub says so and waits, serving only once it ends.
@@ -7291,6 +7301,7 @@ console.log(JSON.stringify(out));
             ref_seal.release(held)
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"a hub is running on this store (it holds {lock}): stop it before sealing its store", r.stderr)
+        self.assertIn("docker compose -f container/compose.yml run --rm hiroba python3 /app/serve.py keys", r.stderr)
         self.assertEqual(db.read_bytes(), plain)
         r = run("seal", "--space", "personal")
         self.assertEqual(r.returncode, 0, r.stderr)
