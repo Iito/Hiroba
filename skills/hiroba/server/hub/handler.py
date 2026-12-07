@@ -799,6 +799,11 @@ class Handler(BaseHTTPRequestHandler):
             got = record(rel.as_posix(), body["action"], note, data)
             if got is None:
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
+            if got.get("replay") and got.get("sha") != sha(data):
+                # The approval is for an earlier text, to which the agent only added a record: never a receipt that
+                # reads as if this text was approved now.
+                return self.send(409, b"Already accepted for an earlier text of this card (the agent only added a record "
+                                      b"since). Reopen it to approve this one.", "text/plain")
             if approves:  # the receipt: what was recorded, or with "replay" what had been already
                 return self.send_json(200, {k: got[k] for k in ("ts", "path", "action", "note", "sha")} | {"replay": bool(got.get("replay"))})
         elif path == "/api/save":

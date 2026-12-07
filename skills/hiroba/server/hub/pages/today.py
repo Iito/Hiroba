@@ -387,7 +387,7 @@ def _answered_since(card: str, since: float, state: dict) -> bool:
     if not f.is_file():
         return True  # handled and removed after the click
     try:
-        return holds(st, f.read_bytes())  # edited since (beyond record lines): pending again
+        return holds(st, f.read_bytes(), rel)  # edited since (beyond record lines): pending again
     except OSError:
         return False
 

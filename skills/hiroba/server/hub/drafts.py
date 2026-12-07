@@ -514,16 +514,22 @@ def resolved_line(text: str):
 
 # ---------- record lines: what an agent may add to a closed card without reopening it ----------
 # INVARIANT: a click is valid only for the exact text the reviewer saw. A card closed by a click keeps its status after
-# an edit (store.holds) only when everything from its first "## " section on (the draft, the platform text that gets
-# sent, the options) is byte for byte the clicked text, and its lead (the lines above that section) differs only by
-# record lines: a **Resolved:** / **Outcome:** / **Done:** / **Moot:** / **Applied:** line, a "Sent:" or "Posted:"
-# line, or links added at the end of the Destination line. Anything else, one character of a Slack fence included,
-# makes the card pending again. A card with no "## " section is never kept: its whole text may be what gets sent.
+# an edit (store.holds) only when the edit adds records and changes nothing the reviewer saw:
+# - everything from the first "## " section outside code on is byte for byte the clicked text, and parse() and
+#   parse_decision() read the same draft, platform text and options from both (so no text that gets sent moves);
+# - every non-blank line of the clicked lead (the lines above that section) is still there, unchanged and in order;
+# - the lead's other lines are record lines in their colon form: **Resolved:**, **Outcome:**, **Done:**, **Moot:**,
+#   **Applied:**, Sent: or Posted: (plain or bold), added after the click;
+# - for a click that sends nothing (rejected, dismissed, decided, read) the Destination line may also gain links at its
+#   end, when it already held one. After an Accept (a send) the Destination line stays as it was: a link there could
+#   name another channel or turn a post into a thread reply.
+# A card whose lead may be the message (no Draft or platform section, in a folder whose Accept sends) is never kept,
+# nor is one with no "## " section. Anything else, one character of a Slack fence included, makes the card pending.
 # The click line in decisions.jsonl keeps the clicked sha either way, so an agent comparing it with the file sees the edit.
-RECORD_LINE = re.compile(r"^\s*(?:\*\*(?:outcome|resolved|moot|done|applied)\b|\**\s*(?:sent|posted)\b)", re.I)
+RECORD_LINE = re.compile(r"^(?:\*\*(?:Resolved|Outcome|Done|Moot|Applied|Sent|Posted):\*\*|(?:Sent|Posted):)(?:\s|$)", re.I)
 DEST_LINE = re.compile(r"^destination:", re.I)
 # What may come with the links appended to a Destination line: separators, numbers and these words.
-DEST_WORDS = frozenset(("thread", "pr", "issue", "link", "links", "sent", "posted", "reply", "merged", "commit", "see", "and", "in", "at"))
+DEST_WORDS = frozenset(("thread", "pr", "issue", "link", "links", "merged", "commit", "see", "and", "in", "at"))
 
 
 def _split_lead(text: str):
@@ -541,28 +547,42 @@ def _links_only(extra: str) -> bool:
     return all(w.lower() in DEST_WORDS for w in re.findall(r"[^\W\d_]+", rest))
 
 
-def _lead_core(lead: str, base: str = "") -> list:
-    """The lead's lines that matter: blank lines and record lines dropped (code in the lead is never a record line), and
-    a Destination line that only gained links at its end read as `base`'s Destination line."""
-    old_dest = next((l.rstrip() for l in base.split("\n") if DEST_LINE.match(l)), None)
-    masked = mask_fences(lead).split("\n")
-    out = []
-    for line, m in zip(lead.split("\n"), masked):
-        line = line.rstrip()
-        if not line or (m.strip() and RECORD_LINE.match(m)):
-            continue
-        if old_dest is not None and DEST_LINE.match(line) and line != old_dest and line.startswith(old_dest) \
-                and _links_only(line[len(old_dest):]):
-            line = old_dest
-        out.append(line)
-    return out
+def _lines(lead: str) -> list:
+    """(line, is a record line) for each non-blank line of a lead, trailing spaces and \\r dropped. A line in code is
+    never a record line."""
+    return [(l.rstrip(), bool(m.strip()) and bool(RECORD_LINE.match(m)))
+            for l, m in zip(lead.split("\n"), mask_fences(lead).split("\n")) if l.strip()]
 
 
-def record_only(old: str, new: str) -> bool:
-    """Whether `new` is the clicked text `old` plus record lines only (see the invariant above)."""
-    a, b = _split_lead(old), _split_lead(new)
-    if a is None or b is None or a[1] != b[1]:
+def _same_reading(old: str, new: str) -> bool:
+    """Whether parse() and parse_decision() read the same thing to send or pick from both texts."""
+    keys = ("draft", "platform", "platform_title", "fenced", "structured", "platform_only", "mirror")
+    po, pn = parse(old), parse(new)
+    if any(po.get(k) != pn.get(k) for k in keys):
         return False
-    return _lead_core(a[0]) == _lead_core(b[0], a[0])
+    do, dn = parse_decision(old), parse_decision(new)
+    return (do["options"], do["recommended"], do["multi"]) == (dn["options"], dn["recommended"], dn["multi"])
+
+
+def record_only(old: str, new: str, status: str = "", sends: bool = True) -> bool:
+    """Whether `new` is the clicked text `old` plus records only (see the invariant above). `status` is the click's
+    state ("accepted" is a send); `sends` says whether an Accept in the card's folder sends its text."""
+    a, b = _split_lead(old), _split_lead(new)
+    if a is None or b is None or a[1] != b[1] or not _same_reading(old, new):
+        return False
+    if sends and not (parse(new)["structured"] or parse(new)["platform_only"]):
+        return False  # the lead may be the message
+    was = [l for l, _ in _lines(a[0])]
+    old_dest = next((l for l in was if DEST_LINE.match(l)), None)
+    links_ok = status != "accepted" and old_dest is not None and re.search(r"https?://", old_dest) is not None
+    now = []
+    for line, rec in _lines(b[0]):
+        if rec and line not in was:
+            continue  # a record added (or rewritten) after the click
+        if links_ok and DEST_LINE.match(line) and line != old_dest and line.startswith(old_dest) and _links_only(line[len(old_dest):]):
+            line = old_dest
+        now.append(line)
+    return now == was
+
 
 from hub.settings import card_type  # noqa: E402  (settings is above drafts: bound at the end, used at run time)

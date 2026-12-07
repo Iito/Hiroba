@@ -438,9 +438,8 @@ class HirobaTest(unittest.TestCase):
         first = self.approve(body)
         need = lambda page: int(re.search(r"<b>(\d+)</b> <span>need you", page).group(1))
         before = need(self.call("GET", "/", headers=self.PAGE_FETCH)[1])
-        # The agent sent it and wrote a record: a Resolved line, a Sent line, the thread's link on the Destination line.
-        rec = DRAFT.replace("pull/42\n\n## Draft", "pull/42 · thread https://example.slack.com/archives/C1/p2\n\n## Draft", 1)
-        rec = "**Resolved:** sent 14:02 https://example.slack.com/archives/C1/p2\n\n" + rec.replace("## Draft", "Sent: https://example.slack.com/archives/C1/p2\n\n## Draft", 1)
+        # The agent sent it and wrote a record in the lead: a Resolved line and a Sent line.
+        rec = "**Resolved:** sent 14:02\n\n" + DRAFT.replace("\n\n## Draft", "\nSent: https://example.slack.com/archives/C1/p2\n\n## Draft", 1)
         status, page, today = self.closed_text(rel, rec)
         self.assertEqual(status, "accepted")
         self.assertIn("status accepted", page)
@@ -448,44 +447,84 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(need(today), before)
         # The click still names the text that was accepted: an agent comparing it with the file sees the edit.
         self.assertNotEqual(self.log()[-1]["sha"], self.sha(rel))
-        # The recorded text is the version that was approved: a second Accept is its receipt, anything else a 409.
-        self.assertEqual(self.approve({**body, "sha": self.sha(rel)}), {**first, "replay": True})
+        # A second Accept on the recorded text records nothing and says so: never a receipt that reads as a new Accept.
+        code, out = self.call("POST", "/api/decision", {**body, "sha": self.sha(rel)})
+        self.assertEqual(code, 409)
+        self.assertIn("Already accepted for an earlier text of this card", out)
+        self.assertIn("Reopen it to approve this one.", out)
         self.approve({**body, "action": "rejected", "sha": self.sha(rel)}, 409)
-        self.assertEqual(len(self.log()), 1)
+        # A retry of the first Accept on its own text still gets its receipt, and a question changes nothing.
+        (self.tmp / rel).write_text(DRAFT)
+        self.assertEqual(self.approve(body), {**first, "replay": True})
+        (self.tmp / rel).write_text(rec)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "did it go?", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "accepted")  # the Accept held: an answer can't reopen it
+        self.assertEqual([e["action"] for e in self.log()], ["accepted", "asked"])
         # INVARIANT: a changed send-text never inherits an Accept. One character of the Slack fence: pending, and a
         # new Accept is a new line for the new text.
         status, page, today = self.closed_text(rel, rec.replace("the fix is in, see <https", "the fix is in; see <https"))
         self.assertEqual(status, "pending")
         self.assertIn(f"data-path='{rel}'", today)
-        self.assertNotEqual(self.log()[-1]["sha"], self.sha(rel))
+        self.assertNotEqual(self.log()[0]["sha"], self.sha(rel))
         got = self.approve({**body, "sha": self.sha(rel)})
         self.assertEqual((got["replay"], got["sha"]), (False, self.sha(rel)))
-        self.assertEqual(len(self.log()), 2)
+        self.assertEqual(len(self.log()), 3)
 
-    def test_only_record_lines_keep_a_closed_card_closed(self):
+    def test_after_an_accept_the_destination_never_changes_and_elsewhere_only_gains_links(self):
         rel = "slack/[reply] fix.md"
-        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
         status = lambda text: self.closed_text(rel, text)[0]
         lead, rest = DRAFT.split("\n\n## Draft", 1)
         rest = "\n\n## Draft" + rest
-        kept = {"outcome": "**Outcome:** sent\n\n" + DRAFT, "done": "**Done:** yes\n" + DRAFT,
-                "posted": DRAFT.replace("\n\n## Draft", "\n**Posted:** https://x.example/1\n\n## Draft", 1),
-                "pr link": lead + " · PR #43 https://github.com/o/r/pull/43" + rest,
-                "markdown link": lead + ", [thread](https://example.slack.com/archives/C1/p9)" + rest,
-                "blank lines": "\n" + lead + "\n\n\n" + rest}
+        links = {"pr link": lead + " · PR #43 https://github.com/o/r/pull/43" + rest,
+                 "markdown link": lead + ", [thread](https://example.slack.com/archives/C1/p9)" + rest,
+                 "another channel": lead + " and https://example.slack.com/archives/COTHER/p9" + rest}
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        for name, text in links.items():  # after a send: another channel, or a post turned into a thread reply
+            with self.subTest(accepted=name):
+                self.assertEqual(status(text), "pending")
+        for action in ("rejected", "dismissed"):  # no send: a link at the end of a Destination that had one is a record
+            (self.tmp / rel).write_text(DRAFT)
+            self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": action, "note": "", "sha": self.sha(rel)})[0], 200)
+            for name, text in links.items():
+                with self.subTest(action=action, kept=name):
+                    self.assertEqual(status(text), action)
+            for name, text in {"words": lead + " then send to #ops https://x.example/2" + rest, "no link": lead + " thread" + rest,
+                               "not at the end": DRAFT.replace("Destination: ", "Destination: https://x.example/ops-channels ", 1),
+                               "another destination": DRAFT.replace("#team (C1)", "#ops (C2)")}.items():
+                with self.subTest(action=action, back=name):
+                    self.assertEqual(status(text), "pending")
+        # A Destination with no link gains none.
+        bare = self.put("slack/Bare.md", DRAFT.replace(lead, "Destination: #team", 1))
+        self.assertEqual(self.call("POST", "/api/decision", {"path": bare, "action": "rejected", "note": "", "sha": self.sha(bare)})[0], 200)
+        self.assertEqual(self.closed_text(bare, (self.tmp / bare).read_text().replace("#team", "#team https://x.example/t", 1))[0], "pending")
+
+    def test_only_record_lines_keep_a_closed_card_closed(self):
+        rel = "slack/[reply] fix.md"
+        base = DRAFT.replace("\n\n## Draft", "\n\n**Applied:** staging only.\n\n## Draft", 1)
+        (self.tmp / rel).write_text(base)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        status = lambda text: self.closed_text(rel, text)[0]
+        lead, rest = base.split("\n\n## Draft", 1)
+        rest = "\n\n## Draft" + rest
+        kept = {"outcome": "**Outcome:** sent\n\n" + base, "done": "**Done:** yes\n" + base, "moot": "**Moot:** x\n\n" + base,
+                "posted": lead + "\n**Posted:** https://x.example/1" + rest, "sent": lead + "\nSent: https://x.example/1" + rest,
+                "bold sent": lead + "\n**Sent:** 14:02" + rest, "blank lines": "\n" + lead + "\n\n\n" + rest,
+                "trailing spaces": lead.replace("staging only.", "staging only.  ") + rest}
         for name, text in kept.items():
             with self.subTest(kept=name):
                 self.assertEqual(status(text), "accepted")
-        back = {"draft section": DRAFT.replace("@Ana the fix", "@Ana The fix"),
-                "fence": DRAFT.replace("<@U9>", "<@U8>"),
-                "trailing text": DRAFT + "\nMore.\n",
+        back = {"draft section": base.replace("@Ana the fix", "@Ana The fix"),
+                "fence": base.replace("<@U9>", "<@U8>"),
+                "trailing text": base + "\nMore.\n",
                 "a note in the lead": lead + "\nAlso ping Bo." + rest,
-                "a record line with a new note": "**Resolved:** sent\nAlso ping Bo.\n\n" + DRAFT,
-                "another destination": DRAFT.replace("#team (C1)", "#ops (C2)"),
-                "a link plus words": lead + " then send to #ops https://x.example/2" + rest,
-                "words, no link": lead + " thread" + rest,
-                "a record line in the draft": DRAFT.replace("## Slack", "**Resolved:** sent\n\n## Slack"),
-                "a record line in lead code": "```\n**Resolved:** x\n```\n" + DRAFT}
+                "a record line with a new note": "**Resolved:** sent\nAlso ping Bo.\n\n" + base,
+                "a clicked record line changed": base.replace("staging only.", "staging and prod."),
+                "a clicked record line removed": base.replace("**Applied:** staging only.\n\n", ""),
+                "no colon form": lead + "\nSent as a DM to @bob instead of the channel." + rest,
+                "a record word, not its form": lead + "\n**Applied to:** prod" + rest,
+                "a record line in the draft": base.replace("## Slack", "**Resolved:** sent\n\n## Slack"),
+                "a record line in lead code": "```\n**Resolved:** x\n```\n" + base}
         for name, text in back.items():
             with self.subTest(back=name):
                 self.assertEqual(status(text), "pending")
@@ -493,31 +532,79 @@ class HirobaTest(unittest.TestCase):
         coded = self.put("slack/Coded.md", "Example:\n```\n**Done:** step 1\n```\n\n" + DRAFT)
         self.approve({"path": coded, "action": "accepted", "sha": self.sha(coded)})
         self.assertEqual(self.closed_text(coded, (self.tmp / coded).read_text().replace("step 1", "step 2"))[0], "pending")
-        # A Destination line that gains a link anywhere but at its end is another destination.
-        self.assertEqual(status(DRAFT.replace("Destination: ", "Destination: https://x.example/ops-channels ", 1)), "pending")
-        # A card with no section: its whole text may be what is sent, so nothing is kept.
-        plain = self.put("slack/Plain.md", "Hi team, the fix is in.\n")
-        self.approve({"path": plain, "action": "accepted", "sha": self.sha(plain)})
-        self.assertEqual(self.closed_text(plain, "**Resolved:** sent\n\nHi team, the fix is in.\n")[0], "pending")
+        # What parse() reads to send must be the same: a fence in the lead that parse() takes for the platform text.
+        fenced = self.put("slack/Fenced.md", "Destination: #team\n\n~~~\n## Draft (markdown)\nhi\n## Slack (mrkdwn)\n~~~\n```\nline1\nline2\n```\n\n## Notes\n\nx\n")
+        self.approve({"path": fenced, "action": "accepted", "sha": self.sha(fenced)})
+        self.assertEqual(self.closed_text(fenced, (self.tmp / fenced).read_text().replace("line1\nline2", "line1\n\nline2"))[0], "pending")
+        # A card whose lead may be the message: with no section at all, or with sections but no Draft or platform one.
+        for name, text in (("Plain", "Hi team, the fix is in.\n"), ("Notes", "Hi team, the fix is in.\n\n## Notes\n\nx\n")):
+            with self.subTest(lead_is_message=name):
+                card = self.put(f"slack/{name}.md", text)
+                self.approve({"path": card, "action": "accepted", "sha": self.sha(card)})
+                self.assertEqual(self.closed_text(card, "**Resolved:** sent\n\n" + text)[0], "pending")
         # SKILL.md says what an agent may add to a closed card, and nothing else.
         skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
         self.assertIn("- Don't edit a closed card (accepted, rejected, set aside with Not now, decided, read)", skill)
-        self.assertIn("Never touch its body or its platform text: any other edit makes it pending again", skill)
+        self.assertIn("never touch its body or its platform text: any other edit makes it pending again", skill)
+        self.assertIn("After an Accept, a record goes only in a lead `Sent:` or `**Resolved:**` line: leave the `Destination:` line as it was", skill)
         # Without the hub's snapshot of the clicked text, nothing is kept either.
-        (self.tmp / rel).write_text(DRAFT)
-        self.assertEqual(status("**Resolved:** sent\n\n" + DRAFT), "accepted")
+        (self.tmp / rel).write_text(base)
+        self.assertEqual(status("**Resolved:** sent\n\n" + base), "accepted")
         (self.tmp / ".review" / "versions" / f"{self.s.load_state()[rel]['sha']}.md").unlink()
-        self.assertEqual(status("**Resolved:** sent\n\n" + DRAFT), "pending")
+        self.assertEqual(status("**Done:** sent\n\n" + base), "pending")
         # A state whose sha is not a sha names no snapshot: never a path to another file (here the card itself).
         state = self.s.load_state()
         state[rel] = {**state[rel], "sha": "../../slack/[reply] fix"}
         (self.tmp / ".review" / "state.json").write_text(json.dumps(state))
         self.assertEqual(status((self.tmp / rel).read_text()), "pending")
 
+    def test_a_record_edit_is_read_as_the_card_is_and_an_odd_card_never_breaks_the_inbox(self):
+        rel = "slack/[reply] fix.md"
+        # A card that is not UTF-8 (cp1252): its snapshot is decoded as the card is, and the Inbox still answers.
+        raw = DRAFT.encode().replace(b"the fix is in, see https", b"caf\xe9 fix, see https")
+        (self.tmp / rel).write_bytes(raw)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        (self.tmp / rel).write_bytes(b"**Resolved:** x\n\n" + raw)
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        self.assertEqual(self.call("GET", "/", headers=self.PAGE_FETCH)[0], 200)
+        # CRLF: read as bytes on both sides, so a record edit is kept and a body edit is not.
+        (self.tmp / rel).write_bytes(DRAFT.replace("\n", "\r\n").encode())
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        crlf = (self.tmp / rel).read_bytes()
+        (self.tmp / rel).write_bytes(b"**Resolved:** x\r\n\r\n" + crlf)
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        (self.tmp / rel).write_bytes(crlf.replace(b"<@U9>", b"<@U8>"))
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+        # Any error while checking means not held: the card is pending, and the listing and a click still work.
+        (self.tmp / rel).write_bytes(b"**Resolved:** y\r\n\r\n" + crlf)
+        with mock.patch.object(sys.modules["hub.store"], "record_only", side_effect=RuntimeError("boom")):
+            self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+            self.assertEqual(self.call("GET", "/", headers=self.PAGE_FETCH)[0], 200)
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "q", "sha": self.sha(rel)})[0], 200)
+
+    def test_holds_is_remembered_per_text_and_bounded(self):
+        store = sys.modules["hub.store"]
+        rel = "slack/[reply] fix.md"
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        (self.tmp / rel).write_text("**Resolved:** x\n\n" + DRAFT)
+        store._HOLDS.clear()
+        calls = []
+        real = store.record_only
+        with mock.patch.object(store, "record_only", side_effect=lambda *a: calls.append(1) or real(*a)):
+            for _ in range(3):
+                self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        self.assertEqual(len(calls), 1)
+        with mock.patch.object(store, "_HOLDS_MAX", 2):
+            store._HOLDS.clear()
+            store._HOLDS.update({("a", 1): True, ("b", 2): True})
+            next(d for d in self.s.drafts() if d["rel"] == rel)
+            self.assertLessEqual(len(store._HOLDS), 2)
+
     def test_every_closing_click_survives_a_record_and_no_other_state_does(self):
         rel, dec = "slack/[reply] fix.md", "decisions/[decision] pr 7.md"
         rep = self.put("reports/Read me.md", "**TL;DR:** short.\n\n## Analysis\n\nBody.\n")
-        cases = [(rel, DRAFT, "rejected", "", "rejected"), (rel, DRAFT, "dismissed", "", "dismissed"),
+        cases = [(rel, DRAFT, "accepted", "", "accepted"), (rel, DRAFT, "rejected", "", "rejected"), (rel, DRAFT, "dismissed", "", "dismissed"),
                  (dec, CARD, "chose", "a", "decided"), (rep, (self.tmp / rep).read_text(), "read", "", "read"),
                  (rel, DRAFT, "refresh", "", "pending"), (rel, DRAFT, "dismissed", "after the call", "pending"),
                  (rel, DRAFT, "asked", "why?", "pending")]
@@ -530,18 +617,25 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_card_resolved_before_any_click_is_cleared_once(self):
         rel = "decisions/Overtaken.md"
-        (self.tmp / rel).write_text("**Outcome:** moot, merged upstream.\n\nDestination: x\n\n## Decision\n\n- **(a) One.** x\n- **(b) Two.** y\n")
+        text = "**Outcome:** moot, merged upstream.\n\nDestination: https://github.com/o/r/pull/8\n\n## Decision\n\n- **(a) One.** x\n- **(b) Two.** y\n"
+        (self.tmp / rel).write_text(text)
         today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
         self.assertIn("Already resolved, clear when you like (1)", today)
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
         self.assertNotIn("Already resolved", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
-        # The agent adds the upstream link afterwards: the clear sticks.
-        text = (self.tmp / rel).read_text().replace("upstream.", "upstream: https://github.com/o/r/pull/9").replace(
-            "Destination: x", "Destination: x PR https://github.com/o/r/pull/9")
-        status, _, today = self.closed_text(rel, text)
+        # The agent adds the upstream link afterwards, on a record line of its own and on the Destination line: the clear sticks.
+        status, _, today = self.closed_text(rel, "**Done:** https://github.com/o/r/pull/9\n" + text.replace("pull/8\n", "pull/8 PR https://github.com/o/r/pull/9\n", 1))
         self.assertEqual(status, "dismissed")
         self.assertNotIn("Already resolved", today)
         self.assertNotIn(f"data-path='{rel}'", today)
+        # A question on it now follows that Not now: it waits for the agent, and still answers a blocker (aside).
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "and?", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual({k: self.s.load_state()[rel].get(k) for k in ("status", "aside")}, {"status": "waiting", "aside": True})
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        (self.tmp / rel).write_text(text)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
+        # Its own Outcome line was in the text cleared: rewriting it brings the card back.
+        self.assertEqual(self.closed_text(rel, text.replace("upstream.", "upstream: https://github.com/o/r/pull/9"))[0], "pending")
 
     def test_old_closed_cards_given_links_in_bulk_stay_closed(self):
         rels = []

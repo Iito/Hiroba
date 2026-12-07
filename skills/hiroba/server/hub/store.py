@@ -111,25 +111,41 @@ CLOSING = ("accepted", "rejected", "dismissed", "decided", "read")
 _SHA_HEX = re.compile(r"[0-9a-f]{64}")
 
 
-def holds(s: dict | None, data: bytes) -> bool:
+_HOLDS: dict = {}  # (state sha, status, card, file sha) -> holds(): a listing asks for every card each time
+_HOLDS_MAX = 512
+
+
+def holds(s: dict | None, data: bytes, rel: str = "") -> bool:
     """Whether a card's state `s` still counts for its text `data`: the text it was clicked on, or, for a closing
-    click, that text plus record lines only (drafts.record_only: a lead Resolved/Outcome/Done line, a Sent line, links
-    added to the Destination line). The clicked text comes from the hub's own snapshot; without it nothing is kept."""
+    click, that text plus records only (drafts.record_only). The clicked text is the hub's own snapshot, read and
+    decoded as the card is; `rel` (the card) says whether an Accept in its folder sends the text, and without it the
+    card is taken to send. Never raises: a snapshot missing or unreadable, or any other error, means not held, so
+    the card is pending (fail closed)."""
     if not s:
         return False
-    h = str(s.get("sha") or "")
-    if h == sha(data):
-        return True
-    if s.get("status") not in CLOSING or not _SHA_HEX.fullmatch(h):
+    try:
+        h, now = str(s.get("sha") or ""), sha(data)
+        if h == now:
+            return True
+        if s.get("status") not in CLOSING or not _SHA_HEX.fullmatch(h):
+            return False
+        key = (h, s.get("status"), rel, now)
+        if key not in _HOLDS:
+            top = rel.split("/", 1)[0] if "/" in rel else ""
+            sends = not (top == "decisions" or (top and card_type(top) in ("reports", "findings")))
+            old = (VERSIONS / f"{h}.md").read_bytes().decode("utf-8", errors="replace")
+            if len(_HOLDS) >= _HOLDS_MAX:
+                _HOLDS.clear()
+            _HOLDS[key] = record_only(old, data.decode("utf-8", errors="replace"), str(s.get("status")), sends)
+        return _HOLDS[key]
+    except Exception:  # noqa: BLE001 - one odd card must not take a listing or a click down
         return False
-    old = version_text(h)
-    return bool(old) and record_only(old, data.decode("utf-8", errors="replace"))
 
 
 def status_of(state: dict, rel: str, data: bytes) -> str:
     # A decision only counts for the text it was made on; any other edit makes it pending again (holds).
     s = state.get(rel)
-    if not holds(s, data):
+    if not holds(s, data, rel):
         return "pending"
     return s["status"]
 
@@ -387,7 +403,7 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         if not item and action in CLICKS:
             # A text that only gained record lines is the version that was approved: a second click on it is a replay
             # or refused, as on the same sha, so an Accept is never given twice for one send.
-            same = held.get("sha") if held.get("sha") != entry["sha"] and holds(held, data) else entry["sha"]
+            same = held.get("sha") if held.get("sha") != entry["sha"] and holds(held, data, rel) else entry["sha"]
             prior = _replay(held, rel, action, note, same)
             if prior is not None:
                 return prior or None
@@ -401,11 +417,11 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             state[key] = {"status": _status(action, note), "note": note, "sha": entry["sha"], "ts": entry["ts"]}
             if state[key]["status"] == "waiting":
                 state[key]["action"] = action
-        elif action == "asked" and not item and (held.get("sha") != entry["sha"] or held.get("status") in ASK_SETS_ASIDE):
+        elif action == "asked" and not item and (not holds(held, data, rel) or held.get("status") in ASK_SETS_ASIDE):
             # A question on the whole card sets it aside until the agent answers: its rewrite (a new sha) makes it
             # pending again (status_of), and so does Reopen. A question on one finding leaves the finding as it is.
             state[key] = {"status": "waiting", "note": note, "sha": entry["sha"], "ts": entry["ts"], "action": action}
-            if held.get("sha") == entry["sha"] and (held.get("status") == "dismissed" or answers_aside(held)):
+            if holds(held, data, rel) and (held.get("status") == "dismissed" or answers_aside(held)):
                 state[key]["aside"] = True  # it follows a Not now on this text: still the reviewer's answer
         elif action == "reopened":
             state.pop(key, None)
