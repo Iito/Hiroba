@@ -23,7 +23,7 @@ import webpush  # webpush.py next to serve.py: notifications to the reviewer's d
 import board  # board.py next to serve.py: the session-board core, shared with the CLI
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 import sessionlog  # sessionlog.py next to serve.py: per-session details and history
-from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
+from hub import config, metrics, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
 from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
@@ -373,6 +373,9 @@ class Handler(BaseHTTPRequestHandler):
     # Reads that agents make as well as the pages, so a key or a signed-in browser. The agent API (AGENT_PATHS and
     # the reference) is in this class too; its handlers then hold it to the key where only an agent may act.
     SHARED_GETS = {"/api/settings", "/api/update", "/api/listening", "/api/sha"}
+    # Reads for the reviewer alone: a signed-in browser, or a program on the hub's own machine (board.py metrics there).
+    # An agent key never opens them: the numbers say how the reviewer works.
+    REVIEWER_GETS = {"/api/metrics"}
 
     def browser_ok(self) -> bool:
         """A browser the reviewer signed in. A hub with no passcode has no one to sign in, so only this machine
@@ -387,6 +390,15 @@ class Handler(BaseHTTPRequestHandler):
         /login, anything else gets 401."""
         if path in self.OPEN_PATHS or (get and path.startswith("/_static/")):
             return True
+        if path in self.REVIEWER_GETS:
+            if get and config.DEV and self.is_local():  # a dev hub answers no agent or program, as for the agent API
+                self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+                return False
+            if get and (self.browser_ok() or self.is_local()):
+                return True
+            self.send(403, b"Only the signed-in reviewer, or the hub's own machine, can read this: an agent key does not.",
+                      "text/plain")
+            return False
         shared = is_agent_path(path) or (get and path in self.SHARED_GETS)
         if shared and config.DEV and self.is_local():
             # A dev hub answers no agent: not even this machine's own, which with no passcode would pass as the
@@ -526,6 +538,14 @@ class Handler(BaseHTTPRequestHandler):
             if code == 302:
                 return self.send(302, b"", "text/plain", {"Location": where})
             return self.send(code, body)
+        if url.path == "/api/metrics":  # admit() let only the reviewer or this machine in
+            try:
+                days = float(urllib.parse.parse_qs(url.query).get("days", ["30"])[0])
+            except ValueError:
+                days = -1
+            if not 1 <= days <= 3650:  # also refuses nan and inf
+                return self.send(400, b"bad request: days is a number from 1 to 3650", "text/plain")
+            return self.send_json(200, metrics.report(days))
         if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
             if not self.token_ok():
                 return
@@ -802,6 +822,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
+            if path == "/api/decision" and body.get("action") in SIGNAL and SHA_HEX.fullmatch(str(body.get("sha") or "")):
+                # metrics: a click the card's rewrite overtook. Only a known action and a real sha: both come from the
+                # request, so anything else could be text.
+                metrics.log("click.stale", path=rel.as_posix(), sha=body["sha"], now_sha=sha(data), action=body["action"],
+                            by="reviewer")
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
             bad = self.report_click(rel, data, body["action"], note)
@@ -810,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             # "confirmed" in the log means the hub held this version to Confirm prod go and got it, nothing less
             got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
             if got is None:
+                metrics.log("click.refused", path=rel.as_posix(), sha=sha(data), action=body["action"], by="reviewer")
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
             if got.get("replay") and got.get("sha") != sha(data):
                 # The approval is for an earlier text, to which the agent only added a record: never a receipt that
@@ -887,8 +913,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "verdict" and note.split("|", 1)[0].strip().lower() not in VERDICT_WORDS:
             return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
         if body.get("sha") != fin["sha"]:
+            if SHA_HEX.fullmatch(str(body.get("sha") or "")):  # the action is checked above; the sha must be one too
+                metrics.log("click.stale", path=rel.as_posix(), item=item, sha=body["sha"], now_sha=fin["sha"], action=action,
+                            by="reviewer")
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
         if not record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"], once=action == "verdict"):
+            metrics.log("click.refused", path=rel.as_posix(), item=item, sha=fin["sha"], action=action, by="reviewer")
             return self.send(409, b"already decided: undo first", "text/plain")
         self.send(200, b"ok", "text/plain")
 
@@ -1404,6 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
             board.write(SESSIONS / f"{sid}.json", beat)
             sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))  # optional details, never the prompt
             sessionlog.life(ROOT, rec["id"], state != "ended", new="new" in events)
+            metrics.note_state(rec["id"], state, beat["ts"])
             if beat["event"] == "UserPromptSubmit":
                 sessionlog.bump(ROOT, rec["id"], "turns")
             fold_merged()
@@ -1518,6 +1549,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(409, b"a draft with that title already exists", "text/plain")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content.replace("\r\n", "\n").encode())
+        metrics.note_post(rel.as_posix(), sha(content.replace("\r\n", "\n").encode()), rec["id"] if rec else "")
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
@@ -1630,6 +1662,7 @@ class Handler(BaseHTTPRequestHandler):
                 view = f"<div class='card'><h3>Notes</h3>{md(extra)}</div>" + view
 
         snapshot(relp, data)
+        metrics.note_view(relp, sha(data))  # the reviewer opened this version's page (logged once per version)
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)

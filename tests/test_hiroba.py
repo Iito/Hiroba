@@ -1982,6 +1982,480 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(ticks(), 2)
         self.assertIn("→ alpha</span>", self.call("GET", "/")[1])
 
+    # ---------- wait-time metrics (.review/metrics.jsonl, hub/metrics.py) ----------
+
+    def metric_events(self, ev=None):
+        got = self.s.metrics.metricslog.read(self.tmp)
+        return [e for e in got if ev is None or e["ev"] == ev]
+
+    def test_metrics_lines_hold_ids_and_times_never_text_and_writing_never_fails(self):
+        ml = self.s.metrics.metricslog
+        self.assertTrue(ml.log(self.tmp, "click.pickup", session="ab12", line=3, path="slack/x.md", note="secret note",
+                               body="secret body", text="secret text", prompt="secret prompt", token="secret token"))
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        self.assertNotIn("secret", raw)
+        e = json.loads(raw)
+        self.assertEqual(sorted(e), ["ev", "line", "path", "session", "ts"])
+        self.assertTrue(datetime.fromisoformat(e["ts"]))
+        # A root it cannot write to: False, never an exception.
+        blocked = self.tmp / "a-file"
+        blocked.write_text("x")
+        self.assertFalse(ml.log(blocked, "hub.start"))
+        # Past the size bound the log moves to metrics.jsonl.1 (one old file kept) and starts again; read() sees both.
+        with mock.patch.object(ml, "MAX_BYTES", 400):
+            for i in range(20):
+                ml.log(self.tmp, "msg.pickup", session="ab12", msg=i)
+        files = sorted(p.name for p in (self.tmp / ".review").glob("metrics.jsonl*"))
+        self.assertEqual(files, ["metrics.jsonl", "metrics.jsonl.1"])
+        self.assertLessEqual((self.tmp / ".review" / "metrics.jsonl").stat().st_size, 400)
+        msgs = [e["msg"] for e in self.metric_events("msg.pickup")]
+        self.assertEqual(msgs, list(range(msgs[0], 20)))
+        self.assertGreater(len(msgs), 3)
+
+    def test_metrics_switch_off_stops_writing_and_reading_still_works(self):
+        ml = self.s.metrics.metricslog
+        self.assertTrue(self.s.load_settings()["features"]["metrics"])  # on by default
+        self.assertIn("Wait-time metrics", self.call("GET", "/settings/features")[1])
+        self.assertTrue(ml.log(self.tmp, "hub.start"))
+        self.assertEqual(self.call("POST", "/api/settings", {"features": {"metrics": False}})[0], 200)
+        self.assertFalse(ml.log(self.tmp, "hub.stop"))
+        self.s.metrics.note_view("slack/[reply] fix.md", "0" * 64)
+        self.assertEqual([e["ev"] for e in self.metric_events()], ["hub.start"])
+        d = self.api("/api/metrics?days=7")
+        self.assertFalse(d["logging"])
+        self.assertEqual(d["metrics_from"], self.metric_events()[0]["ts"])
+        self.call("POST", "/api/settings", {"features": {"metrics": True}})
+        self.assertTrue(ml.log(self.tmp, "hub.stop"))
+
+    def test_metrics_a_pickup_is_logged_once_the_sessions_cursor_passes_the_line(self):
+        mine, free = "decisions/[decision] pr 7.md", "slack/[reply] fix.md"
+        a, b = self.named("alpha", "beta")
+        self.s.set_owner(mine, "alpha", owner_id=a)
+        # A first cursor passes nothing: there is no earlier place it moved from.
+        self.api("/api/wait?as=alpha&after=0&mafter=0&timeout=0")
+        self.api("/api/wait?as=beta&after=0&mafter=0&timeout=0")
+        for rel in (mine, free):
+            self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "secret note", "sha": self.sha(rel)})
+        self.s.post_message({"id": a, "name": "alpha"}, {"id": b, "name": "beta"}, "secret body")
+        self.s.post_message({"id": a, "name": "alpha"}, {"id": "*", "name": "*"}, "secret broadcast")
+        self.assertEqual(self.metric_events("click.pickup"), [])
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")  # beta read both click lines, but line 1 is alpha's card
+        got = [(e["session"], e["line"], e["path"], e["action"]) for e in self.metric_events("click.pickup")]
+        self.assertEqual(got, [(b, 2, free, "asked")])
+        self.assertEqual([(e["session"], e["msg"], e["to"]) for e in self.metric_events("msg.pickup")], [(b, 1, "direct"), (b, 2, "*")])
+        self.api("/api/wait?as=alpha&after=2&mafter=2&timeout=0")  # alpha: both clicks; its own broadcast is not mail
+        got = [(e["session"], e["line"]) for e in self.metric_events("click.pickup")]
+        self.assertEqual(got, [(b, 2), (a, 1), (a, 2)])
+        self.assertEqual(len(self.metric_events("msg.pickup")), 2)
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")  # the same cursor again: nothing new
+        self.assertEqual(len(self.metric_events("click.pickup")), 3)
+        # A session whose first poll the hub sees already stands past both lines (an agent that kept its cursor
+        # through a hub's polls.json reset): when it read them is unknown, so nothing is logged for it.
+        self.s.POLLS.unlink()
+        self.api("/api/wait?as=beta&after=2&mafter=2&timeout=0")
+        self.assertEqual((len(self.metric_events("click.pickup")), len(self.metric_events("msg.pickup"))), (3, 2))
+        e = self.metric_events("click.pickup")[0]
+        self.assertEqual(e["click_ts"], self.log()[1]["ts"])
+        self.assertEqual(e["sha"], self.log()[1]["sha"])
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        self.assertNotIn("secret", raw)
+        # The reader: a click counts once, at its first pickup; the direct message and the broadcast's one reader.
+        d = self.s.metrics.report(30)
+        self.assertEqual((d["click_to_pickup"]["count"], d["message_to_pickup"]["count"], d["broadcast_to_pickup"]["count"]),
+                         (2, 1, 1))
+        # /api/inbox moves the message cursor the same way.
+        self.s.post_message({"id": b, "name": "beta"}, {"id": a, "name": "alpha"}, "hi")
+        self.api("/api/inbox?as=alpha&after=2&timeout=0")  # its first cursor since the reset above
+        self.api("/api/inbox?as=alpha&after=3&timeout=0")
+        self.assertEqual(self.metric_events("msg.pickup")[-1]["session"], a)
+        self.assertEqual(self.metric_events("msg.pickup")[-1]["msg"], 3)
+
+    def test_metrics_card_post_view_seen_and_gone(self):
+        m = self.s.metrics
+        m.watch_once()  # the first scan: cards the hub has no version of yet are seen now
+        self.assertEqual(sorted(e["path"] for e in self.metric_events("card.seen")),
+                         ["decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md", "slack/[reply] fix.md"])
+        rel = "slack/[reply] fix.md"
+        for _ in range(2):  # the page, opened twice: one view of this version
+            self.assertEqual(self.call("GET", "/" + urllib.parse.quote(rel))[0], 200)
+        self.call("GET", "/")  # the Inbox lists it: not a view
+        views = self.metric_events("card.view")
+        self.assertEqual([(e["path"], e["sha"], e["by"]) for e in views], [(rel, self.sha(rel), "reviewer")])
+        (self.tmp / rel).write_text(DRAFT + "\nmore\n")
+        self.call("GET", "/" + urllib.parse.quote(rel))
+        self.assertEqual(len(self.metric_events("card.view")), 2)  # a new version is a new view
+        # Posted over the API: logged at the post, and the scan doesn't log it again.
+        self.s.config.TOKEN = "secret-abc"
+        code, d = self.agent("POST", "/api/draft", {"platform": "github", "title": "Mine", "content": "## Draft\n\nhi", "as": "laptop"})
+        self.assertEqual(code, 201)
+        post = self.metric_events("card.post")
+        self.assertEqual([(e["path"], e["sha"], e["session"]) for e in post], [("github/Mine.md", self.sha("github/Mine.md"), d["owner_id"])])
+        (self.tmp / "slack" / "direct.md").write_text("## Draft\n\nwritten by hand")  # an agent writing the file itself
+        m.watch_once()
+        self.assertEqual([e["path"] for e in self.metric_events("card.seen")][3:], ["slack/direct.md"])
+        # Gone: logged by the scan that notices, with its last sha and last card-wide action.
+        self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "", "sha": self.sha(rel)})
+        last = self.sha(rel)
+        (self.tmp / rel).unlink()
+        (self.tmp / "slack" / "direct.md").unlink()
+        m.watch_once()
+        gone = {e["path"]: e for e in self.metric_events("card.gone")}
+        self.assertEqual((gone[rel]["sha"], gone[rel]["last"]), (last, "accepted"))
+        self.assertNotIn("last", gone["slack/direct.md"])
+        m.watch_once()
+        self.assertEqual(len(self.metric_events("card.gone")), 2)
+
+    def test_metrics_overtaken_clicks_are_logged_without_their_note(self):
+        rel = "slack/[reply] fix.md"
+        old = self.sha(rel)
+        (self.tmp / rel).write_text(DRAFT + "\nrewritten\n")
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "secret", "sha": old})[0], 409)
+        e = self.metric_events("click.stale")[0]
+        self.assertEqual((e["path"], e["sha"], e["now_sha"], e["action"], e["by"]), (rel, old, self.sha(rel), "accepted", "reviewer"))
+        dec = "decisions/[decision] pr 7.md"
+        self.assertEqual(self.call("POST", "/api/decision", {"path": dec, "action": "chose", "note": "a", "sha": self.sha(dec)})[0], 200)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": dec, "action": "rejected", "note": "secret", "sha": self.sha(dec)})[0], 409)
+        self.assertEqual([(e["path"], e["action"]) for e in self.metric_events("click.refused")], [(dec, "rejected")])
+        self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
+        d = self.s.metrics.report(1)
+        self.assertEqual((d["overtaken"]["stale_clicks"], d["overtaken"]["refused_clicks"]), (1, 1))
+
+    def test_metrics_session_state_blocker_and_claim_changes(self):
+        self.s.config.TOKEN = "secret-abc"
+        sid = self.hub_id("s1", name="remote-a")  # idle
+        for state in ("idle", "working", "working", "waiting", "ended"):
+            self.agent("POST", "/api/beat", {"sid": "s1", "name": "remote-a", "state": state})
+        got = [(e["session"], e["state"], e.get("prev")) for e in self.metric_events("session.state")]
+        self.assertEqual(got, [(sid, "idle", None), (sid, "working", "idle"), (sid, "waiting", "working"), (sid, "ended", "waiting")])
+        # A heartbeat file the local hook wrote: seen through the sync, at the beat's own time.
+        when = int(time.time()) - 100
+        self.beat("local-b", state="waiting", ts=when)
+        self.s.board_data()
+        self.s.board_data()
+        loc = [e for e in self.metric_events("session.state") if e["session"] != sid]
+        self.assertEqual([(e["state"], e["ts"]) for e in loc], [("waiting", self.s.metrics.metricslog.iso(when))])
+        # A blocker: set and cleared, never its text; a second status with the same blocker is no change.
+        for body in ({"blocker": "secret blocker"}, {"blocker": "secret blocker", "task": "t"}, {"clear_blocker": True}):
+            self.assertEqual(self.agent("POST", "/api/status", {"as": "remote-a", **body})[0], 200)
+        self.assertEqual([e["state"] for e in self.metric_events("session.blocker")], ["set", "cleared"])
+        # Claims: taken, refused, released, and one that ran out before someone else took it.
+        card = {"card": "decisions/[decision] pr 7.md"}
+        self.agent("POST", "/api/claim", {**card, "as": "remote-a"})
+        self.agent("POST", "/api/claim", {**card, "as": "remote-b"})
+        self.agent("POST", "/api/release", {**card, "as": "remote-a"})
+        self.agent("POST", "/api/claim", {**card, "as": "remote-a"})
+        f = self.s.board.claim_file(self.tmp, card["card"])
+        c = json.loads(f.read_text())
+        c["expires"] = int(time.time()) - 100
+        f.write_text(json.dumps(c))
+        self.agent("POST", "/api/claim", {**card, "as": "remote-b"})
+        evs = [(e["ev"], e["card"]) for e in self.metric_events() if e["ev"].startswith("claim.")]
+        self.assertEqual([x[0] for x in evs], ["claim.taken", "claim.refused", "claim.released", "claim.taken", "claim.expired", "claim.taken"])
+        self.assertEqual(self.metric_events("claim.expired")[0]["ts"], self.s.metrics.metricslog.iso(c["expires"]))
+        # A claim left to run out is logged by the watcher at its expiry; the reader counts one per claim. One that
+        # ran out before this hub started is a leftover file: not logged at all (it would date the log back).
+        c = json.loads(f.read_text())
+        c["expires"] = int(time.time()) - 50
+        f.write_text(json.dumps(c))
+        self.s.metrics._BOOT[0] = time.time()
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 1)
+        self.s.metrics._BOOT[0] = time.time() - 3600
+        self.s.metrics.scan_claims(time.time())
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 2)
+        self.s.metrics._EXPIRED.clear()  # a restarted hub logs the same run-out claim again: the reader keeps one
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 3)
+        self.assertEqual(self.s.metrics.report(1)["claims"], {"taken": 3, "refused": 1, "released": 1, "expired": 2})
+        self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
+
+    def test_metrics_periods_with_no_agent_listening(self):
+        m, L = self.s.metrics, self.s.LISTENERS
+        m.listen_check(now=1000)  # nobody has polled since the hub started
+        m.listener_arrives(now=1010)
+        L["x"] = {"active": 1, "ts": 1010}
+        m.listen_check(now=1015)  # someone polls: nothing
+        L["x"] = {"active": 0, "ts": 1020}
+        m.listen_check(now=1050)  # within the minute a poll still counts for
+        m.listener_arrives(now=1100)  # a gap no watcher pass saw: logged whole, from its exact start
+        L["x"] = {"active": 0, "ts": 1150}
+        m.listen_check(now=1300)
+        m.listen_check(now=1400)
+        m.listener_arrives(now=1500)
+        got = [(e["ev"], e["ts"]) for e in self.metric_events()]
+        iso = m.metricslog.iso
+        self.assertEqual(got, [("listen.none", iso(1000)), ("listen.back", iso(1010)), ("listen.none", iso(1080)),
+                               ("listen.back", iso(1100)), ("listen.none", iso(1210)), ("listen.back", iso(1500))])
+        d = m.compute([], [], self.metric_events(), 2000, 1)
+        self.assertEqual((d["no_listener"]["total_s"], d["no_listener"]["periods"]["count"], d["no_listener"]["now"]), (320, 3, False))
+        # A real long poll ends a period the same way.
+        L.clear()
+        m.listen_check(now=time.time() - 5)
+        self.api("/api/wait?after=0&timeout=0")
+        self.assertEqual(self.metric_events()[-1]["ev"], "listen.back")
+
+    def test_metrics_api_is_for_the_reviewer_or_this_machine_never_an_agent_key(self):
+        self.assertEqual(self.call("GET", "/api/metrics")[0], 200)  # board.py metrics on the hub's own machine
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6", headers=key)[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6")[0], 403)
+        cookie = self.signed_in()
+        self.assertEqual(self.call("GET", "/api/metrics?days=7", ip="10.0.0.6", headers=cookie)[0], 200)
+        self.assertEqual(self.call("GET", "/api/metrics", headers=self.PAGE_FETCH)[0], 403)  # this machine's browser, signed out
+        self.assertEqual(self.call("GET", "/api/metrics", headers={**self.PAGE_FETCH, **cookie})[0], 200)
+        self.assertEqual(self.call("GET", "/api/metrics", headers=key)[0], 200)  # a program here, key or not
+        self.assertEqual(self.call("POST", "/api/metrics", {}, ip="10.0.0.6", headers=cookie)[0], 403)
+        for q in ("days=0", "days=0.5", "days=x", "days=-3", "days=5000", "days=nan", "days=1e400"):
+            self.assertEqual(self.call("GET", "/api/metrics?" + q)[0], 400, q)
+        self.assertEqual(self.call("GET", "/api/metrics?days=1.5")[0], 200)
+
+    def test_metrics_api_through_a_proxy_or_with_forwarding_headers_is_never_this_machine(self):
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.proxied()
+        # Through the trusted proxy, an X-Real-IP of 127.0.0.1 is another machine, with the key or without.
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="127.0.0.1")[0], 403)
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="127.0.0.1", **key)[0], 403)
+        # From loopback with a forwarding header: a tunnel or proxy on this host relayed it.
+        self.assertEqual(self.call("GET", "/api/metrics", headers={"X-Forwarded-For": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", headers={"X-Forwarded-For": "1.2.3.4", **key})[0], 403)
+        # An agent key from another machine: refused here, while the reads agents make still answer it.
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.9", headers=key)[0], 403)
+        self.assertEqual(self.call("GET", "/api/settings", ip="10.0.0.9", headers=key)[0], 200)
+        # The signed-in reviewer through the proxy, over HTTPS: yes.
+        cookie = self.signed_in()
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="10.0.0.5", **cookie)[0], 200)
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="10.0.0.5")[0], 403)
+        # A dev hub answers no program, as for the agent API; its signed-in reviewer still reads it.
+        self.s.config.DEV = True
+        self.assertEqual(self.call("GET", "/api/metrics")[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", headers={**self.PAGE_FETCH, **cookie})[0], 200)
+
+    def test_metrics_numbers_are_count_median_and_p90_per_wait(self):
+        iso = self.s.metrics.metricslog.iso
+        T = datetime(2026, 12, 1, 12, 0).timestamp()
+        at = lambda s: iso(T + s)
+        versions = [{"ts": at(0), "path": "A", "sha": "a1"}, {"ts": at(600), "path": "A", "sha": "a2"},
+                    {"ts": at(100), "path": "B", "sha": "b1"}, {"ts": at(0), "path": "C", "sha": "c1"},
+                    {"ts": at(70), "path": "C", "sha": "c2"}, {"ts": iso(T - 3 * 86400), "path": "Old", "sha": "o1"},
+                    {"ts": at(-500), "path": "A", "sha": "a0"}]  # an earlier card under A's name, gone at -10
+        decisions = [{"ts": at(300), "path": "A", "action": "refresh", "note": "", "sha": "a1"},
+                     {"ts": at(900), "path": "A", "action": "accepted", "note": "", "sha": "a2"},
+                     {"ts": at(200), "path": "B", "action": "asked", "note": "why?", "sha": "b1"},
+                     {"ts": at(800), "path": "B", "action": "chose", "note": "a", "sha": "b2"},
+                     {"ts": at(850), "path": "B", "item": "F1", "action": "verdict", "note": "fix", "sha": "f"},
+                     {"ts": iso(T - 3 * 86400 + 60), "path": "Old", "action": "accepted", "note": "", "sha": "o1"}]
+        ev = lambda s, name, **f: {"ts": at(s), "ev": name, **f}
+        events = [ev(-10, "card.gone", path="A", sha="a0"), ev(500, "card.post", path="B", sha="b2"), ev(60, "card.view", path="A", sha="a1"),
+                  ev(520, "card.view", path="B", sha="b2"), ev(50, "card.view", path="C", sha="c1"),
+                  ev(960, "card.gone", path="A", sha="a2", last="accepted"),
+                  ev(930, "click.pickup", session="s1", line=2, click_ts=at(900), path="A", sha="a2"),
+                  ev(990, "click.pickup", session="s2", line=2, click_ts=at(900), path="A", sha="a2"),
+                  ev(45, "msg.pickup", session="s2", msg=1, msg_ts=at(0), to="direct"),
+                  ev(10, "msg.pickup", session="s1", msg=2, msg_ts=at(0), to="*"),
+                  ev(20, "msg.pickup", session="s2", msg=2, msg_ts=at(0), to="*"),
+                  ev(100, "session.state", session="s1", state="waiting"), ev(160, "session.state", session="s1", state="working"),
+                  ev(200, "session.blocker", session="s1", state="set"), ev(500, "session.blocker", session="s1", state="cleared"),
+                  ev(950, "session.state", session="s2", state="waiting")]
+        d = self.s.metrics.compute(versions, decisions, events, T + 1000, 1)
+        st = lambda n, med, p90: {"count": n, "median": med, "p90": p90}
+        self.assertEqual(d["posted_to_view"], st(3, 50, 60))
+        self.assertEqual(d["posted_to_click"], {"all": st(4, 300, 300), "accepted": st(1, 300, 300), "asked": st(1, 100, 100),
+                                                "chose": st(1, 300, 300), "refresh": st(1, 300, 300)})
+        # The first session to pick it up; the four other clicks since logging began were never picked up.
+        self.assertEqual(d["click_to_pickup"], {**st(1, 30, 30), "not_picked_up": 4})
+        self.assertEqual(d["message_to_pickup"], st(1, 45, 45))
+        self.assertEqual(d["broadcast_to_pickup"], st(2, 15, 20))
+        self.assertEqual(d["approved_to_gone"], st(1, 60, 60))
+        self.assertEqual(d["asked_to_answer"], st(1, 300, 300))
+        self.assertEqual(d["rounds"], {**st(2, 2, 2), "cards": 2, "rework_share": 0.5})
+        self.assertEqual(d["overtaken"], {"stale_clicks": 0, "refused_clicks": 0, "rewritten_after_view": 1})
+        self.assertEqual(d["sessions"]["s1"], {"waiting_s": 60, "blocked_s": 300, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["sessions"]["s2"], {"waiting_s": 50, "blocked_s": 0, "waiting_now": True, "blocked_now": False})
+        self.assertEqual(d["metrics_from"], at(-10))
+        # Before this release there is no metrics log: card to click still comes from the old logs, over any window.
+        old = self.s.metrics.compute(versions, decisions, [], T + 1000, 10)
+        self.assertEqual(old["posted_to_click"]["accepted"]["count"], 2)  # Old's, three days back, and A's
+        self.assertEqual((old["metrics_from"], old["click_to_pickup"]["count"]), (None, 0))
+        self.assertEqual(self.s.metrics.stat([5, 1, 3, 2]), st(4, 2, 5))  # an even count: the middle two averaged
+        text = self.s.board.format_metrics(d)
+        self.assertIn("posted to first click: 4, median 5m, p90 5m", text)
+        self.assertIn("versions per round, up to a final click: 2, median 2, p90 2; rejected or update requested: 50%", text)
+        self.assertIn("s2: blocked -", text.replace("blocked 0s", "blocked -"))
+        self.assertIn("waiting 50s (now)", text)
+
+    def test_metrics_stretches_close_at_the_end_of_a_session_or_after_its_silence(self):
+        m = self.s.metrics
+        iso = m.metricslog.iso
+        T = 1_800_000_000
+        ev = lambda s, name, sid, state: {"ts": iso(T + s), "ev": name, "session": sid, "state": state}
+        evs = [ev(0, "session.blocker", "s1", "set"), ev(60, "session.state", "s1", "ended"),
+               ev(0, "session.blocker", "s2", "set"), ev(0, "session.state", "s2", "waiting"),
+               ev(90, "session.state", "s2", "forgotten"),
+               ev(0, "session.state", "s3", "waiting")]  # crashed: no beat after this one
+        d = m.compute([], [], evs, T + 5 * 86400, 30)["sessions"]
+        self.assertEqual(d["s1"], {"waiting_s": 0, "blocked_s": 60, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["s2"], {"waiting_s": 90, "blocked_s": 90, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["s3"], {"waiting_s": 3 * 86400, "blocked_s": 0, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(m.compute([], [], evs, T + 5 * 86400, 30, silence=86400)["sessions"]["s3"]["waiting_s"], 86400)
+        # A session with nothing in the window is not listed.
+        old = [{"ts": iso(T - 100 * 86400), "ev": "session.state", "session": "old", "state": "idle"}]
+        self.assertEqual(m.compute([], [], old, T, 30)["sessions"], {})
+        # The watcher reads local heartbeat files itself: no page needs to be open.
+        self.beat("local-c", state="waiting")
+        m.watch_once()
+        self.assertEqual([e["state"] for e in self.metric_events("session.state")], ["waiting"])
+
+    def test_metrics_rounds_restart_after_every_final_click(self):
+        m = self.s.metrics
+        iso = m.metricslog.iso
+        T = 1_800_000_000
+        rel = "reports/status.md"
+        ver = [{"ts": iso(T + i * 3600), "path": rel, "sha": f"v{i}"} for i in range(10)]
+        dec = [{"ts": iso(T + i * 3600 + 60), "path": rel, "action": "read", "note": "", "sha": f"v{i}"} for i in range(10)]
+        d = m.compute(ver, dec, [], T + 11 * 3600, 30)["rounds"]
+        self.assertEqual(d, {"count": 10, "median": 1, "p90": 1, "cards": 10, "rework_share": 0.0})
+        # Sent back for an update, then rewritten and accepted: one round of two versions, counted as rework. A Not
+        # now with a reason waits for the answer, so it ends no round; a plain Not now does.
+        ver = [{"ts": iso(T), "path": "x", "sha": "a"}, {"ts": iso(T + 100), "path": "x", "sha": "b"},
+               {"ts": iso(T + 300), "path": "x", "sha": "c"}, {"ts": iso(T + 500), "path": "x", "sha": "d"}]
+        dec = [{"ts": iso(T + 50), "path": "x", "action": "refresh", "note": "", "sha": "a"},
+               {"ts": iso(T + 200), "path": "x", "action": "accepted", "note": "", "sha": "b"},
+               {"ts": iso(T + 400), "path": "x", "action": "dismissed", "note": "not like this", "sha": "c"},
+               {"ts": iso(T + 600), "path": "x", "action": "dismissed", "note": "", "sha": "d"}]
+        d = m.compute(ver, dec, [], T + 1000, 30)
+        self.assertEqual(d["rounds"], {"count": 2, "median": 2, "p90": 2, "cards": 2, "rework_share": 0.5})
+        self.assertEqual(d["asked_to_answer"]["count"], 1)
+
+    def test_metrics_rotation_is_decided_again_under_the_shared_lock_and_never_waits(self):
+        ml = self.s.metrics.metricslog
+        p = ml.path(self.tmp)
+        lock = self.s.ids._paths(self.tmp)[2]
+        with mock.patch.object(ml, "MAX_BYTES", 600):
+            for i in range(12):
+                ml.log(self.tmp, "msg.pickup", session="A", msg=i)
+            old = p.with_name("metrics.jsonl.1").read_text()
+            # Another process saw the full file, then this one rotated before it got the lock: it must not move the
+            # fresh file over the rotated one.
+            ml._rotate(self.tmp, p, 40)
+            self.assertEqual(p.with_name("metrics.jsonl.1").read_text(), old)
+            self.assertFalse(lock.exists())  # let go again
+            # The lock every process on this machine shares is held elsewhere: no wait, no move, the line still lands
+            # in the full file, and a later write rotates once the lock is free.
+            p.write_text("x" * 590 + "\n")
+            lock.write_text("")
+            t0 = time.monotonic()
+            self.assertTrue(ml.log(self.tmp, "msg.pickup", session="A", msg=100))
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(p.with_name("metrics.jsonl.1").read_text(), old)
+            self.assertIn('"msg":100', p.read_text())
+            # Held by this very thread (a claim logging inside it): the same, never a deadlock.
+            lock.unlink()
+            with self.s.ids._lock(self.tmp):
+                self.assertTrue(ml.log(self.tmp, "msg.pickup", session="A", msg=101))
+            self.assertIn('"msg":101', p.read_text())
+            ml.log(self.tmp, "msg.pickup", session="A", msg=102)
+            self.assertIn('"msg":101', p.with_name("metrics.jsonl.1").read_text())
+            self.assertEqual([e["msg"] for e in self.metric_events("msg.pickup")][-1], 102)
+
+    def test_metrics_claim_keys_are_hashed_with_this_hubs_secret_and_a_card_stays_a_card(self):
+        import hashlib
+        ml = self.s.metrics.metricslog
+        key = "fix CI"
+        a, b = ml.claim_target(self.tmp, key), ml.claim_target(self.tmp, key)
+        self.assertEqual(a, b)  # one key, one hash on this hub
+        self.assertNotEqual(a["key"], "h:" + hashlib.sha256(key.encode()).hexdigest()[:16])  # not a plain hash
+        salt = self.tmp / ".review" / "metrics.salt"
+        self.assertEqual(salt.stat().st_mode & 0o777, 0o600)
+        other = self.tmp / "other-hub"
+        (other / ".review").mkdir(parents=True)
+        self.assertNotEqual(ml.claim_target(other, key), a)
+        # A claim taken on a card is released or runs out as that card, even once the card file is gone.
+        rel = "slack/[reply] fix.md"
+        self.s.board.claim(self.tmp, rel, "abc", from_cwd=False)
+        (self.tmp / rel).unlink()
+        self.s.board.release(self.tmp, rel, "abc", from_cwd=False)
+        self.assertEqual([(e["ev"], e.get("card")) for e in self.metric_events() if e["ev"].startswith("claim.")],
+                         [("claim.taken", rel), ("claim.released", rel)])
+
+    def test_metrics_never_writes_request_text_a_claim_key_or_an_old_claim(self):
+        rel = "slack/[reply] fix.md"
+        # A click with a made-up action and a sha that is no sha: refused, and nothing of it logged.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "my pin 4831 ok", "note": "",
+                                                             "sha": "password=hunter2"})[0], 409)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "",
+                                                             "sha": "password=hunter2"})[0], 409)
+        self.assertEqual(self.metric_events("click.stale"), [])
+        # A claim key is free text: a card path is logged as it is, anything else only as a hash.
+        self.s.board.claim(self.tmp, "rotate the prod DB password tonight", "abc", from_cwd=False)
+        self.s.board.claim(self.tmp, rel, "abc", from_cwd=False)
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        for secret in ("4831", "hunter2", "password", "prod DB"):
+            self.assertNotIn(secret, raw)
+        got = [(e.get("card"), e.get("key", "")[:2]) for e in self.metric_events("claim.taken")]
+        self.assertEqual(got, [(None, "h:"), (rel, "")])
+        # A claim file that ran out long before the hub started is not logged, and the log's start isn't dated back.
+        f = self.s.board.claim_file(self.tmp, "x.md")
+        f.write_text(json.dumps({"card": "x.md", "owner_id": "a", "since": 1, "expires": time.time() - 200 * 86400}))
+        self.s.metrics.watch_once()
+        self.assertEqual(self.metric_events("claim.expired"), [])
+        # A takeover logs the exact old expiry, but metrics_from is the first line written.
+        self.s.board.claim(self.tmp, "x.md", "b", from_cwd=False)
+        d = self.s.metrics.report(30)
+        self.assertEqual(d["metrics_from"], self.metric_events()[0]["ts"])
+        self.assertGreater(datetime.fromisoformat(d["metrics_from"]).timestamp(), time.time() - 60)
+
+    def test_metrics_scan_skips_dot_folders_and_a_card_it_cannot_read(self):
+        m = self.s.metrics
+        (self.tmp / ".review" / "versions").mkdir(parents=True, exist_ok=True)
+        (self.tmp / ".review" / "versions" / ("0" * 64 + ".md")).write_text("x")
+        with mock.patch("os.walk", wraps=os.walk) as walk:
+            m.scan_cards()
+        walked = [Path(c.args[0]) for c in walk.call_args_list]
+        self.assertEqual(len(walked), 1)
+        self.assertEqual(sorted(m._CARDS), ["decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md", "slack/[reply] fix.md"])
+        seen = [r for r, _f in m._walk_cards()]
+        self.assertFalse([r for r in seen if r.startswith(".")])
+        # A card it can't read this time keeps its place: an error is not a card going away.
+        rel = self.tmp / "slack" / "[reply] fix.md"
+        rel.write_text(DRAFT + "\nchanged\n")
+        rel.chmod(0)
+        self.addCleanup(rel.chmod, 0o644)
+        m.scan_cards()
+        self.assertEqual(self.metric_events("card.gone"), [])
+        # Many cards gone at once: the click log is read once, not once per card.
+        for f in (self.tmp / "decisions").iterdir():
+            f.unlink()
+        with mock.patch.object(m, "_last_actions", wraps=m._last_actions) as last:
+            m.scan_cards()
+        self.assertEqual(last.call_count, 1)
+        self.assertEqual(len(self.metric_events("card.gone")), 2)
+
+    def test_metrics_an_unwritable_log_warns_once_per_process(self):
+        ml = self.s.metrics.metricslog
+        blocked = self.tmp / "a-file"
+        blocked.write_text("x")
+        err = io.StringIO()
+        with mock.patch.object(ml, "_WARNED", [False]), mock.patch.object(sys, "stderr", err):
+            self.assertFalse(ml.log(blocked, "hub.start"))
+            self.assertFalse(ml.log(blocked, "hub.stop"))
+        self.assertEqual(err.getvalue().count("metrics: not logged"), 1)
+
+    def test_board_py_metrics_prints_the_hubs_numbers_on_its_own_machine(self):
+        url = self.live()
+        self.s.metrics.metricslog.log(self.tmp, "hub.start")
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_URL": url, "HIROBA_TOKEN": ""}
+        run = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "metrics", *a], env=env,
+                                        capture_output=True, text=True, timeout=30)
+        out = run("--days", "7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Wait times, last 7 days", out.stdout)
+        self.assertIn("posted to first click: none yet", out.stdout)
+        out = run("--json")
+        self.assertEqual(json.loads(out.stdout)["days"], 30)
+
     # ---------- ported from the live server: prod go confirmation, board, claims ----------
 
     def go_card(self):
@@ -9494,7 +9968,8 @@ class HirobaTest(unittest.TestCase):
                     mock.patch.object(self.s, "_load_versions"), mock.patch.object(self.s, "handed_socket", return_value=None), \
                     mock.patch.object(self.s.signal, "signal"):
                 self.s.main()
-            self.assertEqual(started, want, dev)
+            self.assertEqual([t for t in started if t is not self.s.metrics.watcher], want, dev)
+            self.assertIn(self.s.metrics.watcher, started)  # the metrics scan is local files only: a dev hub runs it too
 
     @property
     def lg(self):

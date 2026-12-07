@@ -41,7 +41,7 @@ import passkey  # noqa: E402  passkey.py next to this file: WebAuthn checks for 
 import webpush  # webpush.py next to this file: notifications to the reviewer's devices
 import board  # board.py next to this file: the session-board core, shared with the CLI
 import ids  # ids.py next to this file: session ids, shared with the CLI and the heartbeat hook
-from hub import config, net  # TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL, REF_ASYNC and _own are
+from hub import config, metrics, net  # TOKEN, HOST_NAMES, TRUSTED_PROXIES, DATABASE_URL, REF_ASYNC and _own are
 # read and assigned as config.X / net.X only: tests and `global` rebind them on the module, one shared binding.
 from hub.config import (ACTIVE, ACTIVE_LOCK, AUTO_COLORS, BOARD_LOCK, CLICK, CLICKS,  # noqa: F401
                         COLOR, CONFIG_FILE, DECISIONS, FALLBACK_PLATFORM, FORMATS, HOST, HTML_CSP, LISTENERS, LOCK,
@@ -169,6 +169,7 @@ def main() -> None:
         # Graceful: stop accepting, answer the long-polls now (their clients reconnect to the next
         # process), and give requests in flight a moment to finish.
         STOPPING.set()
+        metrics.log("hub.stop")
         for cond in (CLICK, MSG, PAIR, WAKE):
             with cond:
                 cond.notify_all()
@@ -177,6 +178,8 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
     if webpush.available() and not config.DEV:
         threading.Thread(target=push_watcher, daemon=True).start()
+    metrics.log("hub.start")
+    threading.Thread(target=metrics.watcher, daemon=True).start()  # card gone, claims run out, no agent listening
     srv.serve_forever()
     end = time.time() + 3
     while ACTIVE[0] and time.time() < end:

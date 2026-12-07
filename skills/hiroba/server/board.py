@@ -11,6 +11,7 @@
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
   board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
+  board.py metrics [--days 30] [--json]                     # wait times: card to click, click to pickup... (the reviewer's)
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
@@ -38,6 +39,7 @@ from pathlib import Path
 
 import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
+import metricslog  # metricslog.py next to this file: wait-time metrics (ids and times only)
 
 
 def _config_path() -> Path:
@@ -129,6 +131,7 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         pts.append({"ts": now, "text": p[:300]})
         evs.append(("point", p))
     d["points"] = pts[-5:]
+    was_blocked = bool(d.get("blocker"))
     if blocker:
         if blocker[:300] != d.get("blocker"):
             d["blocker_since"] = now  # when this blocker was first reported, not the last status call
@@ -143,6 +146,9 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         d["sid"] = sid
     d.update(id=who, name=label or who, ts=now)
     write(f, d)
+    if was_blocked != bool(d.get("blocker")):  # metrics: only the change, never the blocker's text
+        metricslog.log(root, "session.blocker", now, session=_survivor(root, who) or who,
+                       state="set" if d.get("blocker") else "cleared")
     if summary:   # meta + the `summary` event, written once here for the hub and the local CLI alike
         sessionlog.set_summary(root, _survivor(root, who), summary, now=now)
     if evs:
@@ -169,13 +175,26 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if f.exists() and not cur:
             return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
         mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
-        if cur and not mine and cur.get("expires", 0) >= now:
-            return False, cur
-        if mine:
-            new["since"] = cur.get("since", now)
-        write(f, new)
+        refused = bool(cur) and not mine and cur.get("expires", 0) >= now
+        if not refused:
+            if mine:
+                new["since"] = cur.get("since", now)
+            if metricslog.is_card(root, rel) or (mine and cur.get("is_card") is True):
+                new["is_card"] = True  # metrics: its release or expiry is named by the card even once the file is gone
+            write(f, new)
+    # Metrics after the lock is let go, naming a card path or else only a salted hash of the key.
+    what = metricslog.claim_target(root, rel, True if new.get("is_card") else None)
+    gone_what = metricslog.claim_target(root, rel, True if cur.get("is_card") is True else None)
+    if refused:
+        metricslog.log(root, "claim.refused", now, session=who, holder=cur.get("owner_id") or "", since=cur.get("since"),
+                       **gone_what)
+        return False, cur
+    if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
+        metricslog.log(root, "claim.expired", cur["expires"], session=cur.get("owner_id") or "", since=cur.get("since"),
+                       **gone_what)
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
+        metricslog.log(root, "claim.taken", now, session=who, ttl=ttl, since=now, **what)
     return True, new
 
 
@@ -191,6 +210,7 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> t
             return "held", cur
         f.unlink()
     sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
+    metricslog.log(root, "claim.released", session=who, since=cur.get("since"), **metricslog.claim_target(root, cur.get("card") or rel, True if cur.get("is_card") is True else None))
     return "released", cur
 
 
@@ -946,6 +966,80 @@ def cmd_wait(a, root: Path) -> None:
             time.sleep(max(0.0, min(15, end - time.time())))
 
 
+def _dur(s) -> str:
+    if s is None:
+        return "-"
+    s = int(s)
+    if s < 120:
+        return f"{s}s"
+    if s < 7200:
+        return f"{round(s / 60)}m"
+    if s < 172800:
+        return f"{s / 3600:.1f}h"
+    return f"{s / 86400:.1f}d"
+
+
+def format_metrics(d: dict) -> str:
+    """GET /api/metrics as plain lines: count, median and p90 of each wait."""
+    def row(label: str, st: dict, unit: str = "") -> str:
+        if not st or not st.get("count"):
+            return f"  {label}: none yet"
+        fmt = (lambda v: f"{v}") if unit == "n" else _dur
+        return f"  {label}: {st['count']}, median {fmt(st['median'])}, p90 {fmt(st['p90'])}"
+    days = f"{d['days']:g} day" + ("" if d["days"] == 1 else "s")
+    out = [f"Wait times, last {days} (since {d['since']})"
+           + ("" if d.get("logging", True) else ". Logging is off (Settings → Wait-time metrics)")]
+    if d.get("metrics_from"):
+        out.append(f"Pickups, views and the rest are logged since {d['metrics_from']}; older numbers come from the click log.")
+    else:
+        out.append("Nothing logged yet: only card to click comes from the older logs.")
+    out.append("Cards")
+    out.append(row("posted to first view", d["posted_to_view"]))
+    pc = d["posted_to_click"]
+    out.append(row("posted to first click", pc["all"]))
+    for k in sorted(pc):
+        if k != "all":
+            out.append(row(f"  ... {k}", pc[k]))
+    out.append(row("accepted or chose to card gone (upper bound)", d["approved_to_gone"]))
+    out.append(row("asked or Not now with a reason to the next version", d["asked_to_answer"]))
+    r = d["rounds"]
+    out.append(row("versions per round, up to a final click", r, "n")
+               + (f"; rejected or update requested: {round(r['rework_share'] * 100)}%" if r.get("rework_share") is not None else ""))
+    o = d["overtaken"]
+    out.append(f"  overtaken: {o['stale_clicks']} clicks on a changed card, {o['refused_clicks']} on an answered one, "
+               f"{o['rewritten_after_view']} views rewritten before a click")
+    out.append("Agents")
+    cp = d["click_to_pickup"]
+    out.append(row("click to pickup", cp) + (f"; {cp['not_picked_up']} not picked up yet" if cp.get("not_picked_up") else ""))
+    out.append(row("message to pickup", d["message_to_pickup"]))
+    out.append(row("broadcast to each reader", d["broadcast_to_pickup"]))
+    nl = d["no_listener"]
+    n = nl["periods"]["count"]
+    out.append(f"  no agent listening: {_dur(nl['total_s'])} in {n} stretch{'' if n == 1 else 'es'}"
+               + (", now too" if nl.get("now") else ""))
+    if d.get("claims"):
+        out.append("  claims: " + ", ".join(f"{v} {k}" for k, v in sorted(d["claims"].items())))
+    if d.get("sessions"):
+        out.append("Sessions (blocked, waiting on you)")
+        for sid, x in sorted(d["sessions"].items(), key=lambda kv: -(kv[1]["blocked_s"] + kv[1]["waiting_s"])):
+            who = f"{x['name']} ({sid})" if x.get("name") else sid
+            out.append(f"  {who}: blocked {_dur(x['blocked_s'])}{' (now)' if x.get('blocked_now') else ''}, "
+                       f"waiting {_dur(x['waiting_s'])}{' (now)' if x.get('waiting_now') else ''}")
+    return "\n".join(out)
+
+
+def cmd_metrics(a, root: Path) -> None:
+    """The reviewer's wait times, from the hub: only on the hub's own machine (or a signed-in browser), never with
+    an agent key from elsewhere."""
+    code, d = http("GET", f"/api/metrics?days={a.days:g}", timeout=60)
+    if code != 200:
+        _fail(code, d)
+    if a.json:
+        print(json.dumps(d, ensure_ascii=False))
+    else:
+        print(format_metrics(d))
+
+
 def cmd_pair(a, root: Path) -> None:
     """Get this machine its own key: the inbox shows the request on /settings, the user types the PIN."""
     import socket
@@ -1164,6 +1258,9 @@ def main() -> None:
     j.add_argument("--json", action="store_true")
     lv = sub.add_parser("leave", help="end a session you registered with join (or by name)")
     lv.add_argument("--as", dest="name", required=True)
+    mt = sub.add_parser("metrics", help="wait times (card to click, click to pickup, ...): on the hub's own machine only")
+    mt.add_argument("--days", type=float, default=30, help="how far back (default 30)")
+    mt.add_argument("--json", action="store_true")
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
@@ -1207,7 +1304,8 @@ def main() -> None:
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
-     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
+     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref,
+     "metrics": cmd_metrics}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":
