@@ -4,6 +4,36 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.25.0-beta.3 (on `dev/0.25.0`, not released)
+
+Encryption at rest for the reference store. Opt-in like the rest of 0.25.0: a hub with no `"encryption"` block and no space marked `"encrypted"` needs nothing from pip and behaves as in beta.2. The `"encrypted": true` refusal of beta.2 is gone.
+
+### Sealed spaces
+- A space marked `"encrypted": true` keeps a sealed reference store: ids, titles, bodies, fields, sources, link names and history are AES-256-GCM ciphertext, under a data key per space wrapped by one master key per hub in `.review/keys.json`. Kind, state, version and timestamps stay clear so the database can still select; the hub decrypts and ranks. Each ciphertext is bound to its space, row, column, version, state and times, so a row moved, swapped, flipped back to active or re-dated fails to open. Only "last checked" can change without a new version.
+- Search reads the clear columns and the ciphertexts in one read, keeps decrypted rows in a bounded cache keyed by everything that authenticates them, and drops it on lock and on new keys. A decision's full body is never cached.
+- `serve.py keys` makes and manages the keys: `init`, `status`, `add-space`, `add-passphrase`, `add-recovery`, `remove-slot`, `store`, `rotate --space`, `rotate --master`, `rotate --space S --reencrypt`, `retire --space S --dek N`. Passphrases (Argon2id, 256 MiB, 3 passes) come from the terminal or stdin only; the recovery key is shown once. Commands take turns on `keys.json` and never save over another's change, drop a data key still in use, or `init` over an existing file.
+- `serve.py keys seal --space S` moves an existing plain store, `personal` included, to the sealed layout: it copies every entry, version and link with their times, reads every row back and compares, then swaps in one step and keeps the plain copy until `--purge-plain`. It runs with the hub stopped: a running hub holds `.review/hub.lock`, a lock per store under `~/.local/state/hiroba/stores/` and, on Postgres, an advisory lock in the database (taken again if its connection drops), so a seal or a retire is refused from any shell, user, container or machine, and a hub started during a seal waits for it, after the config marks the space encrypted; `--dry-run` works beside a running hub. Afterwards it says what sealing covers and where plaintext still is: the kept copy, backups and dumps, Postgres statistics and WAL, the updater's `.before-main` copy, a dev hub, card files, `.review/versions` and `ref_proposals.json`. A Postgres purge analyzes the sealed tables.
+- `keys rotate --reencrypt` names a row that doesn't open, never rewrites it and carries on with the rest.
+- A hub with encryption refuses to start when cryptography (44+) is missing, `keys.json` is missing, damaged or readable by others, a sealed space has no keys, a Keychain key is absent or wrong, or a store's layout isn't what the config says (also on a hub with no `"spaces"`). It never falls back to a plain store.
+
+### The master key
+- No key file. On Linux the key goes from your kernel keyring to the hub through a per-hub systemd user socket in the hub's config folder (`install.sh --container` sets it up; `--key-units` for a hub that exists); on a Mac it comes from the Keychain (`"encryption": {"key": "keychain:"}`); on a host with a TPM 2.0 from a sealed credential (`hiroba-key tpm-seal`, untested on real hardware). The hub checks the socket is a real socket owned by its user and reads it with one deadline.
+- `hiroba-key unlock | lock | status` on the hub's host: the passphrase becomes the key in a one-shot container of the hub's running image (by id, no network, no pull, Docker logging off) and goes straight into the keyring. `lock` refuses while a TPM credential still serves the key. `install.sh --container --remove` also removes the hub's credential and its key from the keyring.
+- A hub whose key isn't there yet, whose socket isn't ready or whose key is the old one starts with its sealed spaces closed instead of exiting, so a self-update never rolls back over it: sealed views answer 503 "the reference is locked", every page says what to run, agents are told the rules can't be read, and clicks wait in `.review/ref_pending.jsonl`. It opens within seconds of `hiroba-key unlock`, without a restart, and writes each waiting click on its own, in order, once, from the card as it was clicked, dated when it was clicked. A store found wrong at unlock is named in the strip, the 503, Settings and `board.py doctor`.
+- `/api/settings` shows the key source and its state only to the signed-in reviewer and the hub's own machine. `board.py doctor` reports the key source, whether the reference is locked, the hub's cryptography version and disk swap on the hub's host.
+- The dev hub's copy of the cards leaves out `keys.json`, `ref_pending.jsonl` and `space_sort.json`. The container asks for cryptography 44 or newer.
+
+### HTTPS only for sealed spaces
+- A key whose space is sealed, or that reads a sealed space, gets 403 "this key's space is HTTPS only: set url to the https name" on every route over plain HTTP, the hub's own LAN address included; HTTPS through the trusted proxy and loopback work. Pairing never hands such a key out, or back on a poll, over plain HTTP.
+- Over plain HTTP the reviewer's pages leave sealed spaces out: their sessions, messages, clicks, cards and Reference entries, without opening their stores. Their cards and sessions at their own address answer 403 with the https name, as do uploads and attachments on a hub with a sealed space; clicks and edits on their cards are refused.
+- `board.py`, the hooks, the wake module, the Pi extension and the menu bar app never send a key of a space other than personal to a url that is neither `https://` nor loopback, never through a proxy in the clear, never across a redirect to another origin, never through curl. Once `personal` is sealed the hub says `"https_only": true` in its replies; the clients record it in config.json (or you set it by hand before sealing, the only way to stop the very first request) and treat the personal key the same way. A session already running learns it on its next beat. Recording it never drops a concurrent edit of config.json. `board.py pair` files a key of another space under `space_keys`, never as the top-level key. `board.py doctor` shows a TLS line and fails a key it may not send.
+
+### Fixes
+- With spaces on, a Postgres `database_url` written as key=value conninfo is pinned to `public` like a `postgresql://` url.
+- A sealed link made again after its far end moved to another space opens again.
+- Clicks queued while a space was locked are written at start even when the `"encryption"` block has been removed.
+- The Pi extension's package.json is valid JSON again.
+
 ## 0.25.0-beta.2 (on `dev/0.25.0`, not released)
 
 Spaces, without encryption yet. Everything here is opt-in: a hub with no `"spaces"` in its config answers byte for byte as before, except that a card name with a control character is now refused.
