@@ -209,7 +209,7 @@ What is logged, and where the hub sees it:
 - `claim.taken`, `claim.refused`, `claim.released`, `claim.expired` (at the claim's own expiry). Claims and blockers are logged by `board.py`'s core, so a local `board.py` writes them too.
 - `listen.none`, `listen.back`: a stretch with no agent waiting for clicks, the Inbox's "No agent is listening" banner. `hub.start`, `hub.stop`.
 
-Pickups and the rest start with the upgrade; older card versions and clicks are in `versions.jsonl` and `decisions.jsonl`. A dev hub's copy of prod's cards brings `metrics.jsonl` along.
+`board.py metrics [--days 30] [--json]`, or `GET /api/metrics?days=N`, reports count, median and p90 of: card posted to first view and to first click (also per action), click to agent pickup, message to its addressee's pickup, Accept or a pick to the card gone, Ask or Not now with a reason to the card's next version, versions before the final click and the share of cards rejected or sent back for an update, clicks the hub refused, time each session spent blocked and waiting on you, and time with no agent listening. Only the signed-in reviewer or a program on the hub's own machine may read it; an agent key is refused. "Posted" is the first time the hub knew a version: older versions come from `versions.jsonl`, which records a version when a page first showed it, so card to click works for the past, and everything else starts with the upgrade. A dev hub's copy of prod's cards brings `metrics.jsonl` along.
 
 ## Connecting agent machines
 

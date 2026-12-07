@@ -221,7 +221,7 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 - **On another machine** the same commands work over HTTP: set `url` and `token` in that machine's `~/.config/hiroba/config.json` (see "Cross-machine agents" below). The heartbeat hook then reports to the inbox too, and the board shows the machine's name next to the session.
 - A session is live until it ends or stays silent for `session_forget_days` (Settings: "Forget a session after N days without activity", 1 to 365, default 3). After that its id, name history and machine binding are dropped. A dropped id is never issued again.
 - The names `user` and `hub` are reserved: `--as user` and `--as hub` are refused.
-- The hub logs wait times to `<root>/.review/metrics.jsonl`: when a card is posted, opened and clicked, when your poll's cursor passes a click or a message (so keep sending the cursor you were given), claims, blocker and state changes. Ids, paths, shas and times only: never a note, a message, a card's text or a prompt. Settings → Wait-time metrics turns the logging off.
+- The hub logs wait times to `<root>/.review/metrics.jsonl`: when a card is posted, opened and clicked, when your poll's cursor passes a click or a message (so keep sending the cursor you were given), claims, blocker and state changes. Ids, paths, shas and times only: never a note, a message, a card's text or a prompt. `board.py metrics [--days 30] [--json]` prints the numbers; they are the reviewer's, so the hub answers it only on its own machine or in a signed-in browser, never for an agent key. Settings → Wait-time metrics turns the logging off.
 
 ## Watching
 
