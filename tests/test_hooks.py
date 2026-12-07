@@ -377,6 +377,49 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(home)})
         self.assertIn("/api/beat", log.read_text())
 
+    def test_the_personal_key_learns_the_hub_serves_it_only_over_https_and_is_never_sent_in_the_clear_again(self):
+        import socket
+        # A curl that logs its arguments and answers /api/ref/index with what resp holds: the personal key goes there.
+        log, resp = self.tmp / "curl.log", self.tmp / "resp"
+        (self.bin / "curl").write_text("#!/bin/sh\necho \"$@\" >> %s\ncat > /dev/null\ncase \"$*\" in *ref/index*) cat %s;; esac\n"
+                                       % (log, resp))
+        (self.bin / "curl").chmod(0o755)
+        (self.bin / "sh").symlink_to(shutil.which("sh"))
+        (self.bin / "cat").symlink_to(shutil.which("cat"))
+        with socket.socket() as x:
+            x.bind(("127.0.0.1", 0))
+            port = x.getsockname()[1]  # nothing listens: only curl (fake) and urllib (refused) could carry the key
+        cfgfile = self.tmp / "p.json"
+        plain = {"url": "http://192.0.2.1:%d" % port, "token": "top-key", "other": {"kept": 1}}
+        cfgfile.write_text(json.dumps(plain))
+        self.env.update(HIROBA_CONFIG=str(cfgfile))
+        # A hub with nothing sealed: the personal key goes to a plain url as it always did, and nothing is recorded.
+        resp.write_bytes(b'{"text": "Reference store: 1 fact."}\n200')
+        ctx = self.ctx_of(self.run_hook({"session_id": "a1", "hook_event_name": "SessionStart", "cwd": str(self.tmp)}))
+        self.assertIn("Reference store: 1 fact.", ctx)
+        self.assertIn("/api/beat", log.read_text())
+        self.assertEqual(json.loads(cfgfile.read_text()), plain)
+        # The hub's 403 to the key sent in the clear: recorded beside the key, every other setting kept, mode 600.
+        resp.write_bytes(b"this key's space is HTTPS only: set url to the https name\n403")
+        ctx = self.ctx_of(self.run_hook({"session_id": "b2", "hook_event_name": "SessionStart", "cwd": str(self.tmp)}))
+        self.assertIn("serves this session's key only over HTTPS", ctx)
+        self.assertEqual(json.loads(cfgfile.read_text()), {**plain, "https_only": True})
+        self.assertEqual(cfgfile.stat().st_mode & 0o777, 0o600)
+        # From now on nothing goes to the plain url, not even to curl, and the note says why.
+        log.unlink()
+        self.run_hook({"session_id": "b2", "hook_event_name": "Stop", "cwd": str(self.tmp)})
+        ctx = self.ctx_of(self.run_hook({"session_id": "c3", "hook_event_name": "SessionStart", "cwd": str(self.tmp)}))
+        self.assertIn("the personal key goes only over HTTPS or to this machine on this hub", ctx)
+        self.assertNotIn("Reference store", ctx)
+        time.sleep(0.5)
+        self.assertFalse(log.exists())
+        # Said over a safe channel (the index over HTTPS or loopback) before any 403: recorded the same way.
+        loop = {**plain, "url": "http://127.0.0.1:%d" % port}
+        cfgfile.write_text(json.dumps(loop))
+        resp.write_bytes(b'{"text": "Reference store: 1 fact.", "https_only": true}\n200')
+        self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(self.tmp)})
+        self.assertEqual(json.loads(cfgfile.read_text()), {**loop, "https_only": True})
+
     def test_a_session_with_no_safe_key_leaves_no_pin_and_no_trace_on_a_hub_with_spaces(self):
         import socket as so
         with so.socket() as x:

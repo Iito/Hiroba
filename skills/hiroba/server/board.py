@@ -357,24 +357,30 @@ def clear_url(url: str) -> bool:
         return True
 
 
-def clear_key_problem(url: str, space: str) -> str:
-    """Why the key of `space` may not go to `url`, or "": only a key of a space other than personal is held back."""
-    if space in ("", "personal") or not clear_url(url):
+def clear_key_problem(url: str, space: str, strict: bool = False) -> str:
+    """Why the key of `space` may not go to `url`, or "": a key of a space other than personal is held back, and the
+    personal key ("" or "personal") too when `strict` (the config marks it https_only)."""
+    if not clear_url(url):
         return ""
+    if space in ("", "personal"):
+        if not strict:
+            return ""
+        return (f"not sending the personal key to {url}: the hub serves it only over HTTPS (\"https_only\": true in "
+                f"{_config_path()}). Set \"url\" there (or HIROBA_URL) to the hub's https name")
     return (f"not sending the key of the space {space} to {url}: a key of any space but personal goes only over HTTPS "
             f"or to this machine. Set \"url\" in {_config_path()} (or HIROBA_URL) to the hub's https name")
 
 
-def key_urlopen(url: str, space: str):
+def key_urlopen(url: str, space: str, strict: bool = False):
     """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
     of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
-    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
-    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
-    any host). The hooks (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy: keep them the same (a test
-    checks the copies)."""
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the
+    same scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a
+    redirect, to any host). strict: the personal key goes as a space's key does (https_only). The hooks
+    (hooks/session-heartbeat.py, hooks/wake-hook.py) carry a copy: keep them the same (a test checks the copies)."""
     import urllib.parse
     import urllib.request
-    if space in ("", "personal"):
+    if space in ("", "personal") and not strict:
         return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
 
     def origin(u):
@@ -391,6 +397,57 @@ def key_urlopen(url: str, space: str):
 
     plain = urllib.parse.urlsplit(url).scheme.lower() != "https"
     return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
+
+
+HTTPS_ONLY_403 = b"this key's space is HTTPS only"  # the hub's 403 to a key it serves only over HTTPS
+
+
+def https_only(cfg) -> bool:
+    """Whether config.json marks the personal key (the top-level token, HIROBA_TOKEN, space_keys.personal) HTTPS only:
+    "https_only": true, set by hand or recorded when the hub said so (mark_https_only). That key then goes only over
+    HTTPS or to this machine's loopback, as every other space's key does. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    return isinstance(cfg, dict) and cfg.get("https_only") is True
+
+
+def mark_https_only(path) -> bool:
+    """Record "https_only": true in the config file at `path` (the hub said it serves the personal key only over
+    HTTPS: in a reply, or in its 403 to a key sent in the clear), so that key is never sent in the clear again. Every
+    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. False when the
+    file isn't a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    import json
+    import os
+    import tempfile
+    path = os.path.realpath(os.path.expanduser(str(path)))
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        cfg = json.loads(text) if text.strip() else {}
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("https_only") is True:
+        return True
+    cfg["https_only"] = True
+    tmp = ""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+    return True
 
 
 SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"host", "port"}
@@ -567,16 +624,17 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     import urllib.request
     cfg_url, space, cfg_token = remote_key()
     url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
+    strict = https_only(_config())
     if token is None:
         token = cfg_token
-        problem = clear_key_problem(url, space)
+        problem = clear_key_problem(url, space, strict)
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
     else:
         # Pairing sends no key, but its poll's reply carries the new one, maybe of a space: past any proxy over plain
         # http, and across no redirect to elsewhere, as a space's key goes (key_urlopen).
         space = "(pairing)" if path.startswith("/api/pair/") else ""
-    urlopen = key_urlopen(url, space)
+    urlopen = key_urlopen(url, space, strict)
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
@@ -607,9 +665,15 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
                  "pair this machine (board.py pair --space <space>) or set the shared token in the config")
     if code == 401:
         sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
-    if code == 403 and isinstance(data, str) and data.startswith("this key's space is HTTPS only"):
+    personal = token and space in ("", "personal") and not path.startswith("/api/pair/")
+    if code == 403 and isinstance(data, str) and data.startswith(HTTPS_ONLY_403.decode()):
+        # The key went in the clear this once; recorded, so it never goes that way again (and doctor fails the url).
+        kept = personal and mark_https_only(_config_path())
         sys.exit(f"the inbox serves this key's space only over HTTPS: set \"url\" in {_config_path()} (or HIROBA_URL) "
-                 "to the hub's https name")
+                 "to the hub's https name" + ("; \"https_only\": true is now set there, so this key isn't sent over "
+                                               "plain HTTP again" if kept else ""))
+    if personal and isinstance(data, dict) and data.get("https_only") is True and not strict:
+        mark_https_only(_config_path())  # said over a safe channel: from now on refused over plain HTTP before sending
     if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
         sys.exit("the inbox refused this machine's address: turn on Settings -> Machines -> Other machines, "
                  "and if the hub's config has allowed_ips, add this machine's address to it")
@@ -633,8 +697,10 @@ def _probe(url: str, path: str, token: str, timeout: float = 5) -> tuple:
     keys = _config().get("space_keys")
     space = next((n for n, sp in keys.items() if isinstance(sp, dict) and token and sp.get("token") == token),
                  "") if isinstance(keys, dict) else ""
+    if token and clear_key_problem(url, space, https_only(_config())):
+        return None, "not sent: " + clear_key_problem(url, space, https_only(_config()))
     try:
-        with key_urlopen(url, space)(req, timeout=timeout) as r:
+        with key_urlopen(url, space, https_only(_config()))(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -680,7 +746,7 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
     for label, tok in keys:
         if not tok:
             continue
-        if label.startswith("key of ") and clear_key_problem(url, label[7:]):
+        if clear_key_problem(url, label[7:] if label.startswith("key of ") else "", https_only(cfg)):
             say("fail", f"the {label} isn't sent to {url}: plain HTTP to another machine",
                 f"set \"url\" in the config to the hub's https name")
             continue
@@ -709,7 +775,8 @@ def _doctor_tls(say, url: str, cfg: dict, space: str) -> None:
     import urllib.parse
     keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
     own = sorted({n for n, sp in keys.items() if n != "personal" and isinstance(sp, dict) and sp.get("token")}
-                 | ({space} if space not in ("", "personal") else set()))
+                 | ({space} if space not in ("", "personal") else set())
+                 | ({"personal (https_only)"} if https_only(cfg) else set()))
     u = urllib.parse.urlsplit(url)
     if u.scheme.lower() != "https":
         if not own:
@@ -843,13 +910,16 @@ def cmd_doctor(a, root: Path) -> None:
         sys.exit(1)
     say("ok" if code == 200 else "warn", f"hub answers ({code})")
     _doctor_tls(say, url, cfg, space)
-    if clear_key_problem(url, space):  # _doctor_tls failed it: the checks below would send that key
+    if clear_key_problem(url, space, https_only(cfg)):  # _doctor_tls failed it: the checks below would send that key
         print(f"\n{fails} problem(s)")
         sys.exit(1)
     # /api/session checks the key and never writes; an unknown sid is a 404 behind a good key.
     code, body = _probe(url, "/api/session?sid=hiroba-doctor-probe", token)
-    if code == 403 and body.startswith(b"this key's space is HTTPS only"):
-        say("fail", "the hub serves this key's space only over HTTPS", "set \"url\" in the config to the hub's https name")
+    if code == 403 and body.startswith(HTTPS_ONLY_403):
+        kept = space in ("", "personal") and token and mark_https_only(cfg_path)
+        say("fail", "the hub serves this key's space only over HTTPS: the key just crossed the network in the clear"
+            + (", and \"https_only\": true is now set in the config, so it isn't sent that way again" if kept else ""),
+            "set \"url\" in the config to the hub's https name")
     elif code in (401,):
         say("fail", "the hub refused this machine's key" if token else "no key for the hub",
             f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
@@ -867,6 +937,15 @@ def cmd_doctor(a, root: Path) -> None:
         except (ValueError, AttributeError):
             n = 0
         say("ok", f"reference store: {n} entries")
+        try:
+            marked = json.loads(body).get("https_only") is True
+        except (ValueError, AttributeError):
+            marked = False
+        if marked and space in ("", "personal") and token and not https_only(cfg):
+            kept = mark_https_only(cfg_path)
+            say("ok" if kept else "warn", "the hub serves the personal key only over HTTPS: "
+                + ("recorded (\"https_only\": true in the config), so it is never sent over plain HTTP" if kept else
+                   "couldn't record it in the config"), "" if kept else f"add \"https_only\": true to {cfg_path}")
         _doctor_spaces(say, url, cfg, space, why, body)
     elif code == 503:
         say("warn", f"reference store: {body.decode(errors='replace')[:120]}", "ADMIN.md, \"Reference store setup\"")
@@ -1386,7 +1465,7 @@ def cmd_pair(a, root: Path) -> None:
     space = (a.space or "").strip()
     if space and not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", space):
         sys.exit("--space is a space id: lowercase letters, digits and dashes, starting with a letter")
-    if clear_key_problem(url, space):  # the new key would come back in the clear
+    if clear_key_problem(url, space, https_only(_config())):  # the new key would come back in the clear
         sys.exit(f"pairing for the space {space} goes only over HTTPS or on this machine: pass --url with the hub's "
                  "https name")
     code, d = http("POST", "/api/pair/start", {"name": name, **({"space": space} if space else {})}, url=url, token="")
@@ -1414,7 +1493,7 @@ def cmd_pair(a, root: Path) -> None:
         # A hub that gives keys no space would hand back a base key: filed under "work", it would put work in personal.
         sys.exit(f"the inbox approved a key without a space, so it isn't saved as the key of {space}: "
                  "the hub has no spaces (or is older). Pair without --space for its one key.")
-    if clear_key_problem(url, got):  # (a hub that checks refuses this approval itself)
+    if clear_key_problem(url, got, https_only(_config()) or r.get("https_only") is True):  # (the hub refuses it too)
         sys.exit(f"the inbox gave this machine a key of {got} over plain HTTP, so it isn't saved: revoke it in "
                  "Settings -> Machines and pair again with --url set to the hub's https name")
     cfgp = _config_path()
@@ -1430,6 +1509,8 @@ def cmd_pair(a, root: Path) -> None:
         cfg.update(url=url, space_keys={**keys, (got or space): {**entry, "token": r["token"]}})
     else:
         cfg.update(url=url, token=r["token"])
+    if r.get("https_only") is True and (got or space) in ("", "personal"):
+        cfg["https_only"] = True  # the hub serves this key only over HTTPS: never sent over plain HTTP (SKILL.md)
     cfgp.parent.mkdir(parents=True, exist_ok=True)
     tmp = cfgp.with_name(cfgp.name + ".tmp")
     # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.

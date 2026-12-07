@@ -524,6 +524,30 @@ test("a personal session's key still goes to a plain http url", async ($, on) =>
   expect(plain.auth[0]).toBe("Bearer k-123");
 });
 
+test("a personal key the config marks https_only never goes to a plain http url: nothing is sent, and it says why", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "curl", undefined, {
+    configText: JSON.stringify({ url: "http://hub.test:8790/", token: "k-123", https_only: true }) });
+  await $.session.start(start);
+  await clock.advance(16_000);
+  expect([...rig.lookups, ...rig.urls, ...rig.signals, ...rig.reports.map((r) => r.auth), ...rig.runs]).toEqual([]);
+  expect(rig.status.at(-1)).toMatch(/^hiroba: not delivering \(the personal key goes only over HTTPS or to this machine on this hub \("https_only": true/);
+});
+
+test("a personal key marked https_only goes over https, never through curl nor across a redirect", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(0, 0)], "host", undefined, {
+    configText: JSON.stringify({ url: "https://hub.test/", token: "k-123", https_only: true }) });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer k-123");
+  expect(rig.redirects.length).toBeGreaterThan(0);
+  expect(rig.redirects.every((r) => r === "manual")).toBe(true);
+  expect(rig.runs).toEqual([]);
+});
+
 test("a work key on loopback is sent, through the host", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });

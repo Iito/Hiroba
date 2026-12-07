@@ -241,8 +241,12 @@ def report(hid: str, sid: str, d: dict) -> bool:
 
 # ---------- the hub ----------
 
+def _config_path() -> Path:
+    return Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser()
+
+
 def _config() -> dict:
-    return load(Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser())
+    return load(_config_path())
 
 
 def _cursor(name: str, kind: str, default: int, alts=()) -> int:
@@ -348,15 +352,16 @@ def clear_url(url: str) -> bool:
         return True
 
 
-def key_urlopen(url: str, space: str):
+def key_urlopen(url: str, space: str, strict: bool = False):
     """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
     of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
-    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
-    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
-    any host). A copy of board.py's (the test suite checks the copies agree)."""
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the
+    same scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a
+    redirect, to any host). strict: the personal key goes as a space's key does (https_only). A copy of board.py's
+    (the test suite checks the copies agree)."""
     import urllib.parse
     import urllib.request
-    if space in ("", "personal"):
+    if space in ("", "personal") and not strict:
         return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
 
     def origin(u):
@@ -375,13 +380,65 @@ def key_urlopen(url: str, space: str):
     return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
 
 
+HTTPS_ONLY_403 = b"this key's space is HTTPS only"  # the hub's 403 to a key it serves only over HTTPS
+
+
+def https_only(cfg) -> bool:
+    """Whether config.json marks the personal key (the top-level token, HIROBA_TOKEN, space_keys.personal) HTTPS only:
+    "https_only": true, set by hand or recorded when the hub said so (mark_https_only). That key then goes only over
+    HTTPS or to this machine's loopback, as every other space's key does. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    return isinstance(cfg, dict) and cfg.get("https_only") is True
+
+
+def mark_https_only(path) -> bool:
+    """Record "https_only": true in the config file at `path` (the hub said it serves the personal key only over
+    HTTPS: in a reply, or in its 403 to a key sent in the clear), so that key is never sent in the clear again. Every
+    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. False when the
+    file isn't a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    import json
+    import os
+    import tempfile
+    path = os.path.realpath(os.path.expanduser(str(path)))
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        cfg = json.loads(text) if text.strip() else {}
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("https_only") is True:
+        return True
+    cfg["https_only"] = True
+    tmp = ""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+    return True
+
+
 def _urlopen(url: str):
     """key_urlopen for the key _hub() sends to `url`: of the space this folder works in."""
+    cfg = _config()
     try:
-        space = space_key(_config())[0]
+        space = space_key(cfg)[0]
     except SpaceError:
         space = ""
-    return key_urlopen(url, space)
+    return key_urlopen(url, space, https_only(cfg))
 
 
 def _hub() -> tuple:
@@ -398,7 +455,24 @@ def _hub() -> tuple:
     if space not in ("", "personal") and clear_url(url):
         return url, "", ("the key of the space %s goes only over HTTPS or to this machine, and the hub's url is %s: "
                          "set \"url\" in config.json to the hub's https name" % (space, url))
+    if token and https_only(cfg) and clear_url(url):  # the personal key, which the hub serves only over HTTPS
+        return url, "", ("the personal key goes only over HTTPS or to this machine on this hub (\"https_only\": true in "
+                         "config.json), and the hub's url is %s: set \"url\" in config.json to the hub's https name" % url)
     return url, token, ""
+
+
+def _told_https_only() -> None:
+    """The hub said it serves the personal key only over HTTPS: recorded in config.json, so it is never sent in the
+    clear again (a key of another space never is)."""
+    if not https_only(_config()):
+        mark_https_only(_config_path())
+
+
+def _personal() -> bool:
+    try:
+        return space_key(_config())[0] in ("", "personal")
+    except SpaceError:
+        return False
 
 
 def _post_session(body: dict, timeout: float = 3.0):
@@ -412,6 +486,8 @@ def _post_session(body: dict, timeout: float = 3.0):
     try:
         with _urlopen(url)(req, timeout=timeout) as r:
             d = json.loads(r.read())
+        if isinstance(d, dict) and d.get("https_only") is True and _personal():
+            _told_https_only()
         # The id and name go into the agent's prompt and into commands it is told to run, so only
         # what the hub could have issued is taken: an id of ids.py's shape, a name as agent_name makes it.
         if not (isinstance(d, dict) and isinstance(d.get("id"), str) and ID_RE.fullmatch(d["id"])):
@@ -441,6 +517,14 @@ def ask(name: str, timeout: float, alts=()):
             d = json.loads(r.read())
         return d if isinstance(d, dict) and isinstance(d.get("cursor"), dict) else "the inbox sent an answer I can't read"
     except urllib.error.HTTPError as e:
+        if e.code == 403 and _personal():
+            try:
+                told = e.read().startswith(HTTPS_ONLY_403)
+            except Exception:
+                told = False
+            if told:  # the key went in the clear this once: never again
+                _told_https_only()
+                return "the inbox serves this machine's key only over HTTPS: set \"url\" in config.json to its https name"
         return "the inbox refused this machine's key" if e.code in (401, 403) else "the inbox answered %d" % e.code
     except (OSError, ValueError):
         return "the inbox can't be reached"

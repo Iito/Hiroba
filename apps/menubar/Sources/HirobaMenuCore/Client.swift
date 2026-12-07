@@ -50,6 +50,7 @@ public enum Client {
     }
 
     public static func fetch(_ config: HubConfig, session: URLSession = .shared) async -> Result<Summary, FetchError> {
+        if let why = config.clearKeyProblem { return .failure(.config(why)) }  // nothing is sent
         do {
             let (data, resp) = try await session.data(for: request(config))
             return decode(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)

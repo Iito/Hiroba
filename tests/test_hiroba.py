@@ -5516,6 +5516,144 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(len(lines), 2)
         self.assertTrue(lines[1].startswith("fail TLS to 127.0.0.1 failed"), lines)
 
+    def test_the_personal_key_once_marked_https_only_never_goes_in_the_clear(self):
+        # A hub with personal sealed 403s every key over plain HTTP; the clients learn it (from that 403, or from a
+        # reply over HTTPS or loopback), record "https_only": true beside the key, and from then on refuse plain HTTP
+        # for the personal key too, without sending. A config not marked: the personal key goes as it always went.
+        import argparse
+        import contextlib
+        import importlib.util
+        import io
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import board
+        mods = [board]
+        for name in ("session-heartbeat.py", "wake-hook.py"):
+            spec = importlib.util.spec_from_file_location("hook_" + name.split("-")[0], ROOT / "hooks" / name)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            mods.append(mod)
+        # The copies agree: what counts as marked, and how the mark is recorded.
+        for mod in mods:
+            self.assertEqual([mod.https_only(c) for c in ({"https_only": True}, {"https_only": 1}, {"https_only": "true"}, {}, None, [])],
+                             [True, False, False, False, False, False], mod.__name__)
+            d = self.tmp / f"mark-{mod.__name__}"
+            d.mkdir()
+            f = d / "config.json"
+            f.write_text(json.dumps({"url": "http://10.0.0.5:8790", "token": "p" * 64, "space_keys": {"w": {"token": "x"}}}))
+            f.chmod(0o644)
+            self.assertTrue(mod.mark_https_only(f))
+            self.assertEqual(json.loads(f.read_text()), {"url": "http://10.0.0.5:8790", "token": "p" * 64,
+                                                         "space_keys": {"w": {"token": "x"}}, "https_only": True})
+            self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+            self.assertTrue(mod.mark_https_only(f))  # already marked: unchanged
+            (d / "list.json").write_text("[1]")
+            self.assertFalse(mod.mark_https_only(d / "list.json"))
+            self.assertEqual((d / "list.json").read_text(), "[1]")
+            (d / "bad.json").write_text("{nope")
+            self.assertFalse(mod.mark_https_only(d / "bad.json"))
+            self.assertTrue(mod.mark_https_only(d / "new" / "config.json"))  # HIROBA_TOKEN alone: a file of its own
+            self.assertEqual(json.loads((d / "new" / "config.json").read_text()), {"https_only": True})
+            real = d / "dotfiles.json"
+            real.write_text("{}")
+            (d / "link.json").symlink_to(real)
+            self.assertTrue(mod.mark_https_only(d / "link.json"))
+            self.assertTrue((d / "link.json").is_symlink())
+            self.assertEqual(json.loads(real.read_text()), {"https_only": True})
+            self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
+        self.assertEqual(board.clear_key_problem("http://10.0.0.5:8790", "", False), "")
+        self.assertIn("not sending the personal key to http://10.0.0.5:8790: the hub serves it only over HTTPS",
+                      board.clear_key_problem("http://10.0.0.5:8790", "personal", True))
+        self.assertEqual(board.clear_key_problem("https://hub.example.jp", "", True), "")
+        self.assertEqual(board.clear_key_problem("http://127.0.0.1:8790", "", True), "")
+        # board.py and wake-hook.py with the config marked: nothing is sent to a plain url, and they say why.
+        cfg = self.tmp / "agent.json"
+        marked = {"url": "http://10.0.0.5:8790", "token": "p" * 64, "https_only": True}
+        cfg.write_text(json.dumps(marked))
+        sent = []
+        opened = lambda req, timeout=None: sent.append((req.full_url, req.get_header("Authorization"))) or (_ for _ in ()).throw(OSError("no"))
+        env = {"HIROBA_CONFIG": str(cfg)}
+        wake = mods[2]
+        with mock.patch.dict(os.environ, env), mock.patch("urllib.request.urlopen", opened), \
+                mock.patch("urllib.request.OpenerDirector.open", lambda self_, req, data=None, timeout=None: opened(req)):
+            for call in (lambda: board.http("GET", "/api/ref/index"), lambda: board.http("POST", "/api/status", {"as": "x"}, fatal=False)):
+                with self.assertRaises(SystemExit) as cm:
+                    call()
+                self.assertIn("not sending the personal key to http://10.0.0.5:8790", str(cm.exception))
+            with mock.patch.dict(os.environ, {"HIROBA_TOKEN": "t" * 64}):
+                with self.assertRaises(SystemExit):
+                    board.http("GET", "/api/ref/index")
+            with self.assertRaises(SystemExit) as cm:  # pairing for personal: its key would come back in the clear
+                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space=""), self.tmp)
+            self.assertEqual(wake._hub()[:2], ("http://10.0.0.5:8790", ""))
+            self.assertIn("the personal key goes only over HTTPS or to this machine on this hub", wake.ask("k7q2", 1.0))
+            self.assertIsNone(wake.register("codex", "s1"))
+            self.assertEqual(sent, [])
+            cfg.write_text(json.dumps({**marked, "url": "https://hub.example.jp"}))
+            self.assertEqual(wake._hub(), ("https://hub.example.jp", "p" * 64, ""))
+        # doctor fails it, and probes nothing with the key.
+        cfg.write_text(json.dumps(marked))
+        probes, out = [], io.StringIO()
+        fake = lambda url, path, token, timeout=5: probes.append((path, token)) or (200, b"{}")
+        with mock.patch.dict(os.environ, env), mock.patch.object(board, "_probe", fake), contextlib.redirect_stdout(out):
+            with self.assertRaises(SystemExit):
+                board.cmd_doctor(argparse.Namespace(), self.tmp)
+        self.assertIn("fail  TLS: none, plain HTTP to 10.0.0.5: the key of personal (https_only) is never sent there", out.getvalue())
+        self.assertEqual(probes, [("/login", "")])
+        # Learning it. A hub (here on loopback, which a client may always use) that answers the key with the HTTPS-only
+        # 403, or says https_only in a reply: recorded beside the key, so a plain url is refused from then on.
+        answer = {}
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                code, body = answer["now"]
+                h.send_response(code)
+                h.end_headers()
+                h.wfile.write(body)
+            do_POST = do_GET
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        loop = {"url": f"http://127.0.0.1:{srv.server_port}", "token": "p" * 64, "keep": [1, 2]}
+        refused = (403, b"this key's space is HTTPS only: set url to the https name")
+        told = (200, json.dumps({"text": "", "counts": {}, "https_only": True}).encode())
+        with mock.patch.dict(os.environ, env):
+            for what, learn in (("board 403", lambda: board.http("GET", "/api/ref/index")),
+                                ("board reply", lambda: board.http("GET", "/api/ref/index")),
+                                ("wake 403", lambda: wake.ask("k7q2", 2.0)),
+                                ("wake reply", lambda: wake.register("codex", "s1"))):
+                cfg.write_text(json.dumps(loop))
+                answer["now"] = refused if "403" in what else (told if what == "board reply" else
+                                                               (200, b'{"id": "k7q2", "name": "c", "https_only": true}'))
+                try:
+                    learn()
+                except SystemExit as e:
+                    self.assertIn("\"https_only\": true is now set there", str(e), what)
+                self.assertEqual(json.loads(cfg.read_text()), {**loop, "https_only": True}, what)
+            # A space's key isn't the personal key: its replies record nothing (it never goes in the clear anyway).
+            cfg.write_text(json.dumps({**loop, "default_space": "w", "space_keys": {"w": {"token": "w" * 64}}}))
+            answer["now"] = told
+            board.http("GET", "/api/ref/index")
+            self.assertNotIn("https_only", json.loads(cfg.read_text()))
+            # Not marked, and no hub saying so: the personal key goes to a plain url as it always did.
+            cfg.write_text(json.dumps({"url": "http://10.0.0.5:8790", "token": "p" * 64}))
+            sent.clear()
+            with mock.patch("urllib.request.urlopen", opened):
+                self.assertEqual(board.http("GET", "/api/ref/index", fatal=False)[0], None)
+            self.assertEqual(sent, [("http://10.0.0.5:8790/api/ref/index", "Bearer " + "p" * 64)])
+        # board.py pair over HTTPS: a hub that says https_only has it saved with the key.
+        cfg.write_text("{}")
+        polls = iter([(201, {"id": "r1", "pin": "123456", "expires": time.time() + 600}),
+                      (200, {"status": "approved", "token": "n" * 64, "name": "m", "https_only": True})])
+        with mock.patch.dict(os.environ, env), mock.patch.object(board, "http", lambda *a, **k: next(polls)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            board.cmd_pair(argparse.Namespace(url="https://hub.example.jp", name="m", space=""), self.tmp)
+        self.assertEqual(json.loads(cfg.read_text()), {"url": "https://hub.example.jp", "token": "n" * 64, "https_only": True})
+
     @unittest.skipUnless(shutil.which("node") and subprocess.run(["node", "--experimental-strip-types", "-e", ""],
                                                                 capture_output=True).returncode == 0,
                          "needs node 22.6+ to run the TypeScript ports")
@@ -5562,7 +5700,12 @@ class HirobaTest(unittest.TestCase):
                  ({"http_proxy": "http://p:3128"}, {"url": "http://127.0.0.1:8790", "space_keys": keys}, work),
                  ({"http_proxy": "http://p:3128", "NO_PROXY": "127.0.0.1"}, {"url": "http://127.0.0.1:8790", "space_keys": keys}, work),
                  ({"http_proxy": "http://p:3128"}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "space_keys": keys}, home),
-                 ({"HIROBA_TOKEN": "t" * 64}, {"url": "http://10.0.0.5:8790", "space_keys": keys}, work)]
+                 ({"HIROBA_TOKEN": "t" * 64}, {"url": "http://10.0.0.5:8790", "space_keys": keys}, work),
+                 # The personal key once the config marks it https_only: as a space's key goes.
+                 ({}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "https_only": True}, home),
+                 ({"HIROBA_TOKEN": "t" * 64}, {"url": "http://10.0.0.5:8790", "https_only": True}, home),
+                 ({}, {"url": "https://hub.example.jp", "token": "p" * 64, "https_only": True}, home),
+                 ({}, {"url": "http://10.0.0.5:8790", "token": "p" * 64, "https_only": 1}, home)]
         js = """
 const [wake, pi] = await Promise.all([import(process.argv[1]), import(process.argv[2])]);
 const job = JSON.parse(process.argv[3]);
@@ -5577,6 +5720,11 @@ for (const [env, cfgText, cwd] of job.cases) {
   const got = await pi.configOf();
   out.pi.push([got.token.slice(0, 1), got.isOwnKey, got.blocked]);
 }
+const fs = await import("node:fs/promises");
+await fs.writeFile(job.cfg, JSON.stringify({url: "http://10.0.0.5:8790", token: "p", keep: [1]}), {mode: 0o644});
+out.mark = [await pi.markHttpsOnly(), JSON.parse(await fs.readFile(job.cfg, "utf8")), (await fs.stat(job.cfg)).mode & 0o777];
+await fs.writeFile(job.cfg, "[1]");
+out.mark.push(await pi.markHttpsOnly(), await fs.readFile(job.cfg, "utf8"));
 console.log(JSON.stringify(out));
 """
         job = {"urls": urls + stricter, "proxied": [[e, u] for e, u, _ in proxied], "cfg": str(cfg),
@@ -5596,7 +5744,11 @@ console.log(JSON.stringify(out));
         said = lambda b: ("https" if "goes only over HTTPS" in b else "proxy" if "through the proxy" in b else b)
         self.assertEqual([(t, own, said(b)) for t, own, b in got["pi"]],
                          [("p", False, ""), ("", True, "https"), ("w", True, ""), ("w", True, ""), ("", True, "proxy"),
-                          ("w", True, ""), ("p", False, ""), ("t", False, "")])
+                          ("w", True, ""), ("p", False, ""), ("t", False, ""),
+                          ("", True, "https"), ("", True, "https"), ("p", True, ""), ("p", False, "")])
+        self.assertIn('the personal key goes only over HTTPS or to this machine on this hub ("https_only": true', got["pi"][8][2])
+        self.assertEqual(got["mark"], [True, {"url": "http://10.0.0.5:8790", "token": "p", "keep": [1], "https_only": True},
+                                       0o600, False, "[1]"])
         self.assertIn("add 127.0.0.1 to NO_PROXY", got["pi"][4][2])
 
     def test_a_space_key_never_goes_through_a_proxy_in_the_clear_nor_across_a_redirect(self):
@@ -5635,6 +5787,7 @@ console.log(JSON.stringify(out));
             self.addCleanup(srv.shutdown)
             return srv.server_port
         hub, other, proxy = serve(), serve(), serve()  # `proxy` stands in for a proxy on the LAN that logs what it gets
+        self.addCleanup(urllib.request.install_opener, None)  # urlopen keeps the opener (and the proxy) it first built
         with socket.socket() as sk:  # a loopback port nothing listens on: the proxy would answer for it
             sk.bind(("127.0.0.1", 0))
             closed = sk.getsockname()[1]
@@ -5678,6 +5831,14 @@ console.log(JSON.stringify(out));
                 self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{hub}", "personal")(
                     req(to(f"http://127.0.0.1:{other}/x")), timeout=5)), 200)
                 self.assertEqual(got[-1][0], proxy)
+                got.clear()
+                # The personal key marked https_only (strict): as a work key goes, past the proxy and across no redirect.
+                for sp in ("", "personal"):
+                    self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{closed}", sp, True)(
+                        req(f"http://127.0.0.1:{closed}/x"), timeout=5)), "unreachable", mod.__name__)
+                    self.assertEqual(outcome(lambda: mod.key_urlopen(f"http://127.0.0.1:{hub}", sp, True)(
+                        req(to(f"http://127.0.0.1:{other}/x")), timeout=5)), 302, mod.__name__)
+                self.assertEqual([g[0] for g in got], [hub, hub], mod.__name__)
             # board.py's requests, and the heartbeat's detached sender, go the same way.
             cfg = self.tmp / "agent.json"
             cfg.write_text(json.dumps({"url": f"http://127.0.0.1:{closed}", "default_space": "work", "space_keys": {"work": {"token": "w" * 64}}}))
@@ -7443,6 +7604,32 @@ console.log(JSON.stringify(out));
         self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.9", headers={"Authorization": "Bearer nope"})[0], 401)
         self.assertEqual(self.call("GET", "/api/ref/index", ip="10.0.0.9")[0], 401)
 
+    def test_sealed_a_reply_to_a_key_the_hub_serves_only_over_https_says_so(self):
+        # The index, a heartbeat and a session's registration tell a key that the hub serves it only over HTTPS, so
+        # the client records it beside the key and never sends it in the clear (the personal key included). A hub with
+        # nothing sealed, and a key whose view holds no sealed space, get the same replies as before.
+        P, W = self.spaces_hub()
+        self.proxied()
+        pk = {"Authorization": "Bearer " + "p" * 64}
+        tls = lambda m, p, b=None, h=pk: (lambda out: json.loads(out) if out[:1] == "{" else self.fail(out))(self.call(m, p, b, ip="172.17.0.2", headers={
+            **self.PROXY, "X-Real-IP": "10.0.0.9", **h})[1].split("\r\n\r\n", 1)[1])
+        n = iter(range(100))
+        replies = lambda h=pk: [tls("GET", "/api/ref/index", h=h),
+                                tls("POST", "/api/beat", {"sid": f"s{next(n)}", "state": "working", "name": "sess"}, h=h),
+                                tls("POST", "/api/session", {"sid": f"s{next(n)}", "kind": "pi", "name": "pi"}, h=h)]
+        wk, shared = {"Authorization": "Bearer " + "w" * 64}, {"Authorization": "Bearer secret-abc"}
+        for r in replies() + replies(wk) + replies(shared) + [P("GET", "/api/ref/index")[1]]:  # (each store opened here)
+            self.assertNotIn("https_only", r)
+        self.seal(self.WORK)  # work's keys are HTTPS only; personal's aren't (personal doesn't read work)
+        self.assertNotIn("https_only", P("GET", "/api/ref/index")[1])
+        for r in replies(wk):
+            self.assertIs(r.get("https_only"), True, r)
+        self.s.config.SPACES_CONF["spaces"][self.WORK]["encrypted"] = False
+        self.seal("personal")
+        for r in replies() + replies(shared):  # a personal key, and the shared token
+            self.assertIs(r.get("https_only"), True, r)
+        self.assertIs(self.agent("GET", "/api/ref/index")[1].get("https_only"), True)  # loopback: said there too
+
     def test_sealed_the_reference_page_over_plain_http_leaves_the_sealed_spaces_out(self):
         P, W = self.spaces_hub()
         P("POST", "/api/ref/fact/p1", {"as": "p-sess", "title": "Personal fact"})
@@ -7520,6 +7707,7 @@ console.log(JSON.stringify(out));
         over_tls = lambda: poll(ip="172.17.0.2", headers={**self.PROXY, "X-Real-IP": "10.0.0.9"})
         code, r = over_tls()
         self.assertEqual((code, r["status"], r["space"], len(r["token"])), (200, "approved", self.WORK, 64))
+        self.assertIs(r["https_only"], True)  # the client records it beside the key (board.py pair)
         self.assertEqual(over_tls()[0], 404)
         d = start(self.WORK, ip="127.0.0.1")
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[1]["space"], self.WORK)
