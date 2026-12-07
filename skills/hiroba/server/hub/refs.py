@@ -107,11 +107,13 @@ def _store(space: str):
 
 def _open_base(refmod, ro: bool):
     """The base space's store, as it always opened. With spaces on, a Postgres one is pinned to the public schema, so
-    Postgres never finds its tables in another schema first (by default it searches one named like the role)."""
+    Postgres never finds its tables in another schema first (by default it searches one named like the role). Postgres
+    is whatever _space_loc calls it, a key=value conninfo as much as a postgresql:// url: psycopg takes both."""
     url = config.DATABASE_URL
+    loc = config._space_loc(config.BASE_SPACE, {}, url)
     if config.sealed(config.BASE_SPACE):
-        return _open_sealed(config.BASE_SPACE, config._space_loc(config.BASE_SPACE, {}, url), ro, cross=False)
-    if spaces_on() and url.startswith(("postgres://", "postgresql://")):
+        return _open_sealed(config.BASE_SPACE, loc, ro, cross=False)
+    if spaces_on() and loc[0] == "pg":
         return refmod.PgStore(url, ro, schema="public")
     return refmod.open_store(url, ROOT, read_only=ro)
 
@@ -150,6 +152,55 @@ def _open_space(refmod, space: str, ro: bool):
             raise SameStore(f"this space's store is the store of {name}: give it its own database_url or schema")
         _idents[space] = mine
     return st
+
+
+def maintenance():
+    """What `serve.py keys seal`, `rotate --reencrypt` and `retire` need of this hub's config (ref_seal.Ops): where each
+    space's store is, whether it is marked sealed, and, for sealing a space whose links may leave it, which space of its
+    view holds an entry. Run by the CLI with the hub stopped; nothing here is opened until a command asks."""
+    import ref_seal
+    spaces = (config.SPACES_CONF or {}).get("spaces", {})
+
+    def loc_of(sp):
+        return config._space_loc(sp, spaces.get(sp, {}), config.DATABASE_URL)
+
+    def where_of(space, keys_of):
+        if space == config.BASE_SPACE or space not in spaces:
+            return None  # the base's links never leave it (both ends are foreign keys)
+        opened = {}
+
+        def where(kind, id_):
+            for sp in spaces[space]["closure"][1:]:
+                if sp not in opened:
+                    opened[sp] = _open_for_lookup(sp, loc_of(sp), keys_of)
+                if opened[sp] is not None and opened[sp].get(kind, id_) is not None:
+                    return sp
+            return None
+        return where
+    taken = set()
+    for sp in spaces:
+        loc = loc_of(sp)
+        taken |= {loc[1]} if loc[0] == "sqlite" else {loc[2] or "public"} if loc[0] == "pg" else set()
+    return ref_seal.Ops(loc_of, config.sealed, lambda sp: sp == config.BASE_SPACE or sp in spaces, where_of,
+                        config.HOST, config.PORT, ROOT, taken)
+
+
+def _open_for_lookup(space: str, loc: tuple, keys_of):
+    """A space's store, read-only, for the seal's lookups only (never a request's): None when it isn't there."""
+    import ref as refmod
+    try:
+        if config.sealed(space):
+            import ref_sealed
+            return ref_sealed.open_sealed(loc, space, lambda: keys_of(space), read_only=True,
+                                          cross=space != config.BASE_SPACE)
+        if loc[0] == "sqlite":
+            return refmod.SqliteStore(Path(loc[1]), True, cross=space != config.BASE_SPACE)
+        if loc[0] == "pg":
+            return refmod.PgStore(loc[1], True, schema=loc[2] or "public", cross=space != config.BASE_SPACE)
+    except Exception as e:
+        print(f"note: space {space}'s store can't be read ({type(e).__name__}); links into it are kept as this space's",
+              flush=True)
+    return None
 
 
 # ---------- sealed spaces: the hub's keys (refcrypt.py) ----------

@@ -6377,11 +6377,21 @@ console.log(JSON.stringify(out));
         self.s.config.SPACES_CONF = parse({"personal": {}, "w": {"reads": ["personal"], "schema": role}}, hub_url=pg)
         refs.ref_reset()
         self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
+        # The same database as a key=value conninfo, which psycopg takes as well as a url: still pinned to public.
+        from psycopg.conninfo import conninfo_to_dict, make_conninfo
+        kv = make_conninfo("", **conninfo_to_dict(pg))
+        self.s.config.DATABASE_URL = kv
+        refs.ref_reset()
+        self.assertIsNone(refs.ref_store().get("fact", "in-role-schema"))
+        self.s.config.DATABASE_URL = pg
+        refs.ref_reset()
         self.assertIsNone(refs._store("w"))
         self.assertIn("name of the database role", refs._spaces_ref["w"]["err"])
         self.assertTrue(refs._spaces_ref["w"]["same"])  # a configuration error, not "down": the hub won't start on it
         conf = parse({"personal": {}, "w": {"reads": ["personal"]}}, hub_url=pg)
-        conf["spaces"]["w"]["database_url"] = pg.replace("127.0.0.1", "localhost")  # another name for the same server
+        # Another name for the same database, one the config check can't see through: the key=value spelling of the url
+        # (a host swapped for another name of it, as before, did nothing for a url that says localhost).
+        conf["spaces"]["w"]["database_url"] = kv
         self.s.config.SPACES_CONF = conf
         refs._spaces_ref.clear()
         self.assertIsNone(refs._store("w"))
@@ -7018,6 +7028,146 @@ console.log(JSON.stringify(out));
         self.assertIn("rotate --space SPACE", run("--help").stdout)
         self.assertIn("serve.py keys ...", subprocess.run([sys.executable, str(SERVER / "serve.py"), "--help"], env=env,
                                                           capture_output=True, text=True, timeout=30).stdout)
+
+    @needs_crypto
+    def test_sealed_serve_py_keys_seals_a_plain_personal_store_in_order_then_reencrypts_and_retires(self):
+        # Design 7.6 and 16.2 (a): the base space's existing plain store, moved to the sealed layout by the CLI with the
+        # hub stopped, after the config marks it; then a new data key, the rows sealed again under it, the old key retired.
+        import contextlib
+        import sqlite3
+        import ref as refmod
+        import refcrypt
+        refs = sys.modules["hub.refs"]
+        db = self.tmp / ".review" / "reference.sqlite3"
+        st = refmod.SqliteStore(db)
+        st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body")
+        st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body v2", version=1)
+        st.put("rule", "r1", "Rule one", "Do it")
+        st.link("fact/zq-canary-id", "about", "rule/r1")
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        conf = self.tmp / "seal.json"
+        enc = {"key": f"socket:{self.tmp / 'none.sock'}"}
+        conf.write_text(json.dumps({"spaces": {"personal": {}}, "encryption": enc}))
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(conf), "HIROBA_PORT": str(port),
+               "HIROBA_DATABASE_URL": "sqlite"}
+        pw = "a passphrase of words\n"
+        run = lambda *a, stdin=pw: subprocess.run([sys.executable, str(SERVER / "serve.py"), "keys", *a], env=env, input=stdin,
+                                                  capture_output=True, text=True, timeout=60)
+        self.assertEqual(run("init", "--no-recovery", "--kdf-memory", "8", stdin=pw * 2).returncode, 0)
+        self.assertEqual(run("add-space", "personal").returncode, 0)
+        plain = db.read_bytes()
+        # Not marked encrypted yet: refused, so a hub never opens the store as the other layout. A dry run may go.
+        r = run("seal", "--space", "personal")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("doesn't mark space personal \"encrypted\" yet", r.stderr)
+        r = run("seal", "--space", "personal", "--dry-run")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Dry run: 2 entries, 1 history rows, 1 links", r.stdout)
+        self.assertEqual(db.read_bytes(), plain)
+        self.assertEqual(sorted(f.name for f in db.parent.glob("reference.sqlite3*")), ["reference.sqlite3"])
+        # Marked: a hub started now refuses the plain store and says how to seal it.
+        conf.write_text(json.dumps({"spaces": {"personal": {"encrypted": True}}, "encryption": enc}))
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s.config.REF_ASYNC = False
+        mk = refcrypt.KeyFile.load(self.s.config.KEYS_FILE).unlock_passphrase(pw.strip())
+        refs._vault["v"] = refcrypt.Vault(self.s.config.KEYS_FILE, refcrypt.StaticSource(mk))
+        refs._vault["v"].RECHECK = 0  # the commands below change keys.json; the hub reads it again within a second
+        self.s.config.ENCRYPTION = enc
+        self.spaces({"personal": {"encrypted": True}}, encryption=enc)
+        self.assertIn("seal it with `serve.py keys seal --space personal`", refs.check_spaces())
+        self.assertEqual(db.read_bytes(), plain)
+        # A hub that still answers on its port: refused.
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", port))
+            so.listen()
+            r = run("seal", "--space", "personal")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"a hub answers on 127.0.0.1:{port}: stop it", r.stderr)
+        self.assertEqual(db.read_bytes(), plain)
+        r = run("seal", "--space", "personal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Sealed space personal: 2 entries, 1 history rows, 1 links copied, read back and compared", r.stdout)
+        for where in ("reference.sqlite3._plain", "--purge-plain", ".before-main", "backup", "wear levelling"):
+            self.assertIn(where, r.stdout)
+        self.assertNotIn(b"canary", db.read_bytes().lower())
+        refs.ref_reset()
+        self.assertEqual(refs.check_spaces(), "")
+        e = self.agent("GET", "/api/ref/fact/zq-canary-id")[1]
+        self.assertEqual((e["body"], e["links"][0]["to"]), ("ZQ canary body v2", "rule/r1"))
+        self.assertEqual([v["version"] for v in self.agent("GET", "/api/ref/fact/zq-canary-id/versions")[1]], [1])
+        self.assertIn("sealed already", run("seal", "--space", "personal").stdout)
+        # A new data key; the old one can't go while rows name it; re-encrypted, it can.
+        self.assertEqual(run("rotate", "--space", "personal").returncode, 0)
+        r = run("retire", "--space", "personal", "--dek", "1")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("still sealed under data key 1", r.stderr)
+        r = run("rotate", "--space", "personal", "--reencrypt")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("sealed again under data key 2", r.stdout)
+        with contextlib.closing(sqlite3.connect(db)) as c:
+            self.assertEqual({d for t in ("ref_entries", "ref_history", "ref_links")
+                              for (d,) in c.execute(f"SELECT DISTINCT dek FROM {t}")}, {2})
+        with socket.socket() as so:  # a running hub could still commit a row under key 1 after the count
+            so.bind(("127.0.0.1", port))
+            so.listen()
+            r = run("retire", "--space", "personal", "--dek", "1")
+        self.assertIn("a hub answers", r.stderr)
+        r = run("retire", "--space", "personal", "--dek", "1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sorted(json.loads(self.s.config.KEYS_FILE.read_text())["spaces"]["personal"]["dek"]), ["2"])
+        refs.ref_reset()
+        self.assertEqual(self.agent("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
+        # The plain copy goes only on purpose.
+        self.assertIn(b"canary", (db.parent / "reference.sqlite3._plain").read_bytes().lower())
+        r = run("seal", "--space", "personal", "--purge-plain")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(list(db.parent.glob("reference.sqlite3._*")), [])
+        self.assertEqual(self.agent("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
+
+    @needs_crypto
+    def test_sealed_sealing_a_plain_work_store_keeps_the_space_each_link_points_into(self):
+        import contextlib
+        import sqlite3
+        import ref as refmod
+        refs = sys.modules["hub.refs"]
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        self.s.config.REF_ASYNC = False
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            self.s.config.PORT = so.getsockname()[1]  # nothing answers there: the hub is stopped
+        base = refmod.SqliteStore(self.tmp / ".review" / "reference.sqlite3")
+        base.put("fact", "p1", "Personal fact")
+        work_db = self.tmp / ".review" / f"reference.sqlite3.{self.WORK}"
+        work = refmod.SqliteStore(work_db, cross=True)
+        work.put("fact", "w1", "Work fact")
+        work.put("fact", "w2", "Work fact two")
+        work.link("fact/w1", "about", "fact/p1")  # its far end lives in personal
+        work.link("fact/w1", "about", "fact/w2")
+        work.link("fact/w1", "about", "fact/gone")  # in no space it reads
+        self.mk, vault = self.seal_keys(self.WORK)
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"], "encrypted": True}}, encryption={"key": "socket:/x"})
+        out = io.StringIO()
+        ops = refs.maintenance()
+        self.assertEqual(ops.seal(self.WORK, vault.space_keys(self.WORK), vault.space_keys, False, False, out), 0)
+        self.assertIn("1 link(s) point at an entry found in no space it reads", out.getvalue())
+        with contextlib.closing(sqlite3.connect(work_db)) as c:
+            self.assertEqual(sorted(r[0] for r in c.execute("SELECT to_space FROM ref_links")), sorted(["personal", self.WORK, self.WORK]))
+        refs.ref_reset()
+        self.assertEqual(refs.check_spaces(), "")
+        W = lambda m, p_, b=None: self.agent(m, p_, b, token="w" * 64, ip="127.0.0.1")
+        self.s.save_devices([{"id": "dw", "name": "mac", "ip": "127.0.0.1", "token_sha": self.s.sha(("w" * 64).encode()), "space": self.WORK}])
+        self.assertEqual(sorted(l["to"] for l in W("GET", "/api/ref/fact/w1")[1]["links"]), ["fact/gone", "fact/p1", "fact/w2"])
+        # Sealing puts its copy beside the store: a config that puts another space's store there is refused.
+        self.spaces({"personal": {}, self.WORK: {"reads": ["personal"], "encrypted": True},
+                     "odd": {"reads": ["personal"], "database_url": f"sqlite:{work_db}._sealing"}}, encryption={"key": "socket:/x"},
+                    card_space=self.WORK)
+        with self.assertRaises(Exception) as cm:
+            refs.maintenance().seal(self.WORK, vault.space_keys(self.WORK), vault.space_keys, True, False, io.StringIO())
+        self.assertIn("where sealing puts its copy", str(cm.exception))
 
     def test_spaces_two_spaces_that_are_one_store_opening_at_once_open_only_once(self):
         self.s.config.TOKEN = "secret-abc"
