@@ -811,6 +811,11 @@ class Handler(BaseHTTPRequestHandler):
             got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
             if got is None:
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
+            if got.get("replay") and got.get("sha") != sha(data):
+                # The approval is for an earlier text, to which the agent only added a record: never a receipt that
+                # reads as if this text was approved now.
+                return self.send(409, b"Already accepted for an earlier text of this card (the agent only added a record "
+                                      b"since). Reopen it to approve this one.", "text/plain")
             if approves:  # the receipt: what was recorded, or with "replay" what had been already
                 return self.send_json(200, {k: got[k] for k in ("ts", "path", "action", "note", "sha")} | {"replay": bool(got.get("replay"))})
         elif path == "/api/save":
@@ -1628,14 +1633,14 @@ class Handler(BaseHTTPRequestHandler):
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)
-        acted = [h for h in hist if h.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed", "read") and not h.get("item")]
+        acted = [h for h in hist if h.get("action") in ("accepted", "rejected", "refresh", "chose", "dismissed", "read", "asked") and not h.get("item")]
         last_act = acted[-1] if acted else None
         vnum = {v["sha"]: n for n, v in enumerate(vers, 1)}
         revised_banner = diff_html = hist_html = ""
         base_sha = None
         if last_act and last_act.get("sha") != cur_sha and version_text(last_act.get("sha", "")):
             base_sha = last_act["sha"]
-            label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now", "read": "Done"}[last_act["action"]]
+            label = {"accepted": "Accept", "rejected": "Reject", "refresh": "Update request", "chose": "decision", "dismissed": "Not now", "read": "Done", "asked": "question"}[last_act["action"]]
             revised_banner = (f"<div class='upd'>Revised after your {label}"
                               + (f" (\u201c{esc(last_act['note'])}\u201d)" if last_act.get("note") else "")
                               + " · <a href='#changes'>see what changed</a></div>")
@@ -1667,12 +1672,20 @@ class Handler(BaseHTTPRequestHandler):
             dec = parse_report(text)["questions"]
         decide_card = ""
         rline = resolved_line(text) if platform == "decisions" else None
-        resolved = dec is not None and (bool(rline) or status == "dismissed")
+        resolved = dec is not None and (bool(rline) or status in ("dismissed", "waiting"))
+        if status == "waiting":  # set aside by an Ask or a Not now with a reason, until the agent rewrites the card
+            said = "Not now" if st.get("action") == "dismissed" else "You asked"
+            # Reopen sits in the bar of a decision (set aside, its options can't be picked), else here.
+            reason = (f"<div class='upd waiting'>Waiting for the agent. {said}: \u201c{esc(st.get('note', ''))}\u201d"
+                      f" ({esc(str(st.get('ts', '')).replace('T', ' ')[:16])}). The card comes back when the agent rewrites it."
+                      + ("" if dec is not None and not rline else " <button class='sm' onclick='reopen()'>Reopen</button>")
+                      + "</div>" + reason)
         if dec is not None and resolved and not rline:
             parked_note = st.get("note", "")
+            parked = "\u23f8 Waiting for the agent" if status == "waiting" else "\u23f8 Set aside (Not now)"
             decision_bar = (
                 "<div class='bar' id='vbar'><div class='in'>"
-                "<span class='parked-tag'>\u23f8 Set aside (Not now)" + (f": {esc(parked_note[:140])}" if parked_note else "") + "</span><span class='sp'></span>"
+                f"<span class='parked-tag'>{parked}" + (f": {esc(parked_note[:140])}" if parked_note else "") + "</span><span class='sp'></span>"
                 "<button onclick='edit(true)'>Edit</button>"
                 "<button class='ok' onclick='reopen()'>Reopen</button>"
                 + (f"<button onclick=\"go('{href(nxt)}')\">Next \u2192</button>" if nxt else "")
