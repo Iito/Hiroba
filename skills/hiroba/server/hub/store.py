@@ -308,6 +308,12 @@ def _status(action: str, note: str) -> str:
 ASK_SETS_ASIDE = ("dismissed", "waiting")
 
 
+def answers_aside(st: dict) -> bool:
+    """Whether a "waiting" state is the reviewer's answer to the card (a Not now with a reason, or a question that
+    followed a Not now on the same text), so the move is the agent's; a question on a card nobody answered is not."""
+    return st.get("status") == "waiting" and (st.get("action") == "dismissed" or bool(st.get("aside")))
+
+
 def _replay(held: dict, rel: str, action: str, note: str, digest: str):
     """For a card-wide click on a version the card already holds an approval for (an Accept, or a
     pick or Go): the approval again, as a receipt, when the click repeats it (a retry after a dropped
@@ -375,6 +381,8 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             # A question on the whole card sets it aside until the agent answers: its rewrite (a new sha) makes it
             # pending again (status_of), and so does Reopen. A question on one finding leaves the finding as it is.
             state[key] = {"status": "waiting", "note": note, "sha": entry["sha"], "ts": entry["ts"], "action": action}
+            if held.get("sha") == entry["sha"] and (held.get("status") == "dismissed" or answers_aside(held)):
+                state[key]["aside"] = True  # it follows a Not now on this text: still the reviewer's answer
         elif action == "reopened":
             state.pop(key, None)
         tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")

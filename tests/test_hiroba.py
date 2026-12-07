@@ -1425,6 +1425,26 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("You asked: About a: does it need a migration? &lt;b&gt;", w)
         self.assertIn("data-act='reopened'", w)
         self.assertEqual(today.count(f"data-path='{rel}'"), 1)  # not in the lane as well
+        # Its fold keeps its own open state across the 15 s refresh: a key apart from Older and Already resolved.
+        self.assertIn("<details class='res' data-key='waiting'>", today)
+        tm = importlib.import_module("hub.pages.today")
+        src = (SERVER / "hub" / "pages" / "today.py").read_text()
+        self.assertIn("<details class='res' data-key='older'>", src)
+        self.assertIn("<details class='res' data-key='resolved'>", src)
+        self.assertIn("+'|'+(e.dataset.key||'')", (SERVER / "static" / "today.js").read_text().split("const dk=", 1)[1][:200])
+        # A card the agent removed after the listing was read is neither shown nor counted.
+        st = self.s.load_state()
+        gone = {"rel": "decisions/gone.md", "name": "gone", "mtime": time.time()}
+        here = next(d for d in self.s.drafts() if d["rel"] == rel)
+        g = tm._waiting_group([gone, here], {**st, "decisions/gone.md": {"status": "waiting", "ts": "2000-01-01T00:00:00"}}, {})
+        self.assertIn("Waiting for an answer (1 · oldest today)", g)
+        self.assertNotIn("gone", g)
+        self.assertEqual(tm._waiting_group([gone], {}, {}), "")
+        # SKILL.md: a card that holds the user's answer is never rewritten to answer a question.
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        row = next(l for l in skill.splitlines() if l.startswith("| `asked` |"))
+        self.assertIn("If the card already holds the user's go, Accept or pick for this text, do NOT rewrite it", row)
+        self.assertIn("Answer where the user reads you instead", row)
         # The agent answers by rewriting the card: pending again, and the page says why it changed.
         (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nAnswer: no migration.\n")
         page = self.call("GET", url)[1]
@@ -1486,7 +1506,12 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
         self.assertNotIn(rel, json.loads((self.tmp / ".review" / "state.json").read_text()))
         self.assertIn("status pending", self.call("GET", url)[1])
-        # Not now with a reason is a request: the card waits for the agent, and Reopen brings it back too.
+        # Not now with a reason is a request: the card waits for the agent, and Reopen brings it back too. A time or a
+        # condition is not: SKILL.md tells the agent to leave the card untouched until then.
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        row = next(l for l in skill.splitlines() if l.startswith("| `dismissed` |"))
+        self.assertIn('A time or a condition ("tomorrow 9:30", "after the release") means leave the card untouched until then: '
+                      "don't answer in its notes, which brings it straight back.", row)
         self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
         self.assertEqual(set(self.log()[-1]), {"ts", "path", "action", "note", "sha"})
         page = self.call("GET", url)[1]
@@ -3657,6 +3682,23 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "after the release", "sha": self.sha(rel)})[0], 200)
         self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
         self.assertFalse(blocked())
+        # A follow-up question after a Not now, with a reason or without, leaves the move with the agent: still answered.
+        ask = lambda: self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "and?", "sha": self.sha(rel)})[0]
+        self.assertEqual(ask(), 200)
+        self.assertFalse(blocked())
+        for note in ("", "next week"):
+            with self.subTest(note=note):
+                self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+                self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": note, "sha": self.sha(rel)})
+                self.assertEqual(ask(), 200)
+                self.assertEqual(ask(), 200)  # a second question too
+                self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
+                self.assertFalse(blocked())
+        # A question on a card nobody answered still doesn't answer it, as in 0.23.0, however many there are.
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        self.assertEqual(ask(), 200)
+        self.assertEqual(ask(), 200)
+        self.assertTrue(blocked())
         # No card: a blocker counts until its session goes a day without a status, then leaves Today.
         self.assertTrue(blocked(card=None))
         self.assertTrue(blocked(card=None, status_age=23 * 3600))

@@ -107,7 +107,8 @@ setInterval(()=>{const f=document.activeElement;if(busy||document.hidden||Date.n
   const anchor=vis&&{path:vis.dataset.path,top:vis.getBoundingClientRect().top}, y=scrollY;
   let changed=false;
   // A <details> the reader opened stays open: compare without the open attribute, and open the same ones again after the swap.
-  const dk=e=>(e.closest('.c')?.dataset.path||'')+'|'+(e.closest('.fr')?.dataset.item||'')+'|'+(e.classList.contains('more')?e.querySelector('summary').textContent:'');
+  // Each group's fold (Older, Already resolved, Waiting) has its own data-key, so opening one doesn't open the others.
+  const dk=e=>(e.closest('.c')?.dataset.path||'')+'|'+(e.closest('.fr')?.dataset.item||'')+'|'+(e.classList.contains('more')?e.querySelector('summary').textContent:'')+'|'+(e.dataset.key||'');
   const opened=[...document.querySelectorAll('details[open]')].map(dk);
   const flat=h=>h.replace(/ open=""/g,'');
   ['#lane','#rail'].forEach(s=>{const n=d.querySelector(s),o=document.querySelector(s);if(n&&o&&flat(n.innerHTML)!==flat(o.innerHTML)){o.replaceWith(n);changed=true}});

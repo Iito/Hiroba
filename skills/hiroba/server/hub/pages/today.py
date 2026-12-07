@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from hub.store import answers_aside  # on a line of its own, so it merges into later branches cleanly
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
 from hub.drafts import STATUS_ORDER, mask_code, drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
@@ -280,8 +281,12 @@ WAIT_LABEL = {"asked": "You asked", "dismissed": "Not now"}
 @_safe
 def _waiting_card(d: dict, st: dict, owner: tuple | None) -> str:
     """One card set aside until its agent answers (an Ask, or a Not now with a reason): its title, what was said and
-    when, and Reopen. The agent's rewrite brings it back by itself; Reopen does it by hand."""
-    raw = (ROOT / d["rel"]).read_bytes()
+    when, and Reopen. The agent's rewrite brings it back by itself; Reopen does it by hand. "" when the card is gone
+    (the agent removed it after the listing was read): nothing to show or count."""
+    try:
+        raw = (ROOT / d["rel"]).read_bytes()
+    except FileNotFoundError:
+        return ""
     when = _ts(st.get("ts"))
     head = (f"<div class='hd'><span class='kind'>WAITING</span>{_own_chip(owner)}<span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
             f"<span class='age'>{'asked ' + ago(when) if when else ''}</span></div>")
@@ -301,13 +306,14 @@ def _ts(iso) -> float:
 def _waiting_group(cards: list, state: dict, who: dict) -> str:
     """Waiting for an answer (n · oldest 2d): cards set aside until their agent answers, oldest first, folded.
     Not counted in "need you": the next move is the agent's. Shown so nothing waits forever unseen."""
-    if not cards:
-        return ""
     cards = sorted(cards, key=lambda d: _ts((state.get(d["rel"]) or {}).get("ts")) or d["mtime"])
-    oldest = _ts((state.get(cards[0]["rel"]) or {}).get("ts")) or cards[0]["mtime"]
-    return (f"<details class='res waitg'><summary><h2 style='display:inline'>Waiting for an answer ({len(cards)} · oldest {_days(oldest)})</h2></summary>"
+    shown = [(d, h) for d in cards for h in [_waiting_card(d, state.get(d["rel"]) or {}, who.get(d["rel"]))] if h]  # counted as shown
+    if not shown:
+        return ""
+    oldest = _ts((state.get(shown[0][0]["rel"]) or {}).get("ts")) or shown[0][0]["mtime"]
+    return (f"<details class='res' data-key='waiting'><summary><h2 style='display:inline'>Waiting for an answer ({len(shown)} · oldest {_days(oldest)})</h2></summary>"
             "<p class='meta'>You asked, or said Not now with a reason. Each comes back here when its agent rewrites the card; Reopen brings one back now.</p>"
-            + "".join(_waiting_card(d, state.get(d["rel"]) or {}, who.get(d["rel"])) for d in cards) + "</details>")
+            + "".join(h for _, h in shown) + "</details>")
 
 
 def _feed() -> str:
@@ -348,9 +354,9 @@ ANSWERED = frozenset(("decided", "accepted", "rejected", "dismissed", "closed", 
 
 
 def _answers(st: dict) -> bool:
-    """Whether a card's state is an answer to a blocker: one of ANSWERED, or a Not now with a reason (it counted as
-    dismissed before such a card waited for its agent). A question doesn't answer."""
-    return st.get("status") in ANSWERED or (st.get("status") == "waiting" and st.get("action") == "dismissed")
+    """Whether a card's state is an answer to a blocker: one of ANSWERED, or a waiting state that follows a Not now
+    (store.answers_aside): the move is the agent's. A question on a card with no answer doesn't answer, as before."""
+    return st.get("status") in ANSWERED or answers_aside(st)
 
 
 def _card_rel(card: str) -> str:
@@ -489,12 +495,12 @@ def today_page(qs: dict | None = None) -> bytes:
         if k == "draft":
             lane += _findings_group(fcards, who, open_n, open_high, min((d["mtime"] for d in open_cards), default=time.time()))
     if older and not sp["on"]:
-        lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
+        lane += (f"<details class='res' data-key='older'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
                  "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
                  + "".join(_card(d, who.get(d["rel"])) for d in older) + "</details>")
     done = [d for d in pend if _kind(d) == "resolved"]
     if done and not sp["on"]:
-        lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
+        lane += f"<details class='res' data-key='resolved'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
     pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
     need = len(pend) + len(fcards) + sum(1 for d in reps if d["report"]["questions"])
     if not pend and not waiting and not stk and not fcards and not reps:
