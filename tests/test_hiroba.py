@@ -689,6 +689,36 @@ class HirobaTest(unittest.TestCase):
             self.assertNotIn(f"data-path='{rel}'", after)
             self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "decided" if n % 2 else "dismissed")
 
+    def test_a_record_block_never_moves_the_destination_or_carries_html(self):
+        rel = "slack/[reply] fix.md"
+        lead = "Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42"
+        base = DRAFT.replace(lead, "https://example.slack.com/archives/C1/p1")  # a bare URL as the first line
+        (self.tmp / rel).write_text(base)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        shown = lambda: next(d for d in self.s.drafts() if d["rel"] == rel)["dest"]
+        self.assertEqual(shown(), "https://example.slack.com/archives/C1/p1")
+        # A record on top with another URL: the card stays closed and still shows where it went, on the page too.
+        status, page, _ = self.closed_text(rel, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base)
+        self.assertEqual(status, "accepted")
+        self.assertEqual(shown(), "https://example.slack.com/archives/C1/p1")
+        self.assertEqual(self.s.parse((self.tmp / rel).read_text())["dest_url"], "https://example.slack.com/archives/C1/p1")
+        # A real change of destination still reopens it.
+        self.assertEqual(self.closed_text(rel, base.replace("C1/p1", "C1/p2", 1))[0], "pending")
+        # Should the destination shown change anyway, the card is pending: the shown destination is part of the reading.
+        drafts = sys.modules["hub.drafts"]
+        with mock.patch.object(drafts, "_skip_records", lambda header: header):
+            self.assertFalse(drafts._same_reading(base, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base))
+        self.assertTrue(drafts._same_reading(base, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base))
+        # A Destination line that only gains links still matches where links may be added, and nowhere else.
+        self.assertTrue(drafts._same_reading(DRAFT, DRAFT.replace("pull/42\n", "pull/42 https://x.example/t\n", 1), True))
+        self.assertFalse(drafts._same_reading(DRAFT, DRAFT.replace("pull/42\n", "pull/42 https://x.example/t\n", 1)))
+        # No raw HTML in a record line: it could restyle the clicked text below it.
+        for top in ("Sent: <s>\n\n", "**Done:** a > b\n\n", "Posted: <https://x.example/1>\n\n"):
+            with self.subTest(top=top):
+                self.assertEqual(self.closed_text(rel, top + base)[0], "pending")
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        self.assertIn("never a go line, an option, a Recommendation or HTML (no `<` or `>`)", skill)
+
     def test_a_decided_go_card_keeps_its_destination_and_go_line(self):
         rel = "decisions/[go] restart.md"
         base = ("Destination: prod cluster A https://console.example.com/clusters/a\n\n"

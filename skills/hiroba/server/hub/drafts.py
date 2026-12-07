@@ -35,12 +35,13 @@ def parse(text: str) -> dict:
     # No Draft section: the first "## <Platform> (<format>)" section is still the text that gets sent.
     if not draft:
         plat = next((s for s in sections if PLATFORM_TITLE.match(s["title"])), None)
-    urls = re.findall(r"https?://[^\s)>\]]+", header)
+    where = _skip_records(header)  # a record block an agent put on top of a closed card is not where it goes
+    urls = re.findall(r"https?://[^\s)>\]]+", where)
     dest_line = next((l for l in header.splitlines() if l.lower().startswith("destination:")), "")
     info = {
         "header": header.strip(),
         "dest_url": urls[0] if urls else "",
-        "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (header.strip().splitlines()[0] if header.strip() and urls and header.strip().splitlines()[0].startswith("http") else ""),
+        "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (where.strip().splitlines()[0] if where.strip() and urls and where.strip().splitlines()[0].startswith("http") else ""),
         "dest_label": re.sub(r"https?://\S+", "", dest_line.split(":", 1)[1]).strip(" ,") if dest_line else "",
         "structured": bool(draft and plat),
         "platform_only": bool(plat and not draft),
@@ -519,11 +520,12 @@ def resolved_line(text: str):
 # - one block of record lines at the very top, above the clicked text's first line and followed by a blank line, so
 #   Markdown can never join one to a clicked paragraph or list item. A record line starts with **Resolved:**,
 #   **Outcome:**, **Done:**, **Moot:**, **Applied:**, **Sent:**, **Posted:**, Sent: or Posted:, and is never a go line,
-#   an option or a Recommendation line;
+#   an option or a Recommendation line, and holds no < or > (raw HTML would restyle the clicked text);
 # - for a click that neither sends nor decides (rejected, a plain Not now, read), links added at the end of the
 #   Destination line when it already held one. After an Accept or a pick the Destination line stays as it was: a link
 #   there could name another channel or cluster, or turn a post into a thread reply.
-# Both texts must also have a "## " section, and parse(), parse_decision() and the go line must read the same from both.
+# Both texts must also have a "## " section, and parse(), parse_decision(), the go line and the destination shown
+# (parse() skips a top record block when it reads a bare-URL first line) must read the same from both.
 # A card whose lead may be the message (no Draft or platform section, in a folder whose Accept sends) is never kept.
 # Anything else, one character of a Slack fence included, makes the card pending. The click line in decisions.jsonl
 # keeps the clicked sha either way, so an agent comparing it with the file sees the edit.
@@ -557,17 +559,37 @@ def _go(text: str) -> str:
 def _record_line(line: str) -> bool:
     """A line an agent may add as a record: the colon form, and never a go line, an option or a Recommendation."""
     line = line.rstrip()
-    return bool(RECORD_LINE.match(line)) and not (_GO_WORDS.search(line) or OPTION.match(line) or RECO.search(line))
+    return (bool(RECORD_LINE.match(line)) and "<" not in line and ">" not in line  # no raw HTML to restyle what follows
+            and not (_GO_WORDS.search(line) or OPTION.match(line) or RECO.search(line)))
 
 
 _GO_WORDS = re.compile(r"\bgo line\b", re.I)
 
 
-def _same_reading(old: str, new: str) -> bool:
-    """Whether parse(), parse_decision() and the go line read the same thing to send, pick or authorize from both."""
+def _skip_records(header: str) -> str:
+    """`header` without a record block at its very top (record lines, then a blank line): what parse() reads the
+    destination from, so a record added to a closed card never stands in for a bare-URL first line."""
+    lines = header.split("\n")
+    k = 0
+    while k < len(lines) and lines[k].strip() and _record_line(lines[k]):
+        k += 1
+    return "\n".join(lines[k:]) if k and (k == len(lines) or not lines[k].strip()) else header
+
+
+def _dest_shown(info: dict) -> str:
+    """The destination as the listing and the page show it (drafts(): dest)."""
+    return info["dest_line"] or info["dest_label"] or info["dest_url"]
+
+
+def _same_reading(old: str, new: str, dest_links: bool = False) -> bool:
+    """Whether parse(), parse_decision() and the go line read the same thing to send, pick or authorize from both, and
+    the destination shown is the same (with `dest_links`, it may only gain what follows it)."""
     keys = ("draft", "platform", "platform_title", "fenced", "structured", "platform_only", "mirror")
     po, pn = parse(old), parse(new)
     if any(po.get(k) != pn.get(k) for k in keys):
+        return False
+    was, now = _dest_shown(po), _dest_shown(pn)
+    if was != now and not (dest_links and was and now.startswith(was)):
         return False
     do, dn = parse_decision(old), parse_decision(new)
     if (do["options"], do["recommended"], do["multi"]) != (dn["options"], dn["recommended"], dn["multi"]):
@@ -595,7 +617,8 @@ def record_only(old: str, new: str, status: str = "", sends: bool = True) -> boo
     """Whether `new` is the clicked text `old` plus records only (see the invariant above). `status` is the click's
     state; `sends` says whether an Accept in the card's folder sends its text."""
     a = _split_lead(old)
-    if a is None or _split_lead(new) is None or not _same_reading(old, new):
+    dest_links = status in DEST_LINKS_FOR
+    if a is None or _split_lead(new) is None or not _same_reading(old, new, dest_links):
         return False
     if sends and not (parse(new)["structured"] or parse(new)["platform_only"]):
         return False  # the lead may be the message
@@ -603,7 +626,6 @@ def record_only(old: str, new: str, status: str = "", sends: bool = True) -> boo
     lead_end = a[0].count("\n")
     masked = mask_fences(old).split("\n")
     code = {i for i, (l, m) in enumerate(zip(was, masked)) if l != m}
-    dest_links = status in DEST_LINKS_FOR
     top = 0
     while top < len(now) and now[top].strip() and _record_line(now[top]):
         top += 1
