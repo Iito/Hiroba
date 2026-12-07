@@ -7324,7 +7324,7 @@ console.log(JSON.stringify(out));
         lock = self.s.config.ROOT / ".review" / "hub.lock"  # the hub's own, resolved, folder
         held = ref_seal.hold_running(self.s.config.ROOT, [("sqlite", str(db))])
         try:
-            self.assertEqual([os.fstat(fd).st_ino for fd in held], [lock.stat().st_ino])
+            self.assertEqual(os.fstat(held[0]).st_ino, lock.stat().st_ino)  # the folder's, then the store's
             r = run("seal", "--space", "personal")
         finally:
             ref_seal.release(held)
