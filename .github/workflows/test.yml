@@ -1,8 +1,12 @@
 # Every push and pull request that changes code: the hub's Python tests (with a throwaway Postgres for the
 # reference store), the preview renderer under node, and the wake module under Claude Code's own plugin test
 # runner. A change to the README, CHANGELOG, docs/ or AGENTS.md alone runs nothing (the docs the tests read live
-# under skills/). A release tag always runs, whatever it changed: GitHub doesn't filter tag pushes by path, and a
-# release tag is only pushed on a commit this passed on.
+# under skills/). GitHub doesn't filter tag pushes by path, so a release tag passes the paths below.
+#
+# A push to main or a tag skips the tests when this workflow already passed on that exact commit in a pull request
+# into main (or, for a tag, in its push to main), and the commit is on main. main only moves by fast-forward, so the commit then holds every main commit
+# the PR was tested against, and the PR's merge ref had the same tree as the commit pushed: running again would
+# test the same files. A direct push to main, a commit no PR into main passed, or a forced push runs everything.
 name: tests
 
 on:
@@ -37,13 +41,55 @@ permissions:
   contents: read
 
 # A newer push to the same pull request makes its older runs pointless: cancel them. Never on main or a tag,
-# whose runs always finish (a release is tagged on a commit they passed on).
+# whose runs always finish.
 concurrency:
   group: tests-${{ github.event_name == 'pull_request' && github.head_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Decides whether the jobs below run. Always "true" for a pull request.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          FORCED: ${{ github.event.forced }}
+          SHA: ${{ github.sha }}
+        run: |
+          run=true
+          if [ "$EVENT" = push ] && [ "$FORCED" != true ]; then
+            # On main: the commit is main's head or behind it.
+            on_main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$SHA" --jq .status || echo error)
+            # Passed in a pull request into main whose head is this exact commit. A run's own list of pull requests
+            # is emptied once its PR is merged, so the PR comes from the commit and the run is matched by branch.
+            branches=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/pulls" \
+              --jq '[.[] | select(.base.ref == "main" and .head.sha == env.SHA) | .head.ref]' || echo '[]')
+            passed=$(BRANCHES="$branches" gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?event=pull_request&status=success&head_sha=$SHA&per_page=100" \
+              --jq '(env.BRANCHES | fromjson) as $b | [.workflow_runs[] | select(.head_sha == env.SHA and .conclusion == "success" and (.head_branch as $h | $b | index($h)))] | length' || echo 0)
+            # A release tag on a commit whose own push to main already passed here.
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              on_push=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/test.yml/runs?event=push&branch=main&status=success&head_sha=$SHA&per_page=100" \
+                --jq '[.workflow_runs[] | select(.head_sha == env.SHA and .head_branch == "main" and .conclusion == "success")] | length' || echo 0)
+              passed=$(( ${passed:-0} + ${on_push:-0} ))
+            fi
+            echo "on main: $on_main, passing runs on this commit: $passed"
+            if { [ "$on_main" = identical ] || [ "$on_main" = behind ]; } && [ "${passed:-0}" -gt 0 ]; then
+              run=false
+              echo "::notice::Already passed in a pull request into main on $SHA: tests skipped."
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   hub:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -79,6 +125,8 @@ jobs:
         run: python tests/run.py
 
   stdlib-only:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     # The single-machine install with nothing from pip (no cryptography, no psycopg), on macOS, on the oldest
     # Python Hiroba supports.
     runs-on: macos-latest
@@ -91,6 +139,8 @@ jobs:
         run: python --version && python tests/run.py
 
   wake-module:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
