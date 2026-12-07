@@ -196,6 +196,7 @@ def hold_running() -> None:
     spaces = (config.SPACES_CONF or {}).get("spaces", {})
     locs = [config._space_loc(sp, spaces.get(sp, {}), config.DATABASE_URL) for sp in {config.BASE_SPACE, *spaces}]
     _RUNNING.extend(ref_seal.hold_running(ROOT, locs, say=lambda m: print(m, flush=True)))
+    ref_seal.keep_running(_RUNNING, threading.Event())  # the database locks, taken again if the connection drops
 
 
 def _open_for_lookup(space: str, loc: tuple, keys_of):

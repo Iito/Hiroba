@@ -11,7 +11,7 @@
  * still use a name with `board.py ... --as NAME`; the extension reports that name to the hub as an
  * alias, which folds it into this session. A hub with no session ids is followed by name, as before.
  */
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { join, parse as parsePath, sep } from "node:path";
 
@@ -112,24 +112,47 @@ export const markHttpsOnly = async (): Promise<boolean> => {
   } catch {
     /* not there yet: written new */
   }
-  let cfg: unknown = {};
-  try {
-    const text = await readFile(path, "utf8");
-    cfg = text.trim() === "" ? {} : JSON.parse(text);
-  } catch (e) {
-    if ((e as { code?: string })?.code !== "ENOENT") return false;
+  const read = async (): Promise<string | null> => {
+    try {
+      return await readFile(path, "utf8");
+    } catch (e) {
+      if ((e as { code?: string })?.code === "ENOENT") return null;
+      throw e;
+    }
+  };
+  // Node has no flock: the file is read again just before the replace, which goes ahead only if nothing changed since
+  // the first read (board.py pair or a hook writing meanwhile); else it starts over, a few times.
+  for (let i = 0; i < 5; i++) {
+    let text: string | null;
+    let cfg: unknown = {};
+    try {
+      text = await read();
+      cfg = text === null || text.trim() === "" ? {} : JSON.parse(text);
+    } catch {
+      return false;
+    }
+    if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return false;
+    if ((cfg as Record<string, unknown>)["https_only"] === true) return true;
+    const tmp = `${path}.${process.pid}.tmp`;
+    try {
+      await mkdir(parsePath(path).dir, { recursive: true });
+      await writeFile(tmp, JSON.stringify({ ...cfg, https_only: true }, null, 1), { mode: 0o600 });
+      if ((await read()) !== text) {
+        await unlink(tmp);
+        continue;
+      }
+      await rename(tmp, path);
+      return true;
+    } catch {
+      try {
+        await unlink(tmp);
+      } catch {
+        /* never written */
+      }
+      return false;
+    }
   }
-  if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return false;
-  if ((cfg as Record<string, unknown>)["https_only"] === true) return true;
-  const tmp = `${path}.${process.pid}.tmp`;
-  try {
-    await mkdir(parsePath(path).dir, { recursive: true });
-    await writeFile(tmp, JSON.stringify({ ...cfg, https_only: true }, null, 1), { mode: 0o600 });
-    await rename(tmp, path);
-    return true;
-  } catch {
-    return false;
-  }
+  return false;
 };
 
 /**

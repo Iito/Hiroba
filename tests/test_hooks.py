@@ -420,6 +420,47 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.run_hook({"session_id": "d4", "hook_event_name": "SessionStart", "cwd": str(self.tmp)})
         self.assertEqual(json.loads(cfgfile.read_text()), {**loop, "https_only": True})
 
+    def test_a_running_session_learns_https_only_from_its_next_beat_not_only_at_its_start(self):
+        # personal sealed while sessions run: their tool-use and stop beats used to go through detached curl, which
+        # threw the 403 away, so the key went out in the clear on every beat. Now the first such beat records it.
+        import http.server
+        import socket
+        import threading
+        seen = []
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                seen.append((h.path, h.headers.get("Authorization")))
+                body = b"this key's space is HTTPS only: set url to the https name"
+                h.send_response(403)
+                h.send_header("Content-Length", str(len(body)))
+                h.end_headers()
+                h.wfile.write(body)
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        try:
+            socket.getaddrinfo("localhost.", srv.server_port)  # loopback, but not one of the loopback names: "clear"
+        except OSError:
+            self.skipTest("localhost. doesn't resolve here")
+        cfgfile = self.tmp / "p.json"
+        conf = {"url": "http://localhost.:%d" % srv.server_port, "token": "top-key"}
+        cfgfile.write_text(json.dumps(conf))
+        self.env.update(HIROBA_CONFIG=str(cfgfile))
+        self.run_hook({"session_id": "r1", "hook_event_name": "Stop", "cwd": str(self.tmp)})
+        marked = lambda: json.loads(cfgfile.read_text()).get("https_only") is True
+        self.assertTrue(next((True for _ in range(100) if marked() or time.sleep(0.05)), False))
+        self.assertEqual(json.loads(cfgfile.read_text()), {**conf, "https_only": True})
+        self.assertEqual(seen, [("/api/beat", "Bearer top-key")])
+        self.run_hook({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "cwd": str(self.tmp)})
+        time.sleep(0.5)
+        self.assertEqual(len(seen), 1)  # recorded: the next beat sends nothing
+
     def test_a_session_with_no_safe_key_leaves_no_pin_and_no_trace_on_a_hub_with_spaces(self):
         import socket as so
         with so.socket() as x:

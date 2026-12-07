@@ -1308,27 +1308,31 @@ class SealMoveSqliteTest(SealMoveContract, unittest.TestCase):
             pg = ("pg", "postgresql://hiroba:secret-pw@db.example:5432/hiroba?sslmode=require", "")
             a, b = self.dir / "a", self.dir / "b"
             # The store's own lock names the store, not the folder: a shell whose HIROBA_ROOT isn't the service's
-            # finds it. Never the password or the options; a SQLite file inside the folder has the folder's lock only.
+            # finds it. Never the password or the options.
             la, lb = ref_seal.lock_files(a, [pg]), ref_seal.lock_files(b, [("pg", "postgresql://other:pw@DB.example/hiroba", "public")])
             self.assertEqual((la[0], lb[0]), (a / ".review" / "hub.lock", b / ".review" / "hub.lock"))
             self.assertEqual(la[1], lb[1])
             self.assertNotEqual(la[1], ref_seal.lock_files(a, [(*pg[:2], "hiroba_work")])[1])
             self.assertNotIn("secret", str(la[1]))
-            self.assertEqual(ref_seal.lock_files(a, [("sqlite", str(a / ".review" / "reference.sqlite3"))]), [la[0]])
-            self.assertEqual(len(ref_seal.lock_files(a, [("sqlite", str(self.dir / "elsewhere.sqlite3"))])), 2)
-            # A hub (shared) is refused to a command (exclusive) on either file; two hubs may share them.
-            hub = ref_seal.hold_running(b, [pg])
-            other = ref_seal.hold_running(b, [pg])
-            for root in (a, b):  # from a shell with another root: the store's file still says so
-                with self.assertRaises(ref_seal.Refused) as cm:
-                    ref_seal.hold_stopped(ref_seal.lock_files(root, [pg]))
-                self.assertIn("a hub is running on this store (it holds ", str(cm.exception))
-            ref_seal.release(hub)
-            ref_seal.release(other)
+            # A SQLite file has one too, inside the folder or not: a shell with another root names the same file.
+            db = str(a / ".review" / "reference.sqlite3")
+            self.assertEqual(ref_seal.lock_files(a, [("sqlite", db)])[1], ref_seal.lock_files(b, [("sqlite", db)])[1])
+            # A hub (shared) is refused to a command (exclusive) on either file; two hubs may share them. (A database
+            # nothing answers for: its advisory lock is left to the keeper thread; the files still hold.)
+            down = ("pg", "postgresql://hiroba:pw@127.0.0.1:1/hiroba", "")
+            for loc in (down, ("sqlite", db)):
+                hub = ref_seal.hold_running(b, [loc], say=lambda m: None)
+                other = ref_seal.hold_running(b, [loc], say=lambda m: None)
+                for root in (a, b):  # from a shell with another root: the store's file still says so
+                    with self.assertRaises(ref_seal.Refused) as cm:
+                        ref_seal.hold_stopped(ref_seal.lock_files(root, [loc]))
+                    self.assertIn("a hub is running on this store (it holds ", str(cm.exception))
+                ref_seal.release(hub)
+                ref_seal.release(other)
             # A command holds them: a hub started now says so and waits until it ends.
-            cmd = ref_seal.hold_stopped(ref_seal.lock_files(a, [pg]))
+            cmd = ref_seal.hold_stopped(ref_seal.lock_files(a, [("sqlite", db)]))
             said, got = [], []
-            t = threading.Thread(target=lambda: got.append(ref_seal.hold_running(b, [pg], say=said.append)))
+            t = threading.Thread(target=lambda: got.append(ref_seal.hold_running(b, [("sqlite", db)], say=said.append)))
             t.start()
             t.join(0.5)
             self.assertTrue(t.is_alive())
@@ -1337,6 +1341,38 @@ class SealMoveSqliteTest(SealMoveContract, unittest.TestCase):
             t.join(5)
             self.assertFalse(t.is_alive())
             ref_seal.release(got[0])
+
+    def test_a_lock_file_this_user_cant_write_still_locks_and_one_it_cant_open_is_said(self):
+        root = self.dir / "r"
+        loc = ("sqlite", str(root / ".review" / "reference.sqlite3"))
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.dir / "state")}):
+            paths = ref_seal.lock_files(root, [loc])
+            paths[0].parent.mkdir(parents=True)
+            paths[0].touch()
+            paths[0].chmod(0o400)  # left by a run under another user, say: opened read-only, it locks all the same
+            hub = ref_seal.hold_running(root, [loc], say=lambda m: None)
+            self.assertEqual(len(hub), 2)
+            with self.assertRaises(ref_seal.Refused):
+                ref_seal.hold_stopped(paths)
+            ref_seal.release(hub)
+            paths[0].chmod(0o000)  # can't be opened at all: the hub warns, and a seal refuses rather than skip it
+            if os.access(paths[0], os.R_OK):
+                self.skipTest("this user reads any file (root)")
+            said = []
+            hub = ref_seal.hold_running(root, [loc], say=said.append)
+            self.assertEqual(len(hub), 1)
+            self.assertTrue(said and said[0].startswith(f"warning: {paths[0]} exists but can't be opened"), said)
+            with self.assertRaises(ref_seal.Refused) as cm:
+                ref_seal.hold_stopped(paths)
+            self.assertIn("can't take the lock a running hub would hold", str(cm.exception))
+            ref_seal.release(hub)
+            paths[0].chmod(0o600)
+            # No flock on this system: no lock files, and the hub says so; the command goes on (the port probe remains).
+            with mock.patch.object(ref_seal, "_flock", lambda: None):
+                said = []
+                self.assertEqual(ref_seal.hold_running(root, [loc], say=said.append), [])
+                self.assertIn("no flock on this system", said[0])
+                self.assertEqual(ref_seal.hold_stopped(paths), [])
 
     def reset(self):
         for f in self.dir.glob("reference.sqlite3*"):
@@ -1511,6 +1547,50 @@ class SealMovePgTest(SealMoveContract, unittest.TestCase):
     def corrupt_history(self):
         with self.conn() as c:
             c.execute("UPDATE ref_history SET row = jsonb_set(row, '{version}', '9')")
+
+    def test_a_hub_on_another_machine_holds_the_stores_lock_in_the_database(self):
+        # No lock file in common (another machine, a container, another user): the advisory lock in the database still
+        # refuses a seal while a hub runs, a hub started during a seal waits, and one whose connection drops takes it again.
+        import psycopg
+        loc = ("pg", PG_URL, self.SCHEMA)
+        hub = ref_seal.hold_running(self.dir / "hub-root", [loc], say=lambda m: None)
+        self.assertEqual(sum(isinstance(h, ref_seal.PgHold) and h.conn is not None for h in hub), 1)
+        with self.assertRaises(ref_seal.Refused) as cm:
+            ref_seal.hold_stopped([], [loc])
+        self.assertIn(f"it holds the lock of schema {self.SCHEMA} in database", str(cm.exception))
+        ref_seal.release(ref_seal.hold_stopped([], [("pg", PG_URL, "another_schema")]))  # another store: free
+        # The connection drops (Postgres restarted, say): the keeper takes the lock again.
+        pid = next(h for h in hub if isinstance(h, ref_seal.PgHold)).conn.info.backend_pid
+        with psycopg.connect(PG_URL, autocommit=True) as c:
+            c.execute("SELECT pg_terminate_backend(%s)", (pid,))
+        ref_seal.release(ref_seal.hold_stopped([], [loc]))  # in the gap, a seal could go
+        stop = threading.Event()
+        with mock.patch.object(ref_seal, "PG_LOCK_WAIT", 0.05):
+            ref_seal.keep_running(hub, stop)
+            took = next((True for _ in range(100) if self._pg_lock_refused(loc) or time.sleep(0.05)), False)
+        stop.set()
+        self.assertTrue(took)
+        ref_seal.release(hub)
+        # A command holds it: a hub started now says so and waits.
+        cmd = ref_seal.hold_stopped([], [loc])
+        said, got = [], []
+        t = threading.Thread(target=lambda: got.append(ref_seal.hold_running(self.dir / "hub-root", [loc], say=said.append)))
+        t.start()
+        t.join(0.5)
+        self.assertTrue(t.is_alive())
+        self.assertIn("waiting: a `serve.py keys` command (seal or retire) holds the lock of schema", said[-1])
+        ref_seal.release(cmd)
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        ref_seal.release(got[0])
+
+    @staticmethod
+    def _pg_lock_refused(loc) -> bool:
+        try:
+            ref_seal.release(ref_seal.hold_stopped([], [loc]))
+            return False
+        except ref_seal.Refused:
+            return True
 
     def test_the_undo_in_admin_md_puts_the_plain_store_back_and_a_later_seal_works(self):
         import psycopg

@@ -5561,6 +5561,33 @@ class HirobaTest(unittest.TestCase):
             self.assertTrue((d / "link.json").is_symlink())
             self.assertEqual(json.loads(real.read_text()), {"https_only": True})
             self.assertEqual(sorted(p.name for p in d.iterdir() if p.name.endswith(".tmp")), [])
+            # A concurrent edit is never dropped. A writer holding <config>.lock (board.py pair, another hook): the
+            # mark waits for it and starts from what it wrote.
+            import fcntl
+            f.write_text(json.dumps({"token": "p"}))
+            lk = os.open(str(f) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            t = threading.Thread(target=mod.mark_https_only, args=(f,))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive(), mod.__name__)
+            f.write_text(json.dumps({"token": "p", "space_keys": {"work": {"token": "w"}}}))
+            os.close(lk)
+            t.join(5)
+            self.assertEqual(json.loads(f.read_text()), {"token": "p", "space_keys": {"work": {"token": "w"}}, "https_only": True})
+            # A writer that takes no lock (an editor, the Pi extension) changing the file between the read and the
+            # replace: seen, and the mark starts over from the new text.
+            f.write_text(json.dumps({"token": "p"}))
+            real_mkstemp, edits = tempfile.mkstemp, []
+
+            def mkstemp(*a, **k):
+                if not edits:
+                    edits.append(1)
+                    f.write_text(json.dumps({"token": "p", "default_space": "work"}))
+                return real_mkstemp(*a, **k)
+            with mock.patch("tempfile.mkstemp", mkstemp):
+                self.assertTrue(mod.mark_https_only(f))
+            self.assertEqual(json.loads(f.read_text()), {"token": "p", "default_space": "work", "https_only": True}, mod.__name__)
         self.assertEqual(board.clear_key_problem("http://10.0.0.5:8790", "", False), "")
         self.assertIn("not sending the personal key to http://10.0.0.5:8790: the hub serves it only over HTTPS",
                       board.clear_key_problem("http://10.0.0.5:8790", "personal", True))
@@ -5650,10 +5677,19 @@ class HirobaTest(unittest.TestCase):
         cfg.write_text("{}")
         polls = iter([(201, {"id": "r1", "pin": "123456", "expires": time.time() + 600}),
                       (200, {"status": "approved", "token": "n" * 64, "name": "m", "https_only": True})])
+        import fcntl
+        lk = os.open(str(cfg.resolve()) + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lk, fcntl.LOCK_EX)  # a hook is marking config.json: pair waits, then writes on top of what it wrote
         with mock.patch.dict(os.environ, env), mock.patch.object(board, "http", lambda *a, **k: next(polls)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            board.cmd_pair(argparse.Namespace(url="https://hub.example.jp", name="m", space=""), self.tmp)
-        self.assertEqual(json.loads(cfg.read_text()), {"url": "https://hub.example.jp", "token": "n" * 64, "https_only": True})
+            t = threading.Thread(target=board.cmd_pair, args=(argparse.Namespace(url="https://hub.example.jp", name="m", space=""), self.tmp))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            cfg.write_text(json.dumps({"keep": 1}))
+            os.close(lk)
+            t.join(5)
+        self.assertEqual(json.loads(cfg.read_text()), {"keep": 1, "url": "https://hub.example.jp", "token": "n" * 64, "https_only": True})
 
     @unittest.skipUnless(shutil.which("node") and subprocess.run(["node", "--experimental-strip-types", "-e", ""],
                                                                 capture_output=True).returncode == 0,
@@ -7324,7 +7360,7 @@ console.log(JSON.stringify(out));
         lock = self.s.config.ROOT / ".review" / "hub.lock"  # the hub's own, resolved, folder
         held = ref_seal.hold_running(self.s.config.ROOT, [("sqlite", str(db))])
         try:
-            self.assertEqual([os.fstat(fd).st_ino for fd in held], [lock.stat().st_ino])
+            self.assertEqual(os.fstat(held[0]).st_ino, lock.stat().st_ino)  # the folder's, then the store's
             r = run("seal", "--space", "personal")
         finally:
             ref_seal.release(held)
