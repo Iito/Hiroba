@@ -11,9 +11,10 @@ mix: the swap is the one step that changes what the hub opens.
 
 It runs with the hub stopped. The order that keeps a hub from ever reading one layout as the other: mark the space
 "encrypted" in the config first (a hub started now refuses the plain store, never reads it as sealed), then seal, then
-start the hub. A hub that still answers on its port is refused here; for SQLite the file must also switch out of WAL
-(it can't while another process has it open), and for Postgres the plain tables are locked against writers for the
-whole copy, so nothing written elsewhere is left behind.
+start the hub. A running hub holds lock files (hold_running), so the seal is refused while one runs, and a hub started
+during the seal waits for it; one that answers on its port is refused too. For SQLite the file is then switched out of
+WAL (which fails only while another connection is in the middle of a transaction: it is no test of an idle hub) and
+held under an exclusive lock to the swap; for Postgres the plain tables are locked against writers for the whole copy.
 
 Keys come from refcrypt (the CLI unwraps them); this module only asks a SpaceKeys through SealedStore.
 """
@@ -66,6 +67,94 @@ def staging_names(loc: tuple) -> set:
 
 
 # ---------- the hub must be stopped ----------
+# A running hub holds a shared lock (flock) on .review/hub.lock in its folder, and on one file per store it is
+# configured with in this user's state folder, from its start until it exits; a seal or a retire takes the same files
+# exclusively, so it is refused while any hub holds one, and a hub that starts meanwhile waits for it to end. The
+# store's file is there for a shell whose HIROBA_ROOT or HIROBA_PORT aren't the service's: it names the store, not the
+# folder. The port probe (hub_answers) stays as a second signal, for a hub older than these locks.
+
+HUB_LOCK = Path(".review") / "hub.lock"
+
+
+def _store_name(loc: tuple) -> str:
+    """A store's identity for its lock file: a SQLite file's real path, or a Postgres server, database and schema
+    (never the password or the options), hashed."""
+    import hashlib
+    import urllib.parse
+    if loc[0] == "sqlite":
+        what = ["sqlite", os.path.realpath(loc[1])]
+    else:
+        u = urllib.parse.urlsplit(loc[1])
+        what = ["pg", (u.hostname or "").lower(), str(u.port or 5432), u.path.strip("/"), loc[2] or "public"]
+    return hashlib.sha256("\0".join(what).encode()).hexdigest()[:32]
+
+
+def lock_files(root, locs) -> list:
+    """The files a hub at `root` with stores at `locs` holds while it runs (see above). A SQLite file inside the folder
+    needs none of its own: another folder means another file."""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hiroba" / "stores"
+    top = os.path.realpath(root)
+    outside = lambda p: os.path.commonpath([top, os.path.realpath(p)]) != top  # noqa: E731
+    return [Path(root) / HUB_LOCK] + [state / f"{_store_name(loc)}.lock" for loc in locs
+                                      if loc[0] == "pg" or (loc[0] == "sqlite" and outside(loc[1]))]
+
+
+def _lock_fd(path: Path):
+    """The lock file open (made if missing, mode 600), or None where it can't be (a read-only folder, no flock)."""
+    try:
+        import fcntl  # noqa: F401
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except (ImportError, OSError):
+        return None
+
+
+def hold_running(root, locs, say=print) -> list:
+    """The hub's side, at start: a shared lock on each lock file, kept (the open descriptors are returned, and the
+    caller keeps them) until the process ends. One held by a `serve.py keys` command (a seal or a retire running) is
+    waited for, after saying so."""
+    import fcntl
+    held = []
+    for path in lock_files(root, locs):
+        fd = _lock_fd(path)
+        if fd is None:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"waiting: a `serve.py keys` command (seal or retire) holds {path}; the hub starts once it ends")
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        held.append(fd)
+    return held
+
+
+def hold_stopped(paths) -> list:
+    """The command's side: an exclusive lock on each file, or Refused naming the one a running hub holds (nothing
+    else held then). The descriptors are returned; closing them lets a waiting hub start."""
+    import fcntl
+    held = []
+    try:
+        for path in paths:
+            fd = _lock_fd(path)
+            if fd is None:
+                continue
+            held.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused(f"a hub is running on this store (it holds {path})") from None
+    except BaseException:
+        release(held)
+        raise
+    return held
+
+
+def release(held: list) -> None:
+    for fd in held:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    held.clear()
+
 
 def hub_answers(host: str, port: int) -> str:
     """The address a hub answers on, or "": a TCP connect to its port, on loopback when it listens on every address."""
@@ -285,14 +374,15 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
         if dry_run:
             c.execute("BEGIN")
         else:
-            # Out of WAL first: SQLite can't while another process has the file open, which is the hub's tell. Then an
+            # Out of WAL first, so the swap leaves no -wal file behind: it fails while another connection is in a
+            # transaction (an idle hub holds none, so this is no test of a running hub: the lock files are). Then an
             # exclusive lock until the swap: no one writes (or reads) the plain store meanwhile.
             try:
                 mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
             except sqlite3.OperationalError:
                 mode = "busy"
             if str(mode).lower() != "delete":
-                raise Refused(f"{live} is open in another process (the hub?): stop it, then run this again; nothing changed")
+                raise Refused(f"{live} is busy in another process (the hub?): stop it, then run this again; nothing changed")
             c.execute("BEGIN EXCLUSIVE")
         plain = read_plain(c)
         bad = check_plain(plain)
@@ -532,6 +622,7 @@ class Ops:
     def __init__(self, loc_of, sealed, known, where_of, host, port, root, taken=()):
         self.loc_of, self.sealed, self.known, self.where_of = loc_of, sealed, known, where_of
         self.host, self.port, self.root, self.taken = host, port, root, set(taken)
+        self.held = []  # the lock files this command holds (_stopped), until release() or the process ends
 
     def _loc(self, space: str) -> tuple:
         if not self.known(space):
@@ -544,11 +635,21 @@ class Ops:
             raise Refused(f"another space's store is configured at {', '.join(sorted(clash))}, where sealing puts its copy")
         return loc
 
-    def _stopped(self, what: str) -> None:
+    STOP = ("(docker compose -f container/compose.yml stop hiroba, or systemctl --user stop hiroba.socket "
+            "hiroba.service, or launchctl unload the hub's agent)")
+
+    def _stopped(self, what: str, loc: tuple) -> None:
+        """Refused while a hub runs on this store: it holds the lock files (hold_running), or answers on its port.
+        Otherwise the lock files are held from here on (self.held), so a hub started meanwhile waits."""
+        release(self.held)
+        try:
+            self.held = hold_stopped(lock_files(self.root, [loc]))
+        except Refused as e:
+            raise Refused(f"{e}: stop it before {what} {self.STOP}, then run this again; nothing changed") from None
         at = hub_answers(self.host, self.port)
         if at:
-            raise Refused(f"a hub answers on {at}: stop it before {what} (docker compose stop, or systemctl --user stop "
-                          "hiroba.socket hiroba.service), then run this again; nothing changed")
+            release(self.held)
+            raise Refused(f"a hub answers on {at}: stop it before {what} {self.STOP}, then run this again; nothing changed")
 
     def seal(self, space, keys, keys_of, dry_run: bool, purge: bool, out) -> int:
         loc = self._loc(space)
@@ -563,12 +664,15 @@ class Ops:
                               f"without \"spaces\": \"spaces\": {{\"{space}\": {{\"encrypted\": true}}}} and the "
                               "\"encryption\" block), keep the hub stopped, then run this: in that order the hub never "
                               "opens the store as the wrong layout")
-            self._stopped("sealing its store")
+            self._stopped("sealing its store", loc)
         where = self.where_of(space, keys_of)
-        if loc[0] == "sqlite":
-            r = seal_sqlite(loc[1], space, keys, where, dry_run)
-        else:
-            r = seal_pg(loc[1], loc[2], space, keys, where, dry_run)
+        try:
+            if loc[0] == "sqlite":
+                r = seal_sqlite(loc[1], space, keys, where, dry_run)
+            else:
+                r = seal_pg(loc[1], loc[2], space, keys, where, dry_run)
+        finally:
+            release(self.held)
         if r["state"] == "already":
             out.write(f"Space {space}'s store is sealed already, and opens with these keys."
                       + (f" Its plain copy is kept at {r['kept']}: `--purge-plain` deletes it.\n" if r["kept"] else "\n"))
@@ -617,7 +721,7 @@ class Ops:
         """For a retire: refused while a hub answers (one still writing under the old key could commit after this
         count); then how many rows name each data key."""
         loc = self._loc(space)
-        self._stopped("retiring a data key")
+        self._stopped("retiring a data key", loc)  # held until the retire is saved: the command's process ends then
         return self._open_sealed(loc, space, keys, read_only=True).dek_use()
 
     @staticmethod

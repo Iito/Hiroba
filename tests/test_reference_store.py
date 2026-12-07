@@ -1302,6 +1302,42 @@ class SealMoveContract:
 class SealMoveSqliteTest(SealMoveContract, unittest.TestCase):
     SWAPPED_AT = "swapped"  # the rename is done when this step is reached
 
+    def test_a_running_hub_holds_lock_files_a_seal_is_refused_on_and_a_hub_started_meanwhile_waits(self):
+        state = self.dir / "state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
+            pg = ("pg", "postgresql://hiroba:secret-pw@db.example:5432/hiroba?sslmode=require", "")
+            a, b = self.dir / "a", self.dir / "b"
+            # The store's own lock names the store, not the folder: a shell whose HIROBA_ROOT isn't the service's
+            # finds it. Never the password or the options; a SQLite file inside the folder has the folder's lock only.
+            la, lb = ref_seal.lock_files(a, [pg]), ref_seal.lock_files(b, [("pg", "postgresql://other:pw@DB.example/hiroba", "public")])
+            self.assertEqual((la[0], lb[0]), (a / ".review" / "hub.lock", b / ".review" / "hub.lock"))
+            self.assertEqual(la[1], lb[1])
+            self.assertNotEqual(la[1], ref_seal.lock_files(a, [(*pg[:2], "hiroba_work")])[1])
+            self.assertNotIn("secret", str(la[1]))
+            self.assertEqual(ref_seal.lock_files(a, [("sqlite", str(a / ".review" / "reference.sqlite3"))]), [la[0]])
+            self.assertEqual(len(ref_seal.lock_files(a, [("sqlite", str(self.dir / "elsewhere.sqlite3"))])), 2)
+            # A hub (shared) is refused to a command (exclusive) on either file; two hubs may share them.
+            hub = ref_seal.hold_running(b, [pg])
+            other = ref_seal.hold_running(b, [pg])
+            for root in (a, b):  # from a shell with another root: the store's file still says so
+                with self.assertRaises(ref_seal.Refused) as cm:
+                    ref_seal.hold_stopped(ref_seal.lock_files(root, [pg]))
+                self.assertIn("a hub is running on this store (it holds ", str(cm.exception))
+            ref_seal.release(hub)
+            ref_seal.release(other)
+            # A command holds them: a hub started now says so and waits until it ends.
+            cmd = ref_seal.hold_stopped(ref_seal.lock_files(a, [pg]))
+            said, got = [], []
+            t = threading.Thread(target=lambda: got.append(ref_seal.hold_running(b, [pg], say=said.append)))
+            t.start()
+            t.join(0.5)
+            self.assertTrue(t.is_alive())
+            self.assertIn("waiting: a `serve.py keys` command (seal or retire) holds ", said[0])
+            ref_seal.release(cmd)
+            t.join(5)
+            self.assertFalse(t.is_alive())
+            ref_seal.release(got[0])
+
     def reset(self):
         for f in self.dir.glob("reference.sqlite3*"):
             f.unlink()

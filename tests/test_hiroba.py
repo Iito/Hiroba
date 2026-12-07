@@ -7065,6 +7065,36 @@ console.log(JSON.stringify(out));
         p.stdout.close()
         return code, "".join(said)
 
+    def test_sealed_a_running_hub_holds_its_lock_file_and_a_hub_started_during_a_seal_waits(self):
+        # serve.py itself: while it serves, a seal (exclusive) is refused on its folder's lock file, whatever port
+        # the shell knows; started while a seal holds it, the hub says so and waits, serving only once it ends.
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import ref_seal
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        (self.tmp / "hub.json").write_text("{}")
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "hub.json"), "HIROBA_DATABASE_URL": "sqlite",
+               "HIROBA_PORT": str(port), "HIROBA_HOST": "127.0.0.1", "XDG_STATE_HOME": str(self.tmp / "state")}
+        lock = ref_seal.lock_files(self.tmp.resolve(), [])
+        seal = ref_seal.hold_stopped(lock)  # a seal is running
+        p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        said = []
+        threading.Thread(target=lambda: said.extend(iter(p.stdout.readline, "")), daemon=True).start()
+        until = lambda word: next((True for _ in range(300) if any(word in l for l in said) or time.sleep(0.05)), False)
+        self.assertTrue(until("waiting: a `serve.py keys` command"), said)
+        time.sleep(0.3)
+        self.assertFalse(any("Serving" in l for l in said))
+        ref_seal.release(seal)
+        self.assertTrue(until("Serving"), said)
+        with self.assertRaises(ref_seal.Refused):
+            ref_seal.hold_stopped(lock)
+        p.terminate()
+        p.wait(10)
+        ref_seal.release(ref_seal.hold_stopped(lock))  # stopped: free
+
     def fake_cryptography(self, version=None):
         """A folder to put first on PYTHONPATH: no cryptography at all (version None), or one too old."""
         d = Path(tempfile.mkdtemp())
@@ -7248,6 +7278,20 @@ console.log(JSON.stringify(out));
         self.assertEqual(r.returncode, 1)
         self.assertIn(f"a hub answers on 127.0.0.1:{port}: stop it", r.stderr)
         self.assertEqual(db.read_bytes(), plain)
+        # A running hub that answers on no port this shell knows (a service whose HIROBA_PORT isn't this shell's) and
+        # whose store is idle (SQLite then switches out of WAL fine): it holds its lock file, so the seal is refused.
+        import fcntl
+        import ref_seal
+        lock = self.s.config.ROOT / ".review" / "hub.lock"  # the hub's own, resolved, folder
+        held = ref_seal.hold_running(self.s.config.ROOT, [("sqlite", str(db))])
+        try:
+            self.assertEqual([os.fstat(fd).st_ino for fd in held], [lock.stat().st_ino])
+            r = run("seal", "--space", "personal")
+        finally:
+            ref_seal.release(held)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"a hub is running on this store (it holds {lock}): stop it before sealing its store", r.stderr)
+        self.assertEqual(db.read_bytes(), plain)
         r = run("seal", "--space", "personal")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Sealed space personal: 2 entries, 1 history rows, 1 links copied, read back and compared", r.stdout)
@@ -7276,6 +7320,12 @@ console.log(JSON.stringify(out));
             so.listen()
             r = run("retire", "--space", "personal", "--dek", "1")
         self.assertIn("a hub answers", r.stderr)
+        held = ref_seal.hold_running(self.s.config.ROOT, [("sqlite", str(db))])
+        try:
+            r = run("retire", "--space", "personal", "--dek", "1")
+        finally:
+            ref_seal.release(held)
+        self.assertIn(f"a hub is running on this store (it holds {lock}): stop it before retiring a data key", r.stderr)
         r = run("retire", "--space", "personal", "--dek", "1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sorted(json.loads(self.s.config.KEYS_FILE.read_text())["spaces"]["personal"]["dek"]), ["2"])
