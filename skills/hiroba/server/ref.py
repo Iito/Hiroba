@@ -862,8 +862,11 @@ def open_store(dsn: str | None, root=None, read_only: bool = False):
 
 def refuse_sealed_at(dsn: str | None, root=None) -> None:
     """At start, for a hub whose config marks nothing sealed: LayoutRefused when the store open_store would open is a
-    sealed one, else nothing. One read-only look at ref_schema (no table, file or schema is made, cryptography isn't
-    needed); a store that doesn't exist yet, or a database that can't be reached now, passes (opening it refuses later)."""
+    sealed one, else nothing. A read-only look at ref_schema before the store opens: for SQLite a read-only open of the
+    file and up to two SELECTs; for Postgres a connection of its own (up to 5 s to connect), up to two SELECTs
+    (to_regclass, then max(version)), closed again, so a plain hub's start costs one more connection and two round
+    trips. No table, file or schema is made, and cryptography isn't needed; a store that doesn't exist yet, or a
+    database that can't be reached now, passes (opening it refuses later)."""
     if not dsn or dsn in ("off", "memory:"):
         return
     if dsn == "sqlite" or dsn.startswith("sqlite:"):

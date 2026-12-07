@@ -445,6 +445,20 @@ def key_watch(stop: threading.Event) -> None:
             print(f"reference: key watch: {type(e).__name__}: {e}"[:300], flush=True)
 
 
+def pending_watch(stop: threading.Event) -> None:
+    """The hub's thread at start when clicks wait in .review/ref_pending.jsonl and encryption is off (key_watch, which
+    otherwise writes them, runs only with encryption on): after an undo that took the "encryption" block out, say, the
+    clicks queued while a space was locked are still written, now and every LOCKED_POLL seconds until none waits (a
+    space whose store isn't up yet keeps its clicks waiting, as at unlock)."""
+    while REF_PENDING.exists():
+        try:
+            replay_pending()
+        except Exception as e:  # never let it die with clicks waiting
+            print(f"reference: queued clicks: {type(e).__name__}: {e}"[:300], flush=True)
+        if not REF_PENDING.exists() or stop.wait(LOCKED_POLL):
+            return
+
+
 def _pending_read() -> list:
     try:
         lines = REF_PENDING.read_text(encoding="utf-8").splitlines()
@@ -551,7 +565,8 @@ def check_spaces() -> str:
     if not ref_on():
         return ""
     if not spaces_on():
-        # One store, the base's, and nothing marked sealed: one read-only look at its layout, so a sealed store
+        # One store, the base's, and nothing marked sealed: a read-only look at its layout first (for Postgres a
+        # connection of its own and up to two SELECTs, ref.refuse_sealed_at), so a sealed store
         # configured as plain (the spaces block dropped) stops the hub here instead of answering 503 (design 7.7).
         import ref as refmod
         try:

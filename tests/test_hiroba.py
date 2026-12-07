@@ -6826,6 +6826,33 @@ console.log(JSON.stringify(out));
         self.assertEqual(W("GET", "/api/ref/decision/work-d")[1]["fields"], before["fields"])
         self.assertFalse(refs.REF_PENDING.exists())
 
+    def test_clicks_queued_while_locked_are_written_at_start_without_encryption_too(self):
+        # After an undo that took the "encryption" block out, key_watch doesn't run: the hub still writes the clicks
+        # that waited in .review/ref_pending.jsonl, at start.
+        import ref as refmod
+        from hub.store import snapshot
+        refs = sys.modules["hub.refs"]
+        self.s.config.TOKEN = "secret-abc"
+        self.s.config.DATABASE_URL = "sqlite"
+        rel = self.agent("POST", "/api/draft", {"platform": "decisions", "title": "home c", "content": CARD, "as": "p-sess"})[1]["path"]
+        snapshot(rel, (self.tmp / rel).read_bytes())
+        refs._pending_write([{"ts": int(time.time()) - 60, "path": rel, "action": "accepted", "picks": "", "sha": self.sha(rel),
+                              "space": "personal"}])
+        with socket.socket() as so:
+            so.bind(("127.0.0.1", 0))
+            port = so.getsockname()[1]
+        (self.tmp / "hub.json").write_text("{}")
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(self.tmp / "hub.json"), "HIROBA_DATABASE_URL": "sqlite",
+               "HIROBA_PORT": str(port), "HIROBA_HOST": "127.0.0.1", "XDG_STATE_HOME": str(self.tmp / "state")}
+        p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
+        gone = next((True for _ in range(200) if not refs.REF_PENDING.exists() or time.sleep(0.05)), False)
+        p.terminate()
+        p.wait(10)
+        self.assertTrue(gone)
+        e = refmod.SqliteStore(self.tmp / ".review" / "reference.sqlite3", True).get("decision", "home-c")
+        self.assertEqual(e["source"]["card"], rel)
+
     @needs_crypto
     def test_locked_hub_that_finds_a_store_it_cant_read_at_unlock_says_so_everywhere(self):
         """Started locked, a sealed space's layout can't be checked until the key comes. If the store then isn't what the
@@ -6992,8 +7019,9 @@ console.log(JSON.stringify(out));
 
     def test_sealed_a_sealed_base_store_stops_a_hub_without_spaces_at_start(self):
         # Design 7.7: with "spaces" (and "encryption") dropped from the config, a sealed base store is neither served as
-        # plain nor left answering 503: the start check stops the hub. One read-only look at ref_schema, which needs no
-        # cryptography, makes nothing, and leaves a plain hub's start as it was.
+        # plain nor left answering 503: the start check stops the hub. A read-only look at ref_schema (up to two SELECTs,
+        # for Postgres over a connection of its own), which needs no cryptography, makes nothing, and leaves a plain
+        # hub's start as it was.
         import contextlib
         import sqlite3
         import ref as refmod
