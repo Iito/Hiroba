@@ -105,10 +105,50 @@ def load_state() -> dict:
         return {}
 
 
+# States a click closes a card with. Not "updating" (an Update request) or "waiting" (an Ask, a Not now with a
+# reason): those wait for the agent's rewrite, which must bring the card back.
+CLOSING = ("accepted", "rejected", "dismissed", "decided", "read")
+_SHA_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+_HOLDS: dict = {}  # (state sha, status, card, its folder's type, file sha) -> holds(): a listing asks for every card each time
+_HOLDS_MAX = 512
+
+
+def holds(s: dict | None, data: bytes, rel: str = "") -> bool:
+    """Whether a card's state `s` still counts for its text `data`: the text it was clicked on, or, for a closing
+    click, that text plus records only (drafts.record_only). The clicked text is the hub's own snapshot, read and
+    decoded as the card is; `rel` (the card) says whether an Accept in its folder sends the text, and without it the
+    card is taken to send. Never raises: a snapshot missing or unreadable, or any other error, means not held, so
+    the card is pending (fail closed)."""
+    if not s:
+        return False
+    try:
+        h, now = str(s.get("sha") or ""), sha(data)
+        if h == now:
+            return True
+        if s.get("status") not in CLOSING or not _SHA_HEX.fullmatch(h):
+            return False
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        ctype = card_type(top) if top else ""
+        key = (h, s.get("status"), rel, ctype, now)
+        got = _HOLDS.get(key)
+        if got is None:
+            sends = not (top == "decisions" or ctype in ("reports", "findings"))
+            old = (VERSIONS / f"{h}.md").read_bytes().decode("utf-8", errors="replace")
+            got = record_only(old, data.decode("utf-8", errors="replace"), str(s.get("status")), sends)
+            while len(_HOLDS) >= _HOLDS_MAX:  # evict the oldest entry; never read back what was just stored
+                _HOLDS.pop(next(iter(_HOLDS)), None)
+            _HOLDS[key] = got
+        return got
+    except Exception:  # noqa: BLE001 - one odd card must not take a listing or a click down
+        return False
+
+
 def status_of(state: dict, rel: str, data: bytes) -> str:
-    # A decision only counts for the text it was made on; any edit makes it pending again.
+    # A decision only counts for the text it was made on; any other edit makes it pending again (holds).
     s = state.get(rel)
-    if not s or s.get("sha") != sha(data):
+    if not holds(s, data, rel):
         return "pending"
     return s["status"]
 
@@ -297,10 +337,25 @@ def history(rel: str) -> list:
 
 
 def _status(action: str, note: str) -> str:
-    """The state a click leaves its card in."""
+    """The state a click leaves its card in. A Not now with a reason is a request ("not like this, do X"): the card
+    waits for the agent's answer, as after an Ask, where a plain Not now only sets it aside."""
     if action == "verdict":  # the state is the verdict word itself: the note starts with it
         return note.split("|", 1)[0].strip().lower()
+    if action == "dismissed" and note.strip():
+        return "waiting"
     return {"refresh": "updating", "chose": "decided"}.get(action, action)
+
+
+# The states a card-wide Ask may replace with "waiting": none yet (or one for an older text: pending), set aside, or
+# already waiting. Any other state for this version (an approval, a Reject, a Done, an Update request) is the
+# reviewer's answer and stays: an Ask on a decided card must not undo or hide the decision.
+ASK_SETS_ASIDE = ("dismissed", "waiting")
+
+
+def answers_aside(st: dict) -> bool:
+    """Whether a "waiting" state is the reviewer's answer to the card (a Not now with a reason, or a question that
+    followed a Not now on the same text), so the move is the agent's; a question on a card nobody answered is not."""
+    return st.get("status") == "waiting" and (st.get("action") == "dismissed" or bool(st.get("aside")))
 
 
 def _replay(held: dict, rel: str, action: str, note: str, digest: str):
@@ -363,7 +418,10 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         if once and held.get("sha") == entry["sha"] and held.get("status") in ("fix", "later", "wontfix"):
             return None
         if not item and action in CLICKS:
-            prior = _replay(held, rel, action, note, entry["sha"])
+            # A text that only gained record lines is the version that was approved: a second click on it is a replay
+            # or refused, as on the same sha, so an Accept is never given twice for one send.
+            same = held.get("sha") if held.get("sha") != entry["sha"] and holds(held, data, rel) else entry["sha"]
+            prior = _replay(held, rel, action, note, same)
             if prior is not None:
                 return prior or None
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
@@ -376,6 +434,14 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             entry["space"] = space
         if action in CLICKS:
             state[key] = {"status": _status(action, note), "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+            if state[key]["status"] == "waiting":
+                state[key]["action"] = action
+        elif action == "asked" and not item and (not holds(held, data, rel) or held.get("status") in ASK_SETS_ASIDE):
+            # A question on the whole card sets it aside until the agent answers: its rewrite (a new sha) makes it
+            # pending again (status_of), and so does Reopen. A question on one finding leaves the finding as it is.
+            state[key] = {"status": "waiting", "note": note, "sha": entry["sha"], "ts": entry["ts"], "action": action}
+            if holds(held, data, rel) and (held.get("status") == "dismissed" or answers_aside(held)):
+                state[key]["aside"] = True  # it follows a Not now on this text: still the reviewer's answer
         elif action == "reopened":
             state.pop(key, None)
         tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
@@ -529,3 +595,4 @@ from hub.pairing import listener_key, session_scope  # noqa: E402
 from hub.refs import _load_props, _save_props, card_space, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402
+from hub.drafts import record_only  # noqa: E402

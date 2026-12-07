@@ -14,7 +14,7 @@ from hub.store import load_state, sha, snapshot, status_of, visible
 
 # The statuses a card can show, in the order the status tabs list them. "tracking" and "closed" belong to
 # findings cards (derived, see card_status); "read" to a report marked read.
-STATUS_ORDER = ("pending", "updating", "tracking", "decided", "read", "accepted", "dismissed", "rejected", "closed")
+STATUS_ORDER = ("pending", "waiting", "updating", "tracking", "decided", "read", "accepted", "dismissed", "rejected", "closed")
 
 # ---------- draft parsing ----------
 
@@ -40,12 +40,13 @@ def parse(text: str) -> dict:
     # No Draft section: the first "## <Platform> (<format>)" section is still the text that gets sent.
     if not draft:
         plat = next((s for s in sections if PLATFORM_TITLE.match(s["title"])), None)
-    urls = re.findall(r"https?://[^\s)>\]]+", header)
+    where = _skip_records(header)  # a record block an agent put on top of a closed card is not where it goes
+    urls = re.findall(r"https?://[^\s)>\]]+", where)
     dest_line = next((l for l in header.splitlines() if l.lower().startswith("destination:")), "")
     info = {
         "header": header.strip(),
         "dest_url": urls[0] if urls else "",
-        "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (header.strip().splitlines()[0] if header.strip() and urls and header.strip().splitlines()[0].startswith("http") else ""),
+        "dest_line": dest_line.split(":", 1)[1].strip() if dest_line else (where.strip().splitlines()[0] if where.strip() and urls and where.strip().splitlines()[0].startswith("http") else ""),
         "dest_label": re.sub(r"https?://\S+", "", dest_line.split(":", 1)[1]).strip(" ,") if dest_line else "",
         "structured": bool(draft and plat),
         "platform_only": bool(plat and not draft),
@@ -961,6 +962,136 @@ def resolved_line(text: str):
     so an "**Outcome:**" inside a sub-check section doesn't mark a live card resolved."""
     text = mask_code(text)  # a quoted example card's "**Outcome:**" in a code block is not this card's
     return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
+
+
+
+# ---------- record lines: what an agent may add to a closed card without reopening it ----------
+# INVARIANT: a click is valid only for the exact text the reviewer saw. A card closed by a click keeps its status after
+# an edit (store.holds) only when the new text is the clicked text, line for line and byte for byte (code, blank lines
+# and trailing spaces included), with nothing but these additions:
+# - one block of record lines at the very top, above the clicked text's first line and followed by a blank line, so
+#   Markdown can never join one to a clicked paragraph or list item. A record line starts with **Resolved:**,
+#   **Outcome:**, **Done:**, **Moot:**, **Applied:**, **Sent:**, **Posted:**, Sent: or Posted:, and is never a go line,
+#   an option or a Recommendation line, and holds no < or > (raw HTML would restyle the clicked text);
+# - for a click that neither sends nor decides (rejected, a plain Not now, read), links added at the end of the
+#   Destination line when it already held one. After an Accept or a pick the Destination line stays as it was: a link
+#   there could name another channel or cluster, or turn a post into a thread reply.
+# Both texts must also have a "## " section, and parse(), parse_decision(), the go line and the destination shown
+# (parse() skips a top record block when it reads a bare-URL first line) must read the same from both.
+# A card whose lead may be the message (no Draft or platform section, in a folder whose Accept sends) is never kept.
+# Anything else, one character of a Slack fence included, makes the card pending. The click line in decisions.jsonl
+# keeps the clicked sha either way, so an agent comparing it with the file sees the edit.
+RECORD_LINE = re.compile(r"^(?:\*\*(?:Resolved|Outcome|Done|Moot|Applied|Sent|Posted):\*\*|(?:Sent|Posted):)(?:\s|$)", re.I)
+DEST_LINE = re.compile(r"^destination:", re.I)
+# What may come with the links appended to a Destination line: separators, numbers and these words.
+DEST_WORDS = frozenset(("thread", "pr", "issue", "link", "links", "merged", "commit", "see", "and", "in", "at"))
+DEST_LINKS_FOR = ("rejected", "dismissed", "read")  # clicks that neither send nor decide
+
+
+def _split_lead(text: str):
+    """(lead, rest) at the first "## " section outside code, or None when the text has none."""
+    m = SECTION.search(mask_fences(text))
+    return (text[:m.start()], text[m.start():]) if m else None
+
+
+def _links_only(extra: str) -> bool:
+    """Whether text appended to a Destination line only adds links: at least one URL, and besides URLs and markdown
+    link brackets nothing but separators, numbers and DEST_WORDS."""
+    if not re.search(r"https?://", extra):
+        return False
+    rest = re.sub(r"https?://[^\s)>\]]+", " ", extra)
+    return all(w.lower() in DEST_WORDS for w in re.findall(r"[^\W\d_]+", rest))
+
+
+def _go(text: str) -> str:
+    from hub.pages.today import go_line  # the page's own reading (pages sit above drafts: imported at run time)
+    return go_line(text, "")
+
+
+def _record_line(line: str) -> bool:
+    """A line an agent may add as a record: the colon form, and never a go line, an option or a Recommendation."""
+    line = line.rstrip()
+    return (bool(RECORD_LINE.match(line)) and "<" not in line and ">" not in line  # no raw HTML to restyle what follows
+            and not (_GO_WORDS.search(line) or OPTION.match(line) or RECO.search(line)))
+
+
+_GO_WORDS = re.compile(r"\bgo line\b", re.I)
+
+
+def _skip_records(header: str) -> str:
+    """`header` without a record block at its very top (record lines, then a blank line): what parse() reads the
+    destination from, so a record added to a closed card never stands in for a bare-URL first line."""
+    lines = header.split("\n")
+    k = 0
+    while k < len(lines) and lines[k].strip() and _record_line(lines[k]):
+        k += 1
+    return "\n".join(lines[k:]) if k and (k == len(lines) or not lines[k].strip()) else header
+
+
+def _dest_shown(info: dict) -> str:
+    """The destination as the listing and the page show it (drafts(): dest)."""
+    return info["dest_line"] or info["dest_label"] or info["dest_url"]
+
+
+def _same_reading(old: str, new: str, dest_links: bool = False) -> bool:
+    """Whether parse(), parse_decision() and the go line read the same thing to send, pick or authorize from both, and
+    the destination shown is the same (with `dest_links`, it may only gain what follows it)."""
+    keys = ("draft", "platform", "platform_title", "fenced", "structured", "platform_only", "mirror")
+    po, pn = parse(old), parse(new)
+    if any(po.get(k) != pn.get(k) for k in keys):
+        return False
+    was, now = _dest_shown(po), _dest_shown(pn)
+    if was != now and not (dest_links and was and now.startswith(was)):
+        return False
+    do, dn = parse_decision(old), parse_decision(new)
+    if (do["options"], do["recommended"], do["multi"]) != (dn["options"], dn["recommended"], dn["multi"]):
+        return False
+    return _go(old) == _go(new)
+
+
+def _same_lines(was: list, now: list, dest_links: bool, lead_end: int, code: set) -> bool:
+    """Whether `now` is `was` line for line, except, with `dest_links`, a Destination line in the lead (outside code)
+    that only gained links at its end where it already had one."""
+    if len(was) != len(now):
+        return False
+    for i, (w, n) in enumerate(zip(was, now)):
+        if w == n:
+            continue
+        if not (dest_links and i < lead_end and i not in code and DEST_LINE.match(w) and re.search(r"https?://", w)):
+            return False
+        base = w.rstrip()
+        if not (n.startswith(base) and _links_only(n[len(base):].rstrip())):
+            return False
+    return True
+
+
+def record_only(old: str, new: str, status: str = "", sends: bool = True) -> bool:
+    """Whether `new` is the clicked text `old` plus records only (see the invariant above). `status` is the click's
+    state; `sends` says whether an Accept in the card's folder sends its text."""
+    a = _split_lead(old)
+    dest_links = status in DEST_LINKS_FOR
+    if a is None or _split_lead(new) is None or not _same_reading(old, new, dest_links):
+        return False
+    if sends and not (parse(new)["structured"] or parse(new)["platform_only"]):
+        return False  # the lead may be the message
+    was, now = old.split("\n"), new.split("\n")
+    lead_end = a[0].count("\n")
+    masked = mask_fences(old).split("\n")
+    code = {i for i, (l, m) in enumerate(zip(was, masked)) if l != m}
+    top = 0
+    while top < len(now) and now[top].strip() and _record_line(now[top]):
+        top += 1
+    # No block, or a block of 1..top lines followed by at least one blank line, then the clicked text.
+    for k in range(top + 1):
+        rest = now[k:]
+        if k:
+            if not rest or rest[0].strip():
+                continue
+            while rest and not rest[0].strip() and len(rest) > len(was):
+                rest = rest[1:]
+        if _same_lines(was, rest, dest_links, lead_end, code):
+            return True
+    return False
 
 
 from hub.settings import card_type  # noqa: E402  (settings is above drafts: bound at the end, used at run time)

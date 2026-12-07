@@ -176,7 +176,7 @@ def row_html(r: dict, cur: str) -> str:
 def pane_rows(d: dict, f: dict, items: list) -> list:
     """[(slug, name, summary, needs you)] for the parts of the old board that are not sessions."""
     pending = sum(1 for x in items if x["status"] == "pending")
-    backlog = sum(1 for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating"))
+    backlog = sum(1 for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "waiting", "updating"))
     out = []
     if f["messages"]:
         out.append(("messages", "Messages", "Between sessions, and from you", False))
@@ -256,7 +256,7 @@ def pane_html(slug: str) -> tuple | None:
         bl = "".join(
             f"<tr><td><a href='{href(x['rel'])}'>{esc(x['name'])}</a></td>"
             f"{owner_cell(*(owner_of[x['rel']][::2] if x['rel'] in owner_of else ('open', '')))}<td>{ago(x['mtime'])}</td></tr>"
-            for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "updating")
+            for x in items if x["platform"] == "backlog" and x["status"] in ("pending", "waiting", "updating")
         ) or "<tr><td colspan=3>Empty. Ready tasks go in backlog/.</td></tr>"
         return "Backlog", f"<div class='tp'><table class='cl'><tr><th>Task</th><th>Owner</th><th>Added</th></tr>{bl}</table></div>"
     oc = "".join(f"<tr><td>{esc(c['card'])}</td>{owner_cell(c['owner'], c.get('owner_id', ''))}<td>{datetime.fromtimestamp(c['expires']).strftime('%H:%M')}</td><td>{esc(c.get('note', ''))}</td></tr>"

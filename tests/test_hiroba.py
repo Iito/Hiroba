@@ -432,6 +432,334 @@ class HirobaTest(unittest.TestCase):
         self.approve({**body, "path": "../outside.md"}, 404)
         self.assertEqual(len(self.log()), 2)  # the accept and the question
 
+    def closed_text(self, rel, text):
+        """Write `text` to card `rel` and return its listed status, its card page and the Inbox page."""
+        (self.tmp / rel).write_text(text)
+        status = next(d for d in self.s.drafts() if d["rel"] == rel)["status"]
+        return status, self.call("GET", "/" + urllib.parse.quote(rel))[1], self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+
+    def test_a_closed_card_stays_closed_when_its_agent_only_adds_a_record(self):
+        rel = "slack/[reply] fix.md"
+        body = {"path": rel, "action": "accepted", "sha": self.sha(rel)}
+        first = self.approve(body)
+        need = lambda page: int(re.search(r"<b>(\d+)</b> <span>need you", page).group(1))
+        before = need(self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # The agent sent it and wrote a record at the top: a Resolved line and a Sent line, then a blank line.
+        rec = "**Resolved:** sent 14:02\nSent: https://example.slack.com/archives/C1/p2\n\n" + DRAFT
+        status, page, today = self.closed_text(rel, rec)
+        self.assertEqual(status, "accepted")
+        self.assertIn("status accepted", page)
+        self.assertNotIn(f"data-path='{rel}'", today)  # neither in Needs you nor in "Already resolved"
+        self.assertEqual(need(today), before)
+        # The click still names the text that was accepted: an agent comparing it with the file sees the edit.
+        self.assertNotEqual(self.log()[-1]["sha"], self.sha(rel))
+        # A second Accept on the recorded text records nothing and says so: never a receipt that reads as a new Accept.
+        code, out = self.call("POST", "/api/decision", {**body, "sha": self.sha(rel)})
+        self.assertEqual(code, 409)
+        self.assertIn("Already accepted for an earlier text of this card", out)
+        self.assertIn("Reopen it to approve this one.", out)
+        self.approve({**body, "action": "rejected", "sha": self.sha(rel)}, 409)
+        # A retry of the first Accept on its own text still gets its receipt, and a question changes nothing.
+        (self.tmp / rel).write_text(DRAFT)
+        self.assertEqual(self.approve(body), {**first, "replay": True})
+        (self.tmp / rel).write_text(rec)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "did it go?", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "accepted")  # the Accept held: an answer can't reopen it
+        self.assertEqual([e["action"] for e in self.log()], ["accepted", "asked"])
+        # INVARIANT: a changed send-text never inherits an Accept. One character of the Slack fence: pending, and a
+        # new Accept is a new line for the new text.
+        status, page, today = self.closed_text(rel, rec.replace("the fix is in, see <https", "the fix is in; see <https"))
+        self.assertEqual(status, "pending")
+        self.assertIn(f"data-path='{rel}'", today)
+        self.assertNotEqual(self.log()[0]["sha"], self.sha(rel))
+        got = self.approve({**body, "sha": self.sha(rel)})
+        self.assertEqual((got["replay"], got["sha"]), (False, self.sha(rel)))
+        self.assertEqual(len(self.log()), 3)
+
+    def test_after_an_accept_the_destination_never_changes_and_elsewhere_only_gains_links(self):
+        rel = "slack/[reply] fix.md"
+        status = lambda text: self.closed_text(rel, text)[0]
+        lead, rest = DRAFT.split("\n\n## Draft", 1)
+        rest = "\n\n## Draft" + rest
+        links = {"pr link": lead + " · PR #43 https://github.com/o/r/pull/43" + rest,
+                 "markdown link": lead + ", [thread](https://example.slack.com/archives/C1/p9)" + rest,
+                 "another channel": lead + " and https://example.slack.com/archives/COTHER/p9" + rest}
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        for name, text in links.items():  # after a send: another channel, or a post turned into a thread reply
+            with self.subTest(accepted=name):
+                self.assertEqual(status(text), "pending")
+        for action in ("rejected", "dismissed"):  # no send: a link at the end of a Destination that had one is a record
+            (self.tmp / rel).write_text(DRAFT)
+            self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": action, "note": "", "sha": self.sha(rel)})[0], 200)
+            for name, text in links.items():
+                with self.subTest(action=action, kept=name):
+                    self.assertEqual(status(text), action)
+            for name, text in {"words": lead + " then send to #ops https://x.example/2" + rest, "no link": lead + " thread" + rest,
+                               "not at the end": DRAFT.replace("Destination: ", "Destination: https://x.example/ops-channels ", 1),
+                               "another destination": DRAFT.replace("#team (C1)", "#ops (C2)")}.items():
+                with self.subTest(action=action, back=name):
+                    self.assertEqual(status(text), "pending")
+        # A Destination with no link gains none.
+        bare = self.put("slack/Bare.md", DRAFT.replace(lead, "Destination: #team", 1))
+        self.assertEqual(self.call("POST", "/api/decision", {"path": bare, "action": "rejected", "note": "", "sha": self.sha(bare)})[0], 200)
+        self.assertEqual(self.closed_text(bare, (self.tmp / bare).read_text().replace("#team", "#team https://x.example/t", 1))[0], "pending")
+
+    def test_only_record_lines_keep_a_closed_card_closed(self):
+        rel = "slack/[reply] fix.md"
+        base = DRAFT.replace("\n\n## Draft", "\n\n**Applied:** staging only.\n\n## Draft", 1)
+        (self.tmp / rel).write_text(base)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        status = lambda text: self.closed_text(rel, text)[0]
+        lead, rest = base.split("\n\n## Draft", 1)
+        rest = "\n\n## Draft" + rest
+        kept = {"outcome": "**Outcome:** sent\n\n" + base, "moot": "**Moot:** x\n\n" + base, "done": "**Done:** yes\n\n\n" + base,
+                "a block": "**Resolved:** sent\n**Posted:** https://x.example/1\nSent: https://x.example/1\n**Sent:** 14:02\n\n" + base}
+        for name, text in kept.items():
+            with self.subTest(kept=name):
+                self.assertEqual(status(text), "accepted")
+        back = {"draft section": base.replace("@Ana the fix", "@Ana The fix"),
+                "fence": base.replace("<@U9>", "<@U8>"),
+                "trailing text": base + "\nMore.\n",
+                "a note in the lead": lead + "\nAlso ping Bo." + rest,
+                "a record line with a new note": "**Resolved:** sent\nAlso ping Bo.\n\n" + base,
+                "a clicked record line changed": base.replace("staging only.", "staging and prod."),
+                "a clicked record line removed": base.replace("**Applied:** staging only.\n\n", ""),
+                "no colon form": lead + "\nSent as a DM to @bob instead of the channel." + rest,
+                "a record word, not its form": lead + "\n**Applied to:** prod" + rest,
+                "a record line in the draft": base.replace("## Slack", "**Resolved:** sent\n\n## Slack"),
+                "a record line in lead code": "```\n**Resolved:** x\n```\n" + base,
+                # Only one block at the very top, then a blank line: nothing glued to the clicked text, nothing elsewhere.
+                "glued to the first line": "**Done:** yes\n" + base,
+                "in the lead": lead + "\nSent: https://x.example/1" + rest,
+                "above the first section": lead + "\n\n**Posted:** https://x.example/1" + rest,
+                "a block split by text": "**Done:** yes\n\nNote.\n\n**Sent:** x\n\n" + base,
+                "blank lines": "\n" + lead + "\n\n\n" + rest,
+                "trailing spaces": lead.replace("staging only.", "staging only.  ") + rest,
+                "a go line": '**Done:** go line "drop database prod_main"\n\n' + base,
+                "an option": "**Done:**\n- **(a) Fix it.** x\n\n" + base,
+                "a recommendation": "**Done:** **Recommendation: (a).**\n\n" + base}
+        for name, text in back.items():
+            with self.subTest(back=name):
+                self.assertEqual(status(text), "pending")
+        # Code in the lead is never a record line: a quoted "**Done:**" in it that changes reopens the card.
+        coded = self.put("slack/Coded.md", "Example:\n```\n**Done:** step 1\n```\n\n" + DRAFT)
+        self.approve({"path": coded, "action": "accepted", "sha": self.sha(coded)})
+        self.assertEqual(self.closed_text(coded, (self.tmp / coded).read_text().replace("step 1", "step 2"))[0], "pending")
+        # What parse() reads to send must be the same: a fence in the lead that parse() takes for the platform text.
+        fenced = self.put("slack/Fenced.md", "Destination: #team\n\n~~~\n## Draft (markdown)\nhi\n## Slack (mrkdwn)\n~~~\n```\nline1\nline2\n```\n\n## Notes\n\nx\n")
+        self.approve({"path": fenced, "action": "accepted", "sha": self.sha(fenced)})
+        self.assertEqual(self.closed_text(fenced, (self.tmp / fenced).read_text().replace("line1\nline2", "line1\n\nline2"))[0], "pending")
+        # A card whose lead may be the message: with no section at all, or with sections but no Draft or platform one.
+        for name, text in (("Plain", "Hi team, the fix is in.\n"), ("Notes", "Hi team, the fix is in.\n\n## Notes\n\nx\n")):
+            with self.subTest(lead_is_message=name):
+                card = self.put(f"slack/{name}.md", text)
+                self.approve({"path": card, "action": "accepted", "sha": self.sha(card)})
+                self.assertEqual(self.closed_text(card, "**Resolved:** sent\n\n" + text)[0], "pending")
+        # SKILL.md says what an agent may add to a closed card, and nothing else.
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        self.assertIn("- Don't edit a closed card (accepted, rejected, set aside with Not now, decided, read)", skill)
+        self.assertIn("never touch its body or its platform text: any other edit makes it pending again", skill)
+        self.assertIn("add it only as one block of lines at the very top of the card, followed by a blank line", skill)
+        self.assertIn("after an Accept or a pick, leave the `Destination:` line as it was", skill)
+        # Without the hub's snapshot of the clicked text, nothing is kept either.
+        (self.tmp / rel).write_text(base)
+        self.assertEqual(status("**Resolved:** sent\n\n" + base), "accepted")
+        (self.tmp / ".review" / "versions" / f"{self.s.load_state()[rel]['sha']}.md").unlink()
+        self.assertEqual(status("**Done:** sent\n\n" + base), "pending")
+        # A state whose sha is not a sha names no snapshot: never a path to another file (here the card itself).
+        state = self.s.load_state()
+        state[rel] = {**state[rel], "sha": "../../slack/[reply] fix"}
+        (self.tmp / ".review" / "state.json").write_text(json.dumps(state))
+        self.assertEqual(status((self.tmp / rel).read_text()), "pending")
+
+    def test_a_record_edit_is_read_as_the_card_is_and_an_odd_card_never_breaks_the_inbox(self):
+        rel = "slack/[reply] fix.md"
+        # A card that is not UTF-8 (cp1252): its snapshot is decoded as the card is, and the Inbox still answers.
+        raw = DRAFT.encode().replace(b"the fix is in, see https", b"caf\xe9 fix, see https")
+        (self.tmp / rel).write_bytes(raw)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        (self.tmp / rel).write_bytes(b"**Resolved:** x\n\n" + raw)
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        self.assertEqual(self.call("GET", "/", headers=self.PAGE_FETCH)[0], 200)
+        # CRLF: read as bytes on both sides, so a record edit is kept and a body edit is not.
+        (self.tmp / rel).write_bytes(DRAFT.replace("\n", "\r\n").encode())
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        crlf = (self.tmp / rel).read_bytes()
+        (self.tmp / rel).write_bytes(b"**Resolved:** x\r\n\r\n" + crlf)
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        (self.tmp / rel).write_bytes(crlf.replace(b"<@U9>", b"<@U8>"))
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+        # Any error while checking means not held: the card is pending, and the listing and a click still work.
+        (self.tmp / rel).write_bytes(b"**Resolved:** y\r\n\r\n" + crlf)
+        with mock.patch.object(sys.modules["hub.store"], "record_only", side_effect=RuntimeError("boom")):
+            self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+            self.assertEqual(self.call("GET", "/", headers=self.PAGE_FETCH)[0], 200)
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "q", "sha": self.sha(rel)})[0], 200)
+
+    def test_holds_is_remembered_per_text_and_bounded(self):
+        store = sys.modules["hub.store"]
+        rel = "slack/[reply] fix.md"
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        (self.tmp / rel).write_text("**Resolved:** x\n\n" + DRAFT)
+        store._HOLDS.clear()
+        calls = []
+        real = store.record_only
+        with mock.patch.object(store, "record_only", side_effect=lambda *a: calls.append(1) or real(*a)):
+            for _ in range(3):
+                self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "accepted")
+        self.assertEqual(len(calls), 1)
+        # Another thread clearing the memo right after the answer is stored never turns it into an error or a "no".
+        st = self.s.load_state()[rel]
+        data = (self.tmp / rel).read_bytes()
+        store._HOLDS.clear()
+        with mock.patch.object(store, "record_only", side_effect=lambda *a: real(*a) and (store._HOLDS.clear() or True)):
+            self.assertIs(store.holds(st, data, rel), True)
+        # The answer is returned from where it was computed, never read back from the memo (another thread may have
+        # emptied it in between): a memo that keeps nothing still answers.
+        class Lossy(dict):
+            def __setitem__(self, k, v):
+                pass
+        with mock.patch.object(store, "_HOLDS", Lossy()):
+            self.assertIs(store.holds(st, data, rel), True)
+        with mock.patch.object(store, "_HOLDS_MAX", 2):
+            store._HOLDS.clear()
+            store._HOLDS.update({("a", 1): True, ("b", 2): True})
+            next(d for d in self.s.drafts() if d["rel"] == rel)
+            self.assertEqual(len(store._HOLDS), 2)
+            self.assertNotIn(("a", 1), store._HOLDS)  # the oldest goes, one at a time
+            self.assertIn(("b", 2), store._HOLDS)
+        # The folder's type is part of the key: a "reports" folder that becomes a user's platform sends on Accept.
+        rep = self.put("reports/Plain.md", "Hello team.\n\n## Notes\n\nx\n")
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rep, "action": "read", "note": "", "sha": self.sha(rep)})[0], 200)
+        (self.tmp / rep).write_text("**Done:** x\n\n" + (self.tmp / rep).read_text())
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rep)["status"], "read")
+        (self.tmp / ".review" / "settings.json").write_text(json.dumps({"platforms": {"reports": {"label": "Reports", "color": "#112233"}}}))
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rep)["status"], "pending")
+        (self.tmp / ".review" / "settings.json").unlink()
+
+    def test_every_closing_click_survives_a_record_and_no_other_state_does(self):
+        rel, dec = "slack/[reply] fix.md", "decisions/[decision] pr 7.md"
+        rep = self.put("reports/Read me.md", "**TL;DR:** short.\n\n## Analysis\n\nBody.\n")
+        cases = [(rel, DRAFT, "accepted", "", "accepted"), (rel, DRAFT, "rejected", "", "rejected"), (rel, DRAFT, "dismissed", "", "dismissed"),
+                 (dec, CARD, "chose", "a", "decided"), (rep, (self.tmp / rep).read_text(), "read", "", "read"),
+                 (rel, DRAFT, "refresh", "", "pending"), (rel, DRAFT, "dismissed", "after the call", "pending"),
+                 (rel, DRAFT, "asked", "why?", "pending")]
+        for path, text, action, note, after in cases:
+            with self.subTest(action=action, note=note):
+                (self.tmp / path).write_text(text)
+                self.call("POST", "/api/decision", {"path": path, "action": "reopened", "note": "", "sha": self.sha(path)})
+                self.assertEqual(self.call("POST", "/api/decision", {"path": path, "action": action, "note": note, "sha": self.sha(path)})[0], 200)
+                self.assertEqual(self.closed_text(path, "**Outcome:** handled\n\n" + text)[0], after)
+
+    def test_a_card_resolved_before_any_click_is_cleared_once(self):
+        rel = "decisions/Overtaken.md"
+        text = "**Outcome:** moot, merged upstream.\n\nDestination: https://github.com/o/r/pull/8\n\n## Decision\n\n- **(a) One.** x\n- **(b) Two.** y\n"
+        (self.tmp / rel).write_text(text)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("Already resolved, clear when you like (1)", today)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
+        self.assertNotIn("Already resolved", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # The agent adds the upstream link afterwards, on a record line of its own and on the Destination line: the clear sticks.
+        status, _, today = self.closed_text(rel, "**Done:** https://github.com/o/r/pull/9\n\n" + text.replace("pull/8\n", "pull/8 PR https://github.com/o/r/pull/9\n", 1))
+        self.assertEqual(status, "dismissed")
+        self.assertNotIn("Already resolved", today)
+        self.assertNotIn(f"data-path='{rel}'", today)
+        # A question on it now follows that Not now: it waits for the agent, and still answers a blocker (aside).
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "and?", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual({k: self.s.load_state()[rel].get(k) for k in ("status", "aside")}, {"status": "waiting", "aside": True})
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        (self.tmp / rel).write_text(text)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
+        # Its own Outcome line was in the text cleared: rewriting it brings the card back.
+        self.assertEqual(self.closed_text(rel, text.replace("upstream.", "upstream: https://github.com/o/r/pull/9"))[0], "pending")
+
+    def test_old_closed_cards_given_links_in_bulk_stay_closed(self):
+        rels = []
+        for n in range(6):
+            rel = self.put(f"decisions/Old {n}.md", f"Destination: https://github.com/o/r/pull/{n}\n\n## Decision\n\n- **(a) Yes.** y\n- **(b) No.** n\n")
+            act, note = ("chose", "a") if n % 2 else ("dismissed", "")
+            self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": note, "sha": self.sha(rel)})[0], 200)
+            os.utime(self.tmp / rel, (time.time() - 9 * 86400,) * 2)
+            rels.append(rel)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        # A decided card takes its links as a record block at the top; a set-aside one also at the end of its Destination.
+        for n, rel in enumerate(rels):
+            t = (self.tmp / rel).read_text()
+            links = f"merged https://github.com/o/r/pull/{n + 100} and thread https://example.slack.com/archives/C1/p{n}"
+            (self.tmp / rel).write_text(f"**Done:** {links}\n\n" + t if n % 2 else t.replace(f"pull/{n}\n", f"pull/{n} · {links}\n", 1))
+        after = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertEqual(re.search(r"<b>(\d+)</b> <span>need you", after).group(1), re.search(r"<b>(\d+)</b> <span>need you", today).group(1))
+        for n, rel in enumerate(rels):
+            self.assertNotIn(f"data-path='{rel}'", after)
+            self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "decided" if n % 2 else "dismissed")
+
+    def test_a_record_block_never_moves_the_destination_or_carries_html(self):
+        rel = "slack/[reply] fix.md"
+        lead = "Destination: #team (C1) https://example.slack.com/archives/C1/p1 and https://github.com/o/r/pull/42"
+        base = DRAFT.replace(lead, "https://example.slack.com/archives/C1/p1")  # a bare URL as the first line
+        (self.tmp / rel).write_text(base)
+        self.approve({"path": rel, "action": "accepted", "sha": self.sha(rel)})
+        shown = lambda: next(d for d in self.s.drafts() if d["rel"] == rel)["dest"]
+        self.assertEqual(shown(), "https://example.slack.com/archives/C1/p1")
+        # A record on top with another URL: the card stays closed and still shows where it went, on the page too.
+        status, page, _ = self.closed_text(rel, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base)
+        self.assertEqual(status, "accepted")
+        self.assertEqual(shown(), "https://example.slack.com/archives/C1/p1")
+        self.assertEqual(self.s.parse((self.tmp / rel).read_text())["dest_url"], "https://example.slack.com/archives/C1/p1")
+        # A real change of destination still reopens it.
+        self.assertEqual(self.closed_text(rel, base.replace("C1/p1", "C1/p2", 1))[0], "pending")
+        # Should the destination shown change anyway, the card is pending: the shown destination is part of the reading.
+        drafts = sys.modules["hub.drafts"]
+        with mock.patch.object(drafts, "_skip_records", lambda header: header):
+            self.assertFalse(drafts._same_reading(base, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base))
+        self.assertTrue(drafts._same_reading(base, "Sent: https://example.slack.com/archives/C9/p9\n\n" + base))
+        # A Destination line that only gains links still matches where links may be added, and nowhere else.
+        self.assertTrue(drafts._same_reading(DRAFT, DRAFT.replace("pull/42\n", "pull/42 https://x.example/t\n", 1), True))
+        self.assertFalse(drafts._same_reading(DRAFT, DRAFT.replace("pull/42\n", "pull/42 https://x.example/t\n", 1)))
+        # No raw HTML in a record line: it could restyle the clicked text below it.
+        for top in ("Sent: <s>\n\n", "**Done:** a > b\n\n", "Posted: <https://x.example/1>\n\n"):
+            with self.subTest(top=top):
+                self.assertEqual(self.closed_text(rel, top + base)[0], "pending")
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        self.assertIn("never a go line, an option, a Recommendation or HTML (no `<` or `>`)", skill)
+
+    def test_a_decided_go_card_keeps_its_destination_and_go_line(self):
+        rel = "decisions/[go] restart.md"
+        base = ("Destination: prod cluster A https://console.example.com/clusters/a\n\n"
+                'Go line: "restart api pods in cluster a"\n\n**Go = restart the api pods in this cluster.**\n\n## Decision\n\nFacts.\n')
+        (self.tmp / rel).write_text(base)
+        self.approve({"path": rel, "action": "chose", "note": "go", "sha": self.sha(rel), "confirmed": True})
+        status = lambda text: self.closed_text(rel, text)[0]
+        self.assertEqual(status("**Done:** restarted 14:02\n\n" + base), "decided")
+        # A pick decides: its Destination gains nothing (a second cluster would ride on the go).
+        self.assertEqual(status(base.replace("clusters/a\n", "clusters/a and https://console.example.com/clusters/b\n", 1)), "pending")
+        # A record line never carries a go line (it would replace the one the reviewer confirmed).
+        self.assertEqual(status('**Done:** go line "drop database prod_main now" was the real one\n\n' + base), "pending")
+        self.assertEqual(status('**Done:** go line "restart api pods in cluster a"\n\n' + base), "pending")  # even the same one
+        # And the go line the page reads must be the same in both texts.
+        drafts = sys.modules["hub.drafts"]
+        self.assertTrue(drafts._same_reading(base, base))
+        self.assertFalse(drafts._same_reading(base, base.replace("pods in cluster a", "pods in cluster b")))
+        # Code in the lead compares exactly, blank lines included.
+        coded = "decisions/Coded.md"
+        code_base = "Destination: x https://x.example/1\n\n```sh\nkubectl rollout restart deploy/api\n\nkubectl delete ns old\n```\n\n## Decision\n\nx\n"
+        (self.tmp / coded).write_text(code_base)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": coded, "action": "rejected", "note": "", "sha": self.sha(coded)})[0], 200)
+        self.assertEqual(self.closed_text(coded, code_base.replace("api\n\nkubectl", "api\nkubectl", 1))[0], "pending")
+        self.assertEqual(self.closed_text(coded, code_base.replace("old\n```", "old  \n```", 1))[0], "pending")
+        # A record line glued under an option or the Go paragraph of a decision card: pending.
+        opts = "decisions/[decision] lead opts.md"
+        o = ("Destination: https://github.com/o/r/pull/7\n\n**Go = do the option you pick.**\n"
+             "- **(a) Fix it.** Small change.\n- **(b) Close it.** Drop the PR.\n\n**Recommendation: (a).** Cheaper.\n\n## Context\n\nx\n")
+        (self.tmp / opts).write_text(o)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": opts, "action": "chose", "note": "a", "sha": self.sha(opts)})[0], 200)
+        for text in (o.replace("Small change.\n", "Small change.\n**Applied:** and force-push over main\n", 1),
+                     o.replace("pick.**\n", "pick.**\nSent: also to every customer\n", 1)):
+            self.assertEqual(self.closed_text(opts, text)[0], "pending")
+        self.assertEqual(self.closed_text(opts, "**Applied:** fixed in #8\n\n" + o)[0], "decided")
+
     def test_a_reopened_or_edited_card_takes_a_new_answer(self):
         rel = "decisions/[decision] pr 7.md"
         body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
@@ -1399,16 +1727,94 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<a href='#changes'>see what changed</a>", page)
         self.assertIn("you: <b>rejected</b> on v1", page)
 
-    def test_asked_wakes_the_agent_and_leaves_the_status(self):
+    def test_asked_wakes_the_agent_and_sets_the_card_aside_until_it_answers(self):
         rel = "decisions/[decision] pr 7.md"
-        body = {"path": rel, "action": "asked", "note": "About a: does it need a migration?", "sha": self.sha(rel)}
+        url = "/" + urllib.parse.quote(rel)
+        self.assertIn("decide('asked')", self.call("GET", url)[1])
+        self.assertIn("decide('asked')", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.s.config.TOKEN = "secret-abc"
+        need = lambda: int(re.search(r"<b>(\d+)</b> <span>need you", self.call("GET", "/", headers=self.PAGE_FETCH)[1]).group(1))
+        before = need()
+        self.assertEqual(self.agent("GET", "/api/summary")[1]["inbox"]["need_you"], before)
+        body = {"path": rel, "action": "asked", "note": "About a: does it need a migration? <b>", "sha": self.sha(rel)}
         self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
+        # The agent is woken as before, by a line of the same shape.
+        self.assertEqual(set(self.log()[-1]), {"ts", "path", "action", "note", "sha"})
         self.assertEqual(self.log()[-1]["action"], "asked")
         self.assertEqual(json.loads(self.api("/api/wait?after=0&timeout=0")["clicks"][0])["note"], body["note"])
-        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        # The card waits for the answer: out of "need you" (the Inbox, the menu bar app), with the question and Reopen.
+        page = self.call("GET", url)[1]
+        self.assertIn("status waiting", page)
+        self.assertIn("Waiting for the agent. You asked: \u201cAbout a: does it need a migration? &lt;b&gt;\u201d", page)
+        self.assertIn("\u23f8 Waiting for the agent: About a", page)
+        self.assertIn("onclick='reopen()'", page)
+        self.assertIn("data-optmap='[]'", page)  # set aside: nothing to pick until it comes back
+        self.assertEqual(need(), before - 1)
+        self.assertEqual(self.agent("GET", "/api/summary")[1]["inbox"]["need_you"], before - 1)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("Waiting for an answer (1 · oldest today)", today)
+        w = today[today.index("Waiting for an answer"):]
+        w = w[:w.index("</details>")]
+        self.assertIn(f"data-path='{rel}'", w)
+        self.assertIn("You asked: About a: does it need a migration? &lt;b&gt;", w)
+        self.assertIn("data-act='reopened'", w)
+        self.assertEqual(today.count(f"data-path='{rel}'"), 1)  # not in the lane as well
+        # Its fold keeps its own open state across the 15 s refresh: a key apart from Older and Already resolved.
+        self.assertIn("<details class='res' data-key='waiting'>", today)
+        tm = importlib.import_module("hub.pages.today")
+        src = (SERVER / "hub" / "pages" / "today.py").read_text()
+        self.assertIn("<details class='res' data-key='older'>", src)
+        self.assertIn("<details class='res' data-key='resolved'>", src)
+        self.assertIn("+'|'+(e.dataset.key||'')", (SERVER / "static" / "today.js").read_text().split("const dk=", 1)[1][:200])
+        # A card the agent removed after the listing was read is neither shown nor counted.
+        st = self.s.load_state()
+        gone = {"rel": "decisions/gone.md", "name": "gone", "mtime": time.time()}
+        here = next(d for d in self.s.drafts() if d["rel"] == rel)
+        g = tm._waiting_group([gone, here], {**st, "decisions/gone.md": {"status": "waiting", "ts": "2000-01-01T00:00:00"}}, {})
+        self.assertIn("Waiting for an answer (1 · oldest today)", g)
+        self.assertNotIn("gone", g)
+        self.assertEqual(tm._waiting_group([gone], {}, {}), "")
+        # SKILL.md: a card that holds the user's answer is never rewritten to answer a question.
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        row = next(l for l in skill.splitlines() if l.startswith("| `asked` |"))
+        self.assertIn("If the card already holds the user's go, Accept or pick for this text, do NOT rewrite it", row)
+        self.assertIn("Answer where the user reads you instead", row)
+        # The agent answers by rewriting the card: pending again, and the page says why it changed.
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nAnswer: no migration.\n")
+        page = self.call("GET", url)[1]
         self.assertIn("status pending", page)
-        self.assertIn("decide('asked')", page)
-        self.assertIn("decide('asked')", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.assertIn("Revised after your question", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertEqual(need(), before)
+
+    def test_a_question_never_undoes_an_answer_the_card_holds(self):
+        rel = "decisions/[decision] pr 7.md"
+        url = "/" + urllib.parse.quote(rel)
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        first = self.approve(body)
+        ask = lambda r, q="and the docs?": self.call("POST", "/api/decision", {"path": r, "action": "asked", "note": q, "sha": self.sha(r)})[0]
+        self.assertEqual(ask(rel), 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "decided")
+        self.assertEqual(self.approve(body), {**first, "replay": True})  # the receipt, as before the question
+        self.approve({**body, "note": "b"}, 409)  # and still one answer per version
+        page = self.call("GET", url)[1]
+        self.assertIn("status decided", page)
+        self.assertIn("data-locked='1'", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # A Reject or an Update request stays too; a plain Not now gives way to the question.
+        draft = "slack/[reply] fix.md"
+        for act, status in (("rejected", "rejected"), ("refresh", "updating"), ("dismissed", "waiting")):
+            with self.subTest(act=act):
+                self.call("POST", "/api/decision", {"path": draft, "action": "reopened", "note": "", "sha": self.sha(draft)})
+                self.assertEqual(self.call("POST", "/api/decision", {"path": draft, "action": act, "note": "", "sha": self.sha(draft)})[0], 200)
+                self.assertEqual(ask(draft), 200)
+                self.assertEqual(self.s.load_state()[draft]["status"], status)
+        self.assertEqual(ask(draft, "again?"), 200)  # a second question replaces the first
+        self.assertEqual(self.s.load_state()[draft]["note"], "again?")
+        # An answer for an older text doesn't count: a question on the new text sets the card aside.
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nRevised.\n")
+        self.assertEqual(ask(rel), 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
 
     def test_a_click_names_the_cards_owner_in_the_log(self):
         rel = "decisions/[decision] pr 7.md"
@@ -1424,15 +1830,41 @@ class HirobaTest(unittest.TestCase):
     def test_reopened_puts_a_set_aside_card_back_to_pending(self):
         rel = "decisions/[decision] pr 7.md"
         url = "/" + urllib.parse.quote(rel)
-        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
+        # A plain Not now sets the card aside.
+        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})
         page = self.call("GET", url)[1]
         self.assertIn("status dismissed", page)
-        self.assertIn("Set aside (Not now): next week", page)
+        self.assertIn("Set aside (Not now)</span>", page)
         self.assertIn("onclick='reopen()'", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
         self.assertNotIn(rel, json.loads((self.tmp / ".review" / "state.json").read_text()))
         self.assertIn("status pending", self.call("GET", url)[1])
-        self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]], ["dismissed", "reopened"])
+        # Not now with a reason is a request: the card waits for the agent, and Reopen brings it back too. A time or a
+        # condition is not: SKILL.md tells the agent to leave the card untouched until then.
+        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        row = next(l for l in skill.splitlines() if l.startswith("| `dismissed` |"))
+        self.assertIn('A time or a condition ("tomorrow 9:30", "after the release") means leave the card untouched until then: '
+                      "don't answer in its notes, which brings it straight back.", row)
+        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
+        self.assertEqual(set(self.log()[-1]), {"ts", "path", "action", "note", "sha"})
+        page = self.call("GET", url)[1]
+        self.assertIn("status waiting", page)
+        self.assertIn("Waiting for the agent. Not now: \u201cnext week\u201d", page)
+        self.assertIn("\u23f8 Waiting for the agent: next week", page)
+        self.assertIn("onclick='reopen()'", page)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("Waiting for an answer (1 · oldest today)", today)
+        self.assertIn("Not now: next week", today)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
+        self.assertIn("status pending", self.call("GET", url)[1])
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # A draft (no decision bar): Reopen sits in the banner.
+        draft = "slack/[reply] fix.md"
+        self.call("POST", "/api/decision", {"path": draft, "action": "dismissed", "note": "not like this", "sha": self.sha(draft)})
+        self.assertRegex(self.call("GET", "/" + urllib.parse.quote(draft))[1], r"<div class='upd waiting'>[^<]*<button class='sm' onclick='reopen\(\)'>Reopen")
+        self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]],
+                         ["dismissed", "reopened", "dismissed", "reopened", "dismissed"])
 
     def test_today_lists_pending_cards_with_inline_actions(self):
         page = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
@@ -4525,6 +4957,9 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)})[0], 200)
         self.assertFalse(blocked())
         self.assertEqual(json.loads(st.read_text())["blocker"], "your pick on the branch card")
+        # The agent records the outcome in the card's lead: still answered.
+        (self.tmp / rel).write_text("**Outcome:** went with (a)\n\n" + (self.tmp / rel).read_text())
+        self.assertFalse(blocked())
         # A card path written in full, under the drafts folder, counts the same.
         self.assertFalse(blocked(card=str(self.tmp / rel)))
         # An answer from before the blocker was reported doesn't clear it.
@@ -4543,6 +4978,27 @@ class HirobaTest(unittest.TestCase):
         # Another card's answer, or a path outside the drafts folder, changes nothing.
         self.assertTrue(blocked(card="decisions/Other.md"))
         self.assertTrue(blocked(card="/etc/passwd"))
+        # Not now with a reason waits for the agent now, and still answers the blocker, as it did.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "after the release", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
+        self.assertFalse(blocked())
+        # A follow-up question after a Not now, with a reason or without, leaves the move with the agent: still answered.
+        ask = lambda: self.call("POST", "/api/decision", {"path": rel, "action": "asked", "note": "and?", "sha": self.sha(rel)})[0]
+        self.assertEqual(ask(), 200)
+        self.assertFalse(blocked())
+        for note in ("", "next week"):
+            with self.subTest(note=note):
+                self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+                self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": note, "sha": self.sha(rel)})
+                self.assertEqual(ask(), 200)
+                self.assertEqual(ask(), 200)  # a second question too
+                self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
+                self.assertFalse(blocked())
+        # A question on a card nobody answered still doesn't answer it, as in 0.23.0, however many there are.
+        self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "note": "", "sha": self.sha(rel)})
+        self.assertEqual(ask(), 200)
+        self.assertEqual(ask(), 200)
+        self.assertTrue(blocked())
         # No card: a blocker counts until its session goes a day without a status, then leaves Today.
         self.assertTrue(blocked(card=None))
         self.assertTrue(blocked(card=None, status_age=23 * 3600))
@@ -12497,6 +12953,12 @@ console.log(JSON.stringify(out));
         self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
         for act in ("dismissed", "asked"):
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "why?", "sha": self.sha(rel)})[0], 200, act)
+        # Its status comes from its findings, so neither sets it aside; nor does a question on one finding, which
+        # leaves that finding open.
+        self.assertEqual(self.verdict(rel, "F2", "why high?", action="asked")[0], 200)
+        self.assertNotIn(f"{rel}#F2", self.s.load_state())
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+        self.assertIn("data-item='F2'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         # A findings file with no "### F<n>." section is a plain card: its page offers Accept, and Accept goes through.
         plain = self.put("findings/Notes.md", "Destination: x\n\nJust prose, no sections.\n")
         page = self.page_of(plain)

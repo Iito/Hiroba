@@ -116,8 +116,9 @@ STATE = REVIEW / "state.json"
 DECISIONS = REVIEW / "decisions.jsonl"
 LOCK = threading.Lock()
 CLICKS = ("accepted", "rejected", "refresh", "chose", "dismissed", "verdict", "read")
-# Actions an agent is woken for. "asked" carries a question and leaves the status alone; "reopened"
-# puts a set-aside card back to pending. "edited" is left out: it only waits for a decision on the new sha.
+# Actions an agent is woken for. "asked" carries a question: on the whole card it sets the card aside as "waiting" until
+# the agent rewrites it (store.record), unless the card holds an answer for that version; "reopened"
+# puts a set-aside or waiting card back to pending. "edited" is left out: it only waits for a decision on the new sha.
 # "verdict" is a ruling on one finding of a findings/ card (with an item); "read" marks a report read.
 SIGNAL = CLICKS + ("asked", "reopened")
 # Clicks that tell the agent to act on the card. One per version: a retry replays it, any other click is refused until

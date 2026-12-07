@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from hub.store import answers_aside, holds  # on a line of its own, so it merges into later branches cleanly
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
 from hub.drafts import STATUS_ORDER, confirm_text, drafts, prod_go, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
@@ -283,6 +284,47 @@ def _read_group(reps: list, who: dict) -> str:
     return f"<h2>To read ({len(reps)})</h2>" + out
 
 
+WAIT_LABEL = {"asked": "You asked", "dismissed": "Not now"}
+
+
+@_safe
+def _waiting_card(d: dict, st: dict, owner: tuple | None) -> str:
+    """One card set aside until its agent answers (an Ask, or a Not now with a reason): its title, what was said and
+    when, and Reopen. The agent's rewrite brings it back by itself; Reopen does it by hand. "" when the card is gone
+    (the agent removed it after the listing was read): nothing to show or count."""
+    try:
+        raw = (ROOT / d["rel"]).read_bytes()
+    except FileNotFoundError:
+        return ""
+    when = _ts(st.get("ts"))
+    head = (f"<div class='hd'><span class='kind'>WAITING</span>{_own_chip(owner)}<span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+            f"<span class='age'>{'asked ' + ago(when) if when else ''}</span></div>")
+    said = str(st.get("note") or "")
+    body = f"<div class='dest'>{esc(WAIT_LABEL.get(st.get('action'), 'You asked'))}: {esc(said[:300])}{'…' if len(said) > 300 else ''}</div>"
+    return (f"<article class='c waiting' tabindex='0' data-path='{esc(d['rel'])}' data-sha='{sha(raw)}'>{head}{body}"
+            "<div class='acts'><button class='b' data-act='reopened' title='Bring it back to Needs you without an answer'>Reopen</button></div></article>")
+
+
+def _ts(iso) -> float:
+    try:
+        return datetime.fromisoformat(str(iso or "")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _waiting_group(cards: list, state: dict, who: dict) -> str:
+    """Waiting for an answer (n · oldest 2d): cards set aside until their agent answers, oldest first, folded.
+    Not counted in "need you": the next move is the agent's. Shown so nothing waits forever unseen."""
+    cards = sorted(cards, key=lambda d: _ts((state.get(d["rel"]) or {}).get("ts")) or d["mtime"])
+    shown = [(d, h) for d in cards for h in [_waiting_card(d, state.get(d["rel"]) or {}, who.get(d["rel"]))] if h]  # counted as shown
+    if not shown:
+        return ""
+    oldest = _ts((state.get(shown[0][0]["rel"]) or {}).get("ts")) or shown[0][0]["mtime"]
+    return (f"<details class='res' data-key='waiting'><summary><h2 style='display:inline'>Waiting for an answer ({len(shown)} · oldest {_days(oldest)})</h2></summary>"
+            "<p class='meta'>You asked, or said Not now with a reason. Each comes back here when its agent rewrites the card; Reopen brings one back now.</p>"
+            + "".join(h for _, h in shown) + "</details>")
+
+
 def _feed() -> str:
     try:
         lines = jsonl_lines(DECISIONS)
@@ -323,6 +365,12 @@ BLOCKER_STALE = 24 * 3600  # a blocker whose session hasn't reported a status fo
 ANSWERED = frozenset(("decided", "accepted", "rejected", "dismissed", "closed", "read"))
 
 
+def _answers(st: dict) -> bool:
+    """Whether a card's state is an answer to a blocker: one of ANSWERED, or a waiting state that follows a Not now
+    (store.answers_aside): the move is the agent's. A question on a card with no answer doesn't answer, as before."""
+    return st.get("status") in ANSWERED or answers_aside(st)
+
+
 def _card_rel(card: str) -> str:
     """A status's card as a path under the drafts folder ("" if it names something else)."""
     c = str(card or "").strip()
@@ -339,7 +387,7 @@ def _answered_since(card: str, since: float, state: dict) -> bool:
     (not a question or a refresh) on the text that is there now, or on a card the agent has since removed."""
     rel = _card_rel(card)
     st = state.get(rel) if rel else None
-    if not isinstance(st, dict) or st.get("status") not in ANSWERED:
+    if not isinstance(st, dict) or not _answers(st):
         return False
     try:
         when = datetime.fromisoformat(str(st.get("ts") or "")).timestamp()
@@ -351,7 +399,7 @@ def _answered_since(card: str, since: float, state: dict) -> bool:
     if not f.is_file():
         return True  # handled and removed after the click
     try:
-        return sha(f.read_bytes()) == st.get("sha")  # edited since: pending again
+        return holds(st, f.read_bytes(), rel)  # edited since (beyond record lines): pending again
     except OSError:
         return False
 
@@ -459,17 +507,20 @@ def today_page(qs: dict | None = None) -> bytes:
         if k == "draft":
             lane += _findings_group(fcards, who, open_n, open_high, min((d["mtime"] for d in open_cards), default=time.time()))
     if older and not sp["on"]:
-        lane += (f"<details class='res'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
+        lane += (f"<details class='res' data-key='older'><summary><h2 style='display:inline'>Older, still pending ({len(older)})</h2></summary>"
                  "<p class='meta'>Posted before today. Check a prod go still applies before you authorize it.</p>"
                  + "".join(_card(d, who.get(d["rel"])) for d in older) + "</details>")
     done = [d for d in pend if _kind(d) == "resolved"]
     if done and not sp["on"]:
-        lane += f"<details class='res'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
+        lane += f"<details class='res' data-key='resolved'><summary><h2 style='display:inline'>Already resolved, clear when you like ({len(done)})</h2></summary>" + "".join(_card(d, who.get(d["rel"])) for d in done) + "</details>"
     pend = [d for d in pend if _kind(d) != "resolved" and d["mtime"] >= midnight]
     need = len(pend) + len(fcards) + sum(1 for d in reps if d["report"]["questions"])
     if not pend and not waiting and not stk and not fcards and not reps:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
+    asked = [d for d in items if d["status"] == "waiting"]
+    if asked and not sp["on"]:
+        lane += _waiting_group(asked, load_state(), who)
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     if sp["on"]:
         shown, total, terms = search.find(items, sp, _kind, who, {n for n, *_ in stk}, now)
