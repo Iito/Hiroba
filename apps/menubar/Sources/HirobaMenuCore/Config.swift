@@ -12,12 +12,22 @@ public struct HubConfig: Equatable {
     public var local: Bool
     /// `web_url`, if set.
     public var web: URL?
+    /// `"https_only": true`: the hub serves this key only over HTTPS (set by hand, or recorded by board.py and the
+    /// hooks when the hub said so). The key then never goes to a plain http:// url on another machine.
+    public var httpsOnly: Bool
 
-    public init(url: URL, token: String, local: Bool, web: URL? = nil) {
+    public init(url: URL, token: String, local: Bool, web: URL? = nil, httpsOnly: Bool = false) {
         self.url = url
         self.token = token
         self.local = local
         self.web = web
+        self.httpsOnly = httpsOnly
+    }
+
+    /// Why the key may not go to `url`, or nil: marked HTTPS only, and a plain http:// url that isn't this Mac.
+    public var clearKeyProblem: String? {
+        guard httpsOnly, !token.isEmpty, url.scheme?.lowercased() != "https", !local else { return nil }
+        return "The hub serves this Mac's key only over HTTPS (\"https_only\" in the config): set \"url\" to its https name"
     }
 
     /// Where Open Inbox, Open Sessions and More… go: `web_url`, else the agents' `url`. Never sent the token.
@@ -44,28 +54,13 @@ public struct HubConfig: Equatable {
         let legacy = (obj["token"] as? String) ?? ""
         let env = environment["HIROBA_TOKEN"] ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
-        // The hub on this Mac (no url, or a loopback one), reached at 127.0.0.1 where it listens, never ::1: a key goes
-        // only to a listener that proved it holds the local agent key (KeyStore.proven), which a program on the hub's
-        // port can't: the local key, or HIROBA_TOKEN when set. HIROBA_TOKEN unproven only when this Mac's user can't
-        // read a local key (nothing to prove with). Never what pair kept, nor the config's token (the hub's own shared
-        // token here). A hub elsewhere: HIROBA_TOKEN, what pair kept, the config's token.
-        let check = prove ?? { KeyStore.proven(base: $0, key: $1) }
-        let hereToken = { (base: URL) -> String in
-            guard let key = KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
-                                              ?? (obj["root"] as? String) ?? "~/Documents/drafts") else { return env }
-            return check(base, key) ? (env.isEmpty ? key : env) : ""
-        }
-        if let given = try httpURL(obj["url"], key: "url") {
-            if isLoopback(given.host ?? "") {
-                let url = pinned(given)
-                return HubConfig(url: url, token: hereToken(url), local: true, web: web)
-            }
-            let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
-            return HubConfig(url: given, token: !env.isEmpty ? env : (find(given.absoluteString) ?? legacy), local: false, web: web)
+        // JSON true only, as board.py reads it (a 1 isn't true)
+        let strict = (obj["https_only"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
+        if let url = try httpURL(obj["url"], key: "url") {
+            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web, httpsOnly: strict)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        let url = URL(string: "http://127.0.0.1:\(port)")!
-        return HubConfig(url: url, token: hereToken(url), local: true, web: web)
+        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web, httpsOnly: strict)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.

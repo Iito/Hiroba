@@ -49,11 +49,8 @@ public enum Client {
         return .success(s)
     }
 
-    /// This Mac's hub straight, never through a proxy and never redirected (either could take the key elsewhere); a hub
-    /// elsewhere as the system says.
-    static var direct: URLSession { NoRedirect.session }  // no proxy, no redirect
-
-    public static func fetch(_ config: HubConfig, session: URLSession? = nil) async -> Result<Summary, FetchError> {
+    public static func fetch(_ config: HubConfig, session: URLSession = .shared) async -> Result<Summary, FetchError> {
+        if let why = config.clearKeyProblem { return .failure(.config(why)) }  // nothing is sent
         do {
             let (data, resp) = try await (session ?? (config.local ? direct : .shared)).data(for: request(config))
             return decode(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
