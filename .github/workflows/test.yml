@@ -67,7 +67,7 @@ jobs:
         with:
           node-version: "22"
       # The same pins as the hub's container (container/Dockerfile).
-      - run: pip install "psycopg[binary]>=3.1,<4" "cryptography>=42,<47"
+      - run: pip install "psycopg[binary]>=3.1,<4" "cryptography>=44,<47"
       # One database per test worker: the reference store's tests drop and recreate its tables.
       - name: databases
         env:
