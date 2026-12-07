@@ -175,19 +175,23 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if f.exists() and not cur:
             return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
         mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
-        if cur and not mine and cur.get("expires", 0) >= now:
-            metricslog.log(root, "claim.refused", now, card=rel, session=who, holder=cur.get("owner_id") or "",
-                           since=cur.get("since"))
-            return False, cur
-        if mine:
-            new["since"] = cur.get("since", now)
-        write(f, new)
+        refused = bool(cur) and not mine and cur.get("expires", 0) >= now
+        if not refused:
+            if mine:
+                new["since"] = cur.get("since", now)
+            write(f, new)
+    # Metrics after the lock is let go (a rotation takes it), naming a card path or else only a hash of the key.
+    what = metricslog.claim_target(root, rel)
+    if refused:
+        metricslog.log(root, "claim.refused", now, session=who, holder=cur.get("owner_id") or "", since=cur.get("since"),
+                       **what)
+        return False, cur
     if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
-        metricslog.log(root, "claim.expired", cur["expires"], card=rel, session=cur.get("owner_id") or "",
-                       since=cur.get("since"))
+        metricslog.log(root, "claim.expired", cur["expires"], session=cur.get("owner_id") or "", since=cur.get("since"),
+                       **what)
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
-        metricslog.log(root, "claim.taken", now, card=rel, session=who, ttl=ttl, since=now)
+        metricslog.log(root, "claim.taken", now, session=who, ttl=ttl, since=now, **what)
     return True, new
 
 
@@ -203,7 +207,7 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> t
             return "held", cur
         f.unlink()
     sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
-    metricslog.log(root, "claim.released", card=cur.get("card") or rel, session=who, since=cur.get("since"))
+    metricslog.log(root, "claim.released", session=who, since=cur.get("since"), **metricslog.claim_target(root, cur.get("card") or rel))
     return "released", cur
 
 
@@ -996,13 +1000,14 @@ def format_metrics(d: dict) -> str:
     out.append(row("accepted or chose to card gone (upper bound)", d["approved_to_gone"]))
     out.append(row("asked or Not now with a reason to the next version", d["asked_to_answer"]))
     r = d["rounds"]
-    out.append(row("versions before the final click", r, "n")
+    out.append(row("versions per round, up to a final click", r, "n")
                + (f"; rejected or update requested: {round(r['rework_share'] * 100)}%" if r.get("rework_share") is not None else ""))
     o = d["overtaken"]
     out.append(f"  overtaken: {o['stale_clicks']} clicks on a changed card, {o['refused_clicks']} on an answered one, "
                f"{o['rewritten_after_view']} views rewritten before a click")
     out.append("Agents")
-    out.append(row("click to pickup", d["click_to_pickup"]))
+    cp = d["click_to_pickup"]
+    out.append(row("click to pickup", cp) + (f"; {cp['not_picked_up']} not picked up yet" if cp.get("not_picked_up") else ""))
     out.append(row("message to pickup", d["message_to_pickup"]))
     out.append(row("broadcast to each reader", d["broadcast_to_pickup"]))
     nl = d["no_listener"]

@@ -75,6 +75,7 @@ def purge_sessions() -> int:
         if any(i in d for i in gone):
             _save_polls({k: v for k, v in d.items() if k not in gone})
     for i in gone:
+        metrics.note_state(i, "forgotten")  # ends its blocked or waiting stretch in the metrics
         try:
             _status_file(i).unlink()
         except OSError:

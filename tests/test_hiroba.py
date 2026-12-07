@@ -2152,10 +2152,15 @@ class HirobaTest(unittest.TestCase):
         evs = [(e["ev"], e["card"]) for e in self.metric_events() if e["ev"].startswith("claim.")]
         self.assertEqual([x[0] for x in evs], ["claim.taken", "claim.refused", "claim.released", "claim.taken", "claim.expired", "claim.taken"])
         self.assertEqual(self.metric_events("claim.expired")[0]["ts"], self.s.metrics.metricslog.iso(c["expires"]))
-        # A claim left to run out is logged by the watcher at its expiry; the reader counts one per claim.
+        # A claim left to run out is logged by the watcher at its expiry; the reader counts one per claim. One that
+        # ran out before this hub started is a leftover file: not logged at all (it would date the log back).
         c = json.loads(f.read_text())
         c["expires"] = int(time.time()) - 50
         f.write_text(json.dumps(c))
+        self.s.metrics._BOOT[0] = time.time()
+        self.s.metrics.scan_claims(time.time())
+        self.assertEqual(len(self.metric_events("claim.expired")), 1)
+        self.s.metrics._BOOT[0] = time.time() - 3600
         self.s.metrics.scan_claims(time.time())
         self.s.metrics.scan_claims(time.time())
         self.assertEqual(len(self.metric_events("claim.expired")), 2)
@@ -2201,11 +2206,32 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", "/api/metrics", headers=self.PAGE_FETCH)[0], 403)  # this machine's browser, signed out
         self.assertEqual(self.call("GET", "/api/metrics", headers={**self.PAGE_FETCH, **cookie})[0], 200)
         self.assertEqual(self.call("GET", "/api/metrics", headers=key)[0], 200)  # a program here, key or not
-        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6", headers={**self.PROXY, "X-Real-IP": "127.0.0.1"})[0]
-                         if hasattr(self, "PROXY") else 403, 403)
         self.assertEqual(self.call("POST", "/api/metrics", {}, ip="10.0.0.6", headers=cookie)[0], 403)
-        for q in ("days=0", "days=x", "days=-3", "days=5000"):
+        for q in ("days=0", "days=0.5", "days=x", "days=-3", "days=5000", "days=nan", "days=1e400"):
             self.assertEqual(self.call("GET", "/api/metrics?" + q)[0], 400, q)
+        self.assertEqual(self.call("GET", "/api/metrics?days=1.5")[0], 200)
+
+    def test_metrics_api_through_a_proxy_or_with_forwarding_headers_is_never_this_machine(self):
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.proxied()
+        # Through the trusted proxy, an X-Real-IP of 127.0.0.1 is another machine, with the key or without.
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="127.0.0.1")[0], 403)
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="127.0.0.1", **key)[0], 403)
+        # From loopback with a forwarding header: a tunnel or proxy on this host relayed it.
+        self.assertEqual(self.call("GET", "/api/metrics", headers={"X-Forwarded-For": "1.2.3.4"})[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", headers={"X-Forwarded-For": "1.2.3.4", **key})[0], 403)
+        # An agent key from another machine: refused here, while the reads agents make still answer it.
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.9", headers=key)[0], 403)
+        self.assertEqual(self.call("GET", "/api/settings", ip="10.0.0.9", headers=key)[0], 200)
+        # The signed-in reviewer through the proxy, over HTTPS: yes.
+        cookie = self.signed_in()
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="10.0.0.5", **cookie)[0], 200)
+        self.assertEqual(self.via_proxy("GET", "/api/metrics", real="10.0.0.5")[0], 403)
+        # A dev hub answers no program, as for the agent API; its signed-in reviewer still reads it.
+        self.s.config.DEV = True
+        self.assertEqual(self.call("GET", "/api/metrics")[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", headers={**self.PAGE_FETCH, **cookie})[0], 200)
 
     def test_metrics_numbers_are_count_median_and_p90_per_wait(self):
         iso = self.s.metrics.metricslog.iso
@@ -2225,8 +2251,8 @@ class HirobaTest(unittest.TestCase):
         events = [ev(-10, "card.gone", path="A", sha="a0"), ev(500, "card.post", path="B", sha="b2"), ev(60, "card.view", path="A", sha="a1"),
                   ev(520, "card.view", path="B", sha="b2"), ev(50, "card.view", path="C", sha="c1"),
                   ev(960, "card.gone", path="A", sha="a2", last="accepted"),
-                  ev(930, "click.pickup", session="s1", line=2, click_ts=at(900), path="A"),
-                  ev(990, "click.pickup", session="s2", line=2, click_ts=at(900), path="A"),
+                  ev(930, "click.pickup", session="s1", line=2, click_ts=at(900), path="A", sha="a2"),
+                  ev(990, "click.pickup", session="s2", line=2, click_ts=at(900), path="A", sha="a2"),
                   ev(45, "msg.pickup", session="s2", msg=1, msg_ts=at(0), to="direct"),
                   ev(10, "msg.pickup", session="s1", msg=2, msg_ts=at(0), to="*"),
                   ev(20, "msg.pickup", session="s2", msg=2, msg_ts=at(0), to="*"),
@@ -2238,7 +2264,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(d["posted_to_view"], st(3, 50, 60))
         self.assertEqual(d["posted_to_click"], {"all": st(4, 300, 300), "accepted": st(1, 300, 300), "asked": st(1, 100, 100),
                                                 "chose": st(1, 300, 300), "refresh": st(1, 300, 300)})
-        self.assertEqual(d["click_to_pickup"], st(1, 30, 30))  # the first session to pick it up
+        # The first session to pick it up; the four other clicks since logging began were never picked up.
+        self.assertEqual(d["click_to_pickup"], {**st(1, 30, 30), "not_picked_up": 4})
         self.assertEqual(d["message_to_pickup"], st(1, 45, 45))
         self.assertEqual(d["broadcast_to_pickup"], st(2, 15, 20))
         self.assertEqual(d["approved_to_gone"], st(1, 60, 60))
@@ -2255,9 +2282,134 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.s.metrics.stat([5, 1, 3, 2]), st(4, 2, 5))  # an even count: the middle two averaged
         text = self.s.board.format_metrics(d)
         self.assertIn("posted to first click: 4, median 5m, p90 5m", text)
-        self.assertIn("versions before the final click: 2, median 2, p90 2; rejected or update requested: 50%", text)
+        self.assertIn("versions per round, up to a final click: 2, median 2, p90 2; rejected or update requested: 50%", text)
         self.assertIn("s2: blocked -", text.replace("blocked 0s", "blocked -"))
         self.assertIn("waiting 50s (now)", text)
+
+    def test_metrics_stretches_close_at_the_end_of_a_session_or_after_its_silence(self):
+        m = self.s.metrics
+        iso = m.metricslog.iso
+        T = 1_800_000_000
+        ev = lambda s, name, sid, state: {"ts": iso(T + s), "ev": name, "session": sid, "state": state}
+        evs = [ev(0, "session.blocker", "s1", "set"), ev(60, "session.state", "s1", "ended"),
+               ev(0, "session.blocker", "s2", "set"), ev(0, "session.state", "s2", "waiting"),
+               ev(90, "session.state", "s2", "forgotten"),
+               ev(0, "session.state", "s3", "waiting")]  # crashed: no beat after this one
+        d = m.compute([], [], evs, T + 5 * 86400, 30)["sessions"]
+        self.assertEqual(d["s1"], {"waiting_s": 0, "blocked_s": 60, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["s2"], {"waiting_s": 90, "blocked_s": 90, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["s3"], {"waiting_s": 3 * 86400, "blocked_s": 0, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(m.compute([], [], evs, T + 5 * 86400, 30, silence=86400)["sessions"]["s3"]["waiting_s"], 86400)
+        # A session with nothing in the window is not listed.
+        old = [{"ts": iso(T - 100 * 86400), "ev": "session.state", "session": "old", "state": "idle"}]
+        self.assertEqual(m.compute([], [], old, T, 30)["sessions"], {})
+        # The watcher reads local heartbeat files itself: no page needs to be open.
+        self.beat("local-c", state="waiting")
+        m.watch_once()
+        self.assertEqual([e["state"] for e in self.metric_events("session.state")], ["waiting"])
+
+    def test_metrics_rounds_restart_after_every_final_click(self):
+        m = self.s.metrics
+        iso = m.metricslog.iso
+        T = 1_800_000_000
+        rel = "reports/status.md"
+        ver = [{"ts": iso(T + i * 3600), "path": rel, "sha": f"v{i}"} for i in range(10)]
+        dec = [{"ts": iso(T + i * 3600 + 60), "path": rel, "action": "read", "note": "", "sha": f"v{i}"} for i in range(10)]
+        d = m.compute(ver, dec, [], T + 11 * 3600, 30)["rounds"]
+        self.assertEqual(d, {"count": 10, "median": 1, "p90": 1, "cards": 10, "rework_share": 0.0})
+        # Sent back for an update, then rewritten and accepted: one round of two versions, counted as rework. A Not
+        # now with a reason waits for the answer, so it ends no round; a plain Not now does.
+        ver = [{"ts": iso(T), "path": "x", "sha": "a"}, {"ts": iso(T + 100), "path": "x", "sha": "b"},
+               {"ts": iso(T + 300), "path": "x", "sha": "c"}, {"ts": iso(T + 500), "path": "x", "sha": "d"}]
+        dec = [{"ts": iso(T + 50), "path": "x", "action": "refresh", "note": "", "sha": "a"},
+               {"ts": iso(T + 200), "path": "x", "action": "accepted", "note": "", "sha": "b"},
+               {"ts": iso(T + 400), "path": "x", "action": "dismissed", "note": "not like this", "sha": "c"},
+               {"ts": iso(T + 600), "path": "x", "action": "dismissed", "note": "", "sha": "d"}]
+        d = m.compute(ver, dec, [], T + 1000, 30)
+        self.assertEqual(d["rounds"], {"count": 2, "median": 2, "p90": 2, "cards": 2, "rework_share": 0.5})
+        self.assertEqual(d["asked_to_answer"]["count"], 1)
+
+    def test_metrics_rotation_is_decided_again_under_the_shared_lock(self):
+        ml = self.s.metrics.metricslog
+        p = ml.path(self.tmp)
+        taken = []
+        real = self.s.ids._lock
+
+        def lock(root):
+            taken.append(root)
+            return real(root)
+        with mock.patch.object(ml, "MAX_BYTES", 600), mock.patch.object(self.s.ids, "_lock", lock):
+            for i in range(12):
+                ml.log(self.tmp, "msg.pickup", session="A", msg=i)
+            self.assertTrue(taken)  # the move took the lock every process on this machine shares
+            old = p.with_name("metrics.jsonl.1").read_text()
+            # Another process saw the full file, then this one rotated before it got the lock: it must not move the
+            # fresh file over the rotated one.
+            ml._rotate(self.tmp, p, 40)
+            self.assertEqual(p.with_name("metrics.jsonl.1").read_text(), old)
+
+    def test_metrics_never_writes_request_text_a_claim_key_or_an_old_claim(self):
+        rel = "slack/[reply] fix.md"
+        # A click with a made-up action and a sha that is no sha: refused, and nothing of it logged.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "my pin 4831 ok", "note": "",
+                                                             "sha": "password=hunter2"})[0], 409)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "note": "",
+                                                             "sha": "password=hunter2"})[0], 409)
+        self.assertEqual(self.metric_events("click.stale"), [])
+        # A claim key is free text: a card path is logged as it is, anything else only as a hash.
+        self.s.board.claim(self.tmp, "rotate the prod DB password tonight", "abc", from_cwd=False)
+        self.s.board.claim(self.tmp, rel, "abc", from_cwd=False)
+        raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
+        for secret in ("4831", "hunter2", "password", "prod DB"):
+            self.assertNotIn(secret, raw)
+        got = [(e.get("card"), e.get("key", "")[:2]) for e in self.metric_events("claim.taken")]
+        self.assertEqual(got, [(None, "h:"), (rel, "")])
+        # A claim file that ran out long before the hub started is not logged, and the log's start isn't dated back.
+        f = self.s.board.claim_file(self.tmp, "x.md")
+        f.write_text(json.dumps({"card": "x.md", "owner_id": "a", "since": 1, "expires": time.time() - 200 * 86400}))
+        self.s.metrics.watch_once()
+        self.assertEqual(self.metric_events("claim.expired"), [])
+        # A takeover logs the exact old expiry, but metrics_from is the first line written.
+        self.s.board.claim(self.tmp, "x.md", "b", from_cwd=False)
+        d = self.s.metrics.report(30)
+        self.assertEqual(d["metrics_from"], self.metric_events()[0]["ts"])
+        self.assertGreater(datetime.fromisoformat(d["metrics_from"]).timestamp(), time.time() - 60)
+
+    def test_metrics_scan_skips_dot_folders_and_a_card_it_cannot_read(self):
+        m = self.s.metrics
+        (self.tmp / ".review" / "versions").mkdir(parents=True, exist_ok=True)
+        (self.tmp / ".review" / "versions" / ("0" * 64 + ".md")).write_text("x")
+        with mock.patch("os.walk", wraps=os.walk) as walk:
+            m.scan_cards()
+        walked = [Path(c.args[0]) for c in walk.call_args_list]
+        self.assertEqual(len(walked), 1)
+        self.assertEqual(sorted(m._CARDS), ["decisions/[decision] pr 7.md", "decisions/[decision] pr 8.md", "slack/[reply] fix.md"])
+        seen = [r for r, _f in m._walk_cards()]
+        self.assertFalse([r for r in seen if r.startswith(".")])
+        # A card it can't read this time keeps its place: an error is not a card going away.
+        rel = self.tmp / "slack" / "[reply] fix.md"
+        rel.write_text(DRAFT + "\nchanged\n")
+        rel.chmod(0)
+        self.addCleanup(rel.chmod, 0o644)
+        m.scan_cards()
+        self.assertEqual(self.metric_events("card.gone"), [])
+        # Many cards gone at once: the click log is read once, not once per card.
+        for f in (self.tmp / "decisions").iterdir():
+            f.unlink()
+        with mock.patch.object(m, "_last_actions", wraps=m._last_actions) as last:
+            m.scan_cards()
+        self.assertEqual(last.call_count, 1)
+        self.assertEqual(len(self.metric_events("card.gone")), 2)
+
+    def test_metrics_an_unwritable_log_warns_once_per_process(self):
+        ml = self.s.metrics.metricslog
+        blocked = self.tmp / "a-file"
+        blocked.write_text("x")
+        err = io.StringIO()
+        with mock.patch.object(ml, "_WARNED", [False]), mock.patch.object(sys, "stderr", err):
+            self.assertFalse(ml.log(blocked, "hub.start"))
+            self.assertFalse(ml.log(blocked, "hub.stop"))
+        self.assertEqual(err.getvalue().count("metrics: not logged"), 1)
 
     def test_board_py_metrics_prints_the_hubs_numbers_on_its_own_machine(self):
         url = self.live()
