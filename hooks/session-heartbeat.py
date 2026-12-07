@@ -221,41 +221,67 @@ def https_only(cfg) -> bool:
 def mark_https_only(path) -> bool:
     """Record "https_only": true in the config file at `path` (the hub said it serves the personal key only over
     HTTPS: in a reply, or in its 403 to a key sent in the clear), so that key is never sent in the clear again. Every
-    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. False when the
-    file isn't a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks
-    the copies agree)."""
+    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. Never drops a
+    concurrent edit: the writers here take <path>.lock (flock) for the whole read-modify-write, as board.py pair does,
+    and the file is read again just before the replace, which goes ahead only if nothing changed since the read
+    (an editor or the Pi extension, which take no lock); else it starts over, a few times. False when the file isn't
+    a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks the copies
+    agree)."""
     import json
     import os
     import tempfile
     path = os.path.realpath(os.path.expanduser(str(path)))
+
+    def read():
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    lock = None
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-        cfg = json.loads(text) if text.strip() else {}
-    except FileNotFoundError:
-        cfg = {}
-    except (OSError, ValueError):
-        return False
-    if not isinstance(cfg, dict):
-        return False
-    if cfg.get("https_only") is True:
-        return True
-    cfg["https_only"] = True
-    tmp = ""
-    try:
+        import fcntl
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=1)
-        os.replace(tmp, path)
-    except OSError:
-        if tmp:
+        lock = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock is not None:
+            os.close(lock)
+        lock = None
+    try:
+        for _ in range(5):
             try:
-                os.unlink(tmp)
+                raw = read()
+                cfg = json.loads(raw.decode("utf-8")) if raw and raw.strip() else {}
+            except (OSError, ValueError):
+                return False
+            if not isinstance(cfg, dict):
+                return False
+            if cfg.get("https_only") is True:
+                return True
+            cfg["https_only"] = True
+            tmp = ""
+            try:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=1)
+                if read() != raw:  # changed since the read: start over from what is there now
+                    os.unlink(tmp)
+                    continue
+                os.replace(tmp, path)
+                return True
             except OSError:
-                pass
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                return False
         return False
-    return True
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 # Run detached for a beat that mustn't hold up the turn: the request arrives on stdin (the key never in argv).

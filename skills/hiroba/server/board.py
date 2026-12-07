@@ -56,6 +56,30 @@ def _config() -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
+class _config_locked:
+    """<config.json>.lock held (flock) across a read-modify-write of config.json: mark_https_only, here and in the
+    hooks, takes the same lock, so neither drops the other's change. Without flock (or a folder it can't write) it
+    holds nothing."""
+
+    def __enter__(self):
+        self.fd = None
+        try:
+            import fcntl
+            p = os.path.realpath(_config_path())
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            self.fd = os.open(p + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except (ImportError, OSError):
+            if self.fd is not None:
+                os.close(self.fd)
+            self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+
+
 def _root() -> Path:
     return Path(os.environ.get("HIROBA_ROOT") or _config().get("root") or "~/Documents/drafts").expanduser()
 
@@ -413,41 +437,67 @@ def https_only(cfg) -> bool:
 def mark_https_only(path) -> bool:
     """Record "https_only": true in the config file at `path` (the hub said it serves the personal key only over
     HTTPS: in a reply, or in its 403 to a key sent in the clear), so that key is never sent in the clear again. Every
-    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. False when the
-    file isn't a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks
-    the copies agree)."""
+    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. Never drops a
+    concurrent edit: the writers here take <path>.lock (flock) for the whole read-modify-write, as board.py pair does,
+    and the file is read again just before the replace, which goes ahead only if nothing changed since the read
+    (an editor or the Pi extension, which take no lock); else it starts over, a few times. False when the file isn't
+    a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks the copies
+    agree)."""
     import json
     import os
     import tempfile
     path = os.path.realpath(os.path.expanduser(str(path)))
+
+    def read():
+        try:
+            with open(path, "rb") as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    lock = None
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-        cfg = json.loads(text) if text.strip() else {}
-    except FileNotFoundError:
-        cfg = {}
-    except (OSError, ValueError):
-        return False
-    if not isinstance(cfg, dict):
-        return False
-    if cfg.get("https_only") is True:
-        return True
-    cfg["https_only"] = True
-    tmp = ""
-    try:
+        import fcntl
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=1)
-        os.replace(tmp, path)
-    except OSError:
-        if tmp:
+        lock = os.open(path + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError):
+        if lock is not None:
+            os.close(lock)
+        lock = None
+    try:
+        for _ in range(5):
             try:
-                os.unlink(tmp)
+                raw = read()
+                cfg = json.loads(raw.decode("utf-8")) if raw and raw.strip() else {}
+            except (OSError, ValueError):
+                return False
+            if not isinstance(cfg, dict):
+                return False
+            if cfg.get("https_only") is True:
+                return True
+            cfg["https_only"] = True
+            tmp = ""
+            try:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=1)
+                if read() != raw:  # changed since the read: start over from what is there now
+                    os.unlink(tmp)
+                    continue
+                os.replace(tmp, path)
+                return True
             except OSError:
-                pass
+                if tmp:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                return False
         return False
-    return True
+    finally:
+        if lock is not None:
+            os.close(lock)
 
 
 SPACES_MARK = Path(".review") / "spaces.json"  # written by a hub with spaces (hub/sessions.mark_spaces): {"host", "port"}
@@ -1497,27 +1547,28 @@ def cmd_pair(a, root: Path) -> None:
         sys.exit(f"the inbox gave this machine a key of {got} over plain HTTP, so it isn't saved: revoke it in "
                  "Settings -> Machines and pair again with --url set to the hub's https name")
     cfgp = _config_path()
-    cfg = _config()
-    if not space and got not in ("", "personal"):
-        # Paired without --space, and the reviewer gave the key another space: every client sends the top-level token
-        # as personal's (to a plain http:// url too), so the key goes under space_keys like any key of that space.
-        space = got
-    if space:
-        # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
-        keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
-        entry = keys.get(got or space) if isinstance(keys.get(got or space), dict) else {}
-        cfg.update(url=url, space_keys={**keys, (got or space): {**entry, "token": r["token"]}})
-    else:
-        cfg.update(url=url, token=r["token"])
-    if r.get("https_only") is True and (got or space) in ("", "personal"):
-        cfg["https_only"] = True  # the hub serves this key only over HTTPS: never sent over plain HTTP (SKILL.md)
-    cfgp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfgp.with_name(cfgp.name + ".tmp")
-    # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as h:
-        json.dump(cfg, h, indent=1)
-    os.replace(tmp, cfgp)
+    with _config_locked():  # mark_https_only (here and in the hooks) takes the same lock: no edit is lost
+        cfg = _config()
+        if not space and got not in ("", "personal"):
+            # Paired without --space, and the reviewer gave the key another space: every client sends the top-level token
+            # as personal's (to a plain http:// url too), so the key goes under space_keys like any key of that space.
+            space = got
+        if space:
+            # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
+            keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+            entry = keys.get(got or space) if isinstance(keys.get(got or space), dict) else {}
+            cfg.update(url=url, space_keys={**keys, (got or space): {**entry, "token": r["token"]}})
+        else:
+            cfg.update(url=url, token=r["token"])
+        if r.get("https_only") is True and (got or space) in ("", "personal"):
+            cfg["https_only"] = True  # the hub serves this key only over HTTPS: never sent over plain HTTP (SKILL.md)
+        cfgp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cfgp.with_name(cfgp.name + ".tmp")
+        # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as h:
+            json.dump(cfg, h, indent=1)
+        os.replace(tmp, cfgp)
     print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}"
           + (f" (the key of the space {got})" if got else ""))
     if space and got and got != space:
