@@ -2329,24 +2329,56 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(d["rounds"], {"count": 2, "median": 2, "p90": 2, "cards": 2, "rework_share": 0.5})
         self.assertEqual(d["asked_to_answer"]["count"], 1)
 
-    def test_metrics_rotation_is_decided_again_under_the_shared_lock(self):
+    def test_metrics_rotation_is_decided_again_under_the_shared_lock_and_never_waits(self):
         ml = self.s.metrics.metricslog
         p = ml.path(self.tmp)
-        taken = []
-        real = self.s.ids._lock
-
-        def lock(root):
-            taken.append(root)
-            return real(root)
-        with mock.patch.object(ml, "MAX_BYTES", 600), mock.patch.object(self.s.ids, "_lock", lock):
+        lock = self.s.ids._paths(self.tmp)[2]
+        with mock.patch.object(ml, "MAX_BYTES", 600):
             for i in range(12):
                 ml.log(self.tmp, "msg.pickup", session="A", msg=i)
-            self.assertTrue(taken)  # the move took the lock every process on this machine shares
             old = p.with_name("metrics.jsonl.1").read_text()
             # Another process saw the full file, then this one rotated before it got the lock: it must not move the
             # fresh file over the rotated one.
             ml._rotate(self.tmp, p, 40)
             self.assertEqual(p.with_name("metrics.jsonl.1").read_text(), old)
+            self.assertFalse(lock.exists())  # let go again
+            # The lock every process on this machine shares is held elsewhere: no wait, no move, the line still lands
+            # in the full file, and a later write rotates once the lock is free.
+            p.write_text("x" * 590 + "\n")
+            lock.write_text("")
+            t0 = time.monotonic()
+            self.assertTrue(ml.log(self.tmp, "msg.pickup", session="A", msg=100))
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertEqual(p.with_name("metrics.jsonl.1").read_text(), old)
+            self.assertIn('"msg":100', p.read_text())
+            # Held by this very thread (a claim logging inside it): the same, never a deadlock.
+            lock.unlink()
+            with self.s.ids._lock(self.tmp):
+                self.assertTrue(ml.log(self.tmp, "msg.pickup", session="A", msg=101))
+            self.assertIn('"msg":101', p.read_text())
+            ml.log(self.tmp, "msg.pickup", session="A", msg=102)
+            self.assertIn('"msg":101', p.with_name("metrics.jsonl.1").read_text())
+            self.assertEqual([e["msg"] for e in self.metric_events("msg.pickup")][-1], 102)
+
+    def test_metrics_claim_keys_are_hashed_with_this_hubs_secret_and_a_card_stays_a_card(self):
+        import hashlib
+        ml = self.s.metrics.metricslog
+        key = "fix CI"
+        a, b = ml.claim_target(self.tmp, key), ml.claim_target(self.tmp, key)
+        self.assertEqual(a, b)  # one key, one hash on this hub
+        self.assertNotEqual(a["key"], "h:" + hashlib.sha256(key.encode()).hexdigest()[:16])  # not a plain hash
+        salt = self.tmp / ".review" / "metrics.salt"
+        self.assertEqual(salt.stat().st_mode & 0o777, 0o600)
+        other = self.tmp / "other-hub"
+        (other / ".review").mkdir(parents=True)
+        self.assertNotEqual(ml.claim_target(other, key), a)
+        # A claim taken on a card is released or runs out as that card, even once the card file is gone.
+        rel = "slack/[reply] fix.md"
+        self.s.board.claim(self.tmp, rel, "abc", from_cwd=False)
+        (self.tmp / rel).unlink()
+        self.s.board.release(self.tmp, rel, "abc", from_cwd=False)
+        self.assertEqual([(e["ev"], e.get("card")) for e in self.metric_events() if e["ev"].startswith("claim.")],
+                         [("claim.taken", rel), ("claim.released", rel)])
 
     def test_metrics_never_writes_request_text_a_claim_key_or_an_old_claim(self):
         rel = "slack/[reply] fix.md"

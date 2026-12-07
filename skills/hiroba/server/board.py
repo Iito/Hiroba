@@ -179,16 +179,19 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if not refused:
             if mine:
                 new["since"] = cur.get("since", now)
+            if metricslog.is_card(root, rel) or (mine and cur.get("is_card") is True):
+                new["is_card"] = True  # metrics: its release or expiry is named by the card even once the file is gone
             write(f, new)
-    # Metrics after the lock is let go (a rotation takes it), naming a card path or else only a hash of the key.
-    what = metricslog.claim_target(root, rel)
+    # Metrics after the lock is let go, naming a card path or else only a salted hash of the key.
+    what = metricslog.claim_target(root, rel, True if new.get("is_card") else None)
+    gone_what = metricslog.claim_target(root, rel, True if cur.get("is_card") is True else None)
     if refused:
         metricslog.log(root, "claim.refused", now, session=who, holder=cur.get("owner_id") or "", since=cur.get("since"),
-                       **what)
+                       **gone_what)
         return False, cur
     if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
         metricslog.log(root, "claim.expired", cur["expires"], session=cur.get("owner_id") or "", since=cur.get("since"),
-                       **what)
+                       **gone_what)
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
         metricslog.log(root, "claim.taken", now, session=who, ttl=ttl, since=now, **what)
@@ -207,7 +210,7 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=()) -> t
             return "held", cur
         f.unlink()
     sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
-    metricslog.log(root, "claim.released", session=who, since=cur.get("since"), **metricslog.claim_target(root, cur.get("card") or rel))
+    metricslog.log(root, "claim.released", session=who, since=cur.get("since"), **metricslog.claim_target(root, cur.get("card") or rel, True if cur.get("is_card") is True else None))
     return "released", cur
 
 
