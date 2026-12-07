@@ -111,7 +111,7 @@ CLOSING = ("accepted", "rejected", "dismissed", "decided", "read")
 _SHA_HEX = re.compile(r"[0-9a-f]{64}")
 
 
-_HOLDS: dict = {}  # (state sha, status, card, file sha) -> holds(): a listing asks for every card each time
+_HOLDS: dict = {}  # (state sha, status, card, its folder's type, file sha) -> holds(): a listing asks for every card each time
 _HOLDS_MAX = 512
 
 
@@ -129,15 +129,18 @@ def holds(s: dict | None, data: bytes, rel: str = "") -> bool:
             return True
         if s.get("status") not in CLOSING or not _SHA_HEX.fullmatch(h):
             return False
-        key = (h, s.get("status"), rel, now)
-        if key not in _HOLDS:
-            top = rel.split("/", 1)[0] if "/" in rel else ""
-            sends = not (top == "decisions" or (top and card_type(top) in ("reports", "findings")))
+        top = rel.split("/", 1)[0] if "/" in rel else ""
+        ctype = card_type(top) if top else ""
+        key = (h, s.get("status"), rel, ctype, now)
+        got = _HOLDS.get(key)
+        if got is None:
+            sends = not (top == "decisions" or ctype in ("reports", "findings"))
             old = (VERSIONS / f"{h}.md").read_bytes().decode("utf-8", errors="replace")
-            if len(_HOLDS) >= _HOLDS_MAX:
-                _HOLDS.clear()
-            _HOLDS[key] = record_only(old, data.decode("utf-8", errors="replace"), str(s.get("status")), sends)
-        return _HOLDS[key]
+            got = record_only(old, data.decode("utf-8", errors="replace"), str(s.get("status")), sends)
+            while len(_HOLDS) >= _HOLDS_MAX:  # evict the oldest entry; never read back what was just stored
+                _HOLDS.pop(next(iter(_HOLDS)), None)
+            _HOLDS[key] = got
+        return got
     except Exception:  # noqa: BLE001 - one odd card must not take a listing or a click down
         return False
 
