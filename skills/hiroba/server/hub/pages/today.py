@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from hub.store import answers_aside  # on a line of its own, so it merges into later branches cleanly
+from hub.store import answers_aside, holds  # on a line of its own, so it merges into later branches cleanly
 from hub.config import DECISIONS, REVIEW, ROOT, WATCH_CURSOR
 from hub.drafts import STATUS_ORDER, mask_code, drafts, fmt_choice, parse, parse_decision, parse_report, resolved_line
 from hub.messages import msg_state, polls
@@ -387,7 +387,7 @@ def _answered_since(card: str, since: float, state: dict) -> bool:
     if not f.is_file():
         return True  # handled and removed after the click
     try:
-        return sha(f.read_bytes()) == st.get("sha")  # edited since: pending again
+        return holds(st, f.read_bytes())  # edited since (beyond record lines): pending again
     except OSError:
         return False
 

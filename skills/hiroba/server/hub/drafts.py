@@ -511,4 +511,58 @@ def resolved_line(text: str):
     return RESOLVED.search(re.split(r"^## ", text, maxsplit=1, flags=re.M)[0])
 
 
+
+# ---------- record lines: what an agent may add to a closed card without reopening it ----------
+# INVARIANT: a click is valid only for the exact text the reviewer saw. A card closed by a click keeps its status after
+# an edit (store.holds) only when everything from its first "## " section on (the draft, the platform text that gets
+# sent, the options) is byte for byte the clicked text, and its lead (the lines above that section) differs only by
+# record lines: a **Resolved:** / **Outcome:** / **Done:** / **Moot:** / **Applied:** line, a "Sent:" or "Posted:"
+# line, or links added at the end of the Destination line. Anything else, one character of a Slack fence included,
+# makes the card pending again. A card with no "## " section is never kept: its whole text may be what gets sent.
+# The click line in decisions.jsonl keeps the clicked sha either way, so an agent comparing it with the file sees the edit.
+RECORD_LINE = re.compile(r"^\s*(?:\*\*(?:outcome|resolved|moot|done|applied)\b|\**\s*(?:sent|posted)\b)", re.I)
+DEST_LINE = re.compile(r"^destination:", re.I)
+# What may come with the links appended to a Destination line: separators, numbers and these words.
+DEST_WORDS = frozenset(("thread", "pr", "issue", "link", "links", "sent", "posted", "reply", "merged", "commit", "see", "and", "in", "at"))
+
+
+def _split_lead(text: str):
+    """(lead, rest) at the first "## " section outside code, or None when the text has none."""
+    m = SECTION.search(mask_fences(text))
+    return (text[:m.start()], text[m.start():]) if m else None
+
+
+def _links_only(extra: str) -> bool:
+    """Whether text appended to a Destination line only adds links: at least one URL, and besides URLs and markdown
+    link brackets nothing but separators, numbers and DEST_WORDS."""
+    if not re.search(r"https?://", extra):
+        return False
+    rest = re.sub(r"https?://[^\s)>\]]+", " ", extra)
+    return all(w.lower() in DEST_WORDS for w in re.findall(r"[^\W\d_]+", rest))
+
+
+def _lead_core(lead: str, base: str = "") -> list:
+    """The lead's lines that matter: blank lines and record lines dropped (code in the lead is never a record line), and
+    a Destination line that only gained links at its end read as `base`'s Destination line."""
+    old_dest = next((l.rstrip() for l in base.split("\n") if DEST_LINE.match(l)), None)
+    masked = mask_fences(lead).split("\n")
+    out = []
+    for line, m in zip(lead.split("\n"), masked):
+        line = line.rstrip()
+        if not line or (m.strip() and RECORD_LINE.match(m)):
+            continue
+        if old_dest is not None and DEST_LINE.match(line) and line != old_dest and line.startswith(old_dest) \
+                and _links_only(line[len(old_dest):]):
+            line = old_dest
+        out.append(line)
+    return out
+
+
+def record_only(old: str, new: str) -> bool:
+    """Whether `new` is the clicked text `old` plus record lines only (see the invariant above)."""
+    a, b = _split_lead(old), _split_lead(new)
+    if a is None or b is None or a[1] != b[1]:
+        return False
+    return _lead_core(a[0]) == _lead_core(b[0], a[0])
+
 from hub.settings import card_type  # noqa: E402  (settings is above drafts: bound at the end, used at run time)

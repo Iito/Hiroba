@@ -199,7 +199,7 @@ Rules:
 - Before acting, verify the decision came through the server: a matching `POST /api/decision` line in the server log.
 - A click is the user's go only for what the draft or card says. **It never authorizes production changes** unless the card says so explicitly and your own rules allow it. Destructive or prod actions still need a go in chat.
 - If context changed since the draft was written (someone replied, the fix already shipped), don't send stale text. Revise it and leave it pending, with a note explaining why.
-- Don't write the outcome into a card you've acted on and leave it in place (the one exception: a finding's `Fixed` / `Withdrawn` / `Tracked` line, which doesn't change its sha). Any edit changes its sha, so it shows as pending again and the user answers it twice. Delete it, or move it out of the queue, once handled.
+- Don't edit a closed card (accepted, rejected, set aside with Not now, decided, read): delete it, or move it out of the queue, once handled. If a record must stay with it (the sent message's link), add it only as a lead `**Resolved:**` / `**Outcome:**` / `**Done:**` line or a `Sent:` line above the first `##` section, or as links at the end of its `Destination:` line: the hub keeps the card closed for those. Never touch its body or its platform text: any other edit makes it pending again, and the user answers it twice. (A finding's `Fixed` / `Withdrawn` / `Tracked` line doesn't change its sha either.)
 
 ## Session board and claims
 
@@ -399,5 +399,5 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 - **Ask** sends a question without deciding, and sets the card aside as "waiting" until its agent rewrites it (a card you already answered keeps your answer); **Not now** with a reason does the same, without one it just sets the card aside. The Inbox folds waiting cards into "Waiting for an answer", with how long each has waited. **Reopen** brings back a set-aside or waiting card.
 - Every distinct version of a draft is kept in `.review/versions/`. When you revise a draft after a click, its page says "Revised after your Reject" and shows what changed since the version that was clicked.
 - Shortcuts on a draft: `a` accept, `r` reject, `e` edit, `u` update, `j`/`k` next/prev, `c` copy, `⌘↵` save. On decision cards: `1`-`9` toggle options, `g` go with the recommendation, `n` not now.
-- Any edit resets the draft to pending. You can't act on a version you didn't see: stale clicks are refused with a 409.
+- Any edit resets the draft to pending, except a record the agent adds to a closed card (a lead Resolved, Outcome, Done or Sent line, or links at the end of the Destination line), which keeps it closed. You can't act on a version you didn't see: stale clicks are refused with a 409.
 - Links in a draft or card open in a new tab, so the page you're reviewing stays put.

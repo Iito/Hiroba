@@ -105,10 +105,31 @@ def load_state() -> dict:
         return {}
 
 
+# States a click closes a card with. Not "updating" (an Update request) or "waiting" (an Ask, a Not now with a
+# reason): those wait for the agent's rewrite, which must bring the card back.
+CLOSING = ("accepted", "rejected", "dismissed", "decided", "read")
+_SHA_HEX = re.compile(r"[0-9a-f]{64}")
+
+
+def holds(s: dict | None, data: bytes) -> bool:
+    """Whether a card's state `s` still counts for its text `data`: the text it was clicked on, or, for a closing
+    click, that text plus record lines only (drafts.record_only: a lead Resolved/Outcome/Done line, a Sent line, links
+    added to the Destination line). The clicked text comes from the hub's own snapshot; without it nothing is kept."""
+    if not s:
+        return False
+    h = str(s.get("sha") or "")
+    if h == sha(data):
+        return True
+    if s.get("status") not in CLOSING or not _SHA_HEX.fullmatch(h):
+        return False
+    old = version_text(h)
+    return bool(old) and record_only(old, data.decode("utf-8", errors="replace"))
+
+
 def status_of(state: dict, rel: str, data: bytes) -> str:
-    # A decision only counts for the text it was made on; any edit makes it pending again.
+    # A decision only counts for the text it was made on; any other edit makes it pending again (holds).
     s = state.get(rel)
-    if not s or s.get("sha") != sha(data):
+    if not holds(s, data):
         return "pending"
     return s["status"]
 
@@ -364,7 +385,10 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
         if once and held.get("sha") == entry["sha"] and held.get("status") in ("fix", "later", "wontfix"):
             return None
         if not item and action in CLICKS:
-            prior = _replay(held, rel, action, note, entry["sha"])
+            # A text that only gained record lines is the version that was approved: a second click on it is a replay
+            # or refused, as on the same sha, so an Accept is never given twice for one send.
+            same = held.get("sha") if held.get("sha") != entry["sha"] and holds(held, data) else entry["sha"]
+            prior = _replay(held, rel, action, note, same)
             if prior is not None:
                 return prior or None
         if oid and owner_live:  # the session the click is for, by id: a rename doesn't lose it
@@ -511,3 +535,4 @@ def wait_clicks(who: str, after: int, timeout: float) -> dict:  # `who` is an an
 from hub.refs import _load_props, _save_props, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402
+from hub.drafts import record_only  # noqa: E402
