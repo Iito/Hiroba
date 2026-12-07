@@ -1512,6 +1512,27 @@ class SealMovePgTest(SealMoveContract, unittest.TestCase):
         with self.conn() as c:
             c.execute("UPDATE ref_history SET row = jsonb_set(row, '{version}', '9')")
 
+    def test_the_purge_leaves_no_plaintext_in_postgres_statistics_and_analyzes_the_sealed_tables(self):
+        import psycopg
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        kept = ref_seal.pg_names(self.SCHEMA)[2]
+        with self.conn() as c:
+            c.execute("ANALYZE ref_entries")  # as autovacuum does: sample ids and titles go into pg_statistic
+
+        def stats(schemas, word="canary"):
+            with psycopg.connect(PG_URL) as c:
+                return c.execute("SELECT count(*) FROM pg_stats WHERE schemaname = ANY(%s) AND (coalesce(most_common_vals::text, '') "
+                                 "|| coalesce(histogram_bounds::text, '')) ILIKE %s", (list(schemas), f"%{word}%")).fetchone()[0]
+        self.assertGreater(stats([self.SCHEMA]), 0)
+        self.seal()
+        self.assertGreater(stats([kept]), 0)  # the kept plain tables keep theirs until the purge
+        self.assertTrue(self.purge()["analyzed"])
+        self.assertEqual(stats([self.SCHEMA, kept]), 0)
+        with psycopg.connect(PG_URL) as c:  # the sealed tables analyzed afresh: tags and ciphertext only
+            self.assertGreater(c.execute("SELECT count(*) FROM pg_stats WHERE schemaname=%s AND tablename='ref_entries'",
+                                         (self.SCHEMA,)).fetchone()[0], 0)
+
     def test_a_stale_half_built_copy_is_thrown_away_and_a_reader_holding_the_tables_stops_only_the_swap(self):
         st = self.make_plain()
         plain_fixture(st, self.backdate)

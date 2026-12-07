@@ -7295,7 +7295,8 @@ console.log(JSON.stringify(out));
         r = run("seal", "--space", "personal")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("Sealed space personal: 2 entries, 1 history rows, 1 links copied, read back and compared", r.stdout)
-        for where in ("reference.sqlite3._plain", "--purge-plain", ".before-main", "backup", "wear levelling"):
+        for where in ("reference.sqlite3._plain", "--purge-plain", ".before-main", "taken before that purge", "wear levelling",
+                      "/.review/versions/<sha>.md", "/.review/ref_proposals.json", "the cards in the drafts folder"):
             self.assertIn(where, r.stdout)
         self.assertNotIn(b"canary", db.read_bytes().lower())
         refs.ref_reset()
@@ -7335,6 +7336,7 @@ console.log(JSON.stringify(out));
         self.assertIn(b"canary", (db.parent / "reference.sqlite3._plain").read_bytes().lower())
         r = run("seal", "--space", "personal", "--purge-plain")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("Still plain, by design: the cards in the drafts folder", r.stdout)
         self.assertEqual(list(db.parent.glob("reference.sqlite3._*")), [])
         self.assertEqual(self.agent("GET", "/api/ref/fact/zq-canary-id")[1]["body"], "ZQ canary body v2")
 

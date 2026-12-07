@@ -578,31 +578,49 @@ def purge_pg(dsn: str, schema: str, space: str, keys) -> dict:
     with _pg(dsn, autocommit=True) as c:
         c.execute(f'DROP SCHEMA "{kept}" CASCADE')
         c.execute(f'DROP SCHEMA IF EXISTS "{stage}" CASCADE')
-    return {"deleted": f"schema {kept}", "counts": _counts(plain)}
+        # The plain tables' statistics (sample ids and titles) went with them; the sealed ones' are made fresh, so
+        # pg_stats shows tags and ciphertext only. The dropped rows stay in the catalogs' pages until a VACUUM.
+        for t in SEALED_TABLES:
+            c.execute(f'ANALYZE "{live}".{t}')
+    return {"deleted": f"schema {kept}", "counts": _counts(plain), "analyzed": True}
 
 
 # ---------- where plaintext is left (design 7.6, step 3) ----------
 
 def plaintext_left(loc: tuple, kept: str, root, space: str) -> str:
+    """What the seal leaves in the clear, printed after it: sealing covers this space's reference store, nothing else."""
     sqlite = loc[0] == "sqlite"
+    review = Path(root) / ".review"
     lines = [
-        "The live store is sealed. Plaintext of it still exists in these places:",
+        f"Sealing covers space {space}'s reference store, and only it. Plaintext of what that store held is still here:",
         f"- the plain copy kept beside it ({kept}), until `serve.py keys seal --space {space} --purge-plain` once the hub "
         "has run on the sealed store and you are happy with it;",
-        "- every backup and dump made before today: "
-        + ("copies of the drafts folder's .review (Time Machine, rsync, a copied card)" if sqlite else
-           "pg_dump files, and a backup of the Postgres data folder")
-        + ". Delete them, or keep them as safely as the key;",
+        "- every backup and dump taken before that purge, not only those from before the seal (until the purge the plain "
+        "copy is part of " + ("the drafts folder's .review: Time Machine, rsync, a copied folder" if sqlite else
+                              "the database: pg_dump files, a backup of the Postgres data folder")
+        + "). Delete them, or keep them as safely as the key;",
     ]
     if sqlite:
         lines.append(f"- the updater's snapshot of .review made when the hub first left Releases ({Path(root).parent}/"
                      f"{Path(root).name}.before-main or -branch), and a dev hub's copy made before E3's excludes; the "
                      "updater's <server>.prev holds code only;")
     else:
-        lines.append("- Postgres' write-ahead log (pg_wal) until its segments are recycled, any WAL archive or base "
-                     "backup, and a replica; a dev hub or another role that read the same database;")
-    lines.append("- on an SD card or SSD, deleted blocks can survive wear levelling: only re-imaging the card (or a disk "
-                 "encrypted from the start) removes them for certain.")
+        lines += [
+            "- Postgres' write-ahead log (pg_wal) until its segments are recycled, any WAL archive or base backup, and a "
+            "replica; a dev hub or another role that read the same database;",
+            "- Postgres' statistics: ANALYZE (autovacuum's too) keeps sample values of the plain tables' columns, ids and "
+            "titles among them, in pg_statistic (pg_stats shows them) until the plain copy is dropped. The purge drops "
+            "them and analyzes the sealed tables afresh, but the dropped rows stay in the pages of pg_statistic and the "
+            "other catalogs until a VACUUM: after the purge, as a superuser (the hub's role can't), run "
+            "`VACUUM (FULL) pg_catalog.pg_statistic;` and a `VACUUM` of the database;",
+        ]
+    lines += [
+        f"- outside the reference store, never sealed (cards stay plain files, design 16.8): the cards in the drafts "
+        f"folder, a snapshot of every version of each card in {review}/versions/<sha>.md, and {review}/ref_proposals.json (the titles "
+        "and bodies of proposed rules and facts);",
+        "- on an SD card or SSD, deleted blocks can survive wear levelling: only re-imaging the card (or a disk "
+        "encrypted from the start) removes them for certain.",
+    ]
     return "\n".join(lines) + "\n"
 
 
@@ -657,6 +675,12 @@ class Ops:
             r = (purge_sqlite(loc[1], space, keys) if loc[0] == "sqlite" else purge_pg(loc[1], loc[2], space, keys))
             out.write(f"Deleted the plain copy ({r['deleted']}: {r['counts']}); the sealed store holds every entry it "
                       "had. The space it took is freed; on flash its blocks may survive until overwritten.\n")
+            if r.get("analyzed"):
+                out.write("Analyzed the sealed tables afresh. The plain copy's statistics and catalog rows stay in "
+                          "Postgres' pages until a VACUUM: as a superuser, run `VACUUM (FULL) pg_catalog.pg_statistic;` "
+                          "and `VACUUM` the database. Its WAL segments, archives and older backups still hold it.\n")
+            out.write("Still plain, by design: the cards in the drafts folder, .review/versions/<sha>.md and "
+                      ".review/ref_proposals.json.\n")
             return 0
         if not dry_run:
             if not self.sealed(space):
