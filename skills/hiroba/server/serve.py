@@ -144,6 +144,9 @@ def handed_socket():
 def main() -> None:
     if config.SPACES_ERROR:  # a policy the hub can't follow as written: stop, never guess (hub/config.py, spaces)
         sys.exit(f"refusing to start: {config.SPACES_ERROR}")
+    # First: `serve.py keys seal` and `retire` are refused while these are held, and waited for while one runs, so
+    # every check below sees the stores as that command left them.
+    refs.hold_running()
     # Encryption configured: the package, keys.json and the key are checked before anything opens (design 7.7). No key
     # yet only keeps the sealed spaces closed; anything else stops the hub. Nothing falls back to a plain store.
     why, note = refs.check_sealed()
