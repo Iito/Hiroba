@@ -293,10 +293,19 @@ def history(rel: str) -> list:
 
 
 def _status(action: str, note: str) -> str:
-    """The state a click leaves its card in."""
+    """The state a click leaves its card in. A Not now with a reason is a request ("not like this, do X"): the card
+    waits for the agent's answer, as after an Ask, where a plain Not now only sets it aside."""
     if action == "verdict":  # the state is the verdict word itself: the note starts with it
         return note.split("|", 1)[0].strip().lower()
+    if action == "dismissed" and note.strip():
+        return "waiting"
     return {"refresh": "updating", "chose": "decided"}.get(action, action)
+
+
+# The states a card-wide Ask may replace with "waiting": none yet (or one for an older text: pending), set aside, or
+# already waiting. Any other state for this version (an approval, a Reject, a Done, an Update request) is the
+# reviewer's answer and stays: an Ask on a decided card must not undo or hide the decision.
+ASK_SETS_ASIDE = ("dismissed", "waiting")
 
 
 def _replay(held: dict, rel: str, action: str, note: str, digest: str):
@@ -360,6 +369,12 @@ def record(rel: str, action: str, note: str, data: bytes, item: str = "", item_s
             entry["owner"] = label
         if action in CLICKS:
             state[key] = {"status": _status(action, note), "note": note, "sha": entry["sha"], "ts": entry["ts"]}
+            if state[key]["status"] == "waiting":
+                state[key]["action"] = action
+        elif action == "asked" and not item and (held.get("sha") != entry["sha"] or held.get("status") in ASK_SETS_ASIDE):
+            # A question on the whole card sets it aside until the agent answers: its rewrite (a new sha) makes it
+            # pending again (status_of), and so does Reopen. A question on one finding leaves the finding as it is.
+            state[key] = {"status": "waiting", "note": note, "sha": entry["sha"], "ts": entry["ts"], "action": action}
         elif action == "reopened":
             state.pop(key, None)
         tmp = STATE.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")

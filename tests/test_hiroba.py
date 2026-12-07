@@ -1393,16 +1393,74 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("<a href='#changes'>see what changed</a>", page)
         self.assertIn("you: <b>rejected</b> on v1", page)
 
-    def test_asked_wakes_the_agent_and_leaves_the_status(self):
+    def test_asked_wakes_the_agent_and_sets_the_card_aside_until_it_answers(self):
         rel = "decisions/[decision] pr 7.md"
-        body = {"path": rel, "action": "asked", "note": "About a: does it need a migration?", "sha": self.sha(rel)}
+        url = "/" + urllib.parse.quote(rel)
+        self.assertIn("decide('asked')", self.call("GET", url)[1])
+        self.assertIn("decide('asked')", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.s.config.TOKEN = "secret-abc"
+        need = lambda: int(re.search(r"<b>(\d+)</b> <span>need you", self.call("GET", "/", headers=self.PAGE_FETCH)[1]).group(1))
+        before = need()
+        self.assertEqual(self.agent("GET", "/api/summary")[1]["inbox"]["need_you"], before)
+        body = {"path": rel, "action": "asked", "note": "About a: does it need a migration? <b>", "sha": self.sha(rel)}
         self.assertEqual(self.call("POST", "/api/decision", body)[0], 200)
+        # The agent is woken as before, by a line of the same shape.
+        self.assertEqual(set(self.log()[-1]), {"ts", "path", "action", "note", "sha"})
         self.assertEqual(self.log()[-1]["action"], "asked")
         self.assertEqual(json.loads(self.api("/api/wait?after=0&timeout=0")["clicks"][0])["note"], body["note"])
-        page = self.call("GET", "/" + urllib.parse.quote(rel))[1]
+        # The card waits for the answer: out of "need you" (the Inbox, the menu bar app), with the question and Reopen.
+        page = self.call("GET", url)[1]
+        self.assertIn("status waiting", page)
+        self.assertIn("Waiting for the agent. You asked: \u201cAbout a: does it need a migration? &lt;b&gt;\u201d", page)
+        self.assertIn("\u23f8 Waiting for the agent: About a", page)
+        self.assertIn("onclick='reopen()'", page)
+        self.assertIn("data-optmap='[]'", page)  # set aside: nothing to pick until it comes back
+        self.assertEqual(need(), before - 1)
+        self.assertEqual(self.agent("GET", "/api/summary")[1]["inbox"]["need_you"], before - 1)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("Waiting for an answer (1 · oldest today)", today)
+        w = today[today.index("Waiting for an answer"):]
+        w = w[:w.index("</details>")]
+        self.assertIn(f"data-path='{rel}'", w)
+        self.assertIn("You asked: About a: does it need a migration? &lt;b&gt;", w)
+        self.assertIn("data-act='reopened'", w)
+        self.assertEqual(today.count(f"data-path='{rel}'"), 1)  # not in the lane as well
+        # The agent answers by rewriting the card: pending again, and the page says why it changed.
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nAnswer: no migration.\n")
+        page = self.call("GET", url)[1]
         self.assertIn("status pending", page)
-        self.assertIn("decide('asked')", page)
-        self.assertIn("decide('asked')", self.call("GET", "/" + urllib.parse.quote("slack/[reply] fix.md"))[1])
+        self.assertIn("Revised after your question", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        self.assertEqual(need(), before)
+
+    def test_a_question_never_undoes_an_answer_the_card_holds(self):
+        rel = "decisions/[decision] pr 7.md"
+        url = "/" + urllib.parse.quote(rel)
+        body = {"path": rel, "action": "chose", "note": "a", "sha": self.sha(rel)}
+        first = self.approve(body)
+        ask = lambda r, q="and the docs?": self.call("POST", "/api/decision", {"path": r, "action": "asked", "note": q, "sha": self.sha(r)})[0]
+        self.assertEqual(ask(rel), 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "decided")
+        self.assertEqual(self.approve(body), {**first, "replay": True})  # the receipt, as before the question
+        self.approve({**body, "note": "b"}, 409)  # and still one answer per version
+        page = self.call("GET", url)[1]
+        self.assertIn("status decided", page)
+        self.assertIn("data-locked='1'", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # A Reject or an Update request stays too; a plain Not now gives way to the question.
+        draft = "slack/[reply] fix.md"
+        for act, status in (("rejected", "rejected"), ("refresh", "updating"), ("dismissed", "waiting")):
+            with self.subTest(act=act):
+                self.call("POST", "/api/decision", {"path": draft, "action": "reopened", "note": "", "sha": self.sha(draft)})
+                self.assertEqual(self.call("POST", "/api/decision", {"path": draft, "action": act, "note": "", "sha": self.sha(draft)})[0], 200)
+                self.assertEqual(ask(draft), 200)
+                self.assertEqual(self.s.load_state()[draft]["status"], status)
+        self.assertEqual(ask(draft, "again?"), 200)  # a second question replaces the first
+        self.assertEqual(self.s.load_state()[draft]["note"], "again?")
+        # An answer for an older text doesn't count: a question on the new text sets the card aside.
+        (self.tmp / rel).write_text((self.tmp / rel).read_text() + "\nRevised.\n")
+        self.assertEqual(ask(rel), 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
 
     def test_a_click_names_the_cards_owner_in_the_log(self):
         rel = "decisions/[decision] pr 7.md"
@@ -1418,15 +1476,36 @@ class HirobaTest(unittest.TestCase):
     def test_reopened_puts_a_set_aside_card_back_to_pending(self):
         rel = "decisions/[decision] pr 7.md"
         url = "/" + urllib.parse.quote(rel)
-        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
+        # A plain Not now sets the card aside.
+        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})
         page = self.call("GET", url)[1]
         self.assertIn("status dismissed", page)
-        self.assertIn("Set aside (Not now): next week", page)
+        self.assertIn("Set aside (Not now)</span>", page)
         self.assertIn("onclick='reopen()'", page)
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
         self.assertNotIn(rel, json.loads((self.tmp / ".review" / "state.json").read_text()))
         self.assertIn("status pending", self.call("GET", url)[1])
-        self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]], ["dismissed", "reopened"])
+        # Not now with a reason is a request: the card waits for the agent, and Reopen brings it back too.
+        self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "next week", "sha": self.sha(rel)})
+        self.assertEqual(set(self.log()[-1]), {"ts", "path", "action", "note", "sha"})
+        page = self.call("GET", url)[1]
+        self.assertIn("status waiting", page)
+        self.assertIn("Waiting for the agent. Not now: \u201cnext week\u201d", page)
+        self.assertIn("\u23f8 Waiting for the agent: next week", page)
+        self.assertIn("onclick='reopen()'", page)
+        today = self.call("GET", "/", headers=self.PAGE_FETCH)[1]
+        self.assertIn("Waiting for an answer (1 · oldest today)", today)
+        self.assertIn("Not now: next week", today)
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "reopened", "sha": self.sha(rel)})[0], 200)
+        self.assertIn("status pending", self.call("GET", url)[1])
+        self.assertNotIn("Waiting for an answer", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+        # A draft (no decision bar): Reopen sits in the banner.
+        draft = "slack/[reply] fix.md"
+        self.call("POST", "/api/decision", {"path": draft, "action": "dismissed", "note": "not like this", "sha": self.sha(draft)})
+        self.assertRegex(self.call("GET", "/" + urllib.parse.quote(draft))[1], r"<div class='upd waiting'>[^<]*<button class='sm' onclick='reopen\(\)'>Reopen")
+        self.assertEqual([json.loads(c)["action"] for c in self.api("/api/wait?after=0&timeout=0")["clicks"]],
+                         ["dismissed", "reopened", "dismissed", "reopened", "dismissed"])
 
     def test_today_lists_pending_cards_with_inline_actions(self):
         page = self.call("GET", "/")[1]
@@ -3574,6 +3653,10 @@ class HirobaTest(unittest.TestCase):
         # Another card's answer, or a path outside the drafts folder, changes nothing.
         self.assertTrue(blocked(card="decisions/Other.md"))
         self.assertTrue(blocked(card="/etc/passwd"))
+        # Not now with a reason waits for the agent now, and still answers the blocker, as it did.
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "after the release", "sha": self.sha(rel)})[0], 200)
+        self.assertEqual(self.s.load_state()[rel]["status"], "waiting")
+        self.assertFalse(blocked())
         # No card: a blocker counts until its session goes a day without a status, then leaves Today.
         self.assertTrue(blocked(card=None))
         self.assertTrue(blocked(card=None, status_age=23 * 3600))
@@ -8051,6 +8134,12 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse((self.tmp / ".review" / "decisions.jsonl").exists())
         for act in ("dismissed", "asked"):
             self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": act, "note": "why?", "sha": self.sha(rel)})[0], 200, act)
+        # Its status comes from its findings, so neither sets it aside; nor does a question on one finding, which
+        # leaves that finding open.
+        self.assertEqual(self.verdict(rel, "F2", "why high?", action="asked")[0], 200)
+        self.assertNotIn(f"{rel}#F2", self.s.load_state())
+        self.assertEqual(next(d for d in self.s.drafts() if d["rel"] == rel)["status"], "pending")
+        self.assertIn("data-item='F2'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         # A findings file with no "### F<n>." section is a plain card: its page offers Accept, and Accept goes through.
         plain = self.put("findings/Notes.md", "Destination: x\n\nJust prose, no sections.\n")
         page = self.page_of(plain)

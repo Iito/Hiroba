@@ -9,7 +9,7 @@ async function send(card,action,note,confirmed){
   busy=false;
   if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
   card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
-  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:'Cleared',read:'Marked read'}[action]||'Done');
+  toast({chose:'Decided '+note,accepted:'Accepted',rejected:'Rejected',refresh:'Asked for an update',dismissed:note?'Set aside until the agent answers':'Cleared',read:'Marked read',reopened:'Reopened'}[action]||'Done');
   setTimeout(()=>{card.remove();next()},700)
 }
 function fmt(card){const multi=card.dataset.multi==='1';const per={};
@@ -79,8 +79,9 @@ async function ask(card,q){busy=true;
     body:JSON.stringify({path:card.dataset.path,sha:card.dataset.sha,action:'asked',note:pre+q})});
   busy=false;
   if(!r.ok){toast(r.status===409?'This card changed. Reloading':'Error: '+await r.text());if(r.status===409)setTimeout(()=>location.reload(),900);return}
-  const i=card.querySelector('input.nt');if(i){i.value='';i.placeholder='Question sent ✓'}
-  toast('Question sent, card stays open')}
+  // The card waits for the agent's answer, out of the lane (under "Waiting for an answer"), until the agent rewrites it.
+  card.classList.add('done');card.querySelectorAll('button,input').forEach(x=>x.disabled=true);
+  toast('Question sent, the card waits for the answer');setTimeout(()=>{card.remove();next()},700)}
 function cards(){return $$('.c:not(.done)')}
 function next(){const c=cards();const i=c.indexOf(document.activeElement);(c[i+1]||c[0])?.focus()}
 document.addEventListener('keydown',e=>{

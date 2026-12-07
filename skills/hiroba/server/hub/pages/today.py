@@ -274,6 +274,42 @@ def _read_group(reps: list, who: dict) -> str:
     return f"<h2>To read ({len(reps)})</h2>" + out
 
 
+WAIT_LABEL = {"asked": "You asked", "dismissed": "Not now"}
+
+
+@_safe
+def _waiting_card(d: dict, st: dict, owner: tuple | None) -> str:
+    """One card set aside until its agent answers (an Ask, or a Not now with a reason): its title, what was said and
+    when, and Reopen. The agent's rewrite brings it back by itself; Reopen does it by hand."""
+    raw = (ROOT / d["rel"]).read_bytes()
+    when = _ts(st.get("ts"))
+    head = (f"<div class='hd'><span class='kind'>WAITING</span>{_own_chip(owner)}<span class='t'><a href='{href(d['rel'])}'>{esc(d['name'])}</a></span>"
+            f"<span class='age'>{'asked ' + ago(when) if when else ''}</span></div>")
+    said = str(st.get("note") or "")
+    body = f"<div class='dest'>{esc(WAIT_LABEL.get(st.get('action'), 'You asked'))}: {esc(said[:300])}{'…' if len(said) > 300 else ''}</div>"
+    return (f"<article class='c waiting' tabindex='0' data-path='{esc(d['rel'])}' data-sha='{sha(raw)}'>{head}{body}"
+            "<div class='acts'><button class='b' data-act='reopened' title='Bring it back to Needs you without an answer'>Reopen</button></div></article>")
+
+
+def _ts(iso) -> float:
+    try:
+        return datetime.fromisoformat(str(iso or "")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _waiting_group(cards: list, state: dict, who: dict) -> str:
+    """Waiting for an answer (n · oldest 2d): cards set aside until their agent answers, oldest first, folded.
+    Not counted in "need you": the next move is the agent's. Shown so nothing waits forever unseen."""
+    if not cards:
+        return ""
+    cards = sorted(cards, key=lambda d: _ts((state.get(d["rel"]) or {}).get("ts")) or d["mtime"])
+    oldest = _ts((state.get(cards[0]["rel"]) or {}).get("ts")) or cards[0]["mtime"]
+    return (f"<details class='res waitg'><summary><h2 style='display:inline'>Waiting for an answer ({len(cards)} · oldest {_days(oldest)})</h2></summary>"
+            "<p class='meta'>You asked, or said Not now with a reason. Each comes back here when its agent rewrites the card; Reopen brings one back now.</p>"
+            + "".join(_waiting_card(d, state.get(d["rel"]) or {}, who.get(d["rel"])) for d in cards) + "</details>")
+
+
 def _feed() -> str:
     try:
         lines = jsonl_lines(DECISIONS)
@@ -311,6 +347,12 @@ BLOCKER_STALE = 24 * 3600  # a blocker whose session hasn't reported a status fo
 ANSWERED = frozenset(("decided", "accepted", "rejected", "dismissed", "closed", "read"))
 
 
+def _answers(st: dict) -> bool:
+    """Whether a card's state is an answer to a blocker: one of ANSWERED, or a Not now with a reason (it counted as
+    dismissed before such a card waited for its agent). A question doesn't answer."""
+    return st.get("status") in ANSWERED or (st.get("status") == "waiting" and st.get("action") == "dismissed")
+
+
 def _card_rel(card: str) -> str:
     """A status's card as a path under the drafts folder ("" if it names something else)."""
     c = str(card or "").strip()
@@ -327,7 +369,7 @@ def _answered_since(card: str, since: float, state: dict) -> bool:
     (not a question or a refresh) on the text that is there now, or on a card the agent has since removed."""
     rel = _card_rel(card)
     st = state.get(rel) if rel else None
-    if not isinstance(st, dict) or st.get("status") not in ANSWERED:
+    if not isinstance(st, dict) or not _answers(st):
         return False
     try:
         when = datetime.fromisoformat(str(st.get("ts") or "")).timestamp()
@@ -458,6 +500,9 @@ def today_page(qs: dict | None = None) -> bytes:
     if not pend and not waiting and not stk and not fcards and not reps:
         lane += ("<div class='empty2'>Nothing new today.</div>" if older else
                  "<div class='empty2'>Nothing needs you. Sessions will put cards here when they do.</div>")
+    asked = [d for d in items if d["status"] == "waiting"]
+    if asked and not sp["on"]:
+        lane += _waiting_group(asked, load_state(), who)
     lane += "<div class='hint khint'><kbd>j</kbd>/<kbd>k</kbd> move · <kbd>1</kbd>-<kbd>9</kbd> pick · <kbd>s</kbd> send picks · <kbd>g</kbd> recommended · <kbd>a</kbd> accept · <kbd>r</kbd> reject · <kbd>u</kbd> update · <kbd>x</kbd> not now · <kbd>n</kbd> note · <kbd>o</kbd> open</div>"
     if sp["on"]:
         shown, total, terms = search.find(items, sp, _kind, who, {n for n, *_ in stk}, now)

@@ -9,7 +9,7 @@ from hub.store import load_state, sha, snapshot, status_of, visible
 
 # The statuses a card can show, in the order the status tabs list them. "tracking" and "closed" belong to
 # findings cards (derived, see card_status); "read" to a report marked read.
-STATUS_ORDER = ("pending", "updating", "tracking", "decided", "read", "accepted", "dismissed", "rejected", "closed")
+STATUS_ORDER = ("pending", "waiting", "updating", "tracking", "decided", "read", "accepted", "dismissed", "rejected", "closed")
 
 # ---------- draft parsing ----------
 
