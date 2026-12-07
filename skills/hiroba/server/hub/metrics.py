@@ -204,7 +204,7 @@ def scan_claims(now: float) -> None:
         if key not in _EXPIRED:
             _EXPIRED.add(key)
             log("claim.expired", exp, session=c.get("owner_id") or "", since=c.get("since"),
-                **metricslog.claim_target(ROOT, str(c.get("card") or "")))
+                **metricslog.claim_target(ROOT, str(c.get("card") or ""), True if c.get("is_card") is True else None))
 
 
 # ---------- sessions: heartbeat state transitions ----------

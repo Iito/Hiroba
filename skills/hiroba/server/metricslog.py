@@ -10,7 +10,8 @@ it takes the root, like sessionlog.py. Writing never fails and never slows the c
 warning per process), nothing is fsynced, one lock per process and one O_APPEND write per line. Past MAX_BYTES the
 log moves to metrics.jsonl.1 (one old file is kept) and starts again. The move happens under the session registry's
 file lock (ids._lock), which every process on this machine shares, and only after the size is read again under it,
-so two processes can't both rotate and lose the first one's file. Never call log() while holding that lock.
+so two processes can't both rotate and lose the first one's file. The lock is tried once, never waited for: when it
+is busy the line goes to the full file and a later write rotates, so a caller is never stalled.
 
 The "metrics" feature in Settings (settings.json, features.metrics, on by default) turns the writing off; reading
 what is there still works (hub/metrics.py).
@@ -18,7 +19,9 @@ what is there still works (hub/metrics.py).
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import secrets
 import os
 import sys
 import threading
@@ -35,6 +38,8 @@ FIELDS = ("session", "by", "path", "item", "sha", "now_sha", "action", "line", "
           "state", "prev", "card", "key", "since", "expires", "ttl", "holder", "last", "where", "at")
 _LOCK = threading.Lock()
 _WARNED = [False]
+_SALT: dict = {}  # root -> this hub's secret for hashing claim keys
+SALT_NAME = "metrics.salt"
 _ON: dict = {}  # settings.json path -> (file signature, on)
 
 
@@ -62,18 +67,55 @@ def enabled(root) -> bool:
     return on
 
 
-def claim_target(root, rel: str) -> dict:
-    """How a claim names what it holds: {"card": path} when the key is a card in the folder, else {"key": a hash}.
-    A claim key is free text (a task, a branch), so it is never written as is."""
+def is_card(root, rel: str) -> bool:
+    """Whether a claim key names a card in the folder now."""
     rel = str(rel or "")
     try:
         parts = Path(rel).parts
-        if rel.endswith(".md") and parts and not any(x.startswith(".") or x == ".." for x in parts) \
-                and (Path(root) / rel).is_file():
-            return {"card": rel}
+        return bool(rel.endswith(".md") and parts and not any(x.startswith(".") or x == ".." for x in parts)
+                    and (Path(root) / rel).is_file())
     except (OSError, ValueError):
-        pass
-    return {"key": "h:" + hashlib.sha256(rel.encode("utf-8", "replace")).hexdigest()[:16]}
+        return False
+
+
+def _salt(root) -> bytes:
+    """This hub's secret for claim key hashes: random, made once in .review/metrics.salt (mode 600), so a short key
+    can't be found by hashing guesses, while one key keeps one hash on this hub."""
+    k = str(Path(root))
+    if k in _SALT:
+        return _SALT[k]
+    f = Path(root) / ".review" / SALT_NAME
+    for _ in range(50):
+        try:
+            got = f.read_bytes()
+            if len(got) >= 32:
+                _SALT[k] = got
+                return got
+        except FileNotFoundError:
+            try:
+                fd = os.open(str(f), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                pass  # another process is writing it: read it on the next turn
+            else:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(secrets.token_hex(32).encode())
+                continue
+        time.sleep(0.01)
+    raise OSError("no metrics salt")
+
+
+def claim_target(root, rel: str, card: bool | None = None) -> dict:
+    """How a claim names what it holds: {"card": path} when it is a card (`card`, else whether the key is a card in
+    the folder now), else {"key": a salted hash}. A claim key is free text (a task, a branch), so it is never
+    written as is. The claim file keeps whether it was taken on a card, so its release or expiry is named the same
+    way after the card is gone."""
+    rel = str(rel or "")
+    if is_card(root, rel) if card is None else card:
+        return {"card": rel}
+    try:
+        return {"key": "h:" + hmac.new(_salt(root), rel.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:16]}
+    except OSError:
+        return {}
 
 
 def iso(ts=None) -> str:
@@ -110,7 +152,7 @@ def log(root, ev: str, ts=None, **fields) -> bool:
                 if size and size + len(data) > MAX_BYTES:
                     os.close(fd)
                     fd = -1
-                    _rotate(root, p, len(data))
+                    _rotate(root, p, len(data))  # never waits: when the lock is busy a later write rotates
                     fd = os.open(str(p), flags, 0o644)
                 os.write(fd, data)
             finally:
@@ -125,17 +167,35 @@ def log(root, ev: str, ts=None, **fields) -> bool:
         return False
 
 
-def _rotate(root, p: Path, need: int) -> None:
-    """Move a full log to metrics.jsonl.1 under the cross-process lock, after reading its size again there: another
-    process may have rotated it already."""
-    import ids  # ids.py next to this file: its file lock is the one every hub and CLI process on this machine takes
-    with ids._lock(Path(root)):
+def _rotate(root, p: Path, need: int) -> bool:
+    """Move a full log to metrics.jsonl.1 under the cross-process lock (the session registry's, which every hub and
+    CLI process on this machine takes), after reading its size again there: another process may have rotated it
+    already. Takes the lock without waiting: when it is busy (or held by this very thread) nothing moves, the line
+    is appended to the full file, and a later write rotates. True if it moved the file."""
+    import ids  # ids.py next to this file
+    if not ids._TLOCK.acquire(blocking=False):
+        return False
+    try:
+        lock = ids._paths(Path(root))[2]
+        try:
+            os.close(os.open(str(lock), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        except FileExistsError:
+            return False
         try:
             size = os.stat(p).st_size
+            if size + need > MAX_BYTES:
+                os.replace(p, p.with_name(NAME + ".1"))
+                return True
+            return False
         except FileNotFoundError:
-            return
-        if size + need > MAX_BYTES:
-            os.replace(p, p.with_name(NAME + ".1"))
+            return False
+        finally:
+            try:
+                os.unlink(lock)
+            except OSError:
+                pass
+    finally:
+        ids._TLOCK.release()
 
 
 def lines(f):
