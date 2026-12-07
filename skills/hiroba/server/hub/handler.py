@@ -23,7 +23,7 @@ import webpush  # webpush.py next to serve.py: notifications to the reviewer's d
 import board  # board.py next to serve.py: the session-board core, shared with the CLI
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 import sessionlog  # sessionlog.py next to serve.py: per-session details and history
-from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
+from hub import config, metrics, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
 from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
@@ -802,6 +802,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
+            if path == "/api/decision":  # metrics: a click the card's rewrite overtook (no note, no text)
+                metrics.log("click.stale", path=rel.as_posix(), sha=str(body.get("sha") or "")[:64], now_sha=sha(data),
+                            action=str(body.get("action") or "")[:16], by="reviewer")
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
             bad = self.report_click(rel, data, body["action"], note)
@@ -810,6 +813,7 @@ class Handler(BaseHTTPRequestHandler):
             # "confirmed" in the log means the hub held this version to Confirm prod go and got it, nothing less
             got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
             if got is None:
+                metrics.log("click.refused", path=rel.as_posix(), sha=sha(data), action=body["action"], by="reviewer")
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
             if got.get("replay") and got.get("sha") != sha(data):
                 # The approval is for an earlier text, to which the agent only added a record: never a receipt that
@@ -887,8 +891,11 @@ class Handler(BaseHTTPRequestHandler):
         if action == "verdict" and note.split("|", 1)[0].strip().lower() not in VERDICT_WORDS:
             return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
         if body.get("sha") != fin["sha"]:
+            metrics.log("click.stale", path=rel.as_posix(), item=item, sha=str(body.get("sha") or "")[:64], now_sha=fin["sha"],
+                        action=action, by="reviewer")
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
         if not record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"], once=action == "verdict"):
+            metrics.log("click.refused", path=rel.as_posix(), item=item, sha=fin["sha"], action=action, by="reviewer")
             return self.send(409, b"already decided: undo first", "text/plain")
         self.send(200, b"ok", "text/plain")
 
@@ -1404,6 +1411,7 @@ class Handler(BaseHTTPRequestHandler):
             board.write(SESSIONS / f"{sid}.json", beat)
             sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))  # optional details, never the prompt
             sessionlog.life(ROOT, rec["id"], state != "ended", new="new" in events)
+            metrics.note_state(rec["id"], state, beat["ts"])
             if beat["event"] == "UserPromptSubmit":
                 sessionlog.bump(ROOT, rec["id"], "turns")
             fold_merged()
@@ -1518,6 +1526,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(409, b"a draft with that title already exists", "text/plain")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(content.replace("\r\n", "\n").encode())
+        metrics.note_post(rel.as_posix(), sha(content.replace("\r\n", "\n").encode()), rec["id"] if rec else "")
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": rel.as_posix()}
@@ -1630,6 +1639,7 @@ class Handler(BaseHTTPRequestHandler):
                 view = f"<div class='card'><h3>Notes</h3>{md(extra)}</div>" + view
 
         snapshot(relp, data)
+        metrics.note_view(relp, sha(data))  # the reviewer opened this version's page (logged once per version)
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)

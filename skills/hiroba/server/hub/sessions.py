@@ -12,6 +12,7 @@ from pathlib import Path
 import board
 import ids
 import sessionlog
+from hub import metrics
 from hub.config import BOARD_LOCK, LISTENERS, ROOT
 from hub.messages import MSG_LISTENERS, POLLS, POLLS_LOCK, _higher, _save_polls, fold_merged, msg_state, polls
 from hub.store import OWNERS, OWNERS_LOCK, load_owners
@@ -134,6 +135,7 @@ def sync_sessions() -> dict:
                 sessionlog.update_meta(ROOT, rec["id"], fields)
             if rec is not None:   # a heartbeat file written locally: the same start/end/resume as /api/beat
                 sessionlog.life(ROOT, rec["id"], d.get("state") != "ended")
+                metrics.note_state(rec["id"], d.get("state"), ts)  # as of the beat's own time, written by the hook
             if rec is not None and (not name or name == rec.get("name")):
                 continue
             try:
@@ -149,6 +151,7 @@ def sync_sessions() -> dict:
                     if fields:
                         sessionlog.update_meta(ROOT, new_rec["id"], fields)
                     sessionlog.life(ROOT, new_rec["id"], d.get("state") != "ended")
+                    metrics.note_state(new_rec["id"], d.get("state"), ts)
             out["sessions"] += rec is None
         for f in sorted((SESSIONS / "by-name").glob("*.json")):
             d = _read_json(f)
