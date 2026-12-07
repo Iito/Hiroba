@@ -3,6 +3,7 @@
 MemoryStore and SqliteStore always run. PgStore runs when HIROBA_TEST_DATABASE_URL points at a throwaway
 database (its tables are dropped before every test) and psycopg is importable; otherwise it's skipped.
 """
+import contextlib
 import json
 import os
 import re
@@ -772,6 +773,80 @@ class SealedContract(StoreContract):
         self.assertEqual([h["ref"] for h in st.search("two")], ["fact/a"])
 
 
+    def test_reencrypt_seals_older_rows_under_the_current_key_resumes_and_leaves_a_newer_row_alone(self):
+        st = self.st
+        self.vault.RECHECK = 0  # keys.json read again at once after the rotation below
+        st.put("fact", "a", "A", "one", {"f": 1}, {"by": "x"})
+        st.put("fact", "a", "A", "two", version=1)
+        st.put("fact", "b", "B", "bee", state="retired")
+        st.put("decision", "d", "D", "Go line: go " + "x" * 3000)
+        for i in "efg":
+            st.put("fact", i, i.upper(), i * 3)
+        st.link("fact/a", "about", "fact/b", {"by": "l"})
+        before = st.dump()
+        self.assertEqual(st.dek_use(), {1: 8})  # 6 entries, 1 history row, 1 link
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.rotate_dek(self.mk, "work")
+        kf.save()
+        st.put("fact", "c", "C")  # a new write takes the new key at once
+        self.assertEqual(st.dek_use(), {1: 8, 2: 1})
+        # Stopped after two rows: those two stay done, and nothing is half written.
+        cls = ref_sealed.MemoryRows if isinstance(st.db, ref_sealed.MemoryRows) else ref_sealed._SqlTx
+        real, calls = cls.reseal, []
+
+        def reseal(t, table, old, new):
+            if len(calls) == 2:
+                raise _Crash()
+            calls.append(table)
+            return real(t, table, old, new)
+        with mock.patch.object(cls, "reseal", reseal), self.assertRaises(_Crash):
+            st.reencrypt(batch=1)
+        self.assertEqual(st.dek_use(), {1: 6, 2: 3})
+        sk, done = st._sk(), []
+        ids = {sk.tag("entry", "fact", i): i for i in "abefg"}
+        if not isinstance(st.db, ref_sealed.SqliteRows):  # SQLite has one writer at a time: this can't happen there
+            # Another writer changes an entry between the read and the write: its newer row is kept, never overwritten.
+            real_stale = cls.stale
+
+            def stale(t, table, current, n):
+                rows = real_stale(t, table, current, n)
+                hit = next((ids[r["tag"]] for r in rows if table == "ref_entries" and r["tag"] in ids), None)
+                if hit and not done:
+                    done.append(hit)
+                    cur = st.get("fact", hit)
+                    st.put("fact", hit, cur["title"], "three", version=cur["version"], state=cur["state"])
+                return rows
+            with mock.patch.object(cls, "stale", stale):
+                r = st.reencrypt(batch=50)
+            self.assertEqual(len(done), 1)
+            self.assertEqual(st.get("fact", done[0])["body"], "three")
+        else:
+            r = st.reencrypt(batch=50)
+        self.assertEqual(r["left"], 0)
+        self.assertEqual(set(st.dek_use()), {2})
+        after = st.dump()
+        for part in ("entries", "history", "links"):
+            for k, v in before[part].items():
+                if k[:2] != ("fact", done[0] if done else None):
+                    self.assertEqual(after[part][k], v, k)
+        self.assertEqual(st.reencrypt()["rewritten"], 0)  # nothing left: a second run is a no-op
+
+    def test_reencrypt_never_rewrites_a_row_that_doesnt_open(self):
+        st = self.st
+        self.vault.RECHECK = 0
+        st.put("fact", "a", "A", "one")
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.rotate_dek(self.mk, "work")
+        kf.save()
+        sk = st._sk()
+        with st.db.tx(write=True) as t:
+            r = t.entry("fact", sk.tag("entry", "fact", "a"))
+            t.update_entry({**r, "state": "retired"})  # the state flipped in the database: the seal says otherwise
+        with self.assertRaises(refcrypt.CryptoError):
+            st.reencrypt()
+        self.assertEqual(st.dek_use(), {1: 1})
+
+
 @needs_crypto
 class SealedMemoryStoreTest(SealedContract, unittest.TestCase):
     def store(self):
@@ -1011,6 +1086,381 @@ class SealedPgStoreTest(SealedContract, unittest.TestCase):
                                                   "WHERE table_schema=%s AND table_name='ref_entries'", (self.SCHEMAS[0],))}
         self.assertEqual((cols["head"], cols["updated_at"]), ("bytea", "timestamp with time zone"))
         self.assertNotIn("id", cols)
+
+
+import ref_seal  # noqa: E402
+
+
+class _Crash(BaseException):
+    """A run stopped at a step, as a power cut or a kill would stop it (BaseException: nothing catches it as an error)."""
+
+
+def plain_fixture(st, backdate):
+    """A plain store with what a live one holds: every kind, a retired entry, history, a long decision, non-ASCII text,
+    fields and sources, links (one made twice), and times from the past, one entry never verified. backdate(kind, id,
+    col, at) sets a timestamp the way the database holds it."""
+    st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body", {"zq": "canary field", "n": [1, 2.5, None]}, {"by": "zq-agent"})
+    st.put("fact", "zq-canary-id", "ZQ canary title v2", "ZQ canary body v2", version=1)
+    st.put("fact", "zq-canary-id", "ZQ canary title v3", "ZQ canary body v3", version=2, state="retired")
+    st.put("rule", "route", "Route questions", "Ask the owning session.", source={"by": "hiroba", "default": True})
+    st.put("decision", "big", "A decision", "Go line: ship it\n" + "長い本文 " * 4000, max_body=ref.MAX_CARD_BODY)
+    st.put("machine", "m4-pro", "M4 Pro 手順", "")
+    st.put("project", "hiroba", "Hiroba", "inbox", {"repo": "Iito/hiroba"})
+    st.put("term", "space", "Space", "a store")
+    st.link("fact/zq-canary-id", "zq-rel", "rule/route", {"by": "zq-linker"})
+    st.link("decision/big", "about", "project/hiroba")
+    st.link("decision/big", "about", "project/hiroba", {"by": "again"})
+    old = datetime(2025, 3, 4, 5, 6, 7, 891011, tzinfo=timezone.utc)
+    backdate("machine", "m4-pro", "created_at", old)
+    backdate("machine", "m4-pro", "updated_at", old + timedelta(days=1))
+    backdate("term", "space", "verified_at", None)
+
+
+class SealMoveContract:
+    """`serve.py keys seal` on a plain store: copied whole, checked, swapped in one step, safe to interrupt anywhere."""
+
+    SPACE = "personal"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.mk, self.vault = sealed_vault(self.dir, (self.SPACE,))
+        self.keys = self.vault.space_keys(self.SPACE)
+
+    def placed(self, rows):
+        self.assertEqual(ref_seal.place_links(rows, self.SPACE, None), 0)  # both ends of every link are here
+        return rows
+
+    def plain_everything(self, st) -> dict:
+        """What the plain store answers for every entry, through its own API, with the exact timestamps."""
+        out = {}
+        for e in st.rows(None, True):
+            g = st.get(e["kind"], e["id"])
+            out[(e["kind"], e["id"])] = (g, st.versions(e["kind"], e["id"]))
+        return out
+
+    def check_sealed(self, before: dict, plain_rows: dict) -> None:
+        """The sealed live store answers as the plain one did, through the sealed store's own API, and holds no byte of
+        plaintext; every timestamp is the same to the microsecond."""
+        st = self.sealed_live()
+        for (kind, id_), (g, vers) in before.items():
+            s_ = st.get(kind, id_)
+            self.assertEqual({k: v for k, v in s_.items() if k not in ("links", "checked_days", "unverified")},
+                             {k: v for k, v in g.items() if k not in ("links", "checked_days", "unverified")}, (kind, id_))
+            self.assertEqual(sorted(map(json.dumps, s_["links"])), sorted(map(json.dumps, g["links"])), (kind, id_))
+            self.assertEqual(st.versions(kind, id_), vers, (kind, id_))
+        self.assertEqual(ref_seal.compare(plain_rows, st.dump()), [])
+        self.assertEqual(len(st.dump()["entries"]), len(before))
+        raw = self.raw_live().lower()
+        for word in ("canary", "長い本文", "route questions", "iito/hiroba"):  # long enough never to turn up in random bytes
+            self.assertNotIn(word.encode(), raw)
+
+    def test_a_plain_store_is_sealed_whole_and_swapped_in_and_its_plain_copy_kept_until_purged(self):
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before, plain_rows = self.plain_everything(st), self.read_plain_live()
+        self.assertEqual(ref_seal.check_plain(plain_rows), [])
+        self.assertEqual(self.seal(dry_run=True)["state"], "dry-run")  # copies and checks, changes nothing
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.leftovers(), [])
+        r = self.seal()
+        self.assertEqual((r["state"], r["counts"]), ("sealed", "6 entries, 2 history rows, 2 links"))
+        self.assertEqual(self.layout(), ref_sealed.LAYOUT)
+        self.check_sealed(before, plain_rows)
+        # The plain store opens no more as plain (the hub refuses it), and the copy kept beside it is the old store.
+        with self.assertRaises(ref.LayoutRefused):
+            self.open_plain_live()
+        self.assertEqual(ref_seal.compare(plain_rows, {"entries": {}, "history": {}, "links": {}}, newer_ok=True)[0], "fact/zq-canary-id: missing")
+        self.assertIn(b"canary", self.raw_kept().lower())
+        self.assertEqual(self.seal()["state"], "already")  # a second run changes nothing
+        # The purge deletes the plain copy only while the sealed store holds every entry of it.
+        real = ref_sealed.SealedStore.dump
+
+        def dump(self_):
+            d = real(self_)
+            d["entries"].pop(("term", "space"))
+            return d
+        with mock.patch.object(ref_sealed.SealedStore, "dump", dump), self.assertRaises(ref_seal.Refused) as cm:
+            self.purge()
+        self.assertIn("term/space: missing", str(cm.exception))
+        self.assertIn(b"canary", self.raw_kept().lower())
+        # The hub writes on: the purge's check takes a newer version as the same entry.
+        self.sealed_live(read_only=False).put("rule", "route", "Route questions v2", "", version=1)
+        self.assertEqual(self.purge()["counts"], "6 entries, 2 history rows, 2 links")
+        self.assertEqual(self.raw_kept(), b"")
+        self.assertEqual(self.sealed_live().get("rule", "route")["title"], "Route questions v2")
+        with self.assertRaises(ref_seal.Refused):
+            self.purge()
+
+    def test_a_run_stopped_at_any_step_leaves_one_whole_store_and_the_next_run_finishes(self):
+        for step in ("read", "copied", "checked", "kept", "swapped"):
+            with self.subTest(step=step):
+                self.reset()
+                st = self.make_plain()
+                plain_fixture(st, self.backdate)
+                before, plain_rows = self.plain_everything(st), self.read_plain_live()
+
+                def stop(name, at=step):
+                    if name == at:
+                        raise _Crash(name)
+                with self.assertRaises(_Crash):
+                    self.seal(_step=stop)
+                if self.layout() == 1:  # before the swap: the plain store, untouched and whole
+                    self.assertEqual(self.plain_everything(self.open_plain_live()), before)
+                else:  # past it: the sealed one, whole
+                    self.assertEqual(step, self.SWAPPED_AT)
+                    self.check_sealed(before, plain_rows)
+                self.assertIn(self.seal()["state"], ("sealed", "already"))
+                self.check_sealed(before, plain_rows)
+                self.assertEqual(self.leftovers(), [])
+
+    def test_a_copy_that_doesnt_read_back_is_never_swapped_in(self):
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before = self.plain_everything(st)
+        real = ref_sealed.SealedStore.restore
+
+        def restore(self_, entries, history, links):
+            entries = [dict(e, body=e["body"] + "!") if e["id"] == "route" else e for e in entries]
+            return real(self_, entries, history, links)
+        with mock.patch.object(ref_sealed.SealedStore, "restore", restore), self.assertRaises(ref_seal.Refused) as cm:
+            self.seal()
+        self.assertIn("rule/route: body differs", str(cm.exception))
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.plain_everything(self.open_plain_live()), before)
+        self.assertEqual(self.leftovers(), [])
+
+    def test_a_write_from_elsewhere_during_the_copy_is_held_off_never_lost(self):
+        # Another hub on the same database (or a process on the file) writes between the read and the swap: it waits on
+        # the seal's lock and gives up, so nothing lands in the plain store after it was read.
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        tried = []
+
+        def step(name):
+            if name == "copied":
+                tried.append(self.write_elsewhere())
+        self.assertEqual(self.seal(_step=step)["state"], "sealed")
+        self.assertEqual(tried, [False])
+        self.assertNotIn(("fact", "late"), self.sealed_live().dump()["entries"])
+        self.assertNotIn(b"late write", self.raw_kept().lower())
+
+    def test_a_store_in_use_or_with_rows_the_sealed_layout_cant_hold_is_refused(self):
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before = self.plain_everything(st)
+        with self.in_use(), self.assertRaises(ref_seal.Refused) as cm:
+            self.seal()
+        self.assertIn("run this again; nothing changed", str(cm.exception))
+        self.assertEqual(self.plain_everything(self.open_plain_live()), before)
+        self.assertEqual(self.leftovers(), [])
+        self.corrupt_history()
+        with self.assertRaises(ref_seal.Refused) as cm:
+            self.seal()
+        self.assertIn("the row inside says another entry or version", str(cm.exception))
+        self.assertEqual(self.layout(), 1)
+
+
+@needs_crypto
+class SealMoveSqliteTest(SealMoveContract, unittest.TestCase):
+    SWAPPED_AT = "swapped"  # the rename is done when this step is reached
+
+    def reset(self):
+        for f in self.dir.glob("reference.sqlite3*"):
+            f.unlink()
+
+    @property
+    def path(self):
+        return self.dir / "reference.sqlite3"
+
+    def make_plain(self):
+        return ref.SqliteStore(self.path)
+
+    def open_plain_live(self):
+        return ref.SqliteStore(self.path, read_only=True)
+
+    def backdate(self, kind, id_, col, at):
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(self.path)) as c, c:
+            c.execute(f"UPDATE ref_entries SET {col}=? WHERE kind=? AND id=?", (at.isoformat() if at else None, kind, id_))
+
+    def read_plain_live(self):
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(self.path)) as c:
+            c.row_factory = sqlite3.Row
+            return self.placed(ref_seal.read_plain(c))
+
+    def seal(self, dry_run=False, _step=None):
+        return ref_seal.seal_sqlite(self.path, self.SPACE, self.keys, None, dry_run, _step=_step)
+
+    def purge(self):
+        return ref_seal.purge_sqlite(self.path, self.SPACE, self.keys)
+
+    def layout(self):
+        return ref_seal._sqlite_layout(self.path)
+
+    def sealed_live(self, read_only=True):
+        return ref_seal._sealed_at_sqlite(self.path, self.SPACE, self.keys, read_only)
+
+    def raw_live(self):
+        return b"".join(f.read_bytes() for f in self.dir.glob("reference.sqlite3") if f.exists())
+
+    def raw_kept(self):
+        return b"".join(f.read_bytes() for f in self.dir.glob("reference.sqlite3._plain*"))
+
+    def leftovers(self):
+        return sorted(f.name for f in self.dir.glob("reference.sqlite3._sealing*"))
+
+    @contextlib.contextmanager
+    def in_use(self):
+        import sqlite3
+        c = sqlite3.connect(self.path)  # the hub, between two of its requests: the file open, in WAL
+        c.execute("PRAGMA journal_mode=WAL")
+        try:
+            c.execute("SELECT 1 FROM ref_entries").fetchall()
+            yield
+        finally:
+            c.close()
+
+    def write_elsewhere(self):
+        import sqlite3
+        try:
+            with contextlib.closing(sqlite3.connect(self.path, timeout=0.3)) as c, c:
+                c.execute("INSERT INTO ref_entries (kind, id, title, created_at, updated_at) VALUES ('fact', 'late', 'late write', "
+                          "'2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')")
+            return True
+        except sqlite3.OperationalError:
+            return False
+
+    def corrupt_history(self):
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(self.path)) as c, c:
+            c.execute("UPDATE ref_history SET row = json_set(row, '$.version', 9)")
+
+    def test_a_plain_copy_under_the_kept_name_that_isnt_the_live_file_stops_the_run(self):
+        self.make_plain().put("fact", "a", "A")
+        (self.dir / "reference.sqlite3._plain").write_bytes(b"something of yours")
+        with self.assertRaises(ref_seal.Refused) as cm:
+            self.seal()
+        self.assertIn("didn't finish as this one expects", str(cm.exception))
+        self.assertEqual((self.dir / "reference.sqlite3._plain").read_bytes(), b"something of yours")
+        self.assertEqual(self.layout(), 1)
+        with self.assertRaises(ref_seal.Refused):
+            ref_seal.seal_sqlite(self.dir / "none.sqlite3", self.SPACE, self.keys)
+
+
+@unittest.skipUnless(PG_URL and HAS_CRYPTO, "set HIROBA_TEST_DATABASE_URL to a throwaway database (and install cryptography) to run these")
+class SealMovePgTest(SealMoveContract, unittest.TestCase):
+    SWAPPED_AT = None  # the swap is one transaction: a run stopped inside it leaves the plain store
+    SCHEMA = "hiroba_sealmove_t"
+
+    def setUp(self):
+        super().setUp()
+        self.reset()
+        self.addCleanup(self.reset)
+
+    def reset(self):
+        import psycopg
+        with psycopg.connect(PG_URL, autocommit=True) as c:
+            for s_ in (self.SCHEMA, *ref_seal.pg_names(self.SCHEMA)[1:]):
+                c.execute(f'DROP SCHEMA IF EXISTS "{s_}" CASCADE')
+
+    def make_plain(self):
+        return ref.PgStore(PG_URL, schema=self.SCHEMA, cross=True)
+
+    def open_plain_live(self):
+        return ref.PgStore(PG_URL, read_only=True, schema=self.SCHEMA, cross=True)
+
+    def conn(self):
+        import psycopg
+        from psycopg.rows import dict_row
+        return psycopg.connect(PG_URL, row_factory=dict_row, options=f"-c search_path={self.SCHEMA}")
+
+    def backdate(self, kind, id_, col, at):
+        with self.conn() as c:
+            c.execute(f"UPDATE ref_entries SET {col}=%s WHERE kind=%s AND id=%s", (at, kind, id_))
+
+    def read_plain_live(self):
+        with self.conn() as c:
+            return self.placed(ref_seal.read_plain(c))
+
+    def seal(self, dry_run=False, _step=None):
+        return ref_seal.seal_pg(PG_URL, self.SCHEMA, self.SPACE, self.keys, None, dry_run, _step=_step)
+
+    def purge(self):
+        return ref_seal.purge_pg(PG_URL, self.SCHEMA, self.SPACE, self.keys)
+
+    def layout(self):
+        with self.conn() as c:
+            return ref_seal._pg_layout(c, self.SCHEMA)
+
+    def sealed_live(self, read_only=True):
+        return ref_seal._sealed_at_pg(PG_URL, self.SCHEMA, self.SPACE, self.keys, read_only)
+
+    def _raw(self, schema):
+        import psycopg
+        with psycopg.connect(PG_URL) as c:
+            tables = [r[0] for r in c.execute("SELECT tablename FROM pg_tables WHERE schemaname=%s", (schema,)).fetchall()]
+            return repr([c.execute(f'SELECT * FROM "{schema}".{t}').fetchall() for t in sorted(tables)]).encode() if tables else b""
+
+    def raw_live(self):
+        return self._raw(self.SCHEMA)
+
+    def raw_kept(self):
+        return self._raw(ref_seal.pg_names(self.SCHEMA)[2])
+
+    def leftovers(self):
+        with self.conn() as c:
+            return [r["nspname"] for r in c.execute("SELECT nspname FROM pg_namespace WHERE nspname = %s",
+                                                    (ref_seal.pg_names(self.SCHEMA)[1],)).fetchall()]
+
+    @contextlib.contextmanager
+    def in_use(self):
+        c = self.conn()  # a writer elsewhere (another hub on the database) in the middle of a transaction
+        c.execute("INSERT INTO ref_entries (kind, id, title, created_at, updated_at) VALUES ('fact', 'in-flight', 'x', now(), now())")
+        try:
+            with mock.patch.object(ref_seal, "LOCK_TIMEOUT", "300ms"):
+                yield
+        finally:
+            c.rollback()
+            c.close()
+
+    def write_elsewhere(self):
+        import psycopg
+        try:
+            with self.conn() as c:
+                c.execute("SET lock_timeout = '300ms'")
+                c.execute("INSERT INTO ref_entries (kind, id, title, created_at, updated_at) VALUES ('fact', 'late', 'late write', now(), now())")
+            return True
+        except psycopg.errors.LockNotAvailable:
+            return False
+
+    def corrupt_history(self):
+        with self.conn() as c:
+            c.execute("UPDATE ref_history SET row = jsonb_set(row, '{version}', '9')")
+
+    def test_a_stale_half_built_copy_is_thrown_away_and_a_reader_holding_the_tables_stops_only_the_swap(self):
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before = self.plain_everything(st)
+        stage = ref_seal.pg_names(self.SCHEMA)[1]
+        r = self.conn()
+        r.execute("SELECT count(*) FROM ref_entries").fetchall()  # a reader holds its lock to the end of its transaction
+        try:
+            with mock.patch.object(ref_seal, "LOCK_TIMEOUT", "300ms"), self.assertRaises(ref_seal.Refused) as cm:
+                self.seal()
+        finally:
+            r.rollback()
+            r.close()
+        self.assertIn("another session reads the tables", str(cm.exception))
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.leftovers(), [])
+        with self.conn() as c:  # what a run killed mid-copy leaves (Postgres rolls back only the open transaction)
+            c.execute(f'CREATE SCHEMA "{stage}"')
+            c.execute(f'CREATE TABLE "{stage}".junk (x int)')
+        self.assertEqual(self.seal()["state"], "sealed")
+        self.assertEqual(self.leftovers(), [])
+        self.assertEqual(len(self.sealed_live().dump()["entries"]), len(before))
 
 
 @needs_crypto
@@ -1665,9 +2115,51 @@ class RefcryptTest(unittest.TestCase):
         self.assertEqual([s["id"] for s in kf.slots], ["passphrase-1", "recovery-1"])
         self.assertEqual(set(kf.spaces), {"work", "client"})
         kf.space_keys(new, "work")
-        self.assertIn("later version", self.keys("rotate", "--space", "work", "--reencrypt")[2])
+        # Re-encrypting, sealing and retiring work on a store: without the hub's config (serve.py) there is none.
+        for argv in (("rotate", "--space", "work", "--reencrypt"), ("seal", "--space", "work"), ("retire", "--space", "work", "--dek", "1")):
+            self.assertIn("needs the hub's config", self.keys(*argv)[2])
         self.assertIn("neither", self.keys("init", "--no-passphrase", "--no-recovery")[2])
 
+
+    def test_a_data_key_is_retired_only_on_purpose_and_only_once_no_row_names_it(self):
+        mk = os.urandom(32)
+        path = self.dir / "keys.json"
+        kf = refcrypt.KeyFile.create(path, mk)
+        kf.add_space(mk, "work")
+        kf.save()
+        kf = refcrypt.KeyFile.load(path)
+        with self.assertRaises(refcrypt.KeyFileError):
+            kf.retire_dek(mk, "work", 1)  # the key new writes use
+        kf.rotate_dek(mk, "work")
+        kf.save()
+
+        class Stores:
+            use, asked = {1: 3, 2: 4}, []
+
+            def dek_use(self, space, keys):
+                self.asked.append((space, keys.numbers))
+                return self.use
+        stores = Stores()
+        run = lambda *a: (lambda o, e: (refcrypt.cli(list(a), path, ["work"], refcrypt.StaticSource(mk), io.StringIO(""), o, e,
+                                                     stores), o.getvalue(), e.getvalue()))(io.StringIO(), io.StringIO())
+        code, out, err = run("retire", "--space", "work", "--dek", "1")
+        self.assertEqual(code, 1)
+        self.assertIn("3 row(s) of space work are still sealed under data key 1", err)
+        self.assertEqual(stores.asked, [("work", [1, 2])])
+        self.assertIn("the one space work writes with", run("retire", "--space", "work", "--dek", "2")[2])
+        self.assertIn("has no data key 7", run("retire", "--space", "work", "--dek", "7")[2])
+        self.assertEqual(sorted(refcrypt.KeyFile.load(path).spaces["work"]["dek"]), ["1", "2"])
+        stores.use = {2: 7}
+        code, out, err = run("retire", "--space", "work", "--dek", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("can't be opened with this keys.json", out)
+        kf = refcrypt.KeyFile.load(path)
+        self.assertEqual(sorted(kf.spaces["work"]["dek"]), ["2"])
+        self.assertEqual(kf.space_keys(mk, "work").numbers, [2])
+        # Any other drop is still refused: only retire_dek's own key goes, and only in the save that follows it.
+        kf.spaces["work"]["dek"].pop("2")
+        with self.assertRaises(refcrypt.KeyFileError):
+            kf.save()
 
     def test_keys_init_store_and_rotate_reach_the_keychain_and_warn_about_a_host_key(self):
         pw = "correct horse battery"

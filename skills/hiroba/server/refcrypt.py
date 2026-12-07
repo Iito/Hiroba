@@ -221,6 +221,11 @@ class SpaceKeys:
     def __repr__(self):
         return f"<SpaceKeys {self.space} dek {self.current}>"
 
+    @property
+    def numbers(self) -> list:
+        """The numbers of the data keys held (never the keys)."""
+        return sorted(self._deks)
+
     def tag(self, *parts) -> str:
         """The stand-in for a readable id in the clear columns: HMAC-SHA256 under the space's index key."""
         return hmac_hex(self._ik, ["hiroba-tag", self.space, *parts])
@@ -312,6 +317,7 @@ class KeyFile:
         self.path, self.data = Path(path), data
         self._read = None  # sha256 of the bytes this was loaded from; None: a new file, which must not exist yet
         self._rewrapped = False  # rewrap() ran: every wrapped key changes its bytes, never its number
+        self._retired: set = set()  # (space, number) of data keys retire_dek() took out on purpose: save() lets these go
 
     @property
     def hub(self) -> str:
@@ -409,7 +415,7 @@ class KeyFile:
                 if tmp.exists():
                     tmp.unlink()
             _fsync_dir(self.path.parent)  # the rename itself survives a power cut
-            self._read, self._rewrapped = hashlib.sha256(new).digest(), False
+            self._read, self._rewrapped, self._retired = hashlib.sha256(new).digest(), False, set()
 
     def _refuse_drop(self, old: dict) -> None:
         """Every data key and index key on disk is still here, wrapped the same (after rewrap(): under the same numbers)."""
@@ -418,6 +424,8 @@ class KeyFile:
             if not isinstance(mine, dict):
                 raise KeyFileError(f"refusing to save: it would drop space {sp}'s keys, and its rows with them")
             for n, w in (v.get("dek") or {}).items():
+                if n not in mine.get("dek", {}) and (sp, n) in self._retired:
+                    continue  # retire_dek(): the caller checked no row names it
                 if n not in mine.get("dek", {}) or (not self._rewrapped and mine["dek"][n] != w):
                     raise KeyFileError(f"refusing to save: it would drop or replace space {sp}'s data key {n}, and "
                                        "every row sealed under it")
@@ -462,6 +470,19 @@ class KeyFile:
         sp["dek"][str(n)] = _b64(seal(mk, os.urandom(KEY_LEN), wrap_ad(self.hub, space, "dek", n)))
         sp["current"] = n
         return n
+
+    def retire_dek(self, mk: bytes, space: str, n: int) -> None:
+        """Take data key n out of keys.json for good. Only `serve.py keys retire` calls this, after counting that no row
+        of the space's store names it; save() refuses to drop any other key. Never the key new writes use."""
+        self._need(mk)
+        sp = self._space(space)
+        if str(n) not in sp["dek"]:
+            raise KeyFileError(f"space {space} has no data key {n}")
+        if n == sp["current"]:
+            raise KeyFileError(f"data key {n} is the one space {space} writes with: rotate first (keys rotate --space "
+                               f"{space}), re-encrypt, then retire it")
+        del sp["dek"][str(n)]
+        self._retired.add((space, str(n)))
 
     def _space(self, space: str) -> dict:
         sp = self.spaces.get(space)
@@ -905,6 +926,16 @@ KEYS_USAGE = """usage: serve.py keys init [--no-passphrase] [--no-recovery] [--k
        serve.py keys remove-slot ID
        serve.py keys rotate --space SPACE  a new data key for new writes; old rows stay readable
        serve.py keys rotate --master       a new master key: re-wraps every space key; new passphrase and recovery key
+       serve.py keys rotate --space SPACE --reencrypt
+                                    seal again, under the space's current data key, every row still under an older
+                                    one (history and links too); safe while the hub runs; run it again to resume
+       serve.py keys retire --space SPACE --dek N
+                                    drop data key N from keys.json once no row names it (hub stopped); backups
+                                    from before can then no longer be opened with this keys.json
+       serve.py keys seal --space SPACE [--dry-run | --purge-plain]
+                                    move the space's existing plain store to the sealed layout (hub stopped, space
+                                    marked "encrypted" first); --dry-run copies and checks only, with the hub running;
+                                    --purge-plain deletes the plain copy kept after the move
        serve.py keys store          put the master key where the key source reads it (the macOS Keychain); on Linux
                                     the host keyring gets it from `hiroba-key unlock` on the host
 Passphrases are read from the terminal (or one per line on stdin), never from the command line or the environment.
@@ -1003,9 +1034,10 @@ def _give_source(kf: KeyFile, source: KeySource | None, mk: bytes, out, err) -> 
               "passphrase) so it gets the new key. Until then its sealed spaces stay closed.\n")
 
 
-def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, stdout, stderr) -> int:
+def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, stdout, stderr, stores=None) -> int:
     """`serve.py keys ...`. path: keys.json; sealed_spaces: the spaces the config marks encrypted; source: the configured
-    key source, or None."""
+    key source, or None; stores: what seal, rotate --reencrypt and retire do to a space's store (ref_seal.Ops; this
+    module never opens a store itself), or None."""
     args = list(argv)
     if not args or args[0] in ("-h", "--help"):
         stdout.write(KEYS_USAGE)
@@ -1020,13 +1052,44 @@ def cli(argv: list, path, sealed_spaces: list, source: KeySource | None, stdin, 
     # (LOCK_WAIT) or gives up, and never works from a copy the first is about to replace.
     try:
         with contextlib.nullcontext() if cmd == "status" else keyfile_lock(path):
-            return _cli(cmd, rest, path, sealed_spaces, source, prompt, out, stderr)
+            return _cli(cmd, rest, path, sealed_spaces, source, prompt, out, stderr, stores)
     except KeyFileError as e:
         stderr.write(f"keys: {e}\n")
         return 1
 
 
-def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, out, stderr) -> int:
+def _flags(rest: list, values: tuple, switches: tuple) -> dict:
+    """--name VALUE and --switch arguments; SystemExit with the usage on anything else."""
+    got, i = {}, 0
+    while i < len(rest):
+        a = rest[i]
+        if a in values and i + 1 < len(rest) and a not in got:
+            got[a], i = rest[i + 1], i + 2
+        elif a in switches and a not in got:
+            got[a], i = True, i + 1
+        else:
+            raise SystemExit(KEYS_USAGE)
+    return got
+
+
+def _need_stores(stores) -> None:
+    if stores is None:
+        raise SystemExit("keys: this command needs the hub's config (run it as serve.py keys)")
+
+
+def _store_cmd(stores, fn, *a) -> int:
+    """Run a command of ref_seal.Ops: its refusals are messages, never tracebacks."""
+    _need_stores(stores)
+    try:
+        return fn(*a)
+    except Exception as e:
+        if type(e).__name__ in ("Refused", "RefError", "LayoutRefused", "SchemaRefused") or \
+                type(e).__module__.split(".")[0] in ("psycopg", "sqlite3"):  # the database refused or isn't there
+            raise SystemExit(f"keys: {type(e).__name__ if type(e).__name__ != 'Refused' else 'refused'}: {e}") from None
+        raise
+
+
+def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, out, stderr, stores=None) -> int:
     try:
         if cmd == "init":
             params = _kdf_params(rest)
@@ -1110,12 +1173,52 @@ def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, 
             kf.save()
             out.write(f"Slot {rest[0]} removed.\n")
             return 0
+        if cmd == "rotate" and "--reencrypt" in rest:
+            f = _flags(rest, ("--space",), ("--reencrypt",))
+            if "--space" not in f:
+                raise SystemExit(KEYS_USAGE)
+            _need_stores(stores)
+            mk = _master_key(kf, source, prompt, out)
+            sk = kf.space_keys(mk, f["--space"])
+            return _store_cmd(stores, lambda: stores.reencrypt(f["--space"], sk, out))
+        if cmd == "seal":
+            f = _flags(rest, ("--space",), ("--dry-run", "--purge-plain"))
+            if "--space" not in f or ("--dry-run" in f and "--purge-plain" in f):
+                raise SystemExit(KEYS_USAGE)
+            _need_stores(stores)
+            mk = _master_key(kf, source, prompt, out)
+            sk = kf.space_keys(mk, f["--space"])
+            return _store_cmd(stores, lambda: stores.seal(f["--space"], sk, lambda sp: kf.space_keys(mk, sp),
+                                                          "--dry-run" in f, "--purge-plain" in f, out))
+        if cmd == "retire":
+            f = _flags(rest, ("--space", "--dek"), ())
+            if set(f) != {"--space", "--dek"} or not f["--dek"].isdigit():
+                raise SystemExit(KEYS_USAGE)
+            space, n = f["--space"], int(f["--dek"])
+            _need_stores(stores)
+            mk = _master_key(kf, source, prompt, out)
+            sk = kf.space_keys(mk, space)
+            if n not in sk.numbers:
+                raise SystemExit(f"keys: space {space} has no data key {n}")
+            if n == sk.current:
+                raise SystemExit(f"keys: data key {n} is the one space {space} writes with: rotate first (keys rotate "
+                                 f"--space {space}), re-encrypt (keys rotate --space {space} --reencrypt), then retire it")
+            use = _store_cmd(stores, lambda: stores.dek_use(space, sk))
+            if use.get(n):
+                raise SystemExit(f"keys: {use[n]} row(s) of space {space} are still sealed under data key {n}: run "
+                                 f"`serve.py keys rotate --space {space} --reencrypt` first; nothing changed")
+            kf.retire_dek(mk, space, n)
+            kf.save()
+            out.write(f"Data key {n} of space {space} is gone from {path}: no row of the store names it. A backup of the "
+                      "store from before the re-encryption can't be opened with this keys.json any more (one with an "
+                      "older keys.json backup still can: delete those too if that was the point).\n")
+            return 0
         if cmd == "rotate" and len(rest) == 2 and rest[0] == "--space":
             mk = _master_key(kf, source, prompt, out)
             n = kf.rotate_dek(mk, rest[1])
             kf.save()
             out.write(f"Space {rest[1]} writes with data key {n} from now on; rows sealed before stay readable with the "
-                      "older keys. Re-encrypting them comes in a later version.\n")
+                      f"older keys. `serve.py keys rotate --space {rest[1]} --reencrypt` seals them again under it.\n")
             return 0
         if cmd == "rotate" and rest == ["--master"]:
             if _serves(kf, source):
@@ -1136,8 +1239,6 @@ def _cli(cmd: str, rest: list, path: Path, sealed_spaces: list, source, prompt, 
             _show_recovery(out, *shown)
             _give_source(kf, source, new, out, stderr)
             return 0
-        if cmd == "rotate" and "--reencrypt" in rest:
-            raise SystemExit("keys: --reencrypt comes in a later version; old rows stay readable with their own data key")
         stderr.write(KEYS_USAGE)
         return 2
     except CryptoError as e:

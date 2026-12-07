@@ -142,6 +142,46 @@ class MemoryRows:
                 if (l["from_kind"], l["from_tag"]) == (kind, tag) or (l["to_kind"], l["to_tag"]) == (kind, tag)]
         return sorted(rows, key=lambda l: (l["created_at"], l["tag"]))
 
+    # -- every row, for a copy, a check or a re-encryption (ref_seal.py) --
+    def all_rows(self, table):
+        if table == "ref_entries":
+            return [dict(r) for _, r in sorted(self.entries.items())]
+        if table == "ref_history":
+            return [dict(h[v]) for k, h in sorted(self.history.items()) for v in sorted(h)]
+        return [dict(l) for _, l in sorted(self.links.items())]
+
+    def dek_use(self) -> dict:
+        c = collections.Counter(r["dek"] for t in RESEALED for r in self.all_rows(t))
+        return dict(c)
+
+    def stale(self, table, current, n):
+        return [r for r in self.all_rows(table) if r["dek"] != current][:n]
+
+    def reseal(self, table, old, new) -> bool:
+        where = {"ref_entries": self.entries, "ref_links": self.links}.get(table)
+        if table == "ref_history":
+            where = self.history.get((old["kind"], old["tag"]), {})
+            key = old["version"]
+        else:
+            key = (old["kind"], old["tag"]) if table == "ref_entries" else old["tag"]
+        cur = where.get(key)
+        if not cur or any(cur[k] != old[k] for k in RESEALED[table]["match"]):
+            return False
+        cur.update(new)
+        return True
+
+
+# What a re-encryption rewrites in each table: the row is found by its key columns and must still hold what was read
+# (match), so a row another writer changed meanwhile is left alone; then its DEK number and ciphertexts change.
+RESEALED = {
+    "ref_entries": {"key": ("kind", "tag"), "match": ("version", "state", "dek", "head", "body"), "blobs": ("head", "body"),
+                    "cols": "kind, tag, state, version, verified_at, created_at, updated_at, dek, head, body"},
+    "ref_history": {"key": ("kind", "tag", "version"), "match": ("dek", "sealed"), "blobs": ("sealed",),
+                    "cols": "kind, tag, version, dek, sealed, changed_at"},
+    "ref_links": {"key": ("tag",), "match": ("dek", "sealed"), "blobs": ("sealed",),
+                  "cols": "tag, from_kind, from_tag, to_space, to_kind, to_tag, dek, sealed, created_at"},
+}
+
 
 class _Conflict(Exception):
     """An insert met a row of the same key: another writer created the entry first."""
@@ -307,6 +347,31 @@ class _SqlTx:
             (kind, tag, kind, tag)).fetchall()]
 
 
+    # -- every row, for a copy, a check or a re-encryption (ref_seal.py) --
+    def all_rows(self, table):
+        t = RESEALED[table]
+        return [self._row(r) for r in self._x(f"SELECT {t['cols']} FROM {table} ORDER BY {', '.join(t['key'])}").fetchall()]
+
+    def dek_use(self) -> dict:
+        out = collections.Counter()
+        for table in RESEALED:
+            for r in self._x(f"SELECT dek, count(*) AS n FROM {table} GROUP BY dek").fetchall():
+                out[dict(r)["dek"]] += dict(r)["n"]
+        return dict(out)
+
+    def stale(self, table, current, n):
+        t = RESEALED[table]
+        return [self._row(r) for r in self._x(f"SELECT {t['cols']} FROM {table} WHERE dek <> ? ORDER BY {', '.join(t['key'])} "
+                                              "LIMIT ?", (current, int(n))).fetchall()]
+
+    def reseal(self, table, old, new) -> bool:
+        t = RESEALED[table]
+        sets = ["dek"] + list(t["blobs"])
+        where = list(t["key"]) + list(t["match"])
+        sql = f"UPDATE {table} SET {', '.join(c + '=?' for c in sets)} WHERE {' AND '.join(c + '=?' for c in where)}"
+        return self._x(sql, (*[new[c] for c in sets], *[old[c] for c in where])).rowcount == 1
+
+
 class SqliteRows:
     """One file, as SqliteStore keeps it: private from the first byte, WAL, BEGIN IMMEDIATE for a writer."""
 
@@ -437,7 +502,8 @@ class SealedStore:
                 return
             if layout != LAYOUT:
                 raise LayoutRefused(500, f"space {self.space} is configured as sealed, but its store is a plain one: "
-                                         "sealing an existing store comes in a later version; until then mark it unencrypted")
+                                         f"with the hub stopped, seal it with `serve.py keys seal --space {self.space}` "
+                                         "(ADMIN.md, \"Sealing a plain store\"), or mark the space unencrypted")
             have = t.get_meta()
         if have.get("space") != self.space:
             raise LayoutRefused(500, f"this sealed store belongs to space {have.get('space')!r}, not {self.space}: "
@@ -642,6 +708,125 @@ class SealedStore:
                 raise ref_crypt().CryptoError("a sealed history row doesn't match its place")
             out.append(d)
         return out
+
+    # -- the whole store at once: sealing a plain store, checking it, re-encrypting (ref_seal.py) --
+
+    def restore(self, entries: list, history: list, links: list) -> None:
+        """Write a plain store's rows into this empty one, sealed under the current data key, every clear value kept as it
+        was: versions, states, the three timestamps, history rows whole with their changed_at, links with their
+        created_at and the space their far end lives in. No check_entry and no 409 rules: this copies what a store
+        already accepted. entries: ref.py rows (datetimes aware); history: {kind, id, version, row, changed_at};
+        links: {from, rel, to, source, created_at, to_space}."""
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
+        sk = self._sk()
+        with self.db.tx(write=True) as t:
+            if t.dek_use():
+                raise RefError(409, "this sealed store isn't empty: a copy goes only into a new one")
+            for e in entries:
+                tag = sk.tag("entry", e["kind"], e["id"])
+                dek, h, b = self._seal_entry(sk, e["kind"], tag, e["version"], e["state"], e)
+                t.insert_entry({"kind": e["kind"], "tag": tag, "state": e["state"], "version": e["version"],
+                                "verified_at": e["verified_at"], "created_at": e["created_at"], "updated_at": e["updated_at"],
+                                "dek": dek, "head": h, "body": b})
+            for h in history:
+                tag = sk.tag("entry", h["kind"], h["id"])
+                dek, sealed = sk.seal(json.dumps(h["row"], ensure_ascii=False).encode(), "ref_history", "sealed", h["kind"], tag,
+                                      h["version"], "", (_us(h["changed_at"]),))
+                t.add_history({"kind": h["kind"], "tag": tag, "version": h["version"], "dek": dek, "sealed": sealed,
+                               "changed_at": h["changed_at"]})
+            for l in links:
+                fk, _, fi = l["from"].partition("/")
+                tk, _, ti = l["to"].partition("/")
+                row = {"tag": sk.tag("link", l["from"], l["rel"], l["to"]), "from_kind": fk, "from_tag": sk.tag("entry", fk, fi),
+                       "to_space": l["to_space"], "to_kind": tk, "to_tag": sk.tag("entry", tk, ti), "created_at": l["created_at"]}
+                row["dek"], row["sealed"] = sk.seal(
+                    json.dumps({"from": l["from"], "rel": l["rel"], "to": l["to"], "source": l["source"] or {}},
+                               ensure_ascii=False).encode(), "ref_links", "sealed", fk, row["tag"], 0, "", self._link_extra(row))
+                t.upsert_link(row)
+
+    def dump(self) -> dict:
+        """Every row opened, nothing from the cache: {"entries": {(kind, id): entry with datetimes}, "history": {(kind, id,
+        version): (row, changed_at)}, "links": {(from, rel, to): {source, created_at, to_space}}}. Each ciphertext is
+        authenticated against its place, and each id against its tag, as a get, a versions and a link read do."""
+        sk = self._sk()
+        with self.db.tx() as t:
+            ents, hist, links = t.all_rows("ref_entries"), t.all_rows("ref_history"), t.all_rows("ref_links")
+        out, ids = {"entries": {}, "history": {}, "links": {}}, {}
+        for r in ents:
+            head = self._head(sk, r)
+            ids[(r["kind"], r["tag"])] = head["id"]
+            out["entries"][(r["kind"], head["id"])] = self._entry(r, head, self._body(sk, r))
+        for h in hist:
+            id_ = ids.get((h["kind"], h["tag"]))
+            d = json.loads(sk.unseal(h["sealed"], h["dek"], "ref_history", "sealed", h["kind"], h["tag"], h["version"], "",
+                                     (_us(h["changed_at"]),)))
+            if id_ is None or (d.get("kind"), d.get("id"), d.get("version")) != (h["kind"], id_, h["version"]):
+                raise ref_crypt().CryptoError("a sealed history row doesn't match its place")
+            out["history"][(h["kind"], id_, h["version"])] = (d, _ts(h["changed_at"]))
+        for l in links:
+            d = self._link(sk, l)
+            out["links"][(d["from"], d["rel"], d["to"])] = {"source": d["source"], "created_at": _ts(l["created_at"]),
+                                                            "to_space": l["to_space"]}
+        return out
+
+    def dek_use(self) -> dict:
+        """How many rows (entries, history rows and links together) name each data key: {dek number: rows}."""
+        with self.db.tx() as t:
+            return t.dek_use()
+
+    def _reopen(self, sk, table, r) -> dict:
+        """A row's plaintexts, opened under the data key it names, its place checked as a read checks it."""
+        if table == "ref_entries":
+            times = self._times(r)
+            head = sk.unseal(r["head"], r["dek"], table, "head", r["kind"], r["tag"], r["version"], r["state"], times)
+            if sk.tag("entry", r["kind"], json.loads(head)["id"]) != r["tag"]:
+                raise ref_crypt().CryptoError("a sealed row's id doesn't match its tag")
+            return {"head": head, "body": sk.unseal(r["body"], r["dek"], table, "body", r["kind"], r["tag"], r["version"],
+                                                     r["state"], times)}
+        if table == "ref_history":
+            return {"sealed": sk.unseal(r["sealed"], r["dek"], table, "sealed", r["kind"], r["tag"], r["version"], "",
+                                        (_us(r["changed_at"]),))}
+        self._link(sk, r)  # its tags checked against what it says
+        return {"sealed": sk.unseal(r["sealed"], r["dek"], table, "sealed", r["from_kind"], r["tag"], 0, "", self._link_extra(r))}
+
+    def _reseal(self, sk, table, r, plain: dict) -> dict:
+        new = {}
+        for col, text in plain.items():
+            if table == "ref_entries":
+                n, new[col] = sk.seal(text, table, col, r["kind"], r["tag"], r["version"], r["state"], self._times(r))
+            elif table == "ref_history":
+                n, new[col] = sk.seal(text, table, col, r["kind"], r["tag"], r["version"], "", (_us(r["changed_at"]),))
+            else:
+                n, new[col] = sk.seal(text, table, col, r["from_kind"], r["tag"], 0, "", self._link_extra(r))
+            new["dek"] = n
+        # Opened again before it is written: a row is never replaced by one that doesn't open.
+        if self._reopen(sk, table, {**r, **new}) != plain:
+            raise ref_crypt().CryptoError("a re-sealed row doesn't open to what it held")
+        return new
+
+    def reencrypt(self, batch: int = 200, progress=None) -> dict:
+        """Seal again, under the current data key, every row (entries, history rows, links) still sealed under an older
+        one, a batch per transaction, so an interrupted run loses nothing and the next run goes on from there. A row is
+        rewritten only if it still holds what was read (another writer's newer row is already under the current key and
+        is left alone). Returns {"rewritten": n, "left": rows still under an older key when a pass made no progress}."""
+        if self.read_only:
+            raise RefError(403, READ_ONLY_MSG)
+        sk = self._sk()
+        done = 0
+        for table in RESEALED:
+            while True:
+                with self.db.tx(write=True) as t:
+                    rows = t.stale(table, sk.current, batch)
+                    n = sum(t.reseal(table, r, self._reseal(sk, table, r, self._reopen(sk, table, r))) for r in rows)
+                done += n
+                if progress:
+                    progress(table, n)
+                if not rows or n == 0:
+                    break
+        self.drop_cache()
+        left = sum(v for k, v in self.dek_use().items() if k != sk.current)
+        return {"rewritten": done, "left": left}
 
     def rows_of(self, clear: list, sk, t) -> list:
         """Entries for clear rows: from the cache at their version, else fetched and opened (a decision's head only)."""

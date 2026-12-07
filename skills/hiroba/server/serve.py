@@ -217,7 +217,8 @@ def cli_keys(argv: list) -> int:
     if config.SPACES_ERROR:
         sys.exit(f"keys: {config.SPACES_ERROR}")
     source = refcrypt.source_from_spec(config.ENCRYPTION["key"]) if config.ENCRYPTION.get("key") else None
-    return refcrypt.cli(argv, config.KEYS_FILE, config.sealed_spaces(), source, sys.stdin, sys.stdout, sys.stderr)
+    return refcrypt.cli(argv, config.KEYS_FILE, config.sealed_spaces(), source, sys.stdin, sys.stdout, sys.stderr,
+                        refs.maintenance())
 
 if __name__ == "__main__":
     if sys.argv[1:] in (["--help"], ["-h"]):
