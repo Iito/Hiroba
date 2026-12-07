@@ -373,6 +373,9 @@ class Handler(BaseHTTPRequestHandler):
     # Reads that agents make as well as the pages, so a key or a signed-in browser. The agent API (AGENT_PATHS and
     # the reference) is in this class too; its handlers then hold it to the key where only an agent may act.
     SHARED_GETS = {"/api/settings", "/api/update", "/api/listening", "/api/sha"}
+    # Reads for the reviewer alone: a signed-in browser, or a program on the hub's own machine (board.py metrics there).
+    # An agent key never opens them: the numbers say how the reviewer works.
+    REVIEWER_GETS = {"/api/metrics"}
 
     def browser_ok(self) -> bool:
         """A browser the reviewer signed in. A hub with no passcode has no one to sign in, so only this machine
@@ -387,6 +390,12 @@ class Handler(BaseHTTPRequestHandler):
         /login, anything else gets 401."""
         if path in self.OPEN_PATHS or (get and path.startswith("/_static/")):
             return True
+        if path in self.REVIEWER_GETS:
+            if get and (self.browser_ok() or self.is_local()):
+                return True
+            self.send(403, b"Only the signed-in reviewer, or the hub's own machine, can read this: an agent key does not.",
+                      "text/plain")
+            return False
         shared = is_agent_path(path) or (get and path in self.SHARED_GETS)
         if shared and config.DEV and self.is_local():
             # A dev hub answers no agent: not even this machine's own, which with no passcode would pass as the
@@ -526,6 +535,14 @@ class Handler(BaseHTTPRequestHandler):
             if code == 302:
                 return self.send(302, b"", "text/plain", {"Location": where})
             return self.send(code, body)
+        if url.path == "/api/metrics":  # admit() let only the reviewer or this machine in
+            try:
+                days = float(urllib.parse.parse_qs(url.query).get("days", ["30"])[0])
+            except ValueError:
+                days = -1
+            if not 0 < days <= 3650:
+                return self.send(400, b"bad request: days is a number from 1 to 3650", "text/plain")
+            return self.send_json(200, metrics.report(days))
         if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
             if not self.token_ok():
                 return

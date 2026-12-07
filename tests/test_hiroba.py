@@ -2012,7 +2012,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(msgs, list(range(msgs[0], 20)))
         self.assertGreater(len(msgs), 3)
 
-    def test_metrics_switch_off_stops_writing(self):
+    def test_metrics_switch_off_stops_writing_and_reading_still_works(self):
         ml = self.s.metrics.metricslog
         self.assertTrue(self.s.load_settings()["features"]["metrics"])  # on by default
         self.assertIn("Wait-time metrics", self.call("GET", "/settings/features")[1])
@@ -2021,6 +2021,9 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(ml.log(self.tmp, "hub.stop"))
         self.s.metrics.note_view("slack/[reply] fix.md", "0" * 64)
         self.assertEqual([e["ev"] for e in self.metric_events()], ["hub.start"])
+        d = self.api("/api/metrics?days=7")
+        self.assertFalse(d["logging"])
+        self.assertEqual(d["metrics_from"], self.metric_events()[0]["ts"])
         self.call("POST", "/api/settings", {"features": {"metrics": True}})
         self.assertTrue(ml.log(self.tmp, "hub.stop"))
 
@@ -2056,6 +2059,10 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(e["sha"], self.log()[1]["sha"])
         raw = (self.tmp / ".review" / "metrics.jsonl").read_text()
         self.assertNotIn("secret", raw)
+        # The reader: a click counts once, at its first pickup; the direct message and the broadcast's one reader.
+        d = self.s.metrics.report(30)
+        self.assertEqual((d["click_to_pickup"]["count"], d["message_to_pickup"]["count"], d["broadcast_to_pickup"]["count"]),
+                         (2, 1, 1))
         # /api/inbox moves the message cursor the same way.
         self.s.post_message({"id": b, "name": "beta"}, {"id": a, "name": "alpha"}, "hi")
         self.api("/api/inbox?as=alpha&after=2&timeout=0")  # its first cursor since the reset above
@@ -2110,6 +2117,8 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("POST", "/api/decision", {"path": dec, "action": "rejected", "note": "secret", "sha": self.sha(dec)})[0], 409)
         self.assertEqual([(e["path"], e["action"]) for e in self.metric_events("click.refused")], [(dec, "rejected")])
         self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
+        d = self.s.metrics.report(1)
+        self.assertEqual((d["overtaken"]["stale_clicks"], d["overtaken"]["refused_clicks"]), (1, 1))
 
     def test_metrics_session_state_blocker_and_claim_changes(self):
         self.s.config.TOKEN = "secret-abc"
@@ -2153,6 +2162,7 @@ class HirobaTest(unittest.TestCase):
         self.s.metrics._EXPIRED.clear()  # a restarted hub logs the same run-out claim again: the reader keeps one
         self.s.metrics.scan_claims(time.time())
         self.assertEqual(len(self.metric_events("claim.expired")), 3)
+        self.assertEqual(self.s.metrics.report(1)["claims"], {"taken": 3, "refused": 1, "released": 1, "expired": 2})
         self.assertNotIn("secret", (self.tmp / ".review" / "metrics.jsonl").read_text())
 
     def test_metrics_periods_with_no_agent_listening(self):
@@ -2172,11 +2182,95 @@ class HirobaTest(unittest.TestCase):
         iso = m.metricslog.iso
         self.assertEqual(got, [("listen.none", iso(1000)), ("listen.back", iso(1010)), ("listen.none", iso(1080)),
                                ("listen.back", iso(1100)), ("listen.none", iso(1210)), ("listen.back", iso(1500))])
+        d = m.compute([], [], self.metric_events(), 2000, 1)
+        self.assertEqual((d["no_listener"]["total_s"], d["no_listener"]["periods"]["count"], d["no_listener"]["now"]), (320, 3, False))
         # A real long poll ends a period the same way.
         L.clear()
         m.listen_check(now=time.time() - 5)
         self.api("/api/wait?after=0&timeout=0")
         self.assertEqual(self.metric_events()[-1]["ev"], "listen.back")
+
+    def test_metrics_api_is_for_the_reviewer_or_this_machine_never_an_agent_key(self):
+        self.assertEqual(self.call("GET", "/api/metrics")[0], 200)  # board.py metrics on the hub's own machine
+        self.s.config.TOKEN = "secret-abc"
+        key = {"Authorization": "Bearer secret-abc"}
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6", headers=key)[0], 403)
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6")[0], 403)
+        cookie = self.signed_in()
+        self.assertEqual(self.call("GET", "/api/metrics?days=7", ip="10.0.0.6", headers=cookie)[0], 200)
+        self.assertEqual(self.call("GET", "/api/metrics", headers=self.PAGE_FETCH)[0], 403)  # this machine's browser, signed out
+        self.assertEqual(self.call("GET", "/api/metrics", headers={**self.PAGE_FETCH, **cookie})[0], 200)
+        self.assertEqual(self.call("GET", "/api/metrics", headers=key)[0], 200)  # a program here, key or not
+        self.assertEqual(self.call("GET", "/api/metrics", ip="10.0.0.6", headers={**self.PROXY, "X-Real-IP": "127.0.0.1"})[0]
+                         if hasattr(self, "PROXY") else 403, 403)
+        self.assertEqual(self.call("POST", "/api/metrics", {}, ip="10.0.0.6", headers=cookie)[0], 403)
+        for q in ("days=0", "days=x", "days=-3", "days=5000"):
+            self.assertEqual(self.call("GET", "/api/metrics?" + q)[0], 400, q)
+
+    def test_metrics_numbers_are_count_median_and_p90_per_wait(self):
+        iso = self.s.metrics.metricslog.iso
+        T = datetime(2026, 12, 1, 12, 0).timestamp()
+        at = lambda s: iso(T + s)
+        versions = [{"ts": at(0), "path": "A", "sha": "a1"}, {"ts": at(600), "path": "A", "sha": "a2"},
+                    {"ts": at(100), "path": "B", "sha": "b1"}, {"ts": at(0), "path": "C", "sha": "c1"},
+                    {"ts": at(70), "path": "C", "sha": "c2"}, {"ts": iso(T - 3 * 86400), "path": "Old", "sha": "o1"},
+                    {"ts": at(-500), "path": "A", "sha": "a0"}]  # an earlier card under A's name, gone at -10
+        decisions = [{"ts": at(300), "path": "A", "action": "refresh", "note": "", "sha": "a1"},
+                     {"ts": at(900), "path": "A", "action": "accepted", "note": "", "sha": "a2"},
+                     {"ts": at(200), "path": "B", "action": "asked", "note": "why?", "sha": "b1"},
+                     {"ts": at(800), "path": "B", "action": "chose", "note": "a", "sha": "b2"},
+                     {"ts": at(850), "path": "B", "item": "F1", "action": "verdict", "note": "fix", "sha": "f"},
+                     {"ts": iso(T - 3 * 86400 + 60), "path": "Old", "action": "accepted", "note": "", "sha": "o1"}]
+        ev = lambda s, name, **f: {"ts": at(s), "ev": name, **f}
+        events = [ev(-10, "card.gone", path="A", sha="a0"), ev(500, "card.post", path="B", sha="b2"), ev(60, "card.view", path="A", sha="a1"),
+                  ev(520, "card.view", path="B", sha="b2"), ev(50, "card.view", path="C", sha="c1"),
+                  ev(960, "card.gone", path="A", sha="a2", last="accepted"),
+                  ev(930, "click.pickup", session="s1", line=2, click_ts=at(900), path="A"),
+                  ev(990, "click.pickup", session="s2", line=2, click_ts=at(900), path="A"),
+                  ev(45, "msg.pickup", session="s2", msg=1, msg_ts=at(0), to="direct"),
+                  ev(10, "msg.pickup", session="s1", msg=2, msg_ts=at(0), to="*"),
+                  ev(20, "msg.pickup", session="s2", msg=2, msg_ts=at(0), to="*"),
+                  ev(100, "session.state", session="s1", state="waiting"), ev(160, "session.state", session="s1", state="working"),
+                  ev(200, "session.blocker", session="s1", state="set"), ev(500, "session.blocker", session="s1", state="cleared"),
+                  ev(950, "session.state", session="s2", state="waiting")]
+        d = self.s.metrics.compute(versions, decisions, events, T + 1000, 1)
+        st = lambda n, med, p90: {"count": n, "median": med, "p90": p90}
+        self.assertEqual(d["posted_to_view"], st(3, 50, 60))
+        self.assertEqual(d["posted_to_click"], {"all": st(4, 300, 300), "accepted": st(1, 300, 300), "asked": st(1, 100, 100),
+                                                "chose": st(1, 300, 300), "refresh": st(1, 300, 300)})
+        self.assertEqual(d["click_to_pickup"], st(1, 30, 30))  # the first session to pick it up
+        self.assertEqual(d["message_to_pickup"], st(1, 45, 45))
+        self.assertEqual(d["broadcast_to_pickup"], st(2, 15, 20))
+        self.assertEqual(d["approved_to_gone"], st(1, 60, 60))
+        self.assertEqual(d["asked_to_answer"], st(1, 300, 300))
+        self.assertEqual(d["rounds"], {**st(2, 2, 2), "cards": 2, "rework_share": 0.5})
+        self.assertEqual(d["overtaken"], {"stale_clicks": 0, "refused_clicks": 0, "rewritten_after_view": 1})
+        self.assertEqual(d["sessions"]["s1"], {"waiting_s": 60, "blocked_s": 300, "waiting_now": False, "blocked_now": False})
+        self.assertEqual(d["sessions"]["s2"], {"waiting_s": 50, "blocked_s": 0, "waiting_now": True, "blocked_now": False})
+        self.assertEqual(d["metrics_from"], at(-10))
+        # Before this release there is no metrics log: card to click still comes from the old logs, over any window.
+        old = self.s.metrics.compute(versions, decisions, [], T + 1000, 10)
+        self.assertEqual(old["posted_to_click"]["accepted"]["count"], 2)  # Old's, three days back, and A's
+        self.assertEqual((old["metrics_from"], old["click_to_pickup"]["count"]), (None, 0))
+        self.assertEqual(self.s.metrics.stat([5, 1, 3, 2]), st(4, 2, 5))  # an even count: the middle two averaged
+        text = self.s.board.format_metrics(d)
+        self.assertIn("posted to first click: 4, median 5m, p90 5m", text)
+        self.assertIn("versions before the final click: 2, median 2, p90 2; rejected or update requested: 50%", text)
+        self.assertIn("s2: blocked -", text.replace("blocked 0s", "blocked -"))
+        self.assertIn("waiting 50s (now)", text)
+
+    def test_board_py_metrics_prints_the_hubs_numbers_on_its_own_machine(self):
+        url = self.live()
+        self.s.metrics.metricslog.log(self.tmp, "hub.start")
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_URL": url, "HIROBA_TOKEN": ""}
+        run = lambda *a: subprocess.run([sys.executable, str(SERVER / "board.py"), "metrics", *a], env=env,
+                                        capture_output=True, text=True, timeout=30)
+        out = run("--days", "7")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("Wait times, last 7 days", out.stdout)
+        self.assertIn("posted to first click: none yet", out.stdout)
+        out = run("--json")
+        self.assertEqual(json.loads(out.stdout)["days"], 30)
 
     # ---------- ported from the live server: prod go confirmation, board, claims ----------
 
