@@ -292,15 +292,25 @@ Sealing `personal` makes every space HTTPS only, since every space reads it: the
 9. Start the hub: `docker compose -f container/compose.yml start hiroba`. Check the Reference page over HTTPS, `board.py ref search <something you know>` from an agent machine, and `board.py doctor`.
 10. After a few days of normal use: `docker exec -it hiroba python3 /app/serve.py keys seal --space personal --purge-plain`. Then, as the Postgres superuser, `VACUUM (FULL) pg_catalog.pg_statistic;` and `VACUUM;` in the `hiroba` database (say `docker exec <postgres container> psql -U postgres hiroba -c 'VACUUM (FULL) pg_catalog.pg_statistic' -c 'VACUUM'`). Delete `~/hiroba-before-seal.dump` and every dump taken before the purge once a new `pg_dump` (ciphertext now) is your backup, and `~/drafts.before-main` if it exists and you no longer need it.
 
-If step 8 refuses, nothing changed and the hub still has its plain store: put `"encrypted": false` back (or leave it out) and start the hub, or fix what the message names and run step 8 again. To undo a finished seal before step 10 (what was written since the seal is lost with it): stop the hub, run the swap backwards in one transaction, then take the mark out of the config and start the hub:
+If step 8 refuses, nothing changed and the hub still has its plain store: put `"encrypted": false` back (or leave it out) and start the hub, or fix what the message names and run step 8 again. To undo a finished seal before step 10 (what was written since the seal is lost with it): stop the hub, run the swap backwards in one transaction (as the database's owner: `docker exec -i <postgres container> psql -U hiroba hiroba` and paste it), then take the mark out of the config and start the hub:
 
 ```sql
 BEGIN;
 CREATE SCHEMA hiroba__sealed_public;
-ALTER TABLE public.ref_schema SET SCHEMA hiroba__sealed_public;   -- and ref_meta, ref_entries, ref_links, ref_history
-ALTER TABLE hiroba__plain_public.ref_schema SET SCHEMA public;    -- and ref_entries, ref_links, ref_history
+ALTER TABLE public.ref_schema SET SCHEMA hiroba__sealed_public;
+ALTER TABLE public.ref_meta SET SCHEMA hiroba__sealed_public;
+ALTER TABLE public.ref_entries SET SCHEMA hiroba__sealed_public;
+ALTER TABLE public.ref_links SET SCHEMA hiroba__sealed_public;
+ALTER TABLE public.ref_history SET SCHEMA hiroba__sealed_public;
+ALTER TABLE IF EXISTS hiroba__plain_public.ref_schema SET SCHEMA public;
+ALTER TABLE hiroba__plain_public.ref_entries SET SCHEMA public;
+ALTER TABLE hiroba__plain_public.ref_links SET SCHEMA public;
+ALTER TABLE hiroba__plain_public.ref_history SET SCHEMA public;
+DROP SCHEMA hiroba__plain_public;
 COMMIT;
 ```
+
+The last line matters: a `hiroba__plain_public` left behind, even empty, makes the next seal refuse ("an earlier seal didn't finish"). The sealed copy waits in `hiroba__sealed_public` (ciphertext); `DROP SCHEMA hiroba__sealed_public CASCADE;` once you no longer want it. Sealing again later works as the first time.
 
 ### Session pages
 

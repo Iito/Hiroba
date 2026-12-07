@@ -1512,6 +1512,38 @@ class SealMovePgTest(SealMoveContract, unittest.TestCase):
         with self.conn() as c:
             c.execute("UPDATE ref_history SET row = jsonb_set(row, '{version}', '9')")
 
+    def test_the_undo_in_admin_md_puts_the_plain_store_back_and_a_later_seal_works(self):
+        import psycopg
+        sql = re.search(r"To undo a finished seal.*?```sql\n(.*?)```", (SERVER.parent / "ADMIN.md").read_text(), re.S).group(1)
+        _, _, kept = ref_seal.pg_names(self.SCHEMA)
+        aside = "hiroba__sealed_" + self.SCHEMA
+        sql = sql.replace("hiroba__plain_public", kept).replace("hiroba__sealed_public", aside)
+        sql = sql.replace("public.", f"{self.SCHEMA}.").replace("SCHEMA public;", f"SCHEMA {self.SCHEMA};")
+        self.assertNotIn("public", sql)
+
+        def drop_aside():
+            with psycopg.connect(PG_URL, autocommit=True) as c:
+                c.execute(f'DROP SCHEMA IF EXISTS "{aside}" CASCADE')
+        drop_aside()
+        self.addCleanup(drop_aside)
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before = self.read_plain_live()
+        self.assertEqual(self.seal()["state"], "sealed")
+        with psycopg.connect(PG_URL, autocommit=True) as c:  # as psql runs it: statement by statement
+            for stmt in (x.strip() for x in sql.split(";")):
+                if stmt:
+                    c.execute(stmt)
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.read_plain_live(), before)
+        self.assertEqual(self.raw_kept(), b"")
+        with self.conn() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (kept,)).fetchone())
+        self.make_plain().put("fact", "after-undo", "Written after the undo")
+        r = self.seal()  # sealing again works, and takes what was written meanwhile
+        self.assertEqual(r["state"], "sealed")
+        self.assertEqual(self.sealed_live().get("fact", "after-undo")["title"], "Written after the undo")
+
     def test_the_purge_leaves_no_plaintext_in_postgres_statistics_and_analyzes_the_sealed_tables(self):
         import psycopg
         st = self.make_plain()
