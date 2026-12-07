@@ -391,6 +391,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in self.OPEN_PATHS or (get and path.startswith("/_static/")):
             return True
         if path in self.REVIEWER_GETS:
+            if get and config.DEV and self.is_local():  # a dev hub answers no agent or program, as for the agent API
+                self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+                return False
             if get and (self.browser_ok() or self.is_local()):
                 return True
             self.send(403, b"Only the signed-in reviewer, or the hub's own machine, can read this: an agent key does not.",
@@ -540,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
                 days = float(urllib.parse.parse_qs(url.query).get("days", ["30"])[0])
             except ValueError:
                 days = -1
-            if not 0 < days <= 3650:
+            if not 1 <= days <= 3650:  # also refuses nan and inf
                 return self.send(400, b"bad request: days is a number from 1 to 3650", "text/plain")
             return self.send_json(200, metrics.report(days))
         if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
@@ -819,9 +822,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
-            if path == "/api/decision":  # metrics: a click the card's rewrite overtook (no note, no text)
-                metrics.log("click.stale", path=rel.as_posix(), sha=str(body.get("sha") or "")[:64], now_sha=sha(data),
-                            action=str(body.get("action") or "")[:16], by="reviewer")
+            if path == "/api/decision" and body.get("action") in SIGNAL and SHA_HEX.fullmatch(str(body.get("sha") or "")):
+                # metrics: a click the card's rewrite overtook. Only a known action and a real sha: both come from the
+                # request, so anything else could be text.
+                metrics.log("click.stale", path=rel.as_posix(), sha=body["sha"], now_sha=sha(data), action=body["action"],
+                            by="reviewer")
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
             bad = self.report_click(rel, data, body["action"], note)
@@ -908,8 +913,9 @@ class Handler(BaseHTTPRequestHandler):
         if action == "verdict" and note.split("|", 1)[0].strip().lower() not in VERDICT_WORDS:
             return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
         if body.get("sha") != fin["sha"]:
-            metrics.log("click.stale", path=rel.as_posix(), item=item, sha=str(body.get("sha") or "")[:64], now_sha=fin["sha"],
-                        action=action, by="reviewer")
+            if SHA_HEX.fullmatch(str(body.get("sha") or "")):  # the action is checked above; the sha must be one too
+                metrics.log("click.stale", path=rel.as_posix(), item=item, sha=body["sha"], now_sha=fin["sha"], action=action,
+                            by="reviewer")
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
         if not record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"], once=action == "verdict"):
             metrics.log("click.refused", path=rel.as_posix(), item=item, sha=fin["sha"], action=action, by="reviewer")

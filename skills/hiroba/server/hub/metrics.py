@@ -11,6 +11,7 @@ version can group the same lines by reviewer, agent or space later. report() loa
 Layer: config -> store -> messages -> metrics (store and messages names are imported at call time)."""
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import threading
@@ -123,34 +124,60 @@ def note_post(rel: str, digest: str, session: str = "") -> None:
         pass
 
 
+def _walk_cards():
+    """(rel, path) of every visible .md card, never entering a dot folder (.review, its versions, .sessions...)."""
+    import os
+    for top, dirs, files in os.walk(ROOT):
+        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        for name in files:
+            if name.endswith(".md") and not name.startswith("."):
+                full = os.path.join(top, name)
+                yield os.path.relpath(full, ROOT).replace(os.sep, "/"), full
+
+
+def _last_actions() -> dict:
+    """{path: the last card-wide click action on it}, from one read of decisions.jsonl."""
+    out = {}
+    for e in metricslog.lines(DECISIONS):
+        if not e.get("item") and e.get("action") in SIGNAL and isinstance(e.get("path"), str):
+            out[e["path"]] = e["action"]
+    return out
+
+
 def scan_cards() -> None:
     """One pass over the cards. A version the hub has not logged yet (not in versions.jsonl, not posted over the
     API) is logged as card.seen: an agent that writes the file itself is seen here, within EVERY seconds. A card
-    whose file is gone (sent, handled or removed) is logged as card.gone with its last sha and last card-wide
-    action. Its time is when this scan noticed, so it is an upper bound: the file went within the last EVERY s."""
-    from hub.store import _last_version, history, sha, visible
+    whose file is gone (sent, handled or removed) is logged as card.gone with its last sha and the last card-wide
+    action on its path (which may belong to an earlier card of the same name). Its time is when this scan noticed,
+    so it is an upper bound: the file went within the last EVERY s. A file this scan can't read keeps its last
+    entry: an error is not a card going away."""
+    import os
+    from hub.store import _last_version, sha
     cur = {}
-    for f in ROOT.rglob("*.md"):
+    for rel, full in _walk_cards():
+        old = _CARDS.get(rel)
         try:
-            if not visible(f) or not f.is_file():
-                continue
-            rel = f.relative_to(ROOT).as_posix()
-            st = f.stat()
+            st = os.stat(full)
             sig = (st.st_mtime_ns, st.st_size)
-            old = _CARDS.get(rel)
             if old and old[0] == sig:
                 cur[rel] = old
                 continue
-            digest = sha(f.read_bytes())
-            if digest != (old[1] if old else None) and _last_version.get(rel) != digest and _POSTED.get(rel) != digest:
-                log("card.seen", path=rel, sha=digest)
-            cur[rel] = (sig, digest)
+            with open(full, "rb") as fh:
+                digest = sha(fh.read())
+        except FileNotFoundError:
+            continue  # gone between the listing and the read: gone
         except OSError:
+            if old:
+                cur[rel] = old
             continue
+        if digest != (old[1] if old else None) and _last_version.get(rel) != digest and _POSTED.get(rel) != digest:
+            log("card.seen", path=rel, sha=digest)
+        cur[rel] = (sig, digest)
     if _SCANNED[0]:
-        for rel in sorted(set(_CARDS) - set(cur)):
-            last = [h.get("action") for h in history(rel) if not h.get("item") and h.get("action") in SIGNAL]
-            log("card.gone", path=rel, sha=_CARDS[rel][1], last=last[-1] if last else None)
+        gone = sorted(set(_CARDS) - set(cur))
+        last = _last_actions() if gone else {}
+        for rel in gone:
+            log("card.gone", path=rel, sha=_CARDS[rel][1], last=last.get(rel))
             _POSTED.pop(rel, None)
     _CARDS.clear()
     _CARDS.update(cur)
@@ -158,23 +185,26 @@ def scan_cards() -> None:
 
 
 _EXPIRED: set = set()
+_BOOT = [time.time()]  # when this process started: a claim that ran out before it was not seen running out
 
 
 def scan_claims(now: float) -> None:
-    """A claim that ran out and was neither taken over nor released: logged at its own expiry time (exact). Taken
-    over, board.claim logs it; the reader keeps one per claim."""
+    """A claim that ran out while this hub ran and was neither taken over nor released: logged at its own expiry
+    time (exact). One that ran out before the hub started is left alone (a leftover file, logged on every restart
+    otherwise). Taken over, board.claim logs it; the reader keeps one per claim."""
     for f in (ROOT / ".claims").glob("*.json"):
         try:
             c = json.loads(f.read_text())
         except (OSError, ValueError):
             continue
         exp = c.get("expires") if isinstance(c, dict) else None
-        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp > now:
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)) or exp > now or exp < _BOOT[0]:
             continue
         key = (str(c.get("card")), c.get("since"), exp)
         if key not in _EXPIRED:
             _EXPIRED.add(key)
-            log("claim.expired", exp, card=c.get("card"), session=c.get("owner_id") or "", since=c.get("since"))
+            log("claim.expired", exp, session=c.get("owner_id") or "", since=c.get("since"),
+                **metricslog.claim_target(ROOT, str(c.get("card") or "")))
 
 
 # ---------- sessions: heartbeat state transitions ----------
@@ -256,11 +286,18 @@ def watch_once(now: float | None = None) -> None:
         _SCANNED[0] = False
         _DEAF[0] = None
         return
-    for step in (scan_cards, lambda: scan_claims(now), lambda: listen_check(now)):
+    for step in (scan_cards, lambda: scan_claims(now), _sync_beats, lambda: listen_check(now)):
         try:
             step()
         except Exception as e:  # noqa: BLE001 - a full disk or an odd file must not stop the watcher
             print(f"metrics watcher: {type(e).__name__}: {e}", flush=True)
+
+
+def _sync_beats() -> None:
+    """Read the local heartbeat files (sync_sessions, what every board page does), so a local session's state
+    changes are logged within EVERY seconds even when nobody has a page open."""
+    from hub.sessions import sync_sessions
+    sync_sessions()
 
 
 def watcher() -> None:
@@ -274,11 +311,12 @@ def watcher() -> None:
 CLICK_ACTIONS = CLICKS + ("asked",)  # what the reviewer does to a card: not "edited" (a save) or "reopened"
 CLOSING = ("accepted", "rejected", "dismissed", "chose", "read")
 REWORK = ("rejected", "refresh")
+SILENCE = 3 * 86400  # an open blocked or waiting stretch ends this long after the session was last heard from
 
 
 def _t(s) -> float | None:
     try:
-        return datetime.fromisoformat(str(s)).timestamp()
+        return datetime.fromisoformat(s).timestamp()
     except (TypeError, ValueError):
         return None
 
@@ -293,66 +331,114 @@ def stat(vals) -> dict:
     return {"count": n, "median": round(med), "p90": round(v[max(0, math.ceil(0.9 * n) - 1)])}
 
 
-def _intervals(evs: list, start_on, end_on, since: float, now: float) -> tuple:
-    """(durations clipped to [since, now], open at the end) of periods that start at an event start_on(e) is true
-    for and end at the next one end_on(e) is true for. evs is sorted by time."""
-    out, began = [], None
-    for t, e in evs:
-        if began is None and start_on(e):
-            began = t
-        elif began is not None and end_on(e):
-            a, b = max(began, since), min(t, now)
-            if b > a:
-                out.append(b - a)
-            began = None
-            if start_on(e):
-                began = t
-    if began is not None and now > max(began, since):
-        out.append(now - max(began, since))
-    return out, began is not None
+def _closes(e: dict) -> bool:
+    """A click that ends a card's round: a final answer. Not a Not now with a reason (it waits for the answer)."""
+    return e.get("action") in CLOSING and not (e.get("action") == "dismissed" and str(e.get("note") or "").strip())
 
 
-def compute(versions: list, decisions: list, events: list, now: float, days: float) -> dict:
-    """The wait-time numbers over the last `days` days, from parsed lines. Pure: no files, no clock."""
+def compute(versions, decisions, events, now: float, days: float, silence: float = SILENCE) -> dict:
+    """The wait-time numbers over the last `days` days, from parsed lines (any iterables, read once each). Pure: no
+    files, no clock. Events are grouped in one pass; the work after that is per card and per session."""
     since = now - days * 86400
     inside = lambda t: t is not None and since <= t <= now
-    evs = sorted(((_t(e.get("ts")), e) for e in events if isinstance(e, dict)), key=lambda x: x[0] or 0)
-    evs = [(t, e) for t, e in evs if t is not None]
-    by = lambda name: [(t, e) for t, e in evs if e.get("ev") == name]
 
-    # When each version was first known: versions.jsonl (first seen by the hub), a post over the API, a folder scan.
+    # When each version was first known: versions.jsonl (first shown by the hub), a post over the API, a folder scan.
     posted: dict = {}
     for e in versions:
-        t = _t(e.get("ts"))
-        if t is not None and e.get("path") and e.get("sha"):
-            k = (e["path"], e["sha"])
-            posted[k] = min(posted.get(k, t), t)
-    for t, e in by("card.post") + by("card.seen"):
-        if e.get("path") and e.get("sha"):
-            k = (e["path"], e["sha"])
-            posted[k] = min(posted.get(k, t), t)
-    per_path: dict = {}
-    for (p, h), t in posted.items():
-        per_path.setdefault(p, []).append((t, h))
-    for p in per_path:
-        per_path[p].sort()
-    viewed: dict = {}
-    for t, e in by("card.view"):
-        k = (e.get("path"), e.get("sha"))
-        viewed[k] = min(viewed.get(k, t), t)
-    clicks = []
-    for e in decisions:
-        if isinstance(e, dict) and not e.get("item") and e.get("action") in CLICK_ACTIONS and e.get("path"):
+        if isinstance(e, dict) and e.get("path") and e.get("sha"):
             t = _t(e.get("ts"))
             if t is not None:
-                clicks.append((t, e))
-    clicks.sort(key=lambda x: x[0])
+                k = (e["path"], e["sha"])
+                if k not in posted or t < posted[k]:
+                    posted[k] = t
+
+    viewed, gone, picked, direct, bcast = {}, {}, {}, {}, {}
+    sess, lis, claims, seen_exp = {}, [], {}, set()
+    stale = refused = 0
+    first = None
+    for e in events:
+        if not isinstance(e, dict):
+            continue
+        t = _t(e.get("ts"))
+        if t is None:
+            continue
+        if first is None:
+            first = e.get("ts")  # the first line written: when logging began (lines may carry an earlier exact time)
+        ev = e.get("ev")
+        if ev in ("card.post", "card.seen"):
+            if e.get("path") and e.get("sha"):
+                k = (e["path"], e["sha"])
+                if k not in posted or t < posted[k]:
+                    posted[k] = t
+        elif ev == "card.view":
+            k = (e.get("path"), e.get("sha"))
+            if k not in viewed or t < viewed[k]:
+                viewed[k] = t
+        elif ev == "card.gone":
+            gone.setdefault(e.get("path"), []).append(t)
+        elif ev == "click.pickup":
+            k = (e.get("click_ts"), e.get("path"), e.get("sha"), e.get("item"))
+            if k not in picked or t < picked[k]:
+                picked[k] = t
+        elif ev == "msg.pickup":
+            if e.get("to") == "*":
+                k = (e.get("msg"), e.get("msg_ts"), e.get("session"))
+                d = bcast
+            else:
+                k = (e.get("msg"), e.get("msg_ts"))
+                d = direct
+            if k not in d or t < d[k]:
+                d[k] = t
+        elif ev in ("session.state", "session.blocker"):
+            if e.get("session"):
+                sess.setdefault(e["session"], []).append((t, ev == "session.blocker", e.get("state")))
+        elif ev in ("listen.none", "listen.back", "hub.start", "hub.stop"):
+            lis.append((t, ev))
+        elif ev == "click.stale":
+            stale += inside(t)
+        elif ev == "click.refused":
+            refused += inside(t)
+        elif isinstance(ev, str) and ev.startswith("claim.") and inside(t):
+            if ev == "claim.expired":
+                k = (e.get("card") or e.get("key"), e.get("session"), e.get("since"))  # the watcher and a takeover
+                if k in seen_exp:
+                    continue
+                seen_exp.add(k)
+            claims[ev[6:]] = claims.get(ev[6:], 0) + 1
+    log_from = _t(first)
+
+    per_path: dict = {}  # path -> sorted [(t, sha)]
+    for (p, h), t in posted.items():
+        per_path.setdefault(p, []).append((t, h))
+    for lst in per_path.values():
+        lst.sort()
+    for lst in gone.values():
+        lst.sort()
+
+    by_path: dict = {}  # card-wide clicks per path, in time order
     first_click: dict = {}
-    for t, e in clicks:
-        first_click.setdefault((e["path"], e.get("sha")), (t, e["action"]))
-    gone = {}
-    for t, e in by("card.gone"):
-        gone.setdefault(e.get("path"), []).append(t)
+    to_pickup, waiting_pickup = [], 0
+    for e in decisions:
+        if not isinstance(e, dict) or not e.get("path"):
+            continue
+        t = None
+        if e.get("action") in SIGNAL and log_from is not None:  # click to pickup: clicks since logging began
+            t = _t(e.get("ts"))
+            if inside(t) and t >= log_from:
+                got = picked.get((e.get("ts"), e["path"], e.get("sha"), e.get("item")))
+                if got is None:
+                    waiting_pickup += 1
+                elif got >= t:
+                    to_pickup.append(got - t)
+        if e.get("item") or e.get("action") not in CLICK_ACTIONS:
+            continue
+        t = _t(e.get("ts")) if t is None else t
+        if t is None:
+            continue
+        by_path.setdefault(e["path"], []).append((t, e))
+        k = (e["path"], e.get("sha"))
+        if k not in first_click or t < first_click[k][0]:
+            first_click[k] = (t, e["action"])
 
     to_view, to_click, per_action = [], [], {}
     for k, t in posted.items():
@@ -365,132 +451,122 @@ def compute(versions: list, decisions: list, events: list, now: float, days: flo
             to_click.append(d)
             per_action.setdefault(act, []).append(d)
 
-    # A click to the first session that picked it up; a message to its addressee, a broadcast to each reader.
-    picked: dict = {}
-    for t, e in by("click.pickup"):
-        k = (e.get("line"), e.get("click_ts"), e.get("path"))
-        picked[k] = min(picked.get(k, t), t)
-    to_pickup = [t - c for (_l, cts, _p), t in picked.items() if (c := _t(cts)) is not None and inside(c) and t >= c]
-    direct, bcast = {}, {}
-    for t, e in by("msg.pickup"):
-        if e.get("to") == "*":
-            k = (e.get("msg"), e.get("msg_ts"), e.get("session"))
-            bcast[k] = min(bcast.get(k, t), t)
-        else:
-            k = (e.get("msg"), e.get("msg_ts"))
-            direct[k] = min(direct.get(k, t), t)
     msg_pick = lambda d: [t - m for k, t in d.items() if (m := _t(k[1])) is not None and inside(m) and t >= m]
 
-    approved_gone, answered = [], []
-    for t, e in clicks:
-        if not inside(t):
-            continue
-        p = e["path"]
-        if e["action"] in ("accepted", "chose"):
-            later = [g for g in gone.get(p, []) if g >= t]
-            if later:
-                approved_gone.append(later[0] - t)
-        if e["action"] == "asked" or (e["action"] == "dismissed" and str(e.get("note") or "").strip()):
-            nxt = [v for v, h in per_path.get(p, []) if v >= t and h != e.get("sha")]
-            if nxt:
-                answered.append(nxt[0] - t)
+    # Per card: Accept or a pick to gone, a question to the next version, and rounds. A round runs from the card's
+    # previous final click (or its file going away) to the next one, and counts the versions posted in it.
+    approved_gone, answered, rounds = [], [], []
+    rework = 0
+    for p, lst in by_path.items():
+        lst.sort(key=lambda x: x[0])
+        vers = per_path.get(p, [])
+        vts = [v for v, _h in vers]
+        gts = gone.get(p, [])
+        start, sent_back = float("-inf"), False
+        for t, e in lst:
+            a = e["action"]
+            if inside(t):
+                if a in ("accepted", "chose"):
+                    i = bisect.bisect_left(gts, t)
+                    if i < len(gts):
+                        approved_gone.append(gts[i] - t)
+                if a == "asked" or (a == "dismissed" and str(e.get("note") or "").strip()):
+                    for v, h in vers[bisect.bisect_left(vts, t):]:
+                        if h != e.get("sha"):
+                            answered.append(v - t)
+                            break
+            if a in REWORK:
+                sent_back = True
+            if _closes(e):
+                g = bisect.bisect_left(gts, t)
+                begin = max(start, gts[g - 1] if g else float("-inf"))
+                if inside(t):
+                    rounds.append(max(1, bisect.bisect_right(vts, t) - bisect.bisect_right(vts, begin)))
+                    rework += sent_back
+                start, sent_back = t, False
 
-    # Rounds: the versions a card went through before its final click, counted since its file last went away.
-    rounds, rework, finals = [], 0, 0
-    for p in {e["path"] for _t_, e in clicks}:
-        mine = [(t, e) for t, e in clicks if e["path"] == p]
-        closing = [(t, e) for t, e in mine if e["action"] in CLOSING]
-        if not closing or not inside(closing[-1][0]):
-            continue
-        end = closing[-1][0]
-        start = max([g for g in gone.get(p, []) if g < end], default=float("-inf"))
-        n = len([1 for v, _h in per_path.get(p, []) if start < v <= end])
-        rounds.append(max(n, 1))
-        finals += 1
-        if any(e["action"] in REWORK for t, e in mine if start < t <= end):
-            rework += 1
-
-    # Overtaken: clicks the hub refused because the card changed or was already answered; views of a version that
-    # was rewritten before any click on it.
-    stale = len([1 for t, _e in by("click.stale") if inside(t)])
-    refused = len([1 for t, _e in by("click.refused") if inside(t)])
     rewritten = 0
     for (p, h), t in viewed.items():
-        if inside(t) and (p, h) not in first_click and any(v > t and hh != h for v, hh in per_path.get(p, [])):
-            rewritten += 1
+        if inside(t) and (p, h) not in first_click:
+            vers = per_path.get(p, [])
+            if any(hh != h for _v, hh in vers[bisect.bisect_right([v for v, _ in vers], t):]):
+                rewritten += 1
 
     # Per session: time blocked (a blocker set until cleared) and time waiting on the user (heartbeat "waiting").
+    # A stretch also ends when the session ends or is forgotten, and `silence` after it was last heard from.
+    def span(a, b):
+        a, b = max(a, since), min(b, now)
+        return b - a if b > a else 0
+
     sessions: dict = {}
-    sids = {e.get("session") for t, e in evs if e.get("ev") in ("session.state", "session.blocker") and e.get("session")}
-    for sid in sorted(sids):
-        st = [(t, e) for t, e in evs if e.get("session") == sid and e.get("ev") == "session.state"]
-        bl = [(t, e) for t, e in evs if e.get("session") == sid and e.get("ev") == "session.blocker"]
-        wait, wait_open = _intervals(st, lambda e: e.get("state") == "waiting", lambda e: e.get("state") != "waiting",
-                                     since, now)
-        blk, blk_open = _intervals(bl, lambda e: e.get("state") == "set", lambda e: e.get("state") == "cleared",
-                                   since, now)
-        sessions[sid] = {"waiting_s": round(sum(wait)), "blocked_s": round(sum(blk)),
-                         "waiting_now": wait_open, "blocked_now": blk_open}
+    for sid, lst in sess.items():
+        lst.sort(key=lambda x: x[0])
+        cap = min(now, lst[-1][0] + silence)
+        wait = blk = 0.0
+        w0 = b0 = None
+        for t, is_blk, st in lst:
+            if is_blk:
+                if st == "set" and b0 is None:
+                    b0 = t
+                elif st == "cleared" and b0 is not None:
+                    blk += span(b0, t)
+                    b0 = None
+                continue
+            if w0 is not None and st != "waiting":
+                wait += span(w0, t)
+                w0 = None
+            if st == "waiting" and w0 is None:
+                w0 = t
+            if st in ("ended", "forgotten") and b0 is not None:
+                blk += span(b0, t)
+                b0 = None
+        wait_now, blk_now = w0 is not None and cap >= now, b0 is not None and cap >= now
+        if w0 is not None:
+            wait += span(w0, cap)
+        if b0 is not None:
+            blk += span(b0, cap)
+        if wait or blk or wait_now or blk_now or lst[-1][0] >= since:
+            sessions[sid] = {"waiting_s": round(wait), "blocked_s": round(blk), "waiting_now": wait_now,
+                             "blocked_now": blk_now}
 
     # No agent listening: from listen.none to listen.back, or to the hub stopping or starting again.
-    lis = [(t, e) for t, e in evs if e.get("ev") in ("listen.none", "listen.back", "hub.start", "hub.stop")]
-    deaf, deaf_open = _intervals(lis, lambda e: e.get("ev") == "listen.none", lambda e: e.get("ev") != "listen.none",
-                                 since, now)
-
-    claims: dict = {}
-    seen_exp = set()
-    for t, e in evs:
-        ev = e.get("ev", "")
-        if not ev.startswith("claim.") or not inside(t):
-            continue
-        if ev == "claim.expired":
-            k = (e.get("card"), e.get("session"), e.get("since"))  # the watcher and a takeover may both log one
-            if k in seen_exp:
-                continue
-            seen_exp.add(k)
-        claims[ev[6:]] = claims.get(ev[6:], 0) + 1
+    lis.sort(key=lambda x: x[0])
+    deaf, began = [], None
+    for t, ev in lis:
+        if began is None and ev == "listen.none":
+            began = t
+        elif began is not None and ev != "listen.none":
+            if span(began, t):
+                deaf.append(span(began, t))
+            began = None
+    if began is not None and span(began, now):
+        deaf.append(span(began, now))
 
     return {
         "days": days, "since": metricslog.iso(since), "now": metricslog.iso(now),
-        "metrics_from": evs[0][1].get("ts") if evs else None,
+        "metrics_from": first,
         "posted_to_view": stat(to_view),
         "posted_to_click": {"all": stat(to_click), **{a: stat(v) for a, v in sorted(per_action.items())}},
-        "click_to_pickup": stat(to_pickup),
+        "click_to_pickup": {**stat(to_pickup), "not_picked_up": waiting_pickup},
         "message_to_pickup": stat(msg_pick(direct)),
         "broadcast_to_pickup": stat(msg_pick(bcast)),
         "approved_to_gone": stat(approved_gone),
         "asked_to_answer": stat(answered),
-        "rounds": {**stat(rounds), "cards": finals, "rework_share": round(rework / finals, 3) if finals else None},
+        "rounds": {**stat(rounds), "cards": len(rounds), "rework_share": round(rework / len(rounds), 3) if rounds else None},
         "overtaken": {"stale_clicks": stale, "refused_clicks": refused, "rewritten_after_view": rewritten},
         "sessions": sessions,
-        "no_listener": {"total_s": round(sum(deaf)), "periods": stat(deaf), "now": deaf_open},
+        "no_listener": {"total_s": round(sum(deaf)), "periods": stat(deaf), "now": began is not None},
         "claims": claims,
     }
 
 
-def _jsonl(p) -> list:
-    from hub.store import jsonl_lines
-    try:
-        lines = jsonl_lines(p)
-    except OSError:
-        return []
-    out = []
-    for l in lines:
-        try:
-            e = json.loads(l)
-        except ValueError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
-
-
 def report(days: float = 30, now: float | None = None) -> dict:
-    """compute() over this hub's files, with each session's current name."""
+    """compute() over this hub's files, streamed, with each session's current name."""
     import ids
+    from hub.settings import forget_days
     from hub.store import VERSION_LOG
-    out = compute(_jsonl(VERSION_LOG), _jsonl(DECISIONS), metricslog.read(ROOT), time.time() if now is None else now,
-                  days)
+    out = compute(metricslog.lines(VERSION_LOG), metricslog.lines(DECISIONS), metricslog.events(ROOT),
+                  time.time() if now is None else now, days, silence=forget_days() * 86400)
     out["logging"] = metricslog.enabled(ROOT)
     for sid, d in out["sessions"].items():
         try:
