@@ -11,12 +11,22 @@ public struct HubConfig: Equatable {
     public var local: Bool
     /// `web_url`, if set.
     public var web: URL?
+    /// `"https_only": true`: the hub serves this key only over HTTPS (set by hand, or recorded by board.py and the
+    /// hooks when the hub said so). The key then never goes to a plain http:// url on another machine.
+    public var httpsOnly: Bool
 
-    public init(url: URL, token: String, local: Bool, web: URL? = nil) {
+    public init(url: URL, token: String, local: Bool, web: URL? = nil, httpsOnly: Bool = false) {
         self.url = url
         self.token = token
         self.local = local
         self.web = web
+        self.httpsOnly = httpsOnly
+    }
+
+    /// Why the key may not go to `url`, or nil: marked HTTPS only, and a plain http:// url that isn't this Mac.
+    public var clearKeyProblem: String? {
+        guard httpsOnly, !token.isEmpty, url.scheme?.lowercased() != "https", !local else { return nil }
+        return "The hub serves this Mac's key only over HTTPS (\"https_only\" in the config): set \"url\" to its https name"
     }
 
     /// Where Open Inbox, Open Sessions and More… go: `web_url`, else the agents' `url`. Never sent the token.
@@ -39,11 +49,13 @@ public struct HubConfig: Equatable {
         }
         let token = (obj["token"] as? String) ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
+        // JSON true only, as board.py reads it (a 1 isn't true)
+        let strict = (obj["https_only"] as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false
         if let url = try httpURL(obj["url"], key: "url") {
-            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web)
+            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web, httpsOnly: strict)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web)
+        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web, httpsOnly: strict)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.

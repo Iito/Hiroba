@@ -320,22 +320,35 @@ class Handler(BaseHTTPRequestHandler):
         no key, and a hub with no sealed space are let through unchanged."""
         if config.DEV or not config.SPACES_CONF:
             return False
-        sent = self.bearer()
-        if not sent:
-            return False
-        dev = device_for_token(sent)
-        if dev:
-            space = device_space(dev)
-        else:
-            try:
-                shared = bool(config.TOKEN) and hmac.compare_digest(sent, config.TOKEN)
-            except TypeError:  # a non-ASCII bearer: no key of this hub
-                shared = False
-            space = config.BASE_SPACE if shared else None
+        space = self.key_space()
         if space is None or not config.view_sealed(space) or self.tls_or_loopback():
             return False
         self.send(403, self.SEALED_KEY_MSG, "text/plain")
         return True
+
+    def key_space(self) -> str | None:
+        """The space of the key this request sent: a paired machine's, or the base space for the shared token; None
+        for no key or one this hub doesn't know."""
+        sent = self.bearer()
+        if not sent:
+            return None
+        dev = device_for_token(sent)
+        if dev:
+            return device_space(dev)
+        try:
+            shared = bool(config.TOKEN) and hmac.compare_digest(sent, config.TOKEN)
+        except TypeError:  # a non-ASCII bearer: no key of this hub
+            shared = False
+        return config.BASE_SPACE if shared else None
+
+    def https_only_mark(self) -> dict:
+        """{"https_only": true} in a reply to a key this hub serves only over HTTPS (its space is sealed or reads a
+        sealed one), else {}: the client records it beside that key and never sends the key in the clear again, the
+        personal key included (SKILL.md). A hub with nothing sealed, or one in dev mode, answers as before."""
+        if config.DEV or not config.SPACES_CONF:
+            return {}
+        space = self.key_space()
+        return {"https_only": True} if space is not None and config.view_sealed(space) else {}
 
     def bearer(self) -> str:
         auth = self.headers.get("Authorization", "")
@@ -1307,7 +1320,7 @@ class Handler(BaseHTTPRequestHandler):
                                  include_retired=q.get("retired", [""])[0] == "1",
                                  **({"decision_cap": None} if q.get("all", [""])[0] == "1" else {}))
         if path == "/api/ref/index":
-            return self.ref_call(lambda: {**st.index(), "text": ref_index_text(st)})
+            return self.ref_call(lambda: {**st.index(), "text": ref_index_text(st), **self.https_only_mark()})
         versions = path.endswith("/versions")
         kind, id_ = ref_parse(path[len("/api/ref/"):].removesuffix("/versions"))
         if not kind:
@@ -1598,7 +1611,7 @@ class Handler(BaseHTTPRequestHandler):
         sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))
         sessionlog.life(ROOT, rec["id"], True, new="new" in events)   # "reopened" after a leave is a resume
         fold_merged()
-        self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events})
+        self.send_json(200, {**ids.public(ROOT, rec, forget_days=fd), "created": "new" in events, **self.https_only_mark()})
 
     def post_msg(self, body: dict) -> None:
         if not self.token_ok():
@@ -1740,7 +1753,7 @@ class Handler(BaseHTTPRequestHandler):
             if beat["event"] == "UserPromptSubmit":
                 sessionlog.bump(ROOT, rec["id"], "turns")
             fold_merged()
-            return self.send_json(200, {"ok": True, "id": rec["id"], "name": rec.get("name", "")})
+            return self.send_json(200, {"ok": True, "id": rec["id"], "name": rec.get("name", ""), **self.https_only_mark()})
         if path == "/api/status":
             pts = body.get("points") or []
             if not isinstance(pts, list) or not all(isinstance(p, str) for p in pts):

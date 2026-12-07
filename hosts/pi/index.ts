@@ -81,14 +81,55 @@ export const configOf = async (): Promise<{ url: string; token: string; blocked:
     cfg = {};
   }
   const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  if (process.env.HIROBA_TOKEN) return { url, token: process.env.HIROBA_TOKEN, blocked: "", isOwnKey: false };
-  const { space, token } = await spaceKey(cfg, process.cwd());
-  const isOwnKey = token !== "" && space !== "" && space !== "personal";
+  const fromEnv = process.env.HIROBA_TOKEN || "";
+  const { space, token } = fromEnv !== "" ? { space: "", token: fromEnv } : await spaceKey(cfg, process.cwd());
+  const isSpaceKey = token !== "" && space !== "" && space !== "personal";
+  // The personal key (HIROBA_TOKEN included) too, once config.json says "https_only": true (set by hand, or recorded
+  // by board.py or the hooks when the hub said it serves that key only over HTTPS).
+  const isStrict = !isSpaceKey && token !== "" && cfg.https_only === true;
+  const isOwnKey = isSpaceKey || isStrict;
+  const which = isSpaceKey ? `the key of the space ${space}` : "the personal key";
   if (isOwnKey && isClear(url))
-    return { url, token: "", isOwnKey, blocked: `the key of the space ${space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
+    return { url, token: "", isOwnKey, blocked: `${which} goes only over HTTPS or to this machine${isStrict ? ' on this hub ("https_only": true in config.json)' : ""}, and the hub's url is ${url}: set "url" in config.json to the hub's https name` };
   if (isOwnKey && viaProxy(url, process.env))
-    return { url, token: "", isOwnKey, blocked: `the key of the space ${space} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name` };
+    return { url, token: "", isOwnKey, blocked: `${which} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name` };
   return { url, token, blocked: "", isOwnKey };
+};
+
+/** The start of the hub's 403 to a key it serves only over HTTPS (board.py's HTTPS_ONLY_403). */
+export const HTTPS_ONLY_403 = "this key's space is HTTPS only";
+
+/**
+ * Records "https_only": true in config.json, as board.py's mark_https_only does: the hub said it serves the personal key
+ * only over HTTPS (in a reply, or in its 403 to the key sent in the clear), so it is never sent over plain HTTP again.
+ * Every other setting is kept; a new file (mode 600) replaces the old one. false when the file isn't a JSON object or
+ * can't be written: nothing changes then.
+ */
+export const markHttpsOnly = async (): Promise<boolean> => {
+  let path = process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json");
+  try {
+    path = await realpath(path);
+  } catch {
+    /* not there yet: written new */
+  }
+  let cfg: unknown = {};
+  try {
+    const text = await readFile(path, "utf8");
+    cfg = text.trim() === "" ? {} : JSON.parse(text);
+  } catch (e) {
+    if ((e as { code?: string })?.code !== "ENOENT") return false;
+  }
+  if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return false;
+  if ((cfg as Record<string, unknown>)["https_only"] === true) return true;
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    await mkdir(parsePath(path).dir, { recursive: true });
+    await writeFile(tmp, JSON.stringify({ ...cfg, https_only: true }, null, 1), { mode: 0o600 });
+    await rename(tmp, path);
+    return true;
+  } catch {
+    return false;
+  }
 };
 
 /**
@@ -264,12 +305,14 @@ export default function hirobaWake(pi: any): void {
         signal: AbortSignal.timeout(5_000),
         redirect: isOwnKey ? "manual" : "follow", // a space's key never follows a redirect: the key would go along
       });
+      const text = await answer.text().catch(() => "");
       let body: any = null;
       try {
-        body = await answer.json();
+        body = JSON.parse(text);
       } catch {
         body = null;
       }
+      if (!isOwnKey && token !== "" && answer.ok && body?.https_only === true) await markHttpsOnly(); // said safely
       if (answer.ok && typeof body?.id === "string" && ID_RE.test(body.id)) {
         mode = "id";
         id = body.id;
@@ -280,7 +323,10 @@ export default function hirobaWake(pi: any): void {
         }
       } else if (answer.status === 401 || answer.status === 403) {
         // a refusal, not an old hub: stay unknown so the status line says so and it asks again
-        say("hiroba: the inbox refused this machine's key");
+        if (answer.status === 403 && !isOwnKey && token !== "" && text.startsWith(HTTPS_ONLY_403)) {
+          await markHttpsOnly(); // the key went in the clear this once: configOf refuses it from now on
+          say("hiroba: the inbox serves this key only over HTTPS: set \"url\" in config.json to its https name");
+        } else say("hiroba: the inbox refused this machine's key");
       } else if (answer.status >= 400 && answer.status < 500 && !(body !== null && typeof body === "object" && "error" in body)) {
         mode = "legacy";
       }

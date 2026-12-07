@@ -74,6 +74,28 @@ final class HirobaMenuCoreTests: XCTestCase {
             .value(forHTTPHeaderField: "Authorization"))
     }
 
+    func testAKeyMarkedHttpsOnlyNeverGoesToAPlainUrlOnAnotherMachine() async throws {
+        let marked = try config(#"{"url": "http://192.168.11.33:8790", "token": "secret-abc", "https_only": true}"#)
+        XCTAssertTrue(marked.httpsOnly)
+        XCTAssertNotNil(marked.clearKeyProblem)
+        XCTAssertFalse(marked.clearKeyProblem!.contains("secret"))
+        // Refused before any request: a session whose every request is recorded (and fails) sees none.
+        let conf = URLSessionConfiguration.ephemeral
+        conf.protocolClasses = [Recorder.self]
+        Recorder.seen = []
+        guard case .failure(.config(let why)) = await Client.fetch(marked, session: URLSession(configuration: conf)) else {
+            return XCTFail("a key marked https_only was sent to a plain http url")
+        }
+        XCTAssertTrue(why.contains("https"))
+        XCTAssertEqual(Recorder.seen, [])
+        XCTAssertNil(try config(#"{"url": "https://hub.example.jp", "token": "k", "https_only": true}"#).clearKeyProblem)
+        XCTAssertNil(try config(#"{"url": "http://127.0.0.1:8790", "token": "k", "https_only": true}"#).clearKeyProblem)
+        XCTAssertNil(try config(#"{"port": 8790, "token": "k", "https_only": true}"#).clearKeyProblem)
+        // Not marked (or not JSON true): as before.
+        XCTAssertNil(try config(#"{"url": "http://192.168.11.33:8790", "token": "k"}"#).clearKeyProblem)
+        XCTAssertNil(try config(#"{"url": "http://192.168.11.33:8790", "token": "k", "https_only": 1}"#).clearKeyProblem)
+    }
+
     func testEachRefusalSaysWhatToDo() throws {
         XCTAssertEqual(Client.decode(status: 401, body: Data()), .failure(.unauthorized))
         XCTAssertEqual(Client.decode(status: 403, body: Data()), .failure(.forbidden))
@@ -149,4 +171,16 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(h.log.path, "/Users/u/.local/share/hiroba/serve.log")
         XCTAssertFalse(LocalHub(home: dir).installed)
     }
+}
+
+/// Records each request a URLSession would send, and fails it: nothing leaves the machine.
+final class Recorder: URLProtocol {
+    nonisolated(unsafe) static var seen: [String] = []
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        Recorder.seen.append(request.url?.absoluteString ?? "")
+        client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+    }
+    override func stopLoading() {}
 }

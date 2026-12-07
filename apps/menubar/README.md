@@ -19,4 +19,7 @@ Links (Open Inbox, Open Sessions, Settings → More…) open at `web_url` in the
 `"web_url": "https://inbox.example.com"` for a hub behind an HTTPS proxy, where the browser's sign-in and passkeys
 are; the counts still come from `url`. Without it they open at `url`.
 
+With `"https_only": true` in that file (written by `board.py` and the hooks when the hub serves the key only over
+HTTPS, or by hand), the app never sends the key to a plain `http://` url on another machine: it shows why instead.
+
 To point a build at another hub while trying it, run the binary with `HIROBA_CONFIG=/path/to/config.json`.

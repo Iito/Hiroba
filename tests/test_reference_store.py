@@ -733,6 +733,26 @@ class SealedContract(StoreContract):
         self.st.link("fact/a", "about", "fact/b", {"by": "second"})  # the row keeps its created_at; the seal binds it
         self.assertEqual([l["source"] for l in self.st.get("fact", "a")["links"]], [{"by": "second"}])
 
+    def test_a_link_made_again_after_its_far_end_moved_space_still_opens(self):
+        # fact/b first lives only in personal; then this space writes its own fact/b and the same link is made again:
+        # SpaceView passes to_space=work now. The row must take the new to_space its new ciphertext binds.
+        st = self.other(cross=True)
+        st.put("fact", "a", "A")
+        st.link("fact/a", "see", "fact/b", to_space="personal")
+        first = st.dump()["links"][("fact/a", "see", "fact/b")]
+        st.put("fact", "b", "B", "this space's b")
+        time.sleep(0.002)
+        st.link("fact/a", "see", "fact/b", {"by": "again"}, to_space="work")
+        st.drop_cache()
+        self.assertEqual([(l["to"], l["source"]) for l in st.get("fact", "a")["links"]], [("fact/b", {"by": "again"})])
+        again = st.dump()["links"][("fact/a", "see", "fact/b")]
+        self.assertEqual((again["to_space"], again["created_at"]), ("work", first["created_at"]))  # the first time kept
+        self.vault.RECHECK = 0
+        kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
+        kf.rotate_dek(self.mk, "work")
+        kf.save()
+        self.assertEqual(st.reencrypt()["left"], 0)  # every row opens, so the old data key can be retired
+
     def test_nothing_readable_reaches_the_rows(self):
         self.st.put("fact", "zq-canary-id", "ZQ canary title", "ZQ canary body", {"zq": "canary field"}, {"by": "zq-canary-agent"})
         self.st.put("fact", "zq-canary-id", "ZQ canary title 2", "ZQ canary body 2", version=1)
@@ -831,10 +851,12 @@ class SealedContract(StoreContract):
                     self.assertEqual(after[part][k], v, k)
         self.assertEqual(st.reencrypt()["rewritten"], 0)  # nothing left: a second run is a no-op
 
-    def test_reencrypt_never_rewrites_a_row_that_doesnt_open(self):
+    def test_reencrypt_never_rewrites_a_row_that_doesnt_open_and_goes_on_with_the_rest(self):
         st = self.st
         self.vault.RECHECK = 0
         st.put("fact", "a", "A", "one")
+        for i in "bcd":
+            st.put("fact", i, i.upper(), i)
         kf = refcrypt.KeyFile.load(Path(self.dir) / "keys.json")
         kf.rotate_dek(self.mk, "work")
         kf.save()
@@ -842,9 +864,24 @@ class SealedContract(StoreContract):
         with st.db.tx(write=True) as t:
             r = t.entry("fact", sk.tag("entry", "fact", "a"))
             t.update_entry({**r, "state": "retired"})  # the state flipped in the database: the seal says otherwise
+        bad = sk.tag("entry", "fact", "a")[:12]
+        cls = ref_sealed.MemoryRows if isinstance(st.db, ref_sealed.MemoryRows) else ref_sealed._SqlTx
+        real = cls.stale
+
+        def stale(t, table, current, n):  # the bad row first, in a batch of its own: the run must still go past it
+            return sorted(real(t, table, current, 100), key=lambda r: not r["tag"].startswith(bad))[:n]
+        for _ in range(2):  # again: the bad row is named again, never in the way of the others
+            with mock.patch.object(cls, "stale", stale):
+                r = st.reencrypt(batch=1)
+            self.assertEqual(r["unreadable"], [f"entry fact/<tag {bad}>"])
+            self.assertEqual((r["left"], st.dek_use()), (1, {1: 1, 2: 3}))  # never rewritten; the others were
         with self.assertRaises(refcrypt.CryptoError):
-            st.reencrypt()
-        self.assertEqual(st.dek_use(), {1: 1})
+            st.dump()
+        got = []
+        self.assertEqual(sorted(st.dump(got)["entries"]), [("fact", i) for i in "bcd"])
+        self.assertEqual(got, [f"entry fact/<tag {bad}>"])
+        self.assertIn(f"entry fact/<tag {bad}>: doesn't open with these keys", ref_seal.compare({"entries": [], "history": [], "links": []},
+                                                                                       ref_seal.opened(st)))
 
 
 @needs_crypto
@@ -1176,8 +1213,8 @@ class SealMoveContract:
         # The purge deletes the plain copy only while the sealed store holds every entry of it.
         real = ref_sealed.SealedStore.dump
 
-        def dump(self_):
-            d = real(self_)
+        def dump(self_, unreadable=None):
+            d = real(self_, unreadable)
             d["entries"].pop(("term", "space"))
             return d
         with mock.patch.object(ref_sealed.SealedStore, "dump", dump), self.assertRaises(ref_seal.Refused) as cm:
@@ -1264,6 +1301,42 @@ class SealMoveContract:
 @needs_crypto
 class SealMoveSqliteTest(SealMoveContract, unittest.TestCase):
     SWAPPED_AT = "swapped"  # the rename is done when this step is reached
+
+    def test_a_running_hub_holds_lock_files_a_seal_is_refused_on_and_a_hub_started_meanwhile_waits(self):
+        state = self.dir / "state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}):
+            pg = ("pg", "postgresql://hiroba:secret-pw@db.example:5432/hiroba?sslmode=require", "")
+            a, b = self.dir / "a", self.dir / "b"
+            # The store's own lock names the store, not the folder: a shell whose HIROBA_ROOT isn't the service's
+            # finds it. Never the password or the options; a SQLite file inside the folder has the folder's lock only.
+            la, lb = ref_seal.lock_files(a, [pg]), ref_seal.lock_files(b, [("pg", "postgresql://other:pw@DB.example/hiroba", "public")])
+            self.assertEqual((la[0], lb[0]), (a / ".review" / "hub.lock", b / ".review" / "hub.lock"))
+            self.assertEqual(la[1], lb[1])
+            self.assertNotEqual(la[1], ref_seal.lock_files(a, [(*pg[:2], "hiroba_work")])[1])
+            self.assertNotIn("secret", str(la[1]))
+            self.assertEqual(ref_seal.lock_files(a, [("sqlite", str(a / ".review" / "reference.sqlite3"))]), [la[0]])
+            self.assertEqual(len(ref_seal.lock_files(a, [("sqlite", str(self.dir / "elsewhere.sqlite3"))])), 2)
+            # A hub (shared) is refused to a command (exclusive) on either file; two hubs may share them.
+            hub = ref_seal.hold_running(b, [pg])
+            other = ref_seal.hold_running(b, [pg])
+            for root in (a, b):  # from a shell with another root: the store's file still says so
+                with self.assertRaises(ref_seal.Refused) as cm:
+                    ref_seal.hold_stopped(ref_seal.lock_files(root, [pg]))
+                self.assertIn("a hub is running on this store (it holds ", str(cm.exception))
+            ref_seal.release(hub)
+            ref_seal.release(other)
+            # A command holds them: a hub started now says so and waits until it ends.
+            cmd = ref_seal.hold_stopped(ref_seal.lock_files(a, [pg]))
+            said, got = [], []
+            t = threading.Thread(target=lambda: got.append(ref_seal.hold_running(b, [pg], say=said.append)))
+            t.start()
+            t.join(0.5)
+            self.assertTrue(t.is_alive())
+            self.assertIn("waiting: a `serve.py keys` command (seal or retire) holds ", said[0])
+            ref_seal.release(cmd)
+            t.join(5)
+            self.assertFalse(t.is_alive())
+            ref_seal.release(got[0])
 
     def reset(self):
         for f in self.dir.glob("reference.sqlite3*"):
@@ -1438,6 +1511,59 @@ class SealMovePgTest(SealMoveContract, unittest.TestCase):
     def corrupt_history(self):
         with self.conn() as c:
             c.execute("UPDATE ref_history SET row = jsonb_set(row, '{version}', '9')")
+
+    def test_the_undo_in_admin_md_puts_the_plain_store_back_and_a_later_seal_works(self):
+        import psycopg
+        sql = re.search(r"To undo a finished seal.*?```sql\n(.*?)```", (SERVER.parent / "ADMIN.md").read_text(), re.S).group(1)
+        _, _, kept = ref_seal.pg_names(self.SCHEMA)
+        aside = "hiroba__sealed_" + self.SCHEMA
+        sql = sql.replace("hiroba__plain_public", kept).replace("hiroba__sealed_public", aside)
+        sql = sql.replace("public.", f"{self.SCHEMA}.").replace("SCHEMA public;", f"SCHEMA {self.SCHEMA};")
+        self.assertNotIn("public", sql)
+
+        def drop_aside():
+            with psycopg.connect(PG_URL, autocommit=True) as c:
+                c.execute(f'DROP SCHEMA IF EXISTS "{aside}" CASCADE')
+        drop_aside()
+        self.addCleanup(drop_aside)
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        before = self.read_plain_live()
+        self.assertEqual(self.seal()["state"], "sealed")
+        with psycopg.connect(PG_URL, autocommit=True) as c:  # as psql runs it: statement by statement
+            for stmt in (x.strip() for x in sql.split(";")):
+                if stmt:
+                    c.execute(stmt)
+        self.assertEqual(self.layout(), 1)
+        self.assertEqual(self.read_plain_live(), before)
+        self.assertEqual(self.raw_kept(), b"")
+        with self.conn() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM pg_namespace WHERE nspname=%s", (kept,)).fetchone())
+        self.make_plain().put("fact", "after-undo", "Written after the undo")
+        r = self.seal()  # sealing again works, and takes what was written meanwhile
+        self.assertEqual(r["state"], "sealed")
+        self.assertEqual(self.sealed_live().get("fact", "after-undo")["title"], "Written after the undo")
+
+    def test_the_purge_leaves_no_plaintext_in_postgres_statistics_and_analyzes_the_sealed_tables(self):
+        import psycopg
+        st = self.make_plain()
+        plain_fixture(st, self.backdate)
+        kept = ref_seal.pg_names(self.SCHEMA)[2]
+        with self.conn() as c:
+            c.execute("ANALYZE ref_entries")  # as autovacuum does: sample ids and titles go into pg_statistic
+
+        def stats(schemas, word="canary"):
+            with psycopg.connect(PG_URL) as c:
+                return c.execute("SELECT count(*) FROM pg_stats WHERE schemaname = ANY(%s) AND (coalesce(most_common_vals::text, '') "
+                                 "|| coalesce(histogram_bounds::text, '')) ILIKE %s", (list(schemas), f"%{word}%")).fetchone()[0]
+        self.assertGreater(stats([self.SCHEMA]), 0)
+        self.seal()
+        self.assertGreater(stats([kept]), 0)  # the kept plain tables keep theirs until the purge
+        self.assertTrue(self.purge()["analyzed"])
+        self.assertEqual(stats([self.SCHEMA, kept]), 0)
+        with psycopg.connect(PG_URL) as c:  # the sealed tables analyzed afresh: tags and ciphertext only
+            self.assertGreater(c.execute("SELECT count(*) FROM pg_stats WHERE schemaname=%s AND tablename='ref_entries'",
+                                         (self.SCHEMA,)).fetchone()[0], 0)
 
     def test_a_stale_half_built_copy_is_thrown_away_and_a_reader_holding_the_tables_stops_only_the_swap(self):
         st = self.make_plain()

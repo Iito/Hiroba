@@ -179,15 +179,16 @@ def clear_url(url):
         return True
 
 
-def key_urlopen(url, space):
+def key_urlopen(url, space, strict=False):
     """urlopen for a request to `url` carrying the key of `space`: urllib's own for the personal key (or none). A key
     of a space other than personal never goes through a proxy to a plain http:// url (loopback, the only one it may go
-    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the same
-    scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a redirect, to
-    any host). A copy of board.py's (the test suite checks the copies agree)."""
+    to: http_proxy, HTTP_PROXY or the system's proxy would get it in the clear), and follows a redirect only to the
+    same scheme, host and port, never to a url it may not go to (urllib keeps the Authorization header across a
+    redirect, to any host). strict: the personal key goes as a space's key does (https_only). A copy of board.py's
+    (the test suite checks the copies agree)."""
     import urllib.parse
     import urllib.request
-    if space in ("", "personal"):
+    if space in ("", "personal") and not strict:
         return lambda req, timeout=None: urllib.request.urlopen(req, timeout=timeout)
 
     def origin(u):
@@ -206,6 +207,57 @@ def key_urlopen(url, space):
     return urllib.request.build_opener(SameOrigin, *([urllib.request.ProxyHandler({})] if plain else [])).open
 
 
+HTTPS_ONLY_403 = b"this key's space is HTTPS only"  # the hub's 403 to a key it serves only over HTTPS
+
+
+def https_only(cfg) -> bool:
+    """Whether config.json marks the personal key (the top-level token, HIROBA_TOKEN, space_keys.personal) HTTPS only:
+    "https_only": true, set by hand or recorded when the hub said so (mark_https_only). That key then goes only over
+    HTTPS or to this machine's loopback, as every other space's key does. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    return isinstance(cfg, dict) and cfg.get("https_only") is True
+
+
+def mark_https_only(path) -> bool:
+    """Record "https_only": true in the config file at `path` (the hub said it serves the personal key only over
+    HTTPS: in a reply, or in its 403 to a key sent in the clear), so that key is never sent in the clear again. Every
+    other setting is kept; a new file (mode 600) replaces the old one, a symlink's target in its place. False when the
+    file isn't a JSON object or can't be written: nothing changes then. A copy of board.py's (the test suite checks
+    the copies agree)."""
+    import json
+    import os
+    import tempfile
+    path = os.path.realpath(os.path.expanduser(str(path)))
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        cfg = json.loads(text) if text.strip() else {}
+    except FileNotFoundError:
+        cfg = {}
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("https_only") is True:
+        return True
+    cfg["https_only"] = True
+    tmp = ""
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".config.", suffix=".tmp")  # mode 600
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        os.replace(tmp, path)
+    except OSError:
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        return False
+    return True
+
+
 # Run detached for a beat that mustn't hold up the turn: the request arrives on stdin (the key never in argv).
 # Never through a proxy to a plain http:// url (loopback, the only one such a key goes to) and never across a redirect:
 # the hub never redirects /api/beat, and urllib would carry the key along (key_urlopen, cut down to a few lines).
@@ -219,7 +271,7 @@ _SEND = ("import json,sys,urllib.request\n"
          "try:\n o.open(r,timeout=d['timeout']).read()\nexcept Exception:\n pass\n")
 
 
-def fetch(url, token, body=None, timeout=2.0, space=""):
+def fetch(url, token, body=None, timeout=2.0, space="", strict=False):
     """The hub's answer (bytes) to a GET, or a POST of `body` (a str), with the key of `space`, through urllib
     (key_urlopen); b"" on any failure."""
     import urllib.request
@@ -227,20 +279,20 @@ def fetch(url, token, body=None, timeout=2.0, space=""):
                                  method="POST" if body is not None else "GET",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with key_urlopen(url, space)(req, timeout=timeout) as r:
+        with key_urlopen(url, space, strict)(req, timeout=timeout) as r:
             return r.read() if 200 <= r.status < 300 else b""
     except Exception:
         return b""
 
 
-def fetch_status(url, token, timeout=2.0, space=""):
+def fetch_status(url, token, timeout=2.0, space="", strict=False):
     """(status, body) of a GET with the key of `space` through urllib (key_urlopen), an error status's body included;
     (0, b"") when nothing answered."""
     import urllib.error
     import urllib.request
     req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token})
     try:
-        with key_urlopen(url, space)(req, timeout=timeout) as r:
+        with key_urlopen(url, space, strict)(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         try:
@@ -346,12 +398,19 @@ def main():
         # The hub's own machine with a key for another space: report over HTTP like any other machine, so the hub
         # binds this session to that key (written straight into the folder, it would be bound to this machine).
         url = "http://127.0.0.1:%s" % cfg.get("port", 8790)
-    # A key of a space other than personal goes only over HTTPS or to this machine's loopback, and through urllib.
-    own_key = SPACE_RE.fullmatch(space or "") is not None and space != "personal"
+    # A key of a space other than personal goes only over HTTPS or to this machine's loopback, and through urllib; so
+    # does the personal key once config.json marks it https_only (the hub said it serves it only over HTTPS).
+    strict = https_only(cfg)
+    personal = bool(token) and (SPACE_RE.fullmatch(space or "") is None or space == "personal")
+    own_key = (SPACE_RE.fullmatch(space or "") is not None and space != "personal") or (strict and personal)
     clear = ""
     if url and own_key and clear_url(url):
         clear = ("the key of the space %s goes only over HTTPS or to this machine, and the hub's url is %s: nothing "
                  "was sent. Ask the user to set \"url\" in config.json to the hub's https name" % (space, url))
+        if personal:
+            clear = ("the personal key goes only over HTTPS or to this machine on this hub (\"https_only\": true in "
+                     "config.json), and the hub's url is %s: nothing was sent. Ask the user to set \"url\" in "
+                     "config.json to the hub's https name" % url)
     root = ""
     if url:
         state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
@@ -459,11 +518,13 @@ def main():
             # without ids answers {"ok": true}, which leaves hid as it was.
             try:
                 if own_key:
-                    out = fetch(url + "/api/beat", token, body, timeout=2, space=space)
+                    out = fetch(url + "/api/beat", token, body, timeout=2, space=space, strict=strict)
                 else:
                     cmd[cmd.index("--max-time") + 1] = "2"
                     out = subprocess.run(cmd, input=hdr, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=4).stdout
                 reply = json.loads(out) if out.strip() else {}
+                if personal and isinstance(reply, dict) and reply.get("https_only") is True and not strict:
+                    strict = mark_https_only(cfgfile)  # said by the hub: never sent over plain HTTP from now on
                 # into the session's context and its board.py commands: only an id the hub could issue
                 if isinstance(reply, dict) and isinstance(reply.get("id"), str) and ID_RE.fullmatch(reply["id"]):
                     hid = reply["id"]
@@ -538,12 +599,12 @@ def main():
         base = url or ("http://127.0.0.1:%s" % port)
         tok = token
         ix = ""
-        locked = False
+        locked = refused = False
         try:
             if clear:
                 code, out = 0, b""
             elif own_key:
-                code, out = fetch_status(base + "/api/ref/index", tok, timeout=2, space=space)
+                code, out = fetch_status(base + "/api/ref/index", tok, timeout=2, space=space, strict=strict)
             else:
                 raw = subprocess.run(
                     ["curl", "-s", "--max-time", "2", "-w", "\n%{http_code}", "-K", "-", base + "/api/ref/index"],
@@ -554,10 +615,22 @@ def main():
             # A hub waiting for its key says so in a 503: the rules can't be read now (design 8.5). Only that fixed
             # prefix is looked at; the note below is this hook's own text.
             locked = code == 503 and out.startswith(b"the reference is locked")
-            ix = (json.loads(out).get("text") or "") if code == 200 and out.strip() else ""
+            # The hub serves this key only over HTTPS: said in its index (over HTTPS or loopback), or in its 403 to the
+            # key just sent in the clear. Recorded beside the key, so no later run sends it over plain HTTP.
+            told = code == 403 and out.startswith(HTTPS_ONLY_403)
+            got = json.loads(out) if code == 200 and out.strip() else {}
+            told = told or (isinstance(got, dict) and got.get("https_only") is True)
+            if told and personal and not strict:
+                strict = mark_https_only(cfgfile)
+            refused = code == 403 and out.startswith(HTTPS_ONLY_403)
+            ix = (got.get("text") or "") if isinstance(got, dict) else ""
         except Exception:
             ix = ""
         ref = ""
+        if refused:
+            ref = (" Hiroba: the hub serves this session's key only over HTTPS, and its url here is plain HTTP, so it "
+                   "refused the key%s. Ask the user to set \"url\" in config.json to the hub's https name."
+                   % (" (it is no longer sent there: config.json now has \"https_only\": true)" if strict else ""))
         if locked:
             ref = (" Hiroba's reference is locked: the hub restarted and waits for its key, so its rules and facts "
                    "can't be read right now. Until it opens, ask the user before anything a rule might cover "

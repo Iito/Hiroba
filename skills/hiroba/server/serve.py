@@ -144,6 +144,9 @@ def handed_socket():
 def main() -> None:
     if config.SPACES_ERROR:  # a policy the hub can't follow as written: stop, never guess (hub/config.py, spaces)
         sys.exit(f"refusing to start: {config.SPACES_ERROR}")
+    # First: `serve.py keys seal` and `retire` are refused while these are held, and waited for while one runs, so
+    # every check below sees the stores as that command left them.
+    refs.hold_running()
     # Encryption configured: the package, keys.json and the key are checked before anything opens (design 7.7). No key
     # yet only keeps the sealed spaces closed; anything else stops the hub. Nothing falls back to a plain store.
     why, note = refs.check_sealed()
@@ -194,9 +197,11 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
     if webpush.available() and not config.DEV:
         threading.Thread(target=push_watcher, daemon=True).start()
+    watch_stop = threading.Event()
     if config.encryption_on():  # the locked hub opens when the key comes, and forgets it when the host does (8.5)
-        watch_stop = threading.Event()
         threading.Thread(target=refs.key_watch, args=(watch_stop,), daemon=True).start()
+    elif refs.REF_PENDING.exists():  # clicks queued while a space was locked, and no key_watch now to write them
+        threading.Thread(target=refs.pending_watch, args=(watch_stop,), daemon=True).start()
     srv.serve_forever()
     end = time.time() + 3
     while ACTIVE[0] and time.time() < end:

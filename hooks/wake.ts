@@ -69,7 +69,8 @@ interface Config {
   readonly token: string;
   /** Nothing was configured: this is the default local address, tried quietly. */
   readonly isGuess: boolean;
-  /** The key is of a space other than personal: it goes only over HTTPS or to loopback, and never through curl. */
+  /** The key is of a space other than personal, or the personal key on a hub config.json marks "https_only": it goes
+   * only over HTTPS or to loopback, and never through curl. */
   readonly isOwnKey: boolean;
   /** Why nothing is sent ("" when the key may go): such a key and a plain http:// url on another machine, or one a
    * proxy in the environment would carry (viaProxy). */
@@ -226,16 +227,21 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
   const fromEnv = await $.env.get("HIROBA_TOKEN");
   const chosen = fromEnv === undefined ? await spaceToken($, home, parsed, top) : null;
-  const isOwnKey = chosen !== null && chosen.token !== "" && chosen.space !== "" && chosen.space !== "personal";
+  const isSpaceKey = chosen !== null && chosen.token !== "" && chosen.space !== "" && chosen.space !== "personal";
+  // The personal key too, once config.json says "https_only": true (set by hand, or recorded by board.py or the
+  // heartbeat hook when the hub said it serves that key only over HTTPS).
+  const isStrict = !isSpaceKey && parsed["https_only"] === true && (fromEnv ?? chosen?.token ?? top) !== "";
+  const isOwnKey = isSpaceKey || isStrict;
+  const which = isSpaceKey ? `the key of the space ${chosen.space}` : "the personal key";
   const env: Record<string, string | undefined> = {
     http_proxy: await $.env.get("http_proxy"), HTTP_PROXY: await $.env.get("HTTP_PROXY"),
     all_proxy: await $.env.get("all_proxy"), ALL_PROXY: await $.env.get("ALL_PROXY"),
     no_proxy: await $.env.get("no_proxy"), NO_PROXY: await $.env.get("NO_PROXY"),
   };
   const blocked = isOwnKey && isClear(url)
-    ? `the key of the space ${chosen.space} goes only over HTTPS or to this machine, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
+    ? `${which} goes only over HTTPS or to this machine${isStrict ? ' on this hub ("https_only": true in config.json)' : ""}, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
     : isOwnKey && viaProxy(url, env)
-      ? `the key of the space ${chosen.space} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name`
+      ? `${which} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name`
       : "";
   const token = blocked !== "" ? "" : (fromEnv ?? chosen?.token ?? top);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.

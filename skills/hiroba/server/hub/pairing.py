@@ -207,9 +207,12 @@ def pair_poll(rid: str, ip: str, timeout: float, clear: bool = False) -> dict | 
             if p["status"] != "pending" or time.time() >= end or STOPPING.is_set():
                 out = {"status": p["status"]}
                 if p["status"] == "approved":
-                    if clear and config.view_sealed(p.get("approved_space") or config.BASE_SPACE):
+                    sealed = config.view_sealed(p.get("approved_space") or config.BASE_SPACE)
+                    if clear and sealed:
                         return "sealed"
                     out.update(token=p["token"], name=p["name"])
+                    if sealed:  # this key goes only over HTTPS: the client records it beside the key (board.py pair)
+                        out["https_only"] = True
                     if p.get("approved_space"):  # only on a hub with spaces: the space the reviewer gave the key
                         out["space"] = p["approved_space"]
                 if p["status"] != "pending":

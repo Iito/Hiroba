@@ -11,9 +11,10 @@ mix: the swap is the one step that changes what the hub opens.
 
 It runs with the hub stopped. The order that keeps a hub from ever reading one layout as the other: mark the space
 "encrypted" in the config first (a hub started now refuses the plain store, never reads it as sealed), then seal, then
-start the hub. A hub that still answers on its port is refused here; for SQLite the file must also switch out of WAL
-(it can't while another process has it open), and for Postgres the plain tables are locked against writers for the
-whole copy, so nothing written elsewhere is left behind.
+start the hub. A running hub holds lock files (hold_running), so the seal is refused while one runs, and a hub started
+during the seal waits for it; one that answers on its port is refused too. For SQLite the file is then switched out of
+WAL (which fails only while another connection is in the middle of a transaction: it is no test of an idle hub) and
+held under an exclusive lock to the swap; for Postgres the plain tables are locked against writers for the whole copy.
 
 Keys come from refcrypt (the CLI unwraps them); this module only asks a SpaceKeys through SealedStore.
 """
@@ -66,6 +67,94 @@ def staging_names(loc: tuple) -> set:
 
 
 # ---------- the hub must be stopped ----------
+# A running hub holds a shared lock (flock) on .review/hub.lock in its folder, and on one file per store it is
+# configured with in this user's state folder, from its start until it exits; a seal or a retire takes the same files
+# exclusively, so it is refused while any hub holds one, and a hub that starts meanwhile waits for it to end. The
+# store's file is there for a shell whose HIROBA_ROOT or HIROBA_PORT aren't the service's: it names the store, not the
+# folder. The port probe (hub_answers) stays as a second signal, for a hub older than these locks.
+
+HUB_LOCK = Path(".review") / "hub.lock"
+
+
+def _store_name(loc: tuple) -> str:
+    """A store's identity for its lock file: a SQLite file's real path, or a Postgres server, database and schema
+    (never the password or the options), hashed."""
+    import hashlib
+    import urllib.parse
+    if loc[0] == "sqlite":
+        what = ["sqlite", os.path.realpath(loc[1])]
+    else:
+        u = urllib.parse.urlsplit(loc[1])
+        what = ["pg", (u.hostname or "").lower(), str(u.port or 5432), u.path.strip("/"), loc[2] or "public"]
+    return hashlib.sha256("\0".join(what).encode()).hexdigest()[:32]
+
+
+def lock_files(root, locs) -> list:
+    """The files a hub at `root` with stores at `locs` holds while it runs (see above). A SQLite file inside the folder
+    needs none of its own: another folder means another file."""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "hiroba" / "stores"
+    top = os.path.realpath(root)
+    outside = lambda p: os.path.commonpath([top, os.path.realpath(p)]) != top  # noqa: E731
+    return [Path(root) / HUB_LOCK] + [state / f"{_store_name(loc)}.lock" for loc in locs
+                                      if loc[0] == "pg" or (loc[0] == "sqlite" and outside(loc[1]))]
+
+
+def _lock_fd(path: Path):
+    """The lock file open (made if missing, mode 600), or None where it can't be (a read-only folder, no flock)."""
+    try:
+        import fcntl  # noqa: F401
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except (ImportError, OSError):
+        return None
+
+
+def hold_running(root, locs, say=print) -> list:
+    """The hub's side, at start: a shared lock on each lock file, kept (the open descriptors are returned, and the
+    caller keeps them) until the process ends. One held by a `serve.py keys` command (a seal or a retire running) is
+    waited for, after saying so."""
+    import fcntl
+    held = []
+    for path in lock_files(root, locs):
+        fd = _lock_fd(path)
+        if fd is None:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            say(f"waiting: a `serve.py keys` command (seal or retire) holds {path}; the hub starts once it ends")
+            fcntl.flock(fd, fcntl.LOCK_SH)
+        held.append(fd)
+    return held
+
+
+def hold_stopped(paths) -> list:
+    """The command's side: an exclusive lock on each file, or Refused naming the one a running hub holds (nothing
+    else held then). The descriptors are returned; closing them lets a waiting hub start."""
+    import fcntl
+    held = []
+    try:
+        for path in paths:
+            fd = _lock_fd(path)
+            if fd is None:
+                continue
+            held.append(fd)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused(f"a hub is running on this store (it holds {path})") from None
+    except BaseException:
+        release(held)
+        raise
+    return held
+
+
+def release(held: list) -> None:
+    for fd in held:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    held.clear()
+
 
 def hub_answers(host: str, port: int) -> str:
     """The address a hub answers on, or "": a TCP connect to its port, on loopback when it listens on every address."""
@@ -161,11 +250,19 @@ def _us(v):
     return None if v is None else ref_sealed._us(v)
 
 
+def opened(store) -> dict:
+    """A sealed store's dump(), every row that doesn't open named in "unreadable" rather than stopping the read."""
+    bad = []
+    d = store.dump(bad)
+    d["unreadable"] = bad
+    return d
+
+
 def compare(plain: dict, dump: dict, newer_ok: bool = False) -> list:
     """Differences between the plain rows and a sealed store's dump(), at most 20 listed. newer_ok (the purge's check,
     after the hub has run on the sealed store): every plain entry and history row must still be there, an entry at its
-    version or a later one, and nothing else is compared."""
-    out = []
+    version or a later one, and nothing else is compared. A row that doesn't open (opened()) is always a difference."""
+    out = [f"{w}: doesn't open with these keys" for w in dump.get("unreadable", ())]
     ents, hist, links = dump["entries"], dump["history"], dump["links"]
     for e in plain["entries"]:
         k = (e["kind"], e["id"])
@@ -262,8 +359,8 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
     if os.path.lexists(kept) and _same_file(kept, live) and layout == 1:
         os.unlink(kept)  # a run stopped between keeping the plain file's name and the swap: the plain file is still live
     if layout == ref_sealed.LAYOUT:
-        _sealed_at_sqlite(live, space, keys).dump()  # opens with these keys, or LayoutRefused says whose it is
-        return {"state": "already", "kept": kept if os.path.lexists(kept) else ""}
+        bad = opened(_sealed_at_sqlite(live, space, keys))["unreadable"]  # LayoutRefused says whose it is
+        return {"state": "already", "kept": kept if os.path.lexists(kept) else "", "unreadable": bad}
     if layout is None:
         raise Refused(f"{live} holds no reference store")
     if os.path.lexists(kept):
@@ -277,14 +374,15 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
         if dry_run:
             c.execute("BEGIN")
         else:
-            # Out of WAL first: SQLite can't while another process has the file open, which is the hub's tell. Then an
+            # Out of WAL first, so the swap leaves no -wal file behind: it fails while another connection is in a
+            # transaction (an idle hub holds none, so this is no test of a running hub: the lock files are). Then an
             # exclusive lock until the swap: no one writes (or reads) the plain store meanwhile.
             try:
                 mode = c.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
             except sqlite3.OperationalError:
                 mode = "busy"
             if str(mode).lower() != "delete":
-                raise Refused(f"{live} is open in another process (the hub?): stop it, then run this again; nothing changed")
+                raise Refused(f"{live} is busy in another process (the hub?): stop it, then run this again; nothing changed")
             c.execute("BEGIN EXCLUSIVE")
         plain = read_plain(c)
         bad = check_plain(plain)
@@ -299,7 +397,7 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
             s.execute("PRAGMA journal_mode=DELETE")  # no -wal file of its own follows it under the live name
         finally:
             s.close()
-        diff = compare(plain, _sealed_at_sqlite(stage, space, keys).dump())
+        diff = compare(plain, opened(_sealed_at_sqlite(stage, space, keys)))
         if diff:
             _rm_sqlite(stage)
             raise Refused("the sealed copy doesn't read back as the plain store; nothing changed:\n  " + "\n  ".join(diff))
@@ -319,7 +417,7 @@ def seal_sqlite(path, space: str, keys, where=None, dry_run: bool = False, _step
         raise
     finally:
         c.close()
-    after = compare(plain, _sealed_at_sqlite(live, space, keys).dump())
+    after = compare(plain, opened(_sealed_at_sqlite(live, space, keys)))
     if after:  # never expected: the file just checked, renamed
         raise Refused("after the swap the store doesn't read back as the plain one; the plain store is at " + kept +
                       ". Put it back under the live name before starting the hub:\n  " + "\n  ".join(after))
@@ -341,7 +439,7 @@ def purge_sqlite(path, space: str, keys) -> dict:
         plain = read_plain(c)
     finally:
         c.close()
-    diff = compare(plain, _sealed_at_sqlite(live, space, keys).dump(), newer_ok=True)
+    diff = compare(plain, opened(_sealed_at_sqlite(live, space, keys)), newer_ok=True)
     if diff:
         raise Refused("the sealed store lacks entries the plain copy has; nothing deleted:\n  " + "\n  ".join(diff))
     _rm_sqlite(kept)
@@ -385,8 +483,8 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         has_kept = _pg_schema_exists(g, kept)
         g.rollback()
     if layout == ref_sealed.LAYOUT:
-        _sealed_at_pg(dsn, live, space, keys).dump()
-        return {"state": "already", "kept": f"schema {kept}" if has_kept else ""}
+        bad = opened(_sealed_at_pg(dsn, live, space, keys))["unreadable"]
+        return {"state": "already", "kept": f"schema {kept}" if has_kept else "", "unreadable": bad}
     if layout is None:
         raise Refused(f"schema {live} holds no reference store: nothing to seal (a new sealed store is made when the hub "
                       "opens it)")
@@ -416,7 +514,7 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         step("read")
         _sealed_at_pg(dsn, stage, space, keys, read_only=False).restore(plain["entries"], plain["history"], plain["links"])
         step("copied")
-        diff = compare(plain, _sealed_at_pg(dsn, stage, space, keys).dump())
+        diff = compare(plain, opened(_sealed_at_pg(dsn, stage, space, keys)))
         if diff:
             raise Refused("the sealed copy doesn't read back as the plain store; nothing changed:\n  " + "\n  ".join(diff))
         step("checked")
@@ -449,7 +547,7 @@ def seal_pg(dsn: str, schema: str, space: str, keys, where=None, dry_run: bool =
         raise
     finally:
         g.close()
-    after = compare(plain, _sealed_at_pg(dsn, live, space, keys).dump())
+    after = compare(plain, opened(_sealed_at_pg(dsn, live, space, keys)))
     if after:
         raise Refused(f"after the swap the store doesn't read back as the plain one; the plain tables are in schema {kept}. "
                       "Move them back before starting the hub:\n  " + "\n  ".join(after))
@@ -474,41 +572,67 @@ def purge_pg(dsn: str, schema: str, space: str, keys) -> dict:
         raise Refused(f"schema {live} isn't sealed; nothing deleted")
     if plain is None:
         raise Refused(f"schema {kept} holds no plain store; nothing deleted")
-    diff = compare(plain, _sealed_at_pg(dsn, live, space, keys).dump(), newer_ok=True)
+    diff = compare(plain, opened(_sealed_at_pg(dsn, live, space, keys)), newer_ok=True)
     if diff:
         raise Refused("the sealed store lacks entries the plain copy has; nothing deleted:\n  " + "\n  ".join(diff))
     with _pg(dsn, autocommit=True) as c:
         c.execute(f'DROP SCHEMA "{kept}" CASCADE')
         c.execute(f'DROP SCHEMA IF EXISTS "{stage}" CASCADE')
-    return {"deleted": f"schema {kept}", "counts": _counts(plain)}
+        # The plain tables' statistics (sample ids and titles) went with them; the sealed ones' are made fresh, so
+        # pg_stats shows tags and ciphertext only. The dropped rows stay in the catalogs' pages until a VACUUM.
+        for t in SEALED_TABLES:
+            c.execute(f'ANALYZE "{live}".{t}')
+    return {"deleted": f"schema {kept}", "counts": _counts(plain), "analyzed": True}
 
 
 # ---------- where plaintext is left (design 7.6, step 3) ----------
 
 def plaintext_left(loc: tuple, kept: str, root, space: str) -> str:
+    """What the seal leaves in the clear, printed after it: sealing covers this space's reference store, nothing else."""
     sqlite = loc[0] == "sqlite"
+    review = Path(root) / ".review"
     lines = [
-        "The live store is sealed. Plaintext of it still exists in these places:",
+        f"Sealing covers space {space}'s reference store, and only it. Plaintext of what that store held is still here:",
         f"- the plain copy kept beside it ({kept}), until `serve.py keys seal --space {space} --purge-plain` once the hub "
         "has run on the sealed store and you are happy with it;",
-        "- every backup and dump made before today: "
-        + ("copies of the drafts folder's .review (Time Machine, rsync, a copied card)" if sqlite else
-           "pg_dump files, and a backup of the Postgres data folder")
-        + ". Delete them, or keep them as safely as the key;",
+        "- every backup and dump taken before that purge, not only those from before the seal (until the purge the plain "
+        "copy is part of " + ("the drafts folder's .review: Time Machine, rsync, a copied folder" if sqlite else
+                              "the database: pg_dump files, a backup of the Postgres data folder")
+        + "). Delete them, or keep them as safely as the key;",
     ]
     if sqlite:
         lines.append(f"- the updater's snapshot of .review made when the hub first left Releases ({Path(root).parent}/"
                      f"{Path(root).name}.before-main or -branch), and a dev hub's copy made before E3's excludes; the "
                      "updater's <server>.prev holds code only;")
     else:
-        lines.append("- Postgres' write-ahead log (pg_wal) until its segments are recycled, any WAL archive or base "
-                     "backup, and a replica; a dev hub or another role that read the same database;")
-    lines.append("- on an SD card or SSD, deleted blocks can survive wear levelling: only re-imaging the card (or a disk "
-                 "encrypted from the start) removes them for certain.")
+        lines += [
+            "- Postgres' write-ahead log (pg_wal) until its segments are recycled, any WAL archive or base backup, and a "
+            "replica; a dev hub or another role that read the same database;",
+            "- Postgres' statistics: ANALYZE (autovacuum's too) keeps sample values of the plain tables' columns, ids and "
+            "titles among them, in pg_statistic (pg_stats shows them) until the plain copy is dropped. The purge drops "
+            "them and analyzes the sealed tables afresh, but the dropped rows stay in the pages of pg_statistic and the "
+            "other catalogs until a VACUUM: after the purge, as a superuser (the hub's role can't), run "
+            "`VACUUM (FULL) pg_catalog.pg_statistic;` and a `VACUUM` of the database;",
+        ]
+    lines += [
+        f"- outside the reference store, never sealed (cards stay plain files, design 16.8): the cards in the drafts "
+        f"folder, a snapshot of every version of each card in {review}/versions/<sha>.md, and {review}/ref_proposals.json (the titles "
+        "and bodies of proposed rules and facts);",
+        "- on an SD card or SSD, deleted blocks can survive wear levelling: only re-imaging the card (or a disk "
+        "encrypted from the start) removes them for certain.",
+    ]
     return "\n".join(lines) + "\n"
 
 
 # ---------- the commands, as serve.py keys runs them ----------
+
+def _unreadable(rows: list) -> str:
+    """What to do about rows that don't open: named, never rewritten, and why the old key stays."""
+    shown = rows[:20] + ([f"... and {len(rows) - 20} more"] if len(rows) > 20 else [])
+    return (f"{len(rows)} row(s) don't open with these keys and were left as they are (every other row was handled):\n  "
+            + "\n  ".join(shown) + "\nEach keeps the data key it names in use, so that key can't be retired. Write the "
+            "entry again (a link: make it again), or delete the row; then run this again.\n")
+
 
 class Ops:
     """What `serve.py keys` needs from the hub's config to run seal, re-encrypt and retire (hub/refs.maintenance())."""
@@ -516,6 +640,7 @@ class Ops:
     def __init__(self, loc_of, sealed, known, where_of, host, port, root, taken=()):
         self.loc_of, self.sealed, self.known, self.where_of = loc_of, sealed, known, where_of
         self.host, self.port, self.root, self.taken = host, port, root, set(taken)
+        self.held = []  # the lock files this command holds (_stopped), until release() or the process ends
 
     def _loc(self, space: str) -> tuple:
         if not self.known(space):
@@ -528,11 +653,22 @@ class Ops:
             raise Refused(f"another space's store is configured at {', '.join(sorted(clash))}, where sealing puts its copy")
         return loc
 
-    def _stopped(self, what: str) -> None:
+    STOP = ("(a container: docker compose -f container/compose.yml stop hiroba, then this command through docker compose "
+            "-f container/compose.yml run --rm hiroba python3 /app/serve.py keys ..., not docker exec; a service: "
+            "systemctl --user stop hiroba.socket hiroba.service, or launchctl unload the hub's agent)")
+
+    def _stopped(self, what: str, loc: tuple) -> None:
+        """Refused while a hub runs on this store: it holds the lock files (hold_running), or answers on its port.
+        Otherwise the lock files are held from here on (self.held), so a hub started meanwhile waits."""
+        release(self.held)
+        try:
+            self.held = hold_stopped(lock_files(self.root, [loc]))
+        except Refused as e:
+            raise Refused(f"{e}: stop it before {what} {self.STOP}, then run this again; nothing changed") from None
         at = hub_answers(self.host, self.port)
         if at:
-            raise Refused(f"a hub answers on {at}: stop it before {what} (docker compose stop, or systemctl --user stop "
-                          "hiroba.socket hiroba.service), then run this again; nothing changed")
+            release(self.held)
+            raise Refused(f"a hub answers on {at}: stop it before {what} {self.STOP}, then run this again; nothing changed")
 
     def seal(self, space, keys, keys_of, dry_run: bool, purge: bool, out) -> int:
         loc = self._loc(space)
@@ -540,6 +676,12 @@ class Ops:
             r = (purge_sqlite(loc[1], space, keys) if loc[0] == "sqlite" else purge_pg(loc[1], loc[2], space, keys))
             out.write(f"Deleted the plain copy ({r['deleted']}: {r['counts']}); the sealed store holds every entry it "
                       "had. The space it took is freed; on flash its blocks may survive until overwritten.\n")
+            if r.get("analyzed"):
+                out.write("Analyzed the sealed tables afresh. The plain copy's statistics and catalog rows stay in "
+                          "Postgres' pages until a VACUUM: as a superuser, run `VACUUM (FULL) pg_catalog.pg_statistic;` "
+                          "and `VACUUM` the database. Its WAL segments, archives and older backups still hold it.\n")
+            out.write("Still plain, by design: the cards in the drafts folder, .review/versions/<sha>.md and "
+                      ".review/ref_proposals.json.\n")
             return 0
         if not dry_run:
             if not self.sealed(space):
@@ -547,15 +689,21 @@ class Ops:
                               f"without \"spaces\": \"spaces\": {{\"{space}\": {{\"encrypted\": true}}}} and the "
                               "\"encryption\" block), keep the hub stopped, then run this: in that order the hub never "
                               "opens the store as the wrong layout")
-            self._stopped("sealing its store")
+            self._stopped("sealing its store", loc)
         where = self.where_of(space, keys_of)
-        if loc[0] == "sqlite":
-            r = seal_sqlite(loc[1], space, keys, where, dry_run)
-        else:
-            r = seal_pg(loc[1], loc[2], space, keys, where, dry_run)
+        try:
+            if loc[0] == "sqlite":
+                r = seal_sqlite(loc[1], space, keys, where, dry_run)
+            else:
+                r = seal_pg(loc[1], loc[2], space, keys, where, dry_run)
+        finally:
+            release(self.held)
         if r["state"] == "already":
             out.write(f"Space {space}'s store is sealed already, and opens with these keys."
                       + (f" Its plain copy is kept at {r['kept']}: `--purge-plain` deletes it.\n" if r["kept"] else "\n"))
+            if r["unreadable"]:
+                out.write(_unreadable(r["unreadable"]))
+                return 1
             return 0
         lost = f" {r['lost']} link(s) point at an entry found in no space it reads; kept as they were." if r["lost"] else ""
         if r["state"] == "dry-run":
@@ -580,6 +728,9 @@ class Ops:
         out.write(f"Space {space}: {r['rewritten']} row(s) sealed again under data key {keys.current} in "
                   f"{time.monotonic() - t0:.1f} s (before: {', '.join(f'key {k}: {v}' for k, v in sorted(before.items())) or 'no rows'}; "
                   f"now: {use}).\n")
+        if r["unreadable"]:
+            out.write(_unreadable(r["unreadable"]))
+            return 1
         if r["left"]:
             out.write(f"{r['left']} row(s) are still under an older key (written meanwhile by a hub that hadn't read the "
                       "new key yet?): run this again.\n")
@@ -595,7 +746,7 @@ class Ops:
         """For a retire: refused while a hub answers (one still writing under the old key could commit after this
         count); then how many rows name each data key."""
         loc = self._loc(space)
-        self._stopped("retiring a data key")
+        self._stopped("retiring a data key", loc)  # held until the retire is saved: the command's process ends then
         return self._open_sealed(loc, space, keys, read_only=True).dek_use()
 
     @staticmethod
