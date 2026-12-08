@@ -82,6 +82,58 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertFalse(KeyStore.proven(base: base, key: "k"))
     }
 
+    /// A one-request-at-a-time HTTP listener on 127.0.0.1 answering `reply(path)`; its port.
+    func serve(_ reply: @escaping (_ path: String, _ port: Int) -> String) -> Int {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        _ = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        Darwin.listen(fd, 8)
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &len) } }
+        let port = Int(UInt16(bigEndian: addr.sin_port))
+        addTeardownBlock { close(fd) }
+        Thread.detachNewThread {
+            while true {
+                let c = accept(fd, nil, nil)
+                if c < 0 { return }
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let n = read(c, &buf, buf.count)
+                let line = String(decoding: buf.prefix(max(n, 0)), as: UTF8.self).split(separator: " ")
+                let out = Array(reply(line.count > 1 ? String(line[1]) : "/", port).utf8)
+                _ = out.withUnsafeBytes { write(c, $0.baseAddress, out.count) }
+                close(c)
+            }
+        }
+        return port
+    }
+
+    func testAProofRelayedOrRedirectedFromTheHubOnAnotherPortIsNotProven() {
+        let key = String(repeating: "k", count: 64)
+        func answer(_ path: String, forPort port: Int) -> String {
+            let nonce = URLComponents(string: path)?.queryItems?.first { $0.name == "nonce" }?.value ?? ""
+            let body = "{\"proof\": \"\(KeyStore.proof(key: key, nonce: nonce, port: port))\"}"
+            return "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+        }
+        let hub = serve { path, port in answer(path, forPort: port) }
+        let relay = serve { path, _ in answer(path, forPort: hub) }  // the hub's answer, for the hub's own port
+        let followed = NSLock()
+        var targetHits = 0
+        let target = serve { path, port in followed.lock(); targetHits += 1; followed.unlock(); return answer(path, forPort: port) }
+        let redirect = serve { path, _ in "HTTP/1.0 302 Found\r\nLocation: http://127.0.0.1:\(target)\(path)\r\nContent-Length: 0\r\n\r\n" }
+        XCTAssertTrue(KeyStore.proven(base: URL(string: "http://127.0.0.1:\(hub)")!, key: key))
+        XCTAssertFalse(KeyStore.proven(base: URL(string: "http://127.0.0.1:\(relay)")!, key: key))
+        XCTAssertFalse(KeyStore.proven(base: URL(string: "http://127.0.0.1:\(redirect)")!, key: key))
+        followed.lock()
+        XCTAssertEqual(targetHits, 0)  // the redirect was not followed at all
+        followed.unlock()
+        XCTAssertEqual(Client.direct, NoRedirect.session)  // the summary of this Mac's hub goes the same way
+    }
+
     func testTheLoopbackSetAndTheProofAgreeWithKeystorePy() {
         for h in ["localhost", "LOCALHOST", "hub.localhost", "127.0.0.1", "127.1.2.3", "::1", "[::1]"] {
             XCTAssertTrue(HubConfig.isLoopback(h), h)
@@ -90,9 +142,9 @@ final class HirobaMenuCoreTests: XCTestCase {
             XCTAssertFalse(HubConfig.isLoopback(h), h)
         }
         XCTAssertEqual(HubConfig.pinned(URL(string: "http://[::1]:8790/x")!).absoluteString, "http://127.0.0.1:8790/x")
-        // keystore.proof("lk-1", "0123456789abcdef" * 2), computed in Python
-        XCTAssertEqual(KeyStore.proof(key: "lk-1", nonce: "0123456789abcdef0123456789abcdef"),
-                       "40ad71683ce84b44dd3f95d5c2f520591be340facd18924ad18101fc4807d80c")
+        // keystore.proof("lk-1", "0123456789abcdef" * 2, 8790), computed in Python
+        XCTAssertEqual(KeyStore.proof(key: "lk-1", nonce: "0123456789abcdef0123456789abcdef", port: 8790),
+                       "0be4c231c07cd909af6e616004e61fdace34fc52421d9f3799fce1db74465e6d")
         XCTAssertFalse(KeyStore.proven(base: URL(string: "http://127.0.0.1:9")!, key: "k"))  // nobody there
     }
 

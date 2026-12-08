@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { ASK_NOTE, compactOf, compactRow, hmacSha256Hex, isLoopback, isPerson, localProof, messageLine, noticeOf, pinLoopback, shortOf, withAskNote } from "./wake.ts";
+import { ASK_NOTE, compactOf, compactRow, hmacSha256Hex, isLoopback, isPerson, localProof, messageLine, noticeOf, pinLoopback, portOf, shortOf, withAskNote } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -35,6 +35,8 @@ interface Options {
   url?: string;
   /** The first long poll drops (the hub restarts): a connection error, not an answer. */
   dropOnce?: boolean;
+  /** The proof is the real hub's answer for another port, relayed by a squatter. */
+  relayedFrom?: number;
   /** Every POST /api/session through the host's fetch fails to connect. */
   dropPost?: boolean;
 }
@@ -59,6 +61,8 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   const proofAsks: string[] = [];
   const proofCurls: (readonly string[])[] = [];
   const fetched: string[] = [];
+  const proofRedirect: string[] = [];
+  const keyedRedirect: string[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
@@ -82,7 +86,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
       proofAsks.push(String(e.argv.at(-1)));
       proofCurls.push(e.argv);
       const nonce = /nonce=([0-9a-f]+)/.exec(String(e.argv.at(-1)))?.[1] ?? "";
-      return { value: { exitCode: 0, stdout: JSON.stringify({ proof: await localProof(opts.localKey ?? "", nonce) }), stderr: "" } };
+      return { value: { exitCode: 0, stdout: JSON.stringify({ proof: await localProof(opts.localKey ?? "", nonce, portOf(String(e.argv.at(-1)))) }), stderr: "" } };
     }
     if (e.argv[0] === "/usr/bin/security" || e.argv[0] === "secret-tool") {
       stores.push(e.argv);
@@ -114,7 +118,9 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     if (e.url.includes("/api/local-proof?")) {
       proofAsks.push(e.url);
       const nonce = /nonce=([0-9a-f]+)/.exec(e.url)?.[1] ?? "";
-      const proof = opts.squatter === true ? "0".repeat(64) : await localProof(opts.localKey ?? "", nonce);
+      proofRedirect.push(e.init?.redirect ?? "follow");
+      const proof = opts.squatter === true ? "0".repeat(64)
+        : await localProof(opts.localKey ?? "", nonce, opts.relayedFrom ?? portOf(e.url)); // relayedFrom: the hub on another port answered
       return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ proof }) } };
     }
     if (e.init?.method === "POST" && e.url.endsWith("/api/session")) {
@@ -136,6 +142,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     if (e.url.includes("/api/signal?")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(signal) } };
     urls.push(e.url);
     auth.push(e.init?.headers?.["Authorization"] ?? "");
+    keyedRedirect.push(e.init?.redirect ?? "follow");
     const next = pages.shift();
     if (typeof next === "number") return { value: { status: next, ok: false, headers: {}, text: "no" } };
     if (next === undefined) {
@@ -173,7 +180,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks, proofCurls, fetched };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks, proofCurls, fetched, proofRedirect, keyedRedirect };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -231,6 +238,7 @@ test("for the hub on this machine the local agent key goes out, the store is nev
   await clock.advance(1_000);
   expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
   expect(rig.auth[0]).toBe("Bearer lk-1");
+  expect(rig.keyedRedirect.every((r) => r === "manual")).toBe(true); // a keyed request here follows no redirect
   expect(rig.stores).toEqual([]);
   const asked = rig.proofAsks.length;
   opts.localKey = "lk-2"; // serve.py local-key rotate
@@ -298,11 +306,24 @@ test("with a proxy in the environment, a request to this machine's hub goes by c
   }
 });
 
+test("a proof relayed from the hub on another port is refused, and the proof follows no redirect", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", relayedFrom: 18790 });
+  await $.session.start(start);
+  await clock.advance(2_000);
+  expect(rig.proofAsks.length).toBeGreaterThan(0);
+  expect(rig.proofRedirect.every((r) => r === "manual")).toBe(true);
+  expect(rig.auth.some((a) => a.includes("lk-1"))).toBe(false);
+});
+
 test("HMAC-SHA256 and the proof agree with RFC 4231 and keystore.py", async () => {
   expect(await hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog")).toBe("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
   expect(await hmacSha256Hex("k".repeat(100), "x")).toBe(await hmacSha256Hex("k".repeat(100), "x"));
-  // keystore.proof("lk-1", "0123456789abcdef" * 2), computed in Python
-  expect(await localProof("lk-1", "0123456789abcdef0123456789abcdef")).toBe("40ad71683ce84b44dd3f95d5c2f520591be340facd18924ad18101fc4807d80c");
+  // keystore.proof("lk-1", "0123456789abcdef" * 2, 8790), computed in Python
+  expect(await localProof("lk-1", "0123456789abcdef0123456789abcdef", 8790)).toBe("0be4c231c07cd909af6e616004e61fdace34fc52421d9f3799fce1db74465e6d");
+  expect(portOf("http://127.0.0.1:8790/x")).toBe(8790);
+  expect(portOf("http://127.0.0.1/")).toBe(80);
   expect(pinLoopback("http://[::1]:8790/x")).toBe("http://127.0.0.1:8790/x");
   expect(pinLoopback("http://hub.localhost:8790")).toBe("http://127.0.0.1:8790");
   expect(pinLoopback("http://jerry.local:8790")).toBe("http://jerry.local:8790");

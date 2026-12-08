@@ -67,9 +67,15 @@ const storeKeys = new Map<string, { key: string; at: number }>();
 export const pinLoopback = (url: string): string =>
   isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
 
-/** keystore.py's proof(): HMAC-SHA256 of the nonce under the local agent key. */
-export const localProof = (key: string, nonce: string): string =>
-  createHmac("sha256", key).update(`hiroba local-agent proof v1\n${nonce}`).digest("hex");
+/** keystore.py's proof(): HMAC-SHA256 under the local agent key of the nonce and the port the hub was asked at. */
+export const localProof = (key: string, nonce: string, port: number): string =>
+  createHmac("sha256", key).update(`hiroba local-agent proof v2\n${nonce}\n${port}`).digest("hex");
+
+/** The port a url targets. */
+export const portOf = (url: string): number => {
+  const u = new URL(url);
+  return u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+};
 
 const proofs = new Map<string, { ok: boolean; at: number }>();
 
@@ -124,7 +130,9 @@ export const proven = async (url: string, key: string): Promise<boolean> => {
   try {
     const answer = await hubFetch(`${url}/api/local-proof?nonce=${nonce}`, { timeoutMs: 2_000 });
     const got = answer.ok ? (await answer.json())?.proof : undefined;
-    const want = Buffer.from(localProof(key, nonce));
+    // bound to the port asked: a proof a squatter relayed from the hub on another port doesn't match. (hubFetch's
+    // socket follows no redirect.)
+    const want = Buffer.from(localProof(key, nonce, portOf(url)));
     ok = typeof got === "string" && got.length === want.length && timingSafeEqual(Buffer.from(got), want);
   } catch {
     ok = false;

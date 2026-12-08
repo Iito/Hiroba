@@ -1010,7 +1010,7 @@ class Handler(BaseHTTPRequestHandler):
         return single_machine() and self.client_ip() in own_addresses()
 
     def local_proof(self, query: str) -> None:
-        """GET /api/local-proof?nonce=<16-128 hex>: HMAC-SHA256 of the nonce under the local agent key, so a client can
+        """GET /api/local-proof?nonce=<16-128 hex>: HMAC-SHA256 of the nonce and this hub's port under the local agent key, so a client can
         tell the hub from a program squatting on its port before it sends the key. Only to a direct, unforwarded
         connection from loopback (where this machine's agents connect); 404 to anyone else, on a dev hub, or with no
         key. It reveals nothing about the key: HMAC is a one-way function of it."""
@@ -1024,7 +1024,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, b"not found", "text/plain")
         if not re.fullmatch(r"[0-9a-f]{16,128}", nonce):
             return self.send(400, b"bad request: nonce is 16 to 128 lowercase hex characters", "text/plain")
-        mac = hmac.new(key.encode(), b"hiroba local-agent proof v1\n" + nonce.encode(), hashlib.sha256).hexdigest()
+        # Bound to the port this connection reached (the hub's own listening port): a squatter on another port that
+        # relays the question here gets a proof for this port, which never matches the one its client asked.
+        try:
+            port = self.connection.getsockname()[1]
+        except (AttributeError, OSError, IndexError):
+            port = config.PORT
+        mac = hmac.new(key.encode(), b"hiroba local-agent proof v2\n" + nonce.encode() + b"\n" + str(port).encode(),
+                       hashlib.sha256).hexdigest()
         self.send_json(200, {"proof": mac})
 
     def keyless_local(self) -> bool:

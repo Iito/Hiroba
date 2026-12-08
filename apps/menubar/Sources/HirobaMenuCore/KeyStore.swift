@@ -72,8 +72,10 @@ public enum KeyStore {
     }
 
     /// keystore.py's proof(): HMAC-SHA256 of the nonce under the local agent key.
-    public static func proof(key: String, nonce: String) -> String {
-        let mac = HMAC<SHA256>.authenticationCode(for: Data("hiroba local-agent proof v1\n\(nonce)".utf8),
+    /// keystore.py's proof(): HMAC-SHA256 under the local agent key of the nonce and the port the hub was asked at, so
+    /// a proof a squatter relays from the hub on another port never matches.
+    public static func proof(key: String, nonce: String, port: Int) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("hiroba local-agent proof v2\n\(nonce)\n\(port)".utf8),
                                                   using: SymmetricKey(data: Data(key.utf8)))
         return mac.map { String(format: "%02x", $0) }.joined()
     }
@@ -117,11 +119,10 @@ public enum KeyStore {
         var req = URLRequest(url: base.appendingPathComponent("api/local-proof"), cachePolicy: .reloadIgnoringLocalCacheData,
                              timeoutInterval: 2)
         req.url = URL(string: req.url!.absoluteString + "?nonce=" + nonce)
-        let config = URLSessionConfiguration.ephemeral
-        config.connectionProxyDictionary = [:]  // straight to the hub, never via a proxy
         var got: String?
         let done = DispatchSemaphore(value: 0)
-        URLSession(configuration: config).dataTask(with: req) { data, resp, _ in
+        // straight to the hub: no proxy, no redirect (a squatter could send the question on to the real hub)
+        NoRedirect.session.dataTask(with: req) { data, resp, _ in
             if (resp as? HTTPURLResponse)?.statusCode == 200, let data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 got = obj["proof"] as? String
@@ -129,7 +130,7 @@ public enum KeyStore {
             done.signal()
         }.resume()
         _ = done.wait(timeout: .now() + 3)
-        let want = proof(key: key, nonce: nonce)
+        let want = proof(key: key, nonce: nonce, port: base.port ?? (base.scheme == "https" ? 443 : 80))
         let ok = got.map { Data($0.utf8).count == Data(want.utf8).count
             && zip(Data($0.utf8), Data(want.utf8)).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0 } ?? false
         lock.lock()
@@ -139,6 +140,7 @@ public enum KeyStore {
     }
 
     private static var cache: [String: (key: String?, at: Date)] = [:]
+
     private static let lock = NSLock()
 
     /// The stored key for a hub url: the Keychain, then the key file; asked at most once a minute per hub (the menu
@@ -157,5 +159,20 @@ public enum KeyStore {
         cache[acct] = (key, Date())
         lock.unlock()
         return key
+    }
+}
+
+/// A URLSession for this Mac's hub that uses no proxy and follows no redirect: a 3xx is the answer, never a new
+/// request that could carry the key elsewhere.
+public final class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    public static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.connectionProxyDictionary = [:]
+        return URLSession(configuration: c, delegate: NoRedirect(), delegateQueue: nil)
+    }()
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
