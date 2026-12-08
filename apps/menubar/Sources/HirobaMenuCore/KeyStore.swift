@@ -11,7 +11,7 @@ public enum KeyStore {
 
     /// keystore.py's account(): the url with its scheme and host in lower case and no trailing slash.
     public static func account(_ url: String) -> String {
-        var u = url.trimmingCharacters(in: .whitespaces)
+        var u = url.trimmingCharacters(in: .whitespacesAndNewlines)  // Python's strip()
         while u.hasSuffix("/") { u.removeLast() }
         guard let at = u.range(of: "://") else { return u }
         let scheme = u[..<at.lowerBound].lowercased()
@@ -25,21 +25,27 @@ public enum KeyStore {
         ["find-generic-password", "-s", service, "-a", account, "-w"]
     }
 
-    /// The Keychain's key for an account, or nil.
-    public static func keychain(_ account: String) -> String? {
+    /// The Keychain's key for an account, or nil. Gives up after `timeout` seconds (a Keychain that hangs must not hold
+    /// the menu): the key is a few bytes, so the pipe never fills before `security` exits.
+    public static func keychain(_ account: String, timeout: TimeInterval = 2) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         p.arguments = keychainArguments(account)
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
         do {
             try p.run()
         } catch {
             return nil
         }
+        guard done.wait(timeout: .now() + timeout) == .success else {
+            p.terminate()
+            return nil
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
         guard p.terminationStatus == 0 else { return nil }
         let key = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return key.isEmpty ? nil : key
@@ -59,16 +65,20 @@ public enum KeyStore {
     private static let lock = NSLock()
 
     /// The stored key for a hub url: the Keychain, then the key file; asked at most once a minute per hub (the menu
-    /// refreshes every 30 s). `HIROBA_KEYSTORE=off` leaves the Keychain out.
+    /// refreshes every 30 s). `HIROBA_KEYSTORE=off` leaves the Keychain out. It runs a program: call it off the main
+    /// actor (the app loads its config in a detached task). The lock guards the cache only, never the program.
     public static func stored(url: String, config: URL,
                               environment: [String: String] = ProcessInfo.processInfo.environment) -> String? {
         let acct = account(url)
         lock.lock()
-        defer { lock.unlock() }
-        if let hit = cache[acct], Date().timeIntervalSince(hit.at) < 60 { return hit.key }
+        let hit = cache[acct]
+        lock.unlock()
+        if let hit, Date().timeIntervalSince(hit.at) < 60 { return hit.key }
         let off = environment["HIROBA_KEYSTORE"]?.trimmingCharacters(in: .whitespaces).lowercased() == "off"
         let key = (off ? nil : keychain(acct)) ?? keyFile(beside: config, acct)
+        lock.lock()
         cache[acct] = (key, Date())
+        lock.unlock()
         return key
     }
 }

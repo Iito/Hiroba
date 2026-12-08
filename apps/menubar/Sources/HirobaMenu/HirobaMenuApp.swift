@@ -66,16 +66,18 @@ final class Model: ObservableObject {
 
     func refresh() {
         watchBar()
-        let cfg: HubConfig
-        do {
-            cfg = try HubConfig.load(from: HubConfig.path())
-        } catch {
-            config = nil
-            state = .failed(.config("\(error)"))
-            return
-        }
-        config = cfg
         Task {
+            // Off the main actor: loading the config may run /usr/bin/security for the key (up to 2 s).
+            let loaded = await Task.detached { Result { try HubConfig.load(from: HubConfig.path()) } }.value
+            let cfg: HubConfig
+            switch loaded {
+            case .success(let c): cfg = c
+            case .failure(let error):
+                config = nil
+                state = .failed(.config("\(error)"))
+                return
+            }
+            config = cfg
             switch await Client.fetch(cfg) {
             case .success(let s): state = .ok(s)
             case .failure(let e): state = .failed(e)

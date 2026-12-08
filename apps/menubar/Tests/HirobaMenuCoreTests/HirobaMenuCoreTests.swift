@@ -53,6 +53,7 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(KeyStore.keychainArguments("http://h:8790"),
                        ["find-generic-password", "-s", "dev.hiroba.agent-key", "-a", "http://h:8790", "-w"])
         XCTAssertEqual(KeyStore.account("HTTPS://Inbox.Example.com/Hub/"), "https://inbox.example.com/Hub")
+        XCTAssertEqual(KeyStore.account(" http://h:1/\n"), "http://h:1")  // trimmed like Python's strip()
         // With HIROBA_KEYSTORE=off the Keychain is left alone and the key file beside the config answers.
         let f = dir.appendingPathComponent("config.json")
         try #"{"keys": {"http://kf.test:8790": "kf"}}"#.write(to: dir.appendingPathComponent("agent-keys.json"), atomically: true, encoding: .utf8)
