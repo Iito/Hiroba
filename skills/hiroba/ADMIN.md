@@ -229,13 +229,27 @@ Only the signed-in reviewer or a program on the hub's own machine (a direct conn
 python3 <skill dir>/server/board.py pair --url http://<server host>:8790 [--name <machine>]
 ```
 
-It prints a PIN and waits. The user opens the inbox's **Settings → Machines** in a signed-in browser and types the PIN. The machine then gets a key of its own, saved with the url in its `~/.config/hiroba/config.json` (mode 600). Nothing to copy by hand.
+It prints a PIN and waits. The user opens the inbox's **Settings → Machines** in a signed-in browser and types the PIN. The machine then gets a key of its own: the url goes in its `~/.config/hiroba/config.json` (mode 600), the key in the OS secret store, never in that file. Nothing to copy by hand.
 
 - Typing the PIN, not clicking the request, is the approval: it proves the request is the one on the user's screen. The page never shows the PIN. A pairing request needs no key (a new machine has none yet), so it is the one call a stranger can make: it starts only from a private address (the LAN, a VPN) or one `allowed_ips` lists, never from the internet; requests are capped at 5, one per address, an address may ask once every 30 s, and each expires after 10 minutes. Don't approve one you didn't start.
 - The server keeps only a hash of each key, in `<root>/.review/devices.json`. Settings → Machines lists each machine with its last-seen time and a **Revoke** button, which cuts only that machine.
 - A paired key opens the agent API from any address (a changed DHCP lease), even outside `allowed_ips`, but never the review pages or approvals.
 - **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks.
 
-**Or a shared token** (the original way, still supported alongside paired keys): set `token` in the server's `~/.config/hiroba/config.json` (or `HIROBA_TOKEN`), turn on Other machines (see "Access control" above), restart the server, and put `{ "url": "http://<server host>:8790", "token": "<the same token>" }` in each agent machine's config. With neither a token nor any paired machine, every agent endpoint answers `401` (fail closed).
+**Where the key lives** (since 0.24.0). One key per hub, under the service `dev.hiroba.agent-key` with the hub url as the account (`http://jerry.local:8790`: scheme and host in lower case, no trailing slash). A key per space will later be the account `<url>#<space>`.
+
+| Machine | Where `pair` keeps the key |
+|---|---|
+| macOS | the login Keychain, a generic password written and read through `/usr/bin/security`, so neither `board.py` nor the hooks nor the menu bar app ever show a Keychain prompt. The key goes to `security` on its stdin, never on a command line. |
+| Linux with a desktop session | the Secret Service (GNOME Keyring, KWallet) through `secret-tool`: install `libsecret-tools` (Debian, Ubuntu, Raspberry Pi OS) or `libsecret` (Fedora, Arch). It needs a session bus (`DBUS_SESSION_BUS_ADDRESS`) and an unlocked keyring. |
+| Linux with no Secret Service (a headless box) | nowhere, by default: `pair` refuses before it asks the hub, and says what to install. `pair --key-file` keeps the key in `agent-keys.json` next to `config.json` (plain text, mode 600, never in `config.json` itself); `board.py doctor` warns about it. |
+| Windows | `config.json` as before (mode 600): Hiroba has no Windows store support yet. |
+
+- Every reader looks in the same order: `HIROBA_TOKEN`, then (with a `url` set) the store and the key file, then a `token` left in `config.json`. That's `board.py`, the heartbeat and wake hooks, the Claude Code wake module, the Pi extension and the menu bar app. The store is read once per hook run that reports to the hub (about 15 ms on a Mac), at most once a minute in the long-lived ones, and nothing is cached on disk.
+- **A machine paired before 0.24.0** keeps working with its key in `config.json`; `board.py doctor` warns. `board.py key migrate` moves it into the store (or `--key-file`) and takes it out of the file, keeping every other field. `board.py key status` says where the key lives, never what it is; `board.py key forget` removes it from this machine (revoke the machine in Settings → Machines too).
+- `HIROBA_KEYSTORE=off` leaves the OS store out of a process (CI, tests): `pair` then needs `--key-file`.
+- On the hub's own machine with no `url`, a `token` in `config.json` is the hub's shared token: `key migrate` and `key forget` leave it alone.
+
+**Or a shared token** (the original way, still supported alongside paired keys): set `token` in the server's `~/.config/hiroba/config.json` (or `HIROBA_TOKEN`), turn on Other machines (see "Access control" above), restart the server, and put `{ "url": "http://<server host>:8790", "token": "<the same token>" }` in each agent machine's config, then run `board.py key migrate` there to move the token into the secret store. With neither a token nor any paired machine, every agent endpoint answers `401` (fail closed).
 
 With a `url` set (or `HIROBA_URL`), every `board.py` command goes to that server and nothing is written locally, and the heartbeat hook posts each state change to it in the background (it never slows a turn, and never sends prompt text).
