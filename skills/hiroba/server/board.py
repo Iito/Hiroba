@@ -392,11 +392,16 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         # Every request proves the listener anew: the hub can stop and something else take its port between two
         # requests without this process seeing any error (a long poll that ended normally, then a new connection).
         keystore.forget_proof()
-    cfg_url, cfg_token = remote()
+    cfg = _config()
+    cfg_url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
     given_url, looked_up = url, token is None
     # A loopback url goes to 127.0.0.1, where the hub listens: never to whatever answers on ::1 for "localhost".
-    url = keystore.pin(url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}")
-    token = cfg_token if token is None else token
+    url = keystore.pin(url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}")
+
+    def key_for_this_request() -> str:
+        # proven at exactly the host and port the request goes to
+        return keystore.lookup(cfg_url, _config(), _config_path(), base=url)[0]
+    token = key_for_this_request() if token is None else token
     from http.client import HTTPException  # a reply cut short (the hub stopped mid-answer): a connection error too
     opener = keystore.no_proxy_opener(url)  # a hub on this machine: straight there, never through HTTP(S)_PROXY
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
@@ -417,7 +422,7 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
             # next request, so the listener proves again before it gets a key.
             keystore.forget_proof()
             if looked_up:
-                token = remote()[1]
+                token = key_for_this_request()
             if time.time() < deadline and may_retry(path, reason):
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
@@ -431,7 +436,7 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         data = raw.decode(errors="replace")
     if code == 401:
         cfg_url = remote()[0]
-        where = keystore.lookup(cfg_url, _config(), _config_path())[1]
+        where = keystore.lookup(cfg_url, _config(), _config_path(), base=url)[1]
         if looked_up and where == "unproven":
             sys.exit(f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
                      "agent key). Is the hub running? Another program may hold its port.")
@@ -439,7 +444,7 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
             # The hub may have rotated its local key since this process read it: read it again, once. A 401 comes
             # before the hub does anything, so sending the request again is safe.
             keystore.drop_local()
-            fresh = remote()[1]
+            fresh = key_for_this_request()
             if fresh and fresh != token:
                 return http(method, path, body, timeout, fatal, url=given_url, token=fresh)
         sys.exit(f"the hub refused this machine's key ({keystore.describe(where, _config_path())}): "

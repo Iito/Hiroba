@@ -260,21 +260,38 @@ def _cursor(name: str, kind: str, default: int, alts=()) -> int:
 SERVER = Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server"
 
 
+_LOOPBACK = re.compile(r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def _on_this_machine(url: str) -> bool:
+    """keystore.here() without keystore: no url, or a loopback host (localhost, *.localhost, 127.x.x.x, ::1)."""
+    if not url:
+        return True
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return True  # can't tell: treat it as this machine, which sends nothing unproven
+    return host in ("localhost", "::1") or host.endswith(".localhost") or bool(_LOOPBACK.fullmatch(host))
+
+
 def _hub() -> tuple:
-    """(url, key). The key: HIROBA_TOKEN, else (for a configured url) the OS secret store through keystore.py, read once
-    per process, else a "token" left in config.json."""
+    """(url, key). The url: keystore.hub_base, the configured one with a loopback host made 127.0.0.1, or this
+    machine's hub on its port. The key: keystore.lookup, proven at exactly that url for a hub on this machine. If that
+    fails: nothing for a hub here (an unproven listener gets no key, config.json's token least of all), HIROBA_TOKEN or
+    config.json's token for one elsewhere."""
     cfg = _config()
     configured = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    url = configured or "http://127.0.0.1:%s" % cfg.get("port", 8790)
+    url = configured or "http://127.0.0.1:%s" % (os.environ.get("HIROBA_PORT") or cfg.get("port") or 8790)
     try:
         if str(SERVER) not in sys.path:
             sys.path.insert(0, str(SERVER))
         import keystore
         keystore.forget_proof()  # proven anew for every request: the hub may have stopped since the last one
-        key = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser())[0]
-        url = keystore.pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+        url = keystore.hub_base(configured, cfg)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+        key = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser(),
+                              base=url)[0]
     except Exception:
-        key = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+        key = "" if _on_this_machine(configured) else (os.environ.get("HIROBA_TOKEN") or cfg.get("token") or "")
     return url, key
 
 

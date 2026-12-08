@@ -155,6 +155,14 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertFalse((self.root / ".review" / "ids.json").exists())
 
 
+def load_heartbeat():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("heartbeat_under_test", DI_HOOKS / "session-heartbeat.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def load_wake_hook():
     import importlib.util
     spec = importlib.util.spec_from_file_location("wake_hook_under_test", DI_HOOKS / "wake-hook.py")
@@ -226,6 +234,51 @@ class WakeHookGuardsTest(unittest.TestCase):
         # the hub's own shared token here, never goes, nor what pair kept.
         with unittest.mock.patch.dict(os.environ, {"HIROBA_TOKEN": "", "HIROBA_URL": "http://localhost:9"}):
             self.assertEqual(self.wh._hub(), ("http://127.0.0.1:9", ""))
+
+    def test_when_the_lookup_fails_a_hub_on_this_machine_gets_no_key_and_one_elsewhere_the_old_one(self):
+        cfg = self.tmp / "none.json"
+        hb = load_heartbeat()
+        for config_url, env_url, here in (("", "", True), ("http://localhost:9", "http://localhost:9", True),
+                                          ("http://127.0.0.2:9", "http://127.0.0.2:9", True),
+                                          ("http://192.0.2.1:9", "http://192.0.2.1:9", False)):
+            cfg.write_text(json.dumps({"url": config_url, "token": "cfg-token"} if config_url else {"token": "cfg-token"}))
+            env = {"HIROBA_URL": env_url, "HIROBA_TOKEN": ""}
+            for broken in ("lookup raises", "no keystore"):
+                with self.subTest(url=config_url, broken=broken), unittest.mock.patch.dict(os.environ, env):
+                    if broken == "no keystore":  # the server folder isn't there: the import itself fails
+                        patches = [unittest.mock.patch.dict(sys.modules, {"keystore": None})]
+                    else:
+                        self.wh._hub()  # puts the server folder on the path
+                        import keystore
+                        patches = [unittest.mock.patch.object(keystore, "lookup", side_effect=RuntimeError("boom"))]
+                    with patches[0]:
+                        want = "" if here else "cfg-token"
+                        self.assertEqual(self.wh._hub()[1], want)
+                        self.assertEqual(hb.agent_key(config_url, json.loads(cfg.read_text()), str(cfg),
+                                                      hb.hub_base(config_url, {}))[0:], want)
+
+    def test_the_proof_is_asked_of_exactly_the_address_the_key_goes_to(self):
+        self.wh._hub()
+        import keystore
+        asked = []
+        cfg = self.tmp / "none.json"
+        hb = load_heartbeat()
+        with unittest.mock.patch.object(keystore, "proven", lambda base, key: asked.append(base) or True), \
+                unittest.mock.patch.object(keystore, "local_key", lambda cfg: "lk"):
+            for conf, env in (({"port": 8790}, {"HIROBA_URL": "", "HIROBA_PORT": "9999"}),  # the port from the environment
+                              ({"url": "http://localhost:1234/"}, {"HIROBA_URL": ""}),     # a loopback name, a slash
+                              ({}, {"HIROBA_URL": "http://[::1]:4321"})):
+                with self.subTest(conf=conf, env=env), unittest.mock.patch.dict(os.environ, {"HIROBA_TOKEN": "", **env}):
+                    cfg.write_text(json.dumps(conf))
+                    asked.clear()
+                    url, key = self.wh._hub()
+                    self.assertEqual((key, asked), ("lk", [url]))
+                    configured = os.environ["HIROBA_URL"] or conf.get("url", "").rstrip("/")
+                    base = hb.hub_base(configured, conf)
+                    asked.clear()
+                    self.assertEqual(hb.agent_key(configured, conf, str(cfg), base), "lk")
+                    self.assertEqual(asked, [base])
+                    self.assertEqual(base, url)  # the heartbeat and wake-hook.py agree on the address too
 
     def test_a_connection_error_makes_the_listener_prove_again_and_loopback_skips_the_proxy(self):
         self.wh._hub()  # puts the server folder on the path, as every call does

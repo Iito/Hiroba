@@ -103,27 +103,48 @@ def details(inp, event):
 SERVER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "hiroba", "server")
 
 
-def agent_key(url, cfg, cfgfile):
-    """This machine's key for the hub: HIROBA_TOKEN, else (with a url) the OS secret store through keystore.py, else a
-    "token" left in config.json. At most one store read per run, and only for a hub on another machine."""
+LOOPBACK = re.compile(r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def on_this_machine(url):
+    """keystore.here() without keystore: no url, or a loopback host (localhost, *.localhost, 127.x.x.x, ::1)."""
+    if not url:
+        return True
+    try:
+        from urllib.parse import urlsplit
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+    except Exception:
+        return True  # can't tell: treat it as this machine, which sends nothing unproven
+    return host in ("localhost", "::1") or host.endswith(".localhost") or bool(LOOPBACK.fullmatch(host))
+
+
+def hub_base(url, cfg):
+    """Where this run reaches the hub (keystore.hub_base): the url with a loopback host made 127.0.0.1, or this
+    machine's hub on its port. The proof is asked of exactly this, and the requests go to it."""
     try:
         if SERVER not in sys.path:
             sys.path.insert(0, SERVER)
         import keystore
-        return keystore.lookup(url, cfg, Path(cfgfile))[0]
+        return keystore.hub_base(url, cfg)
     except Exception:
+        if url:
+            return url.rstrip("/")
+        return "http://127.0.0.1:%s" % (os.environ.get("HIROBA_PORT") or cfg.get("port") or 8790)
+
+
+def agent_key(url, cfg, cfgfile, base):
+    """This machine's key for the hub at `base`, as keystore.lookup finds it (proven at `base` for a hub here). If that
+    fails: nothing for a hub on this machine (an unproven listener must get no key, config.json's token least of all),
+    HIROBA_TOKEN or config.json's token for one elsewhere, as before."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import keystore
+        return keystore.lookup(url, cfg, Path(cfgfile), base=base)[0]
+    except Exception:
+        if on_this_machine(url):
+            return ""
         return os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
-
-
-def pin(url):
-    """keystore.pin: a loopback url (localhost, ::1, 127.x) with its host made 127.0.0.1."""
-    try:
-        if SERVER not in sys.path:
-            sys.path.insert(0, SERVER)
-        import keystore
-        return keystore.pin(url)
-    except Exception:
-        return url
 
 
 def noproxy(url):
@@ -241,8 +262,10 @@ def main():
     obj.update(details(inp, event))  # the hub (or sync_sessions) folds these into the session's details
     hid, hname = prev.get("hid") or "", ""
     host = socket.gethostname().split(".")[0]  # not `hostname -s`: Git Bash's hostname has no -s
-    token = agent_key(url, cfg, cfgfile)
-    url = pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+    base = hub_base(url, cfg)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+    token = agent_key(url, cfg, cfgfile, base)
+    if url:
+        url = base  # the requests go exactly where the proof was asked
     if hid:
         obj["hid"] = hid
 
@@ -310,8 +333,6 @@ def main():
         board = os.path.join(plugin_root, "skills", "hiroba", "server", "board.py")
         b = 'python3 "%s"' % board
         # The reference store's index, when the server has one: 2 s at most, and nothing on any error.
-        port = cfg.get("port", 8790)
-        base = url or ("http://127.0.0.1:%s" % port)
         tok = token
         ix = ""
         try:

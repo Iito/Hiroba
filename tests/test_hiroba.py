@@ -7810,6 +7810,47 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue([h for h in hits if h[0] == "squatter" and h[1] == "/api/wait"], hits)
         self.assertFalse([h for h in hits if h[0] == "squatter" and key in h[2]], hits)
 
+    def test_board_py_proves_exactly_the_address_its_request_goes_to(self):
+        board, keystore = self.s.board, self.s.board.keystore
+        (self.tmp / ".review" / "local-agent").mkdir(parents=True)
+        (self.tmp / ".review" / "local-agent" / "key").write_text("lk")
+        cfg = self.tmp / "client.json"
+        asked, sent = [], []
+
+        class Opener:
+            def open(o, req, timeout=None):
+                sent.append(req.full_url)
+                raise OSError("down")
+        for conf, env in (({"port": 8790}, {"HIROBA_PORT": "9999"}), ({"url": "http://localhost:1234/"}, {})):
+            with self.subTest(conf=conf, env=env), \
+                    mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg), "HIROBA_ROOT": str(self.tmp), **env}), \
+                    mock.patch.object(keystore, "proven", lambda base, key: asked.append(base) or True), \
+                    mock.patch.object(keystore, "no_proxy_opener", lambda url: Opener()):
+                for k in ("HIROBA_URL", "HIROBA_TOKEN", *(() if env else ("HIROBA_PORT",))):
+                    os.environ.pop(k, None)
+                cfg.write_text(json.dumps(conf))
+                keystore.drop_local()
+                asked.clear()
+                sent.clear()
+                self.assertEqual(board.http("GET", "/api/board", fatal=False)[0], None)
+                self.assertTrue(asked)
+                self.assertEqual({a.rstrip("/") for a in asked}, {sent[0].removesuffix("/api/board").rstrip("/")})
+
+    def test_the_heartbeat_sends_the_key_only_where_it_proved_the_hub(self):
+        # The port from HIROBA_PORT, config.json naming another: the proof and the keyed request go to the same place.
+        key = "e" * 64
+        (self.tmp / ".review" / "local-agent").mkdir(parents=True)
+        (self.tmp / ".review" / "local-agent" / "key").write_text(key)
+        hits = []
+        hub = self.stand_in(key, "hub", hits)
+        self.addCleanup(hub.shutdown)
+        cfg, env = self.client_env({"port": 9, "root": str(self.tmp)})
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_PORT=str(hub.server_address[1]), CLAUDE_CONFIG_DIR=str(self.tmp / "cc"))
+        subprocess.run([sys.executable, str(ROOT / "hooks" / "session-heartbeat.py")], env=env, capture_output=True, text=True,
+                       timeout=20, input=json.dumps({"session_id": "pb1", "hook_event_name": "SessionStart", "cwd": "/tmp"}))
+        self.assertIn(("hub", "/api/local-proof", ""), hits)
+        self.assertTrue([h for h in hits if h[1] == "/api/ref/index" and key in h[2]], hits)
+
     def test_a_connection_error_forgets_the_proof(self):
         keystore = self.s.board.keystore
         keystore._proven[("http://127.0.0.1:9", "k")] = True
@@ -11185,6 +11226,30 @@ class KeystoreTest(unittest.TestCase):
                   "http://localhost.evil.example:1", "http://[::ffff:127.0.0.1]:1"):
             self.assertFalse(self.ks.here(u), u)
             self.assertEqual(self.ks.pin(u), u)
+
+    def test_proven_counts_any_odd_answer_as_not_proven(self):
+        # A listener that answers anything but the right proof, in any shape, is not the hub: no exception escapes.
+        answers = [b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n["a list"]',
+                   b'HTTP/1.0 200 OK\r\n\r\n{"proof": 12345}',
+                   'HTTP/1.0 200 OK\r\n\r\n{"proof": "ééé"}'.encode(),
+                   b'HTTP/1.0 200 OK\r\n\r\n\xff\xfe not utf-8',
+                   b'HELLO THERE\r\n\r\n',  # http.client's BadStatusLine, not an OSError
+                   b'HTTP/1.0 200 OK\r\nContent-Length: 999\r\n\r\n{"pro',  # cut short: IncompleteRead
+                   b'']
+        for raw in answers:
+            with self.subTest(raw=raw[:40]):
+                srv = socket.socket()
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(1)
+                self.addCleanup(srv.close)
+
+                def serve(s=srv, raw=raw):
+                    c, _ = s.accept()
+                    c.recv(4096)
+                    c.sendall(raw)
+                    c.close()
+                threading.Thread(target=serve, daemon=True).start()
+                self.assertIs(self.ks.proven(f"http://127.0.0.1:{srv.getsockname()[1]}", "k" * 64), False)
 
     def test_proven_asks_127_0_0_1_once_and_trusts_only_a_right_answer(self):
         answers = []
