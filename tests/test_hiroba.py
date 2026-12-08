@@ -7889,6 +7889,31 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("run this as the user the hub runs as", str(e.exception))
         self.assertEqual(f.read_text(), second)
 
+    def test_doctor_names_agents_that_relied_on_config_json_s_token_on_the_hub_s_machine(self):
+        # The plugin updated before the hub (no local key yet), or an agent user who can't read it: config.json's
+        # token isn't sent to this machine's hub any more, so its agents get 401. Doctor says so, and what to do.
+        self.s.config.TOKEN = "secret-abc"
+        port = urllib.parse.urlsplit(self.live()).port
+        cfg, env = self.client_env({"port": port, "token": "secret-abc"})
+        env.update(HIROBA_ROOT=str(self.tmp))
+        r = self.store_cli(None, "doctor", env=env, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("doesn't exist yet, and config.json's \"token\" is no longer sent", r.stdout)
+        self.assertIn("update the hub before the plugin", r.stdout)
+        self.assertIn("HIROBA_TOKEN", r.stdout)
+        self.assertNotIn("secret-abc", r.stdout + r.stderr)
+        key = self.s.ensure_local_key()
+        if os.geteuid() != 0:  # root reads any file
+            os.chmod(key, 0o000)
+            r = self.store_cli(None, "doctor", env=env, check=False)
+            self.assertIn("can't be read by this user, and config.json's \"token\" is no longer sent", r.stdout)
+            os.chmod(key, 0o600)
+        # With the key readable, or with no token in config.json, the line is gone.
+        self.assertNotIn("no longer sent", self.store_cli(None, "doctor", env=env, check=False).stdout)
+        key.unlink()
+        cfg.write_text(json.dumps({"port": port}))
+        self.assertNotIn("no longer sent", self.store_cli(None, "doctor", env=env, check=False).stdout)
+
     def test_board_py_sends_the_local_key_and_reads_it_again_after_a_401(self):
         self.s.config.TOKEN = "secret-abc"
         url = self.live()
