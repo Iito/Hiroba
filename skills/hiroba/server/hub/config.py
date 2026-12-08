@@ -110,6 +110,9 @@ HOST_NAMES = _set(_setting("hostnames", []))
 # Nginx Proxy Manager's container address. Anyone else sending those headers is ignored, so a device
 # can't claim another's address. If the proxy's address changes, its requests fail closed (403).
 TRUSTED_PROXIES = _set(_setting("trusted_proxies", []))
+# The hub's own agents (board.py and the hooks on this machine, straight to it over loopback) need no key, even on a hub
+# with a token or paired machines (0.24.0). True: they need one whenever the hub has one to give, as before 0.24.0.
+LOCAL_AGENTS_NEED_KEY = _flag(_setting("local_agents_need_key", False))
 
 REVIEW = ROOT / ".review"
 STATE = REVIEW / "state.json"

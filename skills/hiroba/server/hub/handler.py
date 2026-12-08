@@ -983,11 +983,34 @@ class Handler(BaseHTTPRequestHandler):
                 touch_device(dev, self.client_ip())
                 return True
             return False  # a key sent and wrong is refused, even from this machine: never quietly ignored
-        # No key: this machine's own agent (a direct connection from one of its addresses, no proxy, no forwarding
-        # header, no browser header: is_local) needs none, whatever else the hub has (a token, paired machines, a
-        # passcode). It could write <root> itself, so there is nothing it can do that it couldn't already. It is
-        # never the reviewer: pages and approvals ask browser_ok, which a passcode holds to the sign-in.
-        return self.is_local()
+        return self.keyless_local()
+
+    def keyless_local(self) -> bool:
+        """This machine's own agent, sending no key: let in without one (0.24.0), whatever else the hub has (a token,
+        paired machines, a passcode). It is never the reviewer: pages and approvals ask browser_ok, which a passcode
+        holds to the sign-in. Every condition of is_local (one of this machine's addresses, not through a trusted
+        proxy, no forwarding header, the server named by an IP address, localhost or its own name, no browser
+        header), and on top of it:
+        - never from a trusted proxy's address, even one that strips the forwarding headers and names the server by
+          IP (a proxy on this host, or in a container whose bridge gateway is one of this machine's addresses);
+        - from loopback only, once the hub has a token or a paired machine: a container on a Docker bridge reaches
+          the host from the bridge gateway, one of this machine's own addresses, and must not pass as local. With
+          neither (one machine), any of its addresses, as before 0.24.0;
+        - "local_agents_need_key": true in the config turns the first case off: then the hub's own agents need a
+          key whenever the hub has one to give (a token or a paired machine), as before 0.24.0."""
+        if not self.is_local():
+            return False
+        peer = self.client_address[0].removeprefix("::ffff:")
+        if peer in config.TRUSTED_PROXIES:
+            return False
+        if not config.TOKEN and not load_devices():
+            return True  # one machine: nothing to tell apart, and no key to have
+        if config.LOCAL_AGENTS_NEED_KEY:
+            return False
+        try:
+            return ipaddress.ip_address(peer).is_loopback
+        except ValueError:
+            return False
 
     def is_local(self) -> bool:
         """This machine's own agent: a direct connection from here (direct_from_here) that no browser made."""
