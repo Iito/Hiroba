@@ -361,7 +361,7 @@ class Handler(BaseHTTPRequestHandler):
             return False
         if not config.allowed_from(self.client_ip()):
             if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and (
-                    device_for_token(self.bearer()) or is_local_key(self.bearer())):
+                    device_for_token(self.bearer()) or self.local_key_ok()):
                 return True
             self.send(403, b"forbidden", "text/plain")
             return False
@@ -983,10 +983,26 @@ class Handler(BaseHTTPRequestHandler):
             if dev:
                 touch_device(dev, self.client_ip())
                 return True
-            if is_local_key(sent):  # this machine's own agent, through any path: a paired machine's rights, never the reviewer
+            if self.local_key_ok():  # this machine's own agent: a paired machine's rights here, never the reviewer
                 return True
             return False  # a key sent and wrong is refused, even from this machine: never quietly ignored
         return self.keyless_local()
+
+    def local_key_ok(self) -> bool:
+        """The request carries the local agent key AND its client is this machine: a direct connection from loopback
+        (or, on a hub with no token and no paired machine, from one of its own addresses), or a trusted proxy that
+        says the client is loopback or one of this machine's addresses. A copy of the key used from anywhere else (a
+        drafts folder synced to the cloud, a backup) is worth nothing: 401, and never a way past allowed_ips."""
+        if not is_local_key(self.bearer()):
+            return False
+        try:
+            ip = ipaddress.ip_address(self.client_ip())
+        except ValueError:
+            return False
+        if ip.is_loopback:
+            return True  # direct from loopback, or a trusted proxy that saw loopback
+        own = self.client_ip() in own_addresses()
+        return own and (self.via_proxy() or single_machine())
 
     def keyless_local(self) -> bool:
         """This machine's own agent, sending no key, on a hub with no token and no paired machine (single_machine):
@@ -1014,7 +1030,7 @@ class Handler(BaseHTTPRequestHandler):
         dev = None if config.DEV else device_for_token(self.bearer())
         if dev:
             return "dev:" + dev["id"]
-        return "local" if self.is_local() or is_local_key(self.bearer()) else "shared"
+        return "local" if self.is_local() or self.local_key_ok() else "shared"
 
     def devices(self) -> set:
         return {d["id"] for d in load_devices()}
