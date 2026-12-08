@@ -313,6 +313,49 @@ def remote() -> tuple:
     return url, keystore.lookup(url, cfg, _config_path())[0]
 
 
+# Settings only serve.py reads: a config.json with one of them is the hub's own, and its "token" is the hub's shared token.
+HUB_FIELDS = ("allowed_ips", "allowed_macs", "database_read_only", "database_url", "dev", "host", "hostnames",
+              "local_agents_need_key", "trusted_proxies", "watch_cursor")
+
+
+def _own_url(url: str) -> bool:
+    """Whether a url names this machine: loopback, its own host name, or a name or address that resolves to one of
+    its own addresses (hub.net reads them the way the hub does)."""
+    import socket
+    import urllib.parse
+    if _same_machine(url):
+        return True
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        from hub import net
+        if host in net.own_names():
+            return True
+        mine = net.own_addresses()
+    except Exception:  # noqa: BLE001  no hub package next to this file: judge by loopback alone
+        return False
+    try:
+        found = {a[4][0].split("%")[0] for a in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    return bool(found & mine)
+
+
+def _hub_config(cfg: dict, url: str) -> str:
+    """Why this config.json is the hub's own (serve.py reads its "token" as the shared token), or "" when it isn't:
+    a setting only the hub reads, a root that holds the hub's data, or a url that names this machine."""
+    fields = [k for k in HUB_FIELDS if k in cfg]
+    if fields:
+        return f"it has {', '.join(fields)}, settings only the hub reads"
+    root = cfg.get("root")
+    if isinstance(root, str) and root and (Path(root).expanduser() / ".review").is_dir():
+        return f"its root {root} holds a hub's data (.review)"
+    if url and _own_url(url):
+        return f"{url} is this machine"
+    return ""
+
+
 def _same_machine(url: str) -> bool:
     """A url naming this machine by its loopback address: the hub runs here, and needs no key from its own agents."""
     import urllib.parse
@@ -1142,6 +1185,21 @@ def cmd_pair(a, root: Path) -> None:
         sys.exit(f"Nowhere safe to keep this machine's key: {keystore.missing()}.\n"
                  f"Fix that and run board.py pair again, or pass --key-file to keep it in "
                  f"{keystore.key_file(_config_path())} (plain text, mode 600; board.py doctor will warn).")
+    hub_cfg = _hub_config(_config(), url)
+    if hub_cfg and not a.key_file and keystore.backend() is None:
+        sys.exit(f"{_config_path()} is the hub's own config ({hub_cfg}): its \"token\" is the hub's shared token, and "
+                 "pairing would replace it. Pass --key-file, or point HIROBA_CONFIG at a file of this machine's own.")
+    if not a.key_file and keystore.backend() is not None:
+        try:
+            keystore.probe(_config_path())  # a write, read and delete that really work, before the hub is asked
+        except keystore.StoreError as e:
+            sys.exit(f"The secret store doesn't work here: {e}.\nFix that and run board.py pair again, or pass "
+                     f"--key-file to keep the key in {keystore.key_file(_config_path())} (plain text, mode 600).")
+    elif a.key_file:
+        try:
+            keystore.probe(_config_path(), use_file=True)
+        except (keystore.StoreError, OSError) as e:
+            sys.exit(f"can't write {keystore.key_file(_config_path())}: {e}")
     code, d = http("POST", "/api/pair/start", {"name": name}, url=url, token="")
     if code != 201:
         _fail(code, d)
@@ -1173,8 +1231,9 @@ def cmd_pair(a, root: Path) -> None:
         except keystore.StoreError as e:
             sys.exit(f"Paired, but the key couldn't be kept: {e}. Revoke {r['name']} in Settings -> Machines, "
                      "fix that, and pair again.")
-        # The url, and no "token": the one config.json held was for this pairing's predecessor, and pair always replaced it.
-        _config_edit(lambda cfg: (cfg.update(url=url), cfg.pop("token", None)))
+        # The url, and no "token": the one config.json held was this machine's earlier key, which pair always replaced.
+        # Never in the hub's own config, where "token" is the shared token serve.py uses.
+        _config_edit(lambda cfg: (cfg.update(url=url), None if _hub_config(cfg, url) else cfg.pop("token", None)))
         print(f"Paired as {r['name']}: saved the inbox url to {cfgp} and this machine's key to "
               f"{keystore.describe(where, cfgp)}, under {keystore.account(url)}")
     if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
@@ -1220,7 +1279,10 @@ def cmd_key(a, root: Path) -> None:
         print(f"key: {keystore.describe(where, cfgp)}" if key else
               ("key: none needed, the hub is on this machine" if _same_machine(url) else
                "key: none: the user pairs this machine with board.py pair"))
-        if legacy and where != "config":
+        why = _hub_config(cfg, url) if legacy else ""
+        if why:
+            print(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, and stays there")
+        elif legacy and where != "config":
             print(f"also: a \"token\" in {cfgp}, unused while the key above exists: board.py key migrate, or forget")
         elif where == "config" and b is not None:
             print("move it out of the plain file: board.py key migrate")
@@ -1232,9 +1294,10 @@ def cmd_key(a, root: Path) -> None:
         if not legacy:
             k, where = keystore.stored(url, cfgp)
             sys.exit(f"nothing to move: {cfgp} holds no \"token\"" + (f"; the key is in {keystore.describe(where, cfgp)}" if k else ""))
-        if _same_machine(url):
-            sys.exit(f"{url} is this machine: a \"token\" in {cfgp} may be the hub's own shared token (serve.py reads it "
-                     "there), so it stays. This machine's agents need no key for it.")
+        why = _hub_config(cfg, url)
+        if why:
+            sys.exit(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, which serve.py "
+                     "reads there, so it stays.")
         if not a.key_file and keystore.backend() is None:
             sys.exit(f"Nowhere safe to move it: {keystore.missing()}. Fix that, or pass --key-file to keep it in "
                      f"{keystore.key_file(cfgp)} (plain text, mode 600).")
@@ -1254,9 +1317,12 @@ def cmd_key(a, root: Path) -> None:
         gone = keystore.forget(url, cfgp)
     except keystore.StoreError as e:
         sys.exit(str(e))
-    if legacy and not _same_machine(url):
+    why = _hub_config(cfg, url) if legacy else ""
+    if legacy and not why:
         _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
         gone.append("config")
+    elif why:
+        print(f"left \"token\" in {cfgp}: it is the hub's own config ({why}), and serve.py reads it there")
     print(f"removed the key for {url} from " + ", ".join(keystore.describe(g, cfgp) for g in gone) if gone else
           f"no key for {url} was kept here")
     if gone:

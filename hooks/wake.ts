@@ -156,7 +156,7 @@ const storedKey = async ($: EngineInterface, url: string, file: string): Promise
     ];
     for (const argv of tries) {
       try {
-        const run = await $.process.run(argv, { timeoutMs: 10_000 });
+        const run = await $.process.run(argv, { timeoutMs: 2_000 }); // a hook has 5 s in all
         if (run.exitCode === 0 && run.stdout.trim() !== "") {
           key = run.stdout.trim();
           break;
