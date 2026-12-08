@@ -66,7 +66,7 @@ const storeKeys = new Map<string, { key: string; at: number }>();
 const ask = (argv: string[]): Promise<string> =>
   new Promise((done) => {
     try {
-      execFile(argv[0]!, argv.slice(1), { timeout: 10_000 }, (err, stdout) => done(err ? "" : String(stdout).trim()));
+      execFile(argv[0]!, argv.slice(1), { timeout: 2_000 }, (err, stdout) => done(err ? "" : String(stdout).trim()));
     } catch {
       done("");
     }

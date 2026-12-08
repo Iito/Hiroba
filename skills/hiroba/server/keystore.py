@@ -35,6 +35,10 @@ from pathlib import Path
 SERVICE = "dev.hiroba.agent-key"
 LABEL = "Hiroba agent key"
 KEY_FILE = "agent-keys.json"
+# A read runs inside a hook, which has 5 s in all: a store that doesn't answer in 2 s counts as holding nothing. Writes
+# (board.py pair, key migrate) may take longer, a desktop keyring can ask to be unlocked.
+READ_TIMEOUT = 2
+WRITE_TIMEOUT = 30
 SECURITY = "/usr/bin/security"
 # What a key and an account may hold to be written: a hub's keys are 64 hex characters; a shared token is whatever the
 # admin chose, so allow the usual token alphabet. No quote, backslash, space or control character can reach the
@@ -58,7 +62,7 @@ def account(url: str, space: str = "") -> str:
     return u + ("#" + space if space else "")
 
 
-def _run(argv: list, data: str | None = None, timeout: float = 10) -> tuple:
+def _run(argv: list, data: str | None = None, timeout: float = WRITE_TIMEOUT) -> tuple:
     """(exit code, stdout) of a store command; (None, why) when it can't run. Tests replace this."""
     try:
         r = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=timeout)
@@ -74,7 +78,7 @@ class Keychain:
     title = "the macOS Keychain"
 
     def get(self, acct: str) -> str:
-        code, out = _run([SECURITY, "find-generic-password", "-s", SERVICE, "-a", acct, "-w"])
+        code, out = _run([SECURITY, "find-generic-password", "-s", SERVICE, "-a", acct, "-w"], timeout=READ_TIMEOUT)
         if code == 0:
             return out.strip()
         if code == 44:  # errSecItemNotFound
@@ -106,7 +110,7 @@ class SecretService:
         self.tool = tool
 
     def get(self, acct: str) -> str:
-        code, out = _run([self.tool, "lookup", "service", SERVICE, "account", acct])
+        code, out = _run([self.tool, "lookup", "service", SERVICE, "account", acct], timeout=READ_TIMEOUT)
         if code == 0:
             return out.strip()
         if code == 1 and not out:  # nothing stored under these attributes
@@ -195,7 +199,11 @@ def _file_write(cfg_path: Path, keys: dict) -> None:
         return
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # 0600 from the start, never readable by others
+    try:
+        tmp.unlink()  # a file left there could have looser modes, or be a link: O_EXCL makes a new one, 0600 from the start
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as h:
         json.dump({"keys": keys}, h, indent=1)
     os.replace(tmp, p)
@@ -277,6 +285,32 @@ def save(url: str, key: str, cfg_path: Path, use_file: bool = False) -> str:
             _file_write(cfg_path, keys)
     _cache[acct] = (key, where)
     return where
+
+
+def probe(cfg_path: Path, use_file: bool = False) -> None:
+    """Make sure a key can be kept, before a pairing asks the hub for one: write, read back and delete a throwaway
+    account in the store (or a throwaway file beside the key file). Raises StoreError (or OSError) saying why."""
+    import secrets
+    if use_file:
+        p = key_file(cfg_path).with_name(f".{KEY_FILE}.probe.{os.getpid()}")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+        p.unlink()
+        return
+    b = backend()
+    if b is None:
+        raise StoreError(missing())
+    acct, key = f"hiroba-probe-{secrets.token_hex(6)}", secrets.token_hex(16)
+    try:
+        b.set(acct, key)
+        if b.get(acct) != key:
+            raise StoreError(f"{b.title} didn't keep a test key")
+    finally:
+        try:
+            b.delete(acct)
+        except StoreError:
+            pass
 
 
 def forget(url: str, cfg_path: Path) -> list:

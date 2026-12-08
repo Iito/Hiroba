@@ -4623,7 +4623,7 @@ class HirobaTest(unittest.TestCase):
 
     # board.py with a stand-in for the OS secret store: a JSON file playing the Keychain, so no test touches the real one.
     FAKE_STORE = (
-        "import json, sys\n"
+        "import json, os, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
         "import keystore\n"
         "class Fake:\n"
@@ -4636,6 +4636,7 @@ class HirobaTest(unittest.TestCase):
         "            return {}\n"
         "    def get(s, a): return s._d().get(a, '')\n"
         "    def set(s, a, k):\n"
+        "        if os.environ.get('FAKE_STORE_LOCKED'): raise keystore.StoreError('the keyring is locked')\n"
         "        d = s._d(); d[a] = k; json.dump(d, open(s.p, 'w'))\n"
         "    def delete(s, a):\n"
         "        d = s._d(); had = d.pop(a, None) is not None; json.dump(d, open(s.p, 'w')); return had\n"
@@ -4683,7 +4684,7 @@ class HirobaTest(unittest.TestCase):
     def test_board_py_pair_saves_the_key_in_the_secret_store_never_the_config_file(self):
         url = self.live()
         store = self.tmp / "client-keychain.json"
-        cfg, env = self.client_env({"root": "/somewhere", "token": "an-old-key"})
+        cfg, env = self.client_env({"root": "/somewhere"})
         out = self.pair_cli(store, env, url)
         self.assertIn(f"Paired as cli-mac: saved the inbox url to {cfg} and this machine's key to the macOS Keychain", out)
         key = json.loads(store.read_text())[url]  # the account is the url
@@ -4695,12 +4696,27 @@ class HirobaTest(unittest.TestCase):
         self.assertFalse(cfg.read_bytes().startswith(b"\xef\xbb\xbf"))
         self.store_cli(store, "status", "--as", "cli-mac", "--task", "paired", env=env)
         self.assertEqual(json.loads((self.tmp / ".sessions" / "by-id" / f"{self.id_of('cli-mac')}.json").read_text())["task"], "paired")
+        self.assertEqual(list(json.loads(store.read_text())), [url])  # the store probe left nothing behind
         # It is the store's key that goes out: with another one there, the hub refuses it.
         store.write_text(json.dumps({url: "0" * 64}))
         r = self.store_cli(store, "status", "--as", "cli-mac", "--task", "x", env=env, check=False)
         self.assertEqual(r.returncode, 1)
         self.assertIn("refused this machine's key (the macOS Keychain", r.stderr)
         self.assertNotIn("0" * 64, r.stdout + r.stderr)
+
+    def test_board_py_pair_checks_the_store_works_and_never_takes_the_hubs_own_token(self):
+        url = self.live()
+        store = self.tmp / "client-keychain.json"
+        cfg, env = self.client_env({})
+        # A store that refuses a write (a locked keyring) is found out before the hub is asked: no pairing is wasted.
+        r = self.store_cli(store, "pair", "--url", url, env={**env, "FAKE_STORE_LOCKED": "1"}, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("The secret store doesn't work here: the keyring is locked", r.stderr)
+        self.assertEqual(self.s.PAIRS, {})
+        # Pairing from the hub's own config.json keeps the hub's shared token in it.
+        cfg.write_text(json.dumps({"trusted_proxies": ["172.17.0.2"], "token": "hub-shared"}))
+        self.pair_cli(store, env, url)
+        self.assertEqual(json.loads(cfg.read_text()), {"trusted_proxies": ["172.17.0.2"], "token": "hub-shared", "url": url})
 
     def test_board_py_pair_with_no_secret_store_refuses_before_asking_unless_told_to_use_a_key_file(self):
         url = self.live()
@@ -4772,9 +4788,26 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("its own agents need no key", self.store_cli(store, "key", "status", env=env).stdout)
         for c in ("migrate", "forget"):
             self.assertIn("leave it", self.store_cli(store, "key", c, env=env, check=False).stderr)
-        cfg.write_text(json.dumps({"url": "http://127.0.0.1:8790", "token": "hub-shared"}))
-        self.assertIn("is this machine", self.store_cli(store, "key", "migrate", env=env, check=False).stderr)
-        self.assertEqual(json.loads(cfg.read_text())["token"], "hub-shared")
+        # The hub's own config.json with a url naming this machine, or holding the hub's settings or data: its "token"
+        # is the hub's shared token, which serve.py reads, so migrate refuses and forget leaves it.
+        hubroot = self.tmp / "hubroot"
+        (hubroot / ".review").mkdir(parents=True)
+        me = socket.gethostname().split(".")[0].lower()
+        for hub_cfg, why in (({"url": "http://127.0.0.1:8790"}, "is this machine"),
+                             ({"url": f"http://{me}:8790"}, "is this machine"),
+                             ({"url": url, "trusted_proxies": ["172.17.0.2"]}, "trusted_proxies"),
+                             ({"url": url, "hostnames": ["inbox.example.com"]}, "hostnames"),
+                             ({"url": url, "root": str(hubroot), "port": 8799}, "holds a hub's data")):
+            with self.subTest(hub_cfg=hub_cfg):
+                cfg.write_text(json.dumps({**hub_cfg, "token": "hub-shared"}))
+                r = self.store_cli(store, "key", "migrate", env=env, check=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(why, r.stderr)
+                self.assertIn("hub's shared token", r.stderr)
+                self.assertIn("left \"token\"", self.store_cli(store, "key", "forget", env=env).stdout)
+                self.assertIn("hub's shared token", self.store_cli(store, "key", "status", env=env).stdout)
+                self.assertEqual(json.loads(cfg.read_text())["token"], "hub-shared")
+                self.assertEqual(json.loads(store.read_text()), {})
 
     def test_task_statuses_go_away_with_their_session(self):
         now = int(time.time())
@@ -10687,14 +10720,16 @@ class KeystoreTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.cfg = self.tmp / "config.json"
         self.calls = []  # (argv, stdin)
+        self.timeouts = []  # (verb, timeout)
         self.items = {}  # (service, account) -> key, what the fake store holds
         p = mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": ""})
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop("HIROBA_TOKEN", None)
 
-    def fake_run(self, argv, data=None, timeout=10):
+    def fake_run(self, argv, data=None, timeout=None):
         self.calls.append((list(argv), data))
+        self.timeouts.append((argv[1], timeout))
         if argv[0] == self.ks.SECURITY:
             if argv[1] == "-i":  # one command line on stdin
                 m = re.fullmatch(r'add-generic-password -U -s "([^"]+)" -a "([^"]+)" -l "[^"]+" -w "([^"]+)"\n', data)
@@ -10773,6 +10808,32 @@ class KeystoreTest(unittest.TestCase):
             self.assertEqual(self.ks.stored("http://h:1", self.cfg), ("", ""))  # a store that can't answer holds nothing
         self.assertFalse(self.ks.key_file(self.cfg).exists())
         self.assertFalse(self.cfg.exists())
+
+    def test_reads_give_up_in_two_seconds_and_pair_s_probe_leaves_nothing(self):
+        for platform, verb in (("darwin", "find-generic-password"), ("linux", "lookup")):
+            with self.subTest(platform=platform):
+                self.on(platform)
+                self.timeouts.clear()
+                self.ks.probe(self.cfg)
+                self.assertEqual(self.items, {})  # the throwaway account is gone again
+                self.assertEqual({t for v, t in self.timeouts if v == verb}, {2})  # a hook has 5 s in all
+                # writes keep _run's default, WRITE_TIMEOUT: a desktop keyring may ask to be unlocked
+                self.assertEqual({t for v, t in self.timeouts if v != verb}, {None})
+                self.assertGreater(self.ks.WRITE_TIMEOUT, 2)
+        with mock.patch.object(self.ks.Keychain, "set", lambda s, a, k: None):
+            with mock.patch.object(self.ks.sys, "platform", "darwin"), self.assertRaises(self.ks.StoreError):
+                self.ks.probe(self.cfg)
+        # a real hang: subprocess's own timeout ends it, and the read counts as finding nothing
+        self.assertEqual(self.ks._run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.5)[0], None)
+
+    def test_the_key_file_is_written_fresh_and_private_even_over_a_planted_temp_file(self):
+        tmp = self.ks.key_file(self.cfg).with_name(f"{self.ks.KEY_FILE}.{os.getpid()}.tmp")
+        tmp.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text("old")
+        os.chmod(tmp, 0o644)
+        self.ks.save("http://h:1", "k1", self.cfg, use_file=True)
+        self.assertEqual(self.ks.key_file(self.cfg).stat().st_mode & 0o777, 0o600)
+        self.assertFalse(tmp.exists())
 
     def test_on_linux_the_secret_service_gets_the_key_on_stdin(self):
         self.on("linux")
