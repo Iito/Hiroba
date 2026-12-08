@@ -11,9 +11,10 @@
  * still use a name with `board.py ... --as NAME`; the extension reports that name to the hub as an
  * alias, which folds it into this session. A hub with no session ids is followed by name, as before.
  */
+import { execFile } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const FAILS_BEFORE_NOTICE = 3;
 const MAX_STARTS = 3;
@@ -48,15 +49,67 @@ const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
 
 const stateDir = () => join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba", "wake");
 
+/** keystore.py's SERVICE and account(): where board.py pair keeps this machine's key for a hub. */
+const KEY_SERVICE = "dev.hiroba.agent-key";
+export const accountOf = (url: string): string => {
+  const u = url.trim().replace(/\/+$/, "");
+  const at = u.indexOf("://");
+  if (at < 0) return u;
+  const rest = u.slice(at + 3);
+  const cut = rest.indexOf("/");
+  const host = cut < 0 ? rest : rest.slice(0, cut);
+  return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
+};
+const storeKeys = new Map<string, { key: string; at: number }>();
+
+/** stdout of a store's own tool, or "" when it isn't there, finds nothing or fails. The key comes back on stdout only. */
+const ask = (argv: string[]): Promise<string> =>
+  new Promise((done) => {
+    try {
+      execFile(argv[0]!, argv.slice(1), { timeout: 10_000 }, (err, stdout) => done(err ? "" : String(stdout).trim()));
+    } catch {
+      done("");
+    }
+  });
+
+/**
+ * This machine's key for the hub at `url`, as keystore.py finds it: the macOS Keychain (/usr/bin/security) or the
+ * Secret Service (secret-tool), else agent-keys.json beside the config. At most one store read a minute per hub.
+ */
+export const storedKey = async (url: string, file: string): Promise<string> => {
+  const account = accountOf(url);
+  const known = storeKeys.get(account);
+  if (known !== undefined && Date.now() - known.at < 60_000) return known.key;
+  let key = "";
+  if ((process.env.HIROBA_KEYSTORE || "").trim().toLowerCase() !== "off") {
+    key = await ask(["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-a", account, "-w"]);
+    if (key === "") key = await ask(["secret-tool", "lookup", "service", KEY_SERVICE, "account", account]);
+  }
+  if (key === "") {
+    try {
+      const found = JSON.parse(await readFile(join(dirname(file), "agent-keys.json"), "utf8"))?.keys?.[account];
+      if (typeof found === "string") key = found;
+    } catch {
+      key = "";
+    }
+  }
+  storeKeys.set(account, { key, at: Date.now() });
+  return key;
+};
+
 const configOf = async (): Promise<{ url: string; token: string }> => {
   let cfg: Record<string, unknown> = {};
+  const file = process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json");
   try {
-    cfg = JSON.parse(await readFile(process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json"), "utf8"));
+    cfg = JSON.parse(await readFile(file, "utf8"));
   } catch {
     cfg = {};
   }
-  const url = String(process.env.HIROBA_URL || cfg.url || `http://127.0.0.1:${cfg.port ?? 8790}`).replace(/\/+$/, "");
-  return { url, token: String(process.env.HIROBA_TOKEN || cfg.token || "") };
+  const configured = String(process.env.HIROBA_URL || cfg.url || "").replace(/\/+$/, "");
+  const url = configured || `http://127.0.0.1:${cfg.port ?? 8790}`;
+  // HIROBA_TOKEN, else (for a configured url) the secret store, else a "token" left in config.json: board.py's order.
+  const token = process.env.HIROBA_TOKEN || (configured ? await storedKey(configured, file) : "") || String(cfg.token || "");
+  return { url, token };
 };
 
 export default function hirobaWake(pi: any): void {

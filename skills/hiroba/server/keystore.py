@@ -1,0 +1,303 @@
+"""Where this machine keeps its agent key for a hub: the OS secret store, never config.json.
+
+board.py and the hooks (session-heartbeat.py, wake-hook.py) import this file. hooks/wake.ts, hosts/pi/index.ts and the
+menu bar app (apps/menubar) do the same lookup in their own language: change them together.
+
+Lookup, first hit wins:
+  1. HIROBA_TOKEN in the environment.
+  2. Only when a hub url is configured (HIROBA_URL, or "url" in config.json): the OS secret store, service SERVICE,
+     account account(url). macOS: the login Keychain through /usr/bin/security. Linux: the Secret Service (GNOME
+     Keyring, KWallet...) through secret-tool, when it is installed and a session bus is up. Windows: none yet.
+     Then the key file, <config dir>/agent-keys.json (mode 600), which holds keys only when someone asked for it
+     with --key-file (a headless Linux box with no Secret Service).
+  3. A "token" in config.json, as before 0.24.0: still read so nothing breaks; `board.py doctor` warns and
+     `board.py key migrate` moves it. On the hub's own machine with no url, that "token" is the hub's shared token.
+
+The account is the hub url with its scheme and host in lower case and no trailing slash ("http://jerry.local:8790").
+A key per space (0.25.0) will be account(url, space), "<url>#<space>": a url has no "#" of its own here, so the two
+never collide and today's keys stay where they are.
+
+HIROBA_KEYSTORE=off leaves the OS store out of this process (tests, CI): keys then come from HIROBA_TOKEN, the key
+file or config.json only.
+
+Nothing is cached on disk. A store read happens once per process and account; every read and write goes through one
+subprocess and never puts the key on a command line, where `ps` would show it."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+SERVICE = "dev.hiroba.agent-key"
+LABEL = "Hiroba agent key"
+KEY_FILE = "agent-keys.json"
+SECURITY = "/usr/bin/security"
+# What a key and an account may hold to be written: a hub's keys are 64 hex characters; a shared token is whatever the
+# admin chose, so allow the usual token alphabet. No quote, backslash, space or control character can reach the
+# `security -i` command line this builds.
+KEY_RE = re.compile(r"[A-Za-z0-9._~+/=:-]{1,512}")
+ACCOUNT_RE = re.compile(r"[^\s\"'\\\x00-\x1f\x7f]{1,600}")
+
+
+class StoreError(Exception):
+    """The secret store couldn't do what was asked: the message says why, never the key."""
+
+
+def account(url: str, space: str = "") -> str:
+    """The store's account for a hub: its url, scheme and host in lower case, no trailing slash; "#<space>" after it
+    for a space's key (0.25.0)."""
+    u = str(url or "").strip().rstrip("/")
+    if "://" in u:
+        scheme, rest = u.split("://", 1)
+        host, sep, path = rest.partition("/")
+        u = scheme.lower() + "://" + host.lower() + sep + path
+    return u + ("#" + space if space else "")
+
+
+def _run(argv: list, data: str | None = None, timeout: float = 10) -> tuple:
+    """(exit code, stdout) of a store command; (None, why) when it can't run. Tests replace this."""
+    try:
+        r = subprocess.run(argv, input=data, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, str(e)
+    return r.returncode, r.stdout if r.returncode == 0 else (r.stderr.strip() or r.stdout.strip())
+
+
+class Keychain:
+    """The macOS login Keychain, a generic password per account. Items /usr/bin/security creates trust
+    /usr/bin/security, so it reads them back with no prompt; the menu bar app reads through it for that reason."""
+    name = "keychain"
+    title = "the macOS Keychain"
+
+    def get(self, acct: str) -> str:
+        code, out = _run([SECURITY, "find-generic-password", "-s", SERVICE, "-a", acct, "-w"])
+        if code == 0:
+            return out.strip()
+        if code == 44:  # errSecItemNotFound
+            return ""
+        raise StoreError(f"the Keychain didn't answer ({out or code})")
+
+    def set(self, acct: str, key: str) -> None:
+        # `security -i` reads its command from stdin, so the key never shows in the process list. -U updates the item.
+        line = f'add-generic-password -U -s "{SERVICE}" -a "{acct}" -l "{LABEL}" -w "{key}"\n'
+        code, out = _run([SECURITY, "-i"], line)
+        if code != 0:
+            raise StoreError(f"the Keychain refused the key ({out or code})")
+
+    def delete(self, acct: str) -> bool:
+        code, out = _run([SECURITY, "delete-generic-password", "-s", SERVICE, "-a", acct])
+        if code == 0:
+            return True
+        if code == 44:
+            return False
+        raise StoreError(f"the Keychain didn't remove the key ({out or code})")
+
+
+class SecretService:
+    """The freedesktop Secret Service (GNOME Keyring, KWallet...) through secret-tool (libsecret-tools)."""
+    name = "secret-service"
+    title = "the Secret Service (secret-tool)"
+
+    def __init__(self, tool: str):
+        self.tool = tool
+
+    def get(self, acct: str) -> str:
+        code, out = _run([self.tool, "lookup", "service", SERVICE, "account", acct])
+        if code == 0:
+            return out.strip()
+        if code == 1 and not out:  # nothing stored under these attributes
+            return ""
+        raise StoreError(f"the Secret Service didn't answer ({out or code})")
+
+    def set(self, acct: str, key: str) -> None:
+        # secret-tool reads the secret from stdin when stdin isn't a terminal.
+        code, out = _run([self.tool, "store", f"--label={LABEL} ({acct})", "service", SERVICE, "account", acct], key)
+        if code != 0:
+            raise StoreError(f"the Secret Service refused the key ({out or code})")
+
+    def delete(self, acct: str) -> bool:
+        had = bool(self.get(acct))
+        code, out = _run([self.tool, "clear", "service", SERVICE, "account", acct])
+        if code not in (0, 1):
+            raise StoreError(f"the Secret Service didn't remove the key ({out or code})")
+        return had
+
+
+def _session_bus() -> bool:
+    if os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+        return True
+    try:
+        return Path(f"/run/user/{os.getuid()}/bus").exists()
+    except (AttributeError, OSError):
+        return False
+
+
+def backend():
+    """The OS secret store this process can use, or None (see missing() for why)."""
+    if os.environ.get("HIROBA_KEYSTORE", "").strip().lower() == "off":
+        return None
+    if sys.platform == "darwin":
+        return Keychain() if os.path.exists(SECURITY) else None
+    if sys.platform.startswith("linux"):
+        tool = shutil.which("secret-tool")
+        return SecretService(tool) if tool and _session_bus() else None
+    return None
+
+
+def missing() -> str:
+    """Why backend() is None, and what to do about it: one sentence."""
+    if os.environ.get("HIROBA_KEYSTORE", "").strip().lower() == "off":
+        return "HIROBA_KEYSTORE=off turns the secret store off in this shell"
+    if sys.platform.startswith("linux"):
+        if not shutil.which("secret-tool"):
+            return ("no Secret Service tool: install libsecret-tools (Debian, Ubuntu, Raspberry Pi OS) or libsecret "
+                    "(Fedora, Arch) and a keyring such as gnome-keyring")
+        return "secret-tool is installed but no session bus is up (DBUS_SESSION_BUS_ADDRESS): log in to a desktop session, or start one with dbus-run-session"
+    if sys.platform == "win32":
+        return "Windows has no secret store support in Hiroba yet"
+    if sys.platform == "darwin":
+        return f"{SECURITY} is missing"
+    return f"no secret store support on {sys.platform}"
+
+
+def plaintext_config_ok() -> bool:
+    """Whether `board.py pair` may still save the key in config.json, as before 0.24.0: on Windows only, which has no
+    store support yet. Everywhere else the key goes to the store or, when asked, the key file."""
+    return sys.platform == "win32"
+
+
+# ---------- the key file: an explicit, separate 0600 file, for a machine with no secret store ----------
+
+def key_file(cfg_path: Path) -> Path:
+    return Path(cfg_path).expanduser().parent / KEY_FILE
+
+
+def _file_read(cfg_path: Path) -> dict:
+    try:
+        d = json.loads(key_file(cfg_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    keys = d.get("keys") if isinstance(d, dict) else None
+    return {k: v for k, v in keys.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(keys, dict) else {}
+
+
+def _file_write(cfg_path: Path, keys: dict) -> None:
+    p = key_file(cfg_path)
+    if not keys:
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)  # 0600 from the start, never readable by others
+    with os.fdopen(fd, "w", encoding="utf-8") as h:
+        json.dump({"keys": keys}, h, indent=1)
+    os.replace(tmp, p)
+
+
+# ---------- lookup, save, forget ----------
+
+_cache: dict = {}  # account -> (key, where) from the store: one store read per process
+
+
+def _check(acct: str, key: str) -> None:
+    if not ACCOUNT_RE.fullmatch(acct):
+        raise StoreError("the hub url has a space, a quote or a control character in it")
+    if not KEY_RE.fullmatch(key):
+        raise StoreError("the key has characters a hub key never has")
+
+
+def stored(url: str, cfg_path: Path) -> tuple:
+    """(key, where) for this hub from the secret store or the key file; ("", "") when neither holds one. `where` is
+    "keychain", "secret-service" or "key-file". A store that fails to answer counts as holding nothing here;
+    status() says why."""
+    acct = account(url)
+    if acct in _cache:
+        return _cache[acct]
+    found = ("", "")
+    b = backend()
+    if b is not None:
+        try:
+            k = b.get(acct)
+        except StoreError:
+            k = ""
+        if k:
+            found = (k, b.name)
+    if not found[0]:
+        k = _file_read(cfg_path).get(acct, "")
+        if k:
+            found = (k, "key-file")
+    _cache[acct] = found
+    return found
+
+
+def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
+    """(key, where): where this process's key for the hub at `url` comes from. `url` is "" for the hub on this
+    machine with no url set: then only HIROBA_TOKEN and config.json count. `where` is "env", "keychain",
+    "secret-service", "key-file", "config" or "" (no key)."""
+    env = os.environ.get("HIROBA_TOKEN")
+    if env:
+        return env, "env"
+    if url:
+        k, where = stored(url, cfg_path)
+        if k:
+            return k, where
+    tok = cfg.get("token") if isinstance(cfg, dict) else None
+    if isinstance(tok, str) and tok:
+        return tok, "config"
+    return "", ""
+
+
+def save(url: str, key: str, cfg_path: Path, use_file: bool = False) -> str:
+    """Keep `key` for the hub at `url`: in the OS store, or the key file when use_file. Returns where; raises
+    StoreError when the store is missing or refuses (never falls back to a plain file on its own)."""
+    acct = account(url)
+    _check(acct, key)
+    if use_file:
+        keys = _file_read(cfg_path)
+        keys[acct] = key
+        _file_write(cfg_path, keys)
+        where = "key-file"
+    else:
+        b = backend()
+        if b is None:
+            raise StoreError(missing())
+        b.set(acct, key)
+        if b.get(acct) != key:  # read it back: a locked Keychain can answer 0 and keep nothing
+            raise StoreError(f"{b.title} didn't keep the key")
+        where = b.name
+        keys = _file_read(cfg_path)
+        if keys.pop(acct, None) is not None:  # the store has it now: no plain copy left behind
+            _file_write(cfg_path, keys)
+    _cache[acct] = (key, where)
+    return where
+
+
+def forget(url: str, cfg_path: Path) -> list:
+    """Remove this hub's key from the store and the key file; the places it was removed from."""
+    acct = account(url)
+    gone = []
+    b = backend()
+    if b is not None and b.delete(acct):
+        gone.append(b.name)
+    keys = _file_read(cfg_path)
+    if keys.pop(acct, None) is not None:
+        _file_write(cfg_path, keys)
+        gone.append("key-file")
+    _cache.pop(acct, None)
+    return gone
+
+
+def describe(where: str, cfg_path: Path | None = None) -> str:
+    """Where a key lives, in words, for status and doctor lines."""
+    return {"env": "HIROBA_TOKEN in the environment",
+            "keychain": f"the macOS Keychain (service {SERVICE})",
+            "secret-service": f"the Secret Service (service {SERVICE})",
+            "key-file": f"the key file {key_file(cfg_path) if cfg_path else KEY_FILE} (plain text, mode 600)",
+            "config": f"{cfg_path or 'config.json'} as plain text"}.get(where, "nowhere")

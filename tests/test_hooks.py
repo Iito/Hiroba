@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DI_HOOKS = ROOT / "hooks"
+# Never this machine's secret store (Keychain, Secret Service): the hooks' key lookup leaves it out.
+os.environ["HIROBA_KEYSTORE"] = "off"
 BASH = shutil.which("bash")
 DIRNAME = shutil.which("dirname")
 
@@ -30,7 +32,7 @@ class HeartbeatNoJqTest(unittest.TestCase):
         for name, target in (("bash", BASH), ("dirname", DIRNAME), ("python3", sys.executable)):
             (self.bin / name).symlink_to(target)
         self.assertIsNone(shutil.which("jq", path=str(self.bin)), "jq must be absent for this test")
-        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp),
+        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp), "HIROBA_KEYSTORE": "off",
                     "HIROBA_ROOT": str(self.root),
                     "CLAUDE_CONFIG_DIR": str(self.tmp / "cc"),
                     "HIROBA_CONFIG": str(self.tmp / "none.json")}
@@ -197,6 +199,27 @@ class WakeHookGuardsTest(unittest.TestCase):
         sf = self.wh._state_file("codex", sid)
         self.wh.save(sf, {"id": "k7q2", "name": "alpha", **extra})
         return sf
+
+    def test_the_key_is_looked_up_as_board_py_does_and_goes_in_a_header(self):
+        cfg = self.tmp / "none.json"
+        url = "http://127.0.0.1:9"
+        cfg.write_text(json.dumps({"url": url, "token": "from-config"}))
+        self.assertEqual(self.wh._hub(), (url, "t"))  # HIROBA_TOKEN first, as before
+        with unittest.mock.patch.dict(os.environ, {"HIROBA_TOKEN": ""}):
+            self.assertEqual(self.wh._hub(), (url, "from-config"))
+            (self.tmp / "agent-keys.json").write_text(json.dumps({"keys": {url: "from-store"}}))
+            import keystore
+            keystore._cache.clear()
+            self.assertEqual(self.wh._hub(), (url, "from-store"))
+            sent = []
+
+            def look(req, timeout=None):
+                sent.append((req.full_url, req.get_header("Authorization")))
+                raise OSError("down")
+            with unittest.mock.patch.object(self.wh.urllib.request, "urlopen", look):
+                self.wh.ask("k7q2", 1)
+            self.assertEqual(sent[0][1], "Bearer from-store")
+            self.assertNotIn("from-store", sent[0][0])
 
     def test_a_quiet_hub_is_not_asked_to_take_a_report(self):
         self.seed(quiet_until=2000)

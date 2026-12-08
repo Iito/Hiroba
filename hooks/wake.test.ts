@@ -22,6 +22,11 @@ interface Options {
   follow?: Record<string, { id: string; name: string }>;
   /** False: the config file is missing, as on a machine with nothing set up. */
   config?: boolean;
+  /** This machine's key in the Keychain (/usr/bin/security) for the hub, or in agent-keys.json beside the config. */
+  keychain?: string;
+  keyFile?: string;
+  /** No "token" in config.json: the key lives only in the store (0.24.0's pairing). */
+  noLegacy?: boolean;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -40,6 +45,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(session) };
   };
   const curls: { argv: readonly string[]; stdin: string }[] = [];
+  const stores: (readonly string[])[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
@@ -59,6 +65,12 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
   };
   on("process.run", async (_$, e) => {
+    if (e.argv[0] === "/usr/bin/security" || e.argv[0] === "secret-tool") {
+      stores.push(e.argv);
+      if (e.argv[0] === "secret-tool") throw new Error("ENOENT"); // a Mac: no secret-tool
+      const hit = opts.keychain !== undefined && e.argv.join(" ") === "/usr/bin/security find-generic-password -s dev.hiroba.agent-key -a http://hub.test:8790 -w";
+      return { value: hit ? { exitCode: 0, stdout: `${opts.keychain}\n`, stderr: "" } : { exitCode: 44, stdout: "", stderr: "not found" } };
+    }
     if (e.argv.includes("POST") && String(e.argv.at(-1)).endsWith("/api/session")) {
       const body = JSON.parse(String(e.argv[e.argv.indexOf("--data-binary") + 1]));
       reports.push({ via: "curl", auth: e.init?.stdin ?? "", body });
@@ -104,7 +116,9 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   });
   on("fs.read", (_$, e) => {
     if (e.path === "/home/t/.config/hiroba/config.json" && opts.config !== false)
-      return { value: JSON.stringify({ url: "http://hub.test:8790/", token: "k-123" }) };
+      return { value: JSON.stringify(opts.noLegacy === true ? { url: "http://HUB.test:8790/" } : { url: "http://hub.test:8790/", token: "k-123" }) };
+    if (e.path === "/home/t/.config/hiroba/agent-keys.json" && opts.keyFile !== undefined)
+      return { value: JSON.stringify({ keys: { "http://hub.test:8790": opts.keyFile } }) };
     if (e.path === "/home/t/.claude/state/session-titles/s1.applied") return { value: "Alpha\n" };
     return { deny: "ENOENT" };
   });
@@ -127,7 +141,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -148,6 +162,42 @@ test("an idle session is woken once with everything queued, and the cursor moves
   expect(rig.submitted[0]).toBe("hiroba · 1 message from beta · 1 click");
   expect(rig.urls[1]).toMatch(/after=7&mafter=3/);
   expect(rig.store.get("wake:k7q2")).toEqual({ click: 7, msg: 3, queue: [] });
+});
+
+test("the key comes from the Keychain before config.json, read once a minute and never on a command line", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0), empty(2, 0), empty(3, 0)], "host", undefined, { keychain: "kc-456", noLegacy: true });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer kc-456");
+  // the account is the url as keystore.py names it: scheme and host in lower case, no trailing slash
+  expect(rig.stores[0]).toEqual(["/usr/bin/security", "find-generic-password", "-s", "dev.hiroba.agent-key", "-a", "http://hub.test:8790", "-w"]);
+  expect(rig.stores.flat().join(" ")).not.toMatch(/kc-456/);
+  expect(rig.read().join("")).not.toMatch(/kc-456/);
+  const asked = rig.stores.length;
+  await clock.advance(30_000);
+  expect(rig.stores.length).toBe(asked);
+});
+
+test("the key file is read when the store has nothing, and HIROBA_KEYSTORE=off leaves the store alone", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", HIROBA_KEYSTORE: "off" });
+  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { keychain: "kc-456", keyFile: "kf-789", noLegacy: true });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.stores).toEqual([]);
+  expect(rig.auth[0]).toBe("Bearer kf-789");
+});
+
+test("HIROBA_TOKEN still comes first, and the store is never asked then", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", HIROBA_TOKEN: "env-1" });
+  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { keychain: "kc-456" });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.auth[0]).toBe("Bearer env-1");
+  expect(rig.stores).toEqual([]);
 });
 
 test("during a turn only an urgent message goes in; the rest waits for the turn's end", async ($, on) => {

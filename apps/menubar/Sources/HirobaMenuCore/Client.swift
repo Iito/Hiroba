@@ -13,7 +13,7 @@ public enum FetchError: Error, Equatable, CustomStringConvertible {
         switch self {
         case .config(let why): return why
         case .unreachable(let why): return "Can't reach the hub: \(why)"
-        case .unauthorized: return "The hub refused this Mac's key: set \"token\" in ~/.config/hiroba/config.json"
+        case .unauthorized: return "The hub refused this Mac's key: board.py key status says where it is; if the Mac was revoked, pair it again"
         case .forbidden: return "The hub doesn't let this Mac in: allow it, or pair it with board.py pair"
         case .tooOld: return "This hub is older than 0.23.0: update it to see its state here"
         case .http(let code): return "The hub answered \(code)"

@@ -257,10 +257,23 @@ def _cursor(name: str, kind: str, default: int, alts=()) -> int:
     return default
 
 
+SERVER = Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server"
+
+
 def _hub() -> tuple:
+    """(url, key). The key: HIROBA_TOKEN, else (for a configured url) the OS secret store through keystore.py, read once
+    per process, else a "token" left in config.json."""
     cfg = _config()
-    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "http://127.0.0.1:%s" % cfg.get("port", 8790)).rstrip("/")
-    return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    configured = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    url = configured or "http://127.0.0.1:%s" % cfg.get("port", 8790)
+    try:
+        if str(SERVER) not in sys.path:
+            sys.path.insert(0, str(SERVER))
+        import keystore
+        key = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser())[0]
+    except Exception:
+        key = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    return url, key
 
 
 def _post_session(body: dict, timeout: float = 3.0):

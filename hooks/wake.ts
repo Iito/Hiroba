@@ -9,9 +9,11 @@
  * - At most MAX_STARTS turns in a row are started without the person typing.
  * - The cursor and the undelivered queue live in $.store, so a restart re-delivers instead of dropping.
  *
- * The hub URL and this machine's key come from ~/.config/hiroba/config.json (the file board.py
- * reads), with the same HIROBA_* overrides. With no configuration at all it tries http://127.0.0.1:8790
- * quietly. The key is only ever put in the Authorization header (or curl's stdin).
+ * The hub URL comes from ~/.config/hiroba/config.json (the file board.py reads), with the same HIROBA_*
+ * overrides; this machine's key as board.py finds it (skills/hiroba/server/keystore.py): HIROBA_TOKEN, else for a
+ * configured url the OS secret store (the macOS Keychain through /usr/bin/security, the Secret Service through
+ * secret-tool) or the key file agent-keys.json, else a "token" left in config.json. With no configuration at all it
+ * tries http://127.0.0.1:8790 quietly. The key is only ever put in the Authorization header (or curl's stdin).
  *
  * Who am I: the hub's id (a rename moves nothing), "legacy" (a hub with no ids: follow the title as
  * 0.13 did), or "unknown" (the hub has ids but not this session yet: look again soon, deliver nothing).
@@ -118,6 +120,66 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
   }
 };
 
+/** keystore.py's SERVICE: the store's name for Hiroba agent keys. */
+const KEY_SERVICE = "dev.hiroba.agent-key";
+/** How long a store answer stands before it is asked again: a pairing or a `board.py key forget` shows within this. */
+const KEY_TTL_MS = 60_000;
+
+/** keystore.py's account(): the hub url with its scheme and host in lower case and no trailing slash. */
+export const accountOf = (url: string): string => {
+  const u = url.trim().replace(/\/+$/, "");
+  const at = u.indexOf("://");
+  if (at < 0) return u;
+  const rest = u.slice(at + 3);
+  const cut = rest.indexOf("/");
+  const host = cut < 0 ? rest : rest.slice(0, cut);
+  return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
+};
+
+const storeKeys = new Map<string, { key: string; at: number }>();
+
+/**
+ * This machine's key for the hub at `url` from the OS secret store, else the key file next to the config: the same
+ * places keystore.py writes. Read through the store's own command line tool (no prompt for an item it created), the
+ * key on its stdout only, never in an argument. At most one read a minute per hub.
+ */
+const storedKey = async ($: EngineInterface, url: string, file: string): Promise<string> => {
+  const account = accountOf(url);
+  const now = Date.now();
+  const known = storeKeys.get(account);
+  if (known !== undefined && now - known.at < KEY_TTL_MS) return known.key;
+  let key = "";
+  if (((await $.env.get("HIROBA_KEYSTORE")) ?? "").trim().toLowerCase() !== "off") {
+    const tries = [
+      ["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-a", account, "-w"],
+      ["secret-tool", "lookup", "service", KEY_SERVICE, "account", account],
+    ];
+    for (const argv of tries) {
+      try {
+        const run = await $.process.run(argv, { timeoutMs: 10_000 });
+        if (run.exitCode === 0 && run.stdout.trim() !== "") {
+          key = run.stdout.trim();
+          break;
+        }
+      } catch {
+        // not this platform's tool
+      }
+    }
+  }
+  if (key === "") {
+    try {
+      const kept: unknown = JSON.parse(await readText($, file.replace(/[^/\\]*$/, "agent-keys.json")));
+      const keys = typeof kept === "object" && kept !== null ? (kept as Record<string, unknown>)["keys"] : undefined;
+      const found = typeof keys === "object" && keys !== null ? (keys as Record<string, unknown>)[account] : undefined;
+      if (typeof found === "string") key = found;
+    } catch {
+      key = "";
+    }
+  }
+  storeKeys.set(account, { key, at: now });
+  return key;
+};
+
 const configOf = async ($: EngineInterface): Promise<Config> => {
   const home = (await $.env.get("HOME")) ?? "";
   const file = (await $.env.get("HIROBA_CONFIG")) ?? `${home}/.config/hiroba/config.json`;
@@ -131,7 +193,9 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const port = typeof parsed["port"] === "number" ? parsed["port"] : 8790;
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
   const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
-  const token = (await $.env.get("HIROBA_TOKEN")) ?? (typeof parsed["token"] === "string" ? parsed["token"] : "");
+  const legacy = typeof parsed["token"] === "string" ? parsed["token"] : "";
+  const env = (await $.env.get("HIROBA_TOKEN")) ?? "";
+  const token = env !== "" ? env : ((configured !== "" ? await storedKey($, configured, file) : "") || legacy);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };
@@ -617,6 +681,7 @@ const watchdog = async ($: EngineInterface, live: Live): Promise<void> => {
 };
 
 export const register: Register = (on, options) => {
+  storeKeys.clear();
   const seconds = Number(options["waitSeconds"] ?? 25);
   const live: Live = {
     sid: "",

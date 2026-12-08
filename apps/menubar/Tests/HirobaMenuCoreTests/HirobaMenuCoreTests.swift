@@ -14,10 +14,12 @@ final class HirobaMenuCoreTests: XCTestCase {
         try? FileManager.default.removeItem(at: dir)
     }
 
-    func config(_ text: String?) throws -> HubConfig {
+    /// The config as the app reads it, with no environment and an empty Keychain unless a test passes one: no test
+    /// ever reads this Mac's real Keychain.
+    func config(_ text: String?, environment: [String: String] = [:], stored: @escaping (String) -> String? = { _ in nil }) throws -> HubConfig {
         let f = dir.appendingPathComponent("config.json")
         if let text { try text.write(to: f, atomically: true, encoding: .utf8) }
-        return try HubConfig.load(from: f)
+        return try HubConfig.load(from: f, environment: environment, stored: stored)
     }
 
     func sample() throws -> Summary {
@@ -30,6 +32,32 @@ final class HirobaMenuCoreTests: XCTestCase {
     func testARemoteHubComesFromUrlAndToken() throws {
         let c = try config(#"{"url": "http://192.168.11.33:8790/", "token": "k"}"#)
         XCTAssertEqual(c, HubConfig(url: URL(string: "http://192.168.11.33:8790")!, token: "k", local: false))
+    }
+
+    func testTheKeyComesFromTheEnvironmentThenTheKeychainThenTheConfigFile() throws {
+        var asked: [String] = []
+        let keychain: (String) -> String? = { asked.append($0); return "kc" }
+        let text = #"{"url": "http://Jerry.Local:8790/", "token": "old"}"#
+        XCTAssertEqual(try config(text, stored: keychain).token, "kc")
+        XCTAssertEqual(asked, ["http://Jerry.Local:8790"])
+        XCTAssertEqual(KeyStore.account(asked[0]), "http://jerry.local:8790")  // the account board.py pair wrote
+        XCTAssertEqual(try config(text, environment: ["HIROBA_TOKEN": "env"], stored: keychain).token, "env")
+        XCTAssertEqual(try config(text).token, "old")  // nothing kept: a token left in config.json, as before 0.24.0
+        // This Mac's own hub needs no key: the Keychain isn't asked.
+        asked = []
+        XCTAssertEqual(try config(#"{"port": 8790}"#, stored: keychain).token, "")
+        XCTAssertEqual(asked, [])
+    }
+
+    func testTheKeychainIsReadThroughSecurityWithTheKeyOnStdoutOnly() throws {
+        XCTAssertEqual(KeyStore.keychainArguments("http://h:8790"),
+                       ["find-generic-password", "-s", "dev.hiroba.agent-key", "-a", "http://h:8790", "-w"])
+        XCTAssertEqual(KeyStore.account("HTTPS://Inbox.Example.com/Hub/"), "https://inbox.example.com/Hub")
+        // With HIROBA_KEYSTORE=off the Keychain is left alone and the key file beside the config answers.
+        let f = dir.appendingPathComponent("config.json")
+        try #"{"keys": {"http://kf.test:8790": "kf"}}"#.write(to: dir.appendingPathComponent("agent-keys.json"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(KeyStore.stored(url: "http://KF.test:8790/", config: f, environment: ["HIROBA_KEYSTORE": "off"]), "kf")
+        XCTAssertNil(KeyStore.stored(url: "http://other.test:8790", config: f, environment: ["HIROBA_KEYSTORE": "off"]))
     }
 
     func testPagesOpenAtWebUrlWhileAgentsKeepUrl() throws {
@@ -80,7 +108,7 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(Client.decode(status: 404, body: Data()), .failure(.tooOld))
         XCTAssertEqual(Client.decode(status: 500, body: Data()), .failure(.http(500)))
         XCTAssertEqual(Client.decode(status: 200, body: Data("nope".utf8)), .failure(.badReply))
-        XCTAssertTrue(FetchError.unauthorized.description.contains("token"))
+        XCTAssertTrue(FetchError.unauthorized.description.contains("board.py key status"))
         XCTAssertFalse(FetchError.unauthorized.description.contains("secret"))
         let body = try Data(contentsOf: XCTUnwrap(Bundle.module.url(forResource: "summary", withExtension: "json")))
         XCTAssertEqual(Client.decode(status: 200, body: body), .success(try sample()))

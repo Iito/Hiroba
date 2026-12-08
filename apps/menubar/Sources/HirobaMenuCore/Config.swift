@@ -1,7 +1,8 @@
 import Foundation
 
-/// Where the hub is and the key to ask it with, from the file `board.py` reads: `~/.config/hiroba/config.json`
-/// (or `HIROBA_CONFIG`). `url` and `token` for a hub on another machine; `port` for one on this Mac. `web_url`, which
+/// Where the hub is and the key to ask it with, as `board.py` finds them: `~/.config/hiroba/config.json` (or
+/// `HIROBA_CONFIG`), `url` for a hub on another machine, `port` for one on this Mac. The key: `HIROBA_TOKEN`, else for a
+/// `url` the one `board.py pair` kept in the Keychain (KeyStore), else a `token` left in the config file. `web_url`, which
 /// only this app reads, is where the browser opens the hub's pages, when that isn't `url`: the name behind an HTTPS
 /// proxy, say, where the passkeys and the sign-in are, while agents keep the LAN address.
 public struct HubConfig: Equatable {
@@ -31,19 +32,24 @@ public struct HubConfig: Equatable {
 
     /// The config, or this Mac's hub on its default port when the file is missing, empty or not a JSON object
     /// (as `board.py` reads it). Only an unusable `url` is an error.
-    public static func load(from file: URL) throws -> HubConfig {
+    /// `stored` finds the key kept for a hub url (KeyStore.stored by default; tests pass their own).
+    public static func load(from file: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                            stored: ((String) -> String?)? = nil) throws -> HubConfig {
         var obj: [String: Any] = [:]
         if let data = try? Data(contentsOf: file), !data.isEmpty,
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             obj = parsed
         }
-        let token = (obj["token"] as? String) ?? ""
+        let legacy = (obj["token"] as? String) ?? ""
+        let env = environment["HIROBA_TOKEN"] ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
         if let url = try httpURL(obj["url"], key: "url") {
+            let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
+            let token = !env.isEmpty ? env : (find(url.absoluteString) ?? legacy)
             return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web)
+        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: env.isEmpty ? legacy : env, local: true, web: web)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.
