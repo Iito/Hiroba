@@ -61,6 +61,12 @@ export const accountOf = (url: string): string => {
   return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
 };
 const storeKeys = new Map<string, { key: string; at: number }>();
+/** A url naming this machine by loopback (keystore.py's here()). */
+export const isLoopback = (url: string): boolean => {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
+  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
+};
 
 /** stdout of a store's own tool, or "" when it isn't there, finds nothing or fails. The key comes back on stdout only. */
 const ask = (argv: string[]): Promise<string> =>
@@ -107,8 +113,19 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
   }
   const configured = String(process.env.HIROBA_URL || cfg.url || "").replace(/\/+$/, "");
   const url = configured || `http://127.0.0.1:${cfg.port ?? 8790}`;
-  // HIROBA_TOKEN, else (for a configured url) the secret store, else a "token" left in config.json: board.py's order.
-  const token = process.env.HIROBA_TOKEN || (configured ? await storedKey(configured, file) : "") || String(cfg.token || "");
+  // board.py's order: HIROBA_TOKEN, the secret store for a hub elsewhere, the hub's local agent key for one on this
+  // machine (read every call, so a rotation is picked up), else a "token" left in config.json.
+  const isHere = configured === "" || isLoopback(configured);
+  let local = "";
+  if (isHere) {
+    const root = String(process.env.HIROBA_ROOT || cfg.root || join(homedir(), "Documents", "drafts")).replace(/^~(?=\/|$)/, homedir());
+    try {
+      local = (await readFile(join(root, ".review", "local-agent", "key"), "utf8")).trim();
+    } catch {
+      local = "";
+    }
+  }
+  const token = process.env.HIROBA_TOKEN || local || (configured ? await storedKey(configured, file) : "") || String(cfg.token || "");
   return { url, token };
 };
 

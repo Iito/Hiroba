@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { ASK_NOTE, compactOf, compactRow, isPerson, messageLine, noticeOf, shortOf, withAskNote } from "./wake.ts";
+import { ASK_NOTE, compactOf, compactRow, isLoopback, isPerson, messageLine, noticeOf, shortOf, withAskNote } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -27,6 +27,8 @@ interface Options {
   keyFile?: string;
   /** No "token" in config.json: the key lives only in the store (0.24.0's pairing). */
   noLegacy?: boolean;
+  /** The hub is on this machine (no url) and keeps this local agent key in <root>/.review/local-agent/key. */
+  localKey?: string;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -116,7 +118,9 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   });
   on("fs.read", (_$, e) => {
     if (e.path === "/home/t/.config/hiroba/config.json" && opts.config !== false)
-      return { value: JSON.stringify(opts.noLegacy === true ? { url: "http://HUB.test:8790/" } : { url: "http://hub.test:8790/", token: "k-123" }) };
+      return { value: JSON.stringify(opts.localKey !== undefined ? { port: 8790, root: "~/drafts", token: "hub-shared" }
+        : opts.noLegacy === true ? { url: "http://HUB.test:8790/" } : { url: "http://hub.test:8790/", token: "k-123" }) };
+    if (e.path === "/home/t/drafts/.review/local-agent/key" && opts.localKey !== undefined) return { value: `${opts.localKey}\n` };
     if (e.path === "/home/t/.config/hiroba/agent-keys.json" && opts.keyFile !== undefined)
       return { value: JSON.stringify({ keys: { "http://hub.test:8790": opts.keyFile } }) };
     if (e.path === "/home/t/.claude/state/session-titles/s1.applied") return { value: "Alpha\n" };
@@ -188,6 +192,26 @@ test("the key file is read when the store has nothing, and HIROBA_KEYSTORE=off l
   await clock.advance(1_000);
   expect(rig.stores).toEqual([]);
   expect(rig.auth[0]).toBe("Bearer kf-789");
+});
+
+test("for the hub on this machine the local agent key goes out, the store is never asked, and a rotation is read", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const opts = { keychain: "kc-456", localKey: "lk-1" };
+  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "host", undefined, opts);
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
+  expect(rig.auth[0]).toBe("Bearer lk-1");
+  expect(rig.stores).toEqual([]);
+  opts.localKey = "lk-2"; // serve.py local-key rotate
+  await clock.advance(30_000);
+  expect(rig.auth.at(-1)).toBe("Bearer lk-2");
+});
+
+test("isLoopback names this machine by address only", () => {
+  for (const u of ["http://127.0.0.1:8790", "http://localhost:8790/", "http://[::1]:8790", "http://hub.localhost"]) expect(isLoopback(u)).toBe(true);
+  for (const u of ["http://192.168.1.2:8790", "http://jerry.local:8790", "http://127.0.0.1.evil.example", ""]) expect(isLoopback(u)).toBe(false);
 });
 
 test("HIROBA_TOKEN still comes first, and the store is never asked then", async ($, on) => {

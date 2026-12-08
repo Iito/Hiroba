@@ -315,7 +315,7 @@ def remote() -> tuple:
 
 # Settings only serve.py reads: a config.json with one of them is the hub's own, and its "token" is the hub's shared token.
 HUB_FIELDS = ("allowed_ips", "allowed_macs", "database_read_only", "database_url", "dev", "host", "hostnames",
-              "local_agents_need_key", "trusted_proxies", "watch_cursor")
+              "trusted_proxies", "watch_cursor")
 
 
 def _own_url(url: str) -> bool:
@@ -360,7 +360,13 @@ def _same_machine(url: str) -> bool:
     """A url naming this machine by its loopback address: the hub runs here, and needs no key from its own agents."""
     import urllib.parse
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    return host == "localhost" or host == "::1" or host.startswith("127.")
+    if host == "localhost":
+        return True
+    import ipaddress
+    try:  # an address, not a name that starts like one ("127.0.0.1.evil.example")
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 RETRY_FOR = 5.0
@@ -383,6 +389,7 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     import urllib.error
     import urllib.request
     cfg_url, cfg_token = remote()
+    given_url, looked_up = url, token is None
     url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
     token = cfg_token if token is None else token
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
@@ -413,6 +420,13 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     if code == 401:
         cfg_url = remote()[0]
         where = keystore.lookup(cfg_url, _config(), _config_path())[1]
+        if looked_up and where == "local-key":
+            # The hub may have rotated its local key since this process read it: read it again, once. A 401 comes
+            # before the hub does anything, so sending the request again is safe.
+            keystore.drop_local()
+            fresh = remote()[1]
+            if fresh and fresh != token:
+                return http(method, path, body, timeout, fatal, url=given_url, token=fresh)
         sys.exit(f"the hub refused this machine's key ({keystore.describe(where, _config_path())}): "
                  "`board.py key status` says where it lives; if the machine was revoked, the user pairs it again" if where
                  else "the hub wants a key from this machine and it has none: the user pairs it with board.py pair")
@@ -506,9 +520,20 @@ def cmd_doctor(a, root: Path) -> None:
     # Where the key lives. Never the key itself.
     _, where = keystore.lookup("" if local else url, cfg, cfg_path)
     keyless = False  # said already that there is no key: the probe's 401 below says nothing new
-    if local:
-        say("ok", "agent key: none needed on the hub's own machine" + (
-            f" (config.json's \"token\" is the hub's shared token)" if where == "config" else ""))
+    if (local or keystore.here(url)) and where not in ("keychain", "secret-service", "key-file"):
+        lk = keystore.local_key_file(cfg)
+        if where == "local-key":
+            say("ok", "agent key: the hub's local agent key, " + str(lk))
+        elif where == "env":
+            say("ok", "agent key: HIROBA_TOKEN in the environment")
+        elif lk.exists():
+            say("fail", f"agent key: can't read the hub's local agent key {lk}",
+                "run this as the user the hub runs as: only that user can read it")
+        else:
+            say("warn", f"agent key: no local agent key at {lk} yet" + (
+                " (config.json's \"token\" is the hub's shared token, sent meanwhile)" if where == "config" else ""),
+                "start or update the hub: it makes one. Until then only a hub with no token and no paired machine "
+                "lets this machine's agents in without a key")
     elif where in ("keychain", "secret-service", "env"):
         say("ok", f"agent key: in {keystore.describe(where, cfg_path)}")
     elif where == "key-file":
@@ -521,8 +546,6 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn" if not keystore.plaintext_config_ok() else "ok",
                 f"agent key: in {cfg_path} as plain text ({keystore.missing()})",
                 "" if keystore.plaintext_config_ok() else f"board.py key migrate --key-file, or set up a secret store")
-    elif _same_machine(url):
-        say("ok", "agent key: none needed, the hub is on this machine")
     else:
         b = keystore.backend()
         err = ""
@@ -1263,10 +1286,14 @@ def cmd_key(a, root: Path) -> None:
     legacy = cfg.get("token") if isinstance(cfg.get("token"), str) and cfg.get("token") else ""
     if a.key_cmd == "status":
         key, where = keystore.lookup(url, cfg, cfgp)
-        if not url:
-            print("no hub url: the hub runs on this machine, and its own agents need no key")
+        if not url or keystore.here(url):
+            lk = keystore.local_key_file(cfg)
+            print(("no hub url" if not url else f"hub {url}") + ": the hub runs on this machine; its agents send "
+                  + (f"the local agent key the hub keeps in {lk}" if where == "local-key" else
+                     f"{keystore.describe(where, cfgp)}" if key else f"nothing yet (no readable {lk}: start the hub)"))
             if legacy:
-                print(f"{cfgp} has a \"token\": the hub's shared token, which serve.py reads there; it is not moved")
+                print(f"{cfgp} has a \"token\": the hub's shared token, which serve.py reads there; it is not moved"
+                      if not url or _hub_config(cfg, url) else f"also: a \"token\" in {cfgp}: board.py key forget removes it")
             return
         print(f"hub {url} (account {keystore.account(url)})")
         b = keystore.backend()
@@ -1277,8 +1304,7 @@ def cmd_key(a, root: Path) -> None:
             except keystore.StoreError as e:
                 print(f"secret store error: {e}")
         print(f"key: {keystore.describe(where, cfgp)}" if key else
-              ("key: none needed, the hub is on this machine" if _same_machine(url) else
-               "key: none: the user pairs this machine with board.py pair"))
+              "key: none: the user pairs this machine with board.py pair")
         why = _hub_config(cfg, url) if legacy else ""
         if why:
             print(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, and stays there")

@@ -4785,7 +4785,7 @@ class HirobaTest(unittest.TestCase):
                 self.assertNotIn(secret, r.stdout + r.stderr)
         # On the hub's own machine (no url) a "token" is the hub's shared token: never moved or removed.
         cfg.write_text(json.dumps({"token": "hub-shared", "port": 8790}))
-        self.assertIn("its own agents need no key", self.store_cli(store, "key", "status", env=env).stdout)
+        self.assertIn("the hub runs on this machine", self.store_cli(store, "key", "status", env=env).stdout)
         for c in ("migrate", "forget"):
             self.assertIn("leave it", self.store_cli(store, "key", c, env=env, check=False).stderr)
         # The hub's own config.json with a url naming this machine, or holding the hub's settings or data: its "token"
@@ -6121,6 +6121,7 @@ class HirobaTest(unittest.TestCase):
         os.chmod(cfg, 0o644)
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
         env["HIROBA_KEYSTORE"] = "off"  # never this machine's Keychain
+        env["HIROBA_ROOT"] = str(self.tmp)  # nor the local agent key of a hub in its ~/Documents/drafts
         doctor = lambda **kw: subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env={**env, "HIROBA_CONFIG": str(cfg), **kw},
                                              capture_output=True, text=True, timeout=30)
         r = doctor()
@@ -7536,110 +7537,144 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": d["pin"]})[0], 200)
         return self.jcall("GET", f"/api/pair/poll?id={d['id']}", ip=ip)[1]["token"]
 
-    def test_on_one_machine_with_no_token_the_agent_api_answers_local_callers(self):
+    def test_on_one_machine_the_hubs_own_agents_need_no_key_as_before(self):
+        # A hub with no token and no paired machine: a direct, non-browser request from this machine is an agent by its
+        # address alone (single_machine), as in 0.23. A key it sends must still be right; a trusted proxy never counts.
         self.s.config.TOKEN = ""
         body = {"from": "alpha", "to": "*", "body": "hi"}
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": "Bearer "})[0], 201)
+        for auth in ("Bearer wrong", "secret-abc", "Basic eDp5"):
+            self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401, auth)
         self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5")[0], 401)
+        self.s.config.TRUSTED_PROXIES = {"127.0.0.1"}
+        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)  # a proxy here that strips every header
+        self.s.config.TRUSTED_PROXIES = set()
 
-    def test_this_machines_own_agent_needs_no_key_whatever_else_the_hub_has(self):
-        # 0.24.0: a token, paired machines or a passcode no longer make the hub's own agents carry a key. Security-
-        # sensitive (has_key): what stays shut is checked here too.
+    def test_the_hubs_own_agents_send_the_local_key_once_there_is_a_token_or_a_paired_machine(self):
+        # Security-sensitive (has_key, keyless_local, the local agent key). The owner's rule: optional on the same
+        # machine, mandatory elsewhere, and no address trusted once the hub has a key to give.
+        key_file = self.s.ensure_local_key()
+        self.assertEqual(key_file, self.tmp.resolve() / ".review" / "local-agent" / "key")
+        self.assertEqual(key_file.parent.stat().st_mode & 0o777, 0o700)  # nobody but the hub's user gets in...
+        self.assertEqual(key_file.stat().st_mode & 0o777, 0o600)  # ...or reads it
+        lk = key_file.read_text().strip()
+        self.assertRegex(lk, r"^[0-9a-f]{64}$")
+        self.assertEqual(self.s.ensure_local_key().read_text().strip(), lk)  # kept across restarts
+        self.assertNotIn(lk, json.dumps(json.loads((self.tmp / ".review" / "settings.json").read_text())))
         body = {"from": "alpha", "to": "*", "body": "hi"}
+        mine = {"Authorization": f"Bearer {lk}"}
         dev = [{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}]
-        for token, devices, passcode in ((False, False, False), (True, False, False), (False, True, False),
-                                         (False, False, True), (True, True, True)):
+        for token, devices, passcode in ((True, False, False), (False, True, False), (True, True, True)):
             with self.subTest(token=token, devices=devices, passcode=passcode):
                 self.s.config.TOKEN = "secret-abc" if token else ""
                 self.s.save_devices(dev if devices else [])
                 if passcode:
                     self.s.set_passcode("correct horse")
-                self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # board.py here, no key
-                self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": "Bearer "})[0], 201)
-                self.assertEqual(self.jcall("GET", "/api/summary")[0], 200)  # the menu bar app on the hub's Mac
-                # A key sent and wrong is refused, never ignored; so is an Authorization that isn't a bearer key.
-                for auth in ("Bearer wrong", "Bearer k2", "secret-abc", "Basic eDp5"):
-                    self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401, auth)
-                if token:
-                    self.assertEqual(self.agent("POST", "/api/message", body)[0], 201)
-                # Never another machine, a proxied request claiming to be this one, or a browser here.
+                # No key: refused, from here as from anywhere. An nginx-style proxy on this host (untrusted: not in
+                # trusted_proxies) that names the hub 127.0.0.1 and drops every forwarding header is just that.
+                self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Host": "127.0.0.1"})[0], 401)
                 self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5")[0], 401)
-                for h in ({"X-Forwarded-For": "127.0.0.1"}, {"X-Real-IP": "127.0.0.1"}, {"Forwarded": "for=127.0.0.1"},
-                          {"Origin": "http://127.0.0.1:8790"}, {"Sec-Fetch-Site": "same-origin"}):
-                    self.assertIn(self.jcall("POST", "/api/message", body, headers=h)[0], (401, 403), h)
-                self.proxied()
-                self.assertIn(self.via_proxy("POST", "/api/message", body, real="127.0.0.1")[0], (401, 403))
-                self.assertIn(self.via_proxy("POST", "/api/message", body, real="127.0.0.1", Origin=None)[0], (401, 403))
-                self.s.config.HOST_NAMES, self.s.config.TRUSTED_PROXIES = set(), set()
-                if passcode:
-                    # A key-less local request is an agent, never the reviewer: no page, no approval, no settings write.
-                    self.assertEqual(self.call("GET", "/")[0], 302)
+                self.assertEqual(self.jcall("GET", "/api/summary")[0], 401)
+                # The local key: an agent, from here, through a trusted proxy on this host, by any path.
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers=mine)[0], 201)
+                self.assertEqual(self.jcall("GET", "/api/summary", headers=mine)[0], 200)
+                self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = {"127.0.0.1"}, {"inbox.example.com"}
+                self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)  # the trusted proxy's own address: no key, no entry
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers=mine)[0], 201)
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={**mine, "X-Real-IP": "127.0.0.1",
+                                                                                  "Host": "inbox.example.com"})[0], 201)
+                self.only_from("10.0.0.0/8")  # allowed_ips that leaves the proxy's forwarded 127.0.0.1 out: the key still opens
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={**mine, "X-Real-IP": "127.0.0.1",
+                                                                                  "Host": "inbox.example.com"})[0], 201)
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={"X-Real-IP": "127.0.0.1",
+                                                                                  "Host": "inbox.example.com"})[0], 403)
+                self.only_from()
+                self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = set(), set()
+                # A wrong key, or a key that isn't a bearer key, is refused.
+                for auth in ("Bearer wrong", "Bearer " + lk[:-1] + "x", lk):
+                    self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401)
+                if passcode:  # never the reviewer: no page, no approval, no settings write
+                    self.assertEqual(self.call("GET", "/", headers=mine)[0], 302)
                     rel = "decisions/[decision] pr 7.md"
-                    self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 401)
-                    self.assertEqual(self.call("POST", "/api/settings", {"other_machines": False})[0], 401)
-                    self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": "123-456"})[0], 401)
-                self.assertEqual(self.call("GET", "/api/metrics")[0], 200)  # the hub's own machine, as built
-                self.assertEqual(self.agent("GET", "/api/metrics", ip="10.0.0.5")[0], 403)  # never an agent key
+                    self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)},
+                                               headers=mine)[0], 401)
+                    self.assertEqual(self.call("POST", "/api/settings", {"other_machines": False}, headers=mine)[0], 401)
+                    self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": "123-456"}, headers=mine)[0], 401)
                 (self.tmp / ".review" / "reviewer.json").unlink(missing_ok=True)
-        # A dev hub answers no agent, its own machine's included.
-        self.addCleanup(setattr, self.s.config, "LOCAL_AGENTS_NEED_KEY", False)
+        # The session it registers is this machine's ("local"), even through a trusted proxy on this host.
+        self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = {"127.0.0.1"}, {"inbox.example.com"}
+        code, out = self.call("POST", "/api/beat", {"sid": "lk-1", "state": "idle", "name": "here"},
+                              headers={**mine, "X-Real-IP": "127.0.0.1", "Host": "inbox.example.com"})
+        self.assertEqual(code, 200, out)
+        d = json.loads(out.split("\r\n\r\n", 1)[1])
+        self.assertEqual(self.s.ids.get(self.tmp, d["id"])["owner"], "local")
+        self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = set(), set()
+        # Rotation: a new key works at once, the old one doesn't, with no restart.
+        self.s.ensure_local_key(rotate=True)
+        new = key_file.read_text().strip()
+        self.assertNotEqual(new, lk)
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers=mine)[0], 401)
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": f"Bearer {new}"})[0], 201)
+        self.assertFalse(list(key_file.parent.glob("*.tmp")))
+        # Rotated by another process (serve.py local-key rotate while the hub runs): read again on the change.
+        time.sleep(0.01)
+        key_file.write_text("f" * 64 + "\n")
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": f"Bearer {'f' * 64}"})[0], 201)
+        new = "f" * 64
+        # Never served: a path into .review isn't a page.
+        self.assertIn(self.call("GET", "/.review/local-agent/key", headers=mine)[0], (302, 404, 403))
+        # A dev hub has none: it answers no agent, and removes one its copy of prod's cards brought along.
         self.s.config.DEV = True
         self.addCleanup(setattr, self.s.config, "DEV", False)
-        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 403)
+        self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": f"Bearer {new}"})[0], 403)
+        self.assertIsNone(self.s.ensure_local_key())
+        self.assertFalse(key_file.parent.exists())
 
-    def test_a_keyless_local_agent_meets_every_condition_on_a_hub_with_paired_machines_and_a_passcode(self):
-        # The hub of the owner's case: paired machines and a passcode. Each condition of "this machine's own agent"
-        # is broken once, with no key sent: every one is refused.
-        net = importlib.import_module("hub.net")
-        net._own = (1e18, {"127.0.0.1", "::1", "192.0.2.10", "172.17.0.1"})  # LAN, and a Docker bridge gateway
-        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
-        self.s.set_passcode("correct horse")
-        body = {"from": "alpha", "to": "*", "body": "hi"}
-        post = lambda ip="127.0.0.1", **h: self.jcall("POST", "/api/message", body, ip=ip, headers=h or None)[0]
-        self.assertEqual(post(), 201)  # loopback, Host an IP: the one that passes
-        self.assertEqual(post(Host="localhost:8790"), 201)
-        self.assertEqual(post("::1", Host="[::1]:8790"), 201)
-        self.assertEqual(post("10.0.0.5"), 401)  # not one of this machine's addresses
-        # One of its addresses but not loopback: a container on a Docker bridge reaches the host from the bridge
-        # gateway, so only loopback counts once the hub has paired machines or a token.
-        self.assertEqual(post("172.17.0.1"), 401)
-        self.assertEqual(post("192.0.2.10"), 401)
-        for h in self.s.Handler.FORWARD_HEADERS:  # a forwarding header
-            self.assertIn(post(**{h: "127.0.0.1"}), (401, 403), h)
-        for h in ({"Origin": "null"}, {"Sec-Fetch-Site": "none"}, {"Sec-Fetch-Dest": "empty"}, {"Sec-Fetch-User": "?1"}):
-            self.assertIn(post(**h), (401, 403), h)  # a browser header
-        self.s.config.HOST_NAMES = {"inbox.example.com"}
-        self.assertEqual(post(Host="inbox.example.com"), 401)  # the server named by a public name
-        # A trusted proxy is never this machine, even one that strips every forwarding header and names an IP.
-        for proxy in ("127.0.0.1", "172.17.0.1"):
-            self.s.config.TRUSTED_PROXIES = {proxy}
-            self.assertEqual(post(proxy), 401, proxy)
-            self.assertEqual(post(proxy, **{"X-Real-IP": "127.0.0.1"}), 401, proxy)
-        self.s.config.TRUSTED_PROXIES = set()
-        self.assertEqual(post(Authorization="Bearer wrong"), 401)  # a key sent and wrong
-        self.assertEqual(post(Authorization="Bearer k"), 201)
-        # "local_agents_need_key": true asks the hub's own agents for a key, as before 0.24.0, once there is one.
-        self.s.config.LOCAL_AGENTS_NEED_KEY = True
-        self.addCleanup(setattr, self.s.config, "LOCAL_AGENTS_NEED_KEY", False)
-        self.assertEqual(post(), 401)
-        self.assertEqual(post(Authorization="Bearer k"), 201)
-        self.s.save_devices([])  # one machine, no token: there is no key to have, so none is asked for
-        self.assertEqual(post(), 201)
-        self.assertEqual(post("192.0.2.10"), 201)  # and any of its own addresses counts, as before
-        self.s.config.LOCAL_AGENTS_NEED_KEY = False
-        self.assertEqual(post("172.17.0.1"), 201)
+    def test_serve_py_local_key_rotate_writes_a_new_key_and_never_prints_it(self):
+        cfg = self.tmp / "hub.json"
+        cfg.write_text("{}")
+        env = {**os.environ, "HIROBA_ROOT": str(self.tmp), "HIROBA_CONFIG": str(cfg)}
+        run = lambda: subprocess.run([sys.executable, str(SERVER / "serve.py"), "local-key", "rotate"], env=env,
+                                     capture_output=True, text=True, timeout=30)
+        r = run()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        f = self.tmp / ".review" / "local-agent" / "key"
+        first = f.read_text().strip()
+        self.assertIn(str(f), r.stdout)
+        self.assertNotIn(first, r.stdout + r.stderr)
+        run()
+        self.assertNotEqual(f.read_text().strip(), first)
+        self.assertEqual(f.stat().st_mode & 0o777, 0o600)
 
-    def test_local_agents_need_key_is_read_from_the_config(self):
-        cfg = self.tmp / "lk.json"
-        probe = "import sys; sys.path.insert(0, sys.argv[1]); from hub import config; print(config.LOCAL_AGENTS_NEED_KEY)"
-
-        def run(conf, **env):
-            cfg.write_text(json.dumps(conf))
-            return subprocess.run([sys.executable, "-c", probe, str(SERVER)], capture_output=True, text=True, timeout=30,
-                                  env={**os.environ, "HIROBA_CONFIG": str(cfg), **env}, check=True).stdout.strip()
-        self.assertEqual(run({}), "False")
-        self.assertEqual(run({"local_agents_need_key": True}), "True")
-        self.assertEqual(run({}, HIROBA_LOCAL_AGENTS_NEED_KEY="1"), "True")
+    def test_board_py_sends_the_local_key_and_reads_it_again_after_a_401(self):
+        self.s.config.TOKEN = "secret-abc"
+        url = self.live()
+        port = urllib.parse.urlsplit(url).port
+        lk = self.s.ensure_local_key().read_text().strip()
+        cfg, env = self.client_env({"port": port, "token": "secret-abc"})  # the hub's own config, shared token in it
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_PORT=str(port))
+        out = self.store_cli(None, "key", "status", env=env).stdout
+        self.assertIn("the local agent key the hub keeps in", out)
+        self.assertNotIn(lk, out)
+        doc = self.store_cli(None, "doctor", env=env, check=False).stdout
+        self.assertIn("agent key: the hub's local agent key", doc)
+        self.assertNotIn(lk, doc)
+        cfg.write_text(json.dumps({"port": port}))  # no token anywhere: the local key alone opens the agent API
+        self.assertEqual(self.store_cli(None, "join", "--name", "lk-cli", env=env).returncode, 0)
+        # In one process: a key read before a rotation is refused once, read again, and the call goes through.
+        board, keystore = self.s.board, self.s.board.keystore
+        with mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg), "HIROBA_ROOT": str(self.tmp), "HIROBA_PORT": str(port)}):
+            os.environ.pop("HIROBA_URL", None)
+            os.environ.pop("HIROBA_TOKEN", None)
+            keystore.drop_local()
+            self.assertEqual(board.remote()[1], lk)
+            self.s.ensure_local_key(rotate=True)
+            code, d = board.http("GET", "/api/session?sid=nobody-here")
+            self.assertEqual(code, 404, d)  # past the key check
+            self.assertEqual(board.remote()[1], (self.tmp / ".review" / "local-agent" / "key").read_text().strip())
+            keystore.drop_local()
 
     def test_a_proxy_or_tunnel_on_this_host_is_not_this_machine(self):
         # nginx, cloudflared or ssh -R on the hub's host connect from 127.0.0.1 with the public name
@@ -10722,7 +10757,7 @@ class KeystoreTest(unittest.TestCase):
         self.calls = []  # (argv, stdin)
         self.timeouts = []  # (verb, timeout)
         self.items = {}  # (service, account) -> key, what the fake store holds
-        p = mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": ""})
+        p = mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": "", "HIROBA_ROOT": str(self.tmp)})  # never ~/Documents/drafts
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop("HIROBA_TOKEN", None)
@@ -10834,6 +10869,25 @@ class KeystoreTest(unittest.TestCase):
         self.ks.save("http://h:1", "k1", self.cfg, use_file=True)
         self.assertEqual(self.ks.key_file(self.cfg).stat().st_mode & 0o777, 0o600)
         self.assertFalse(tmp.exists())
+
+    def test_the_hub_on_this_machine_gets_its_local_key_and_one_elsewhere_never_does(self):
+        self.on("darwin")
+        lk = self.tmp / ".review" / "local-agent" / "key"
+        lk.parent.mkdir(parents=True)
+        lk.write_text("local-1\n")
+        self.items[(self.ks.SERVICE, "http://127.0.0.1:8790")] = "stored-1"
+        self.items[(self.ks.SERVICE, "http://jerry.local:8790")] = "stored-2"
+        cfg = {"token": "legacy"}
+        for url in ("", "http://127.0.0.1:8790", "http://localhost:8790/", "http://[::1]:8790"):
+            self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("local-1", "local-key"), url)
+        # A hub elsewhere, or a name that only starts like loopback, never gets this machine's local key.
+        self.assertEqual(self.ks.lookup("http://jerry.local:8790", cfg, self.cfg), ("stored-2", "keychain"))
+        self.assertEqual(self.ks.lookup("http://127.0.0.1.evil.example:8790", cfg, self.cfg), ("legacy", "config"))
+        self.assertFalse(self.ks.here("http://127.0.0.1.evil.example"))
+        lk.unlink()
+        self.ks.drop_local()
+        self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("stored-1", "keychain"))  # none here: what pair kept
+        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("legacy", "config"))
 
     def test_on_linux_the_secret_service_gets_the_key_on_stdin(self):
         self.on("linux")

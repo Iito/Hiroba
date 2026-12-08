@@ -10,7 +10,10 @@ Lookup, first hit wins:
      Keyring, KWallet...) through secret-tool, when it is installed and a session bus is up. Windows: none yet.
      Then the key file, <config dir>/agent-keys.json (mode 600), which holds keys only when someone asked for it
      with --key-file (a headless Linux box with no Secret Service).
-  3. A "token" in config.json, as before 0.24.0: still read so nothing breaks; `board.py doctor` warns and
+  3. For the hub on this machine (no url, or a loopback url), before step 2: the local agent
+     key the hub keeps in <root>/.review/local-agent/key (a 0700 folder, a 0600 file only the hub's user can read),
+     root as board.py finds it (HIROBA_ROOT, "root" in config.json, ~/Documents/drafts).
+  4. A "token" in config.json, as before 0.24.0: still read so nothing breaks; `board.py doctor` warns and
      `board.py key migrate` moves it. On the hub's own machine with no url, that "token" is the hub's shared token.
 
 The account is the hub url with its scheme and host in lower case and no trailing slash ("http://jerry.local:8790").
@@ -24,6 +27,7 @@ Nothing is cached on disk. A store read happens once per process and account; ev
 subprocess and never puts the key on a command line, where `ps` would show it."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -245,14 +249,61 @@ def stored(url: str, cfg_path: Path) -> tuple:
     return found
 
 
+def here(url: str) -> bool:
+    """Whether a hub url is this machine: none at all, or loopback (localhost, 127.x.x.x, ::1). Not by host name:
+    every client (wake.ts, the Pi extension, the menu bar app) decides the same way, with no lookup."""
+    import urllib.parse
+    if not url:
+        return True
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:  # an address, not a name that starts like one ("127.0.0.1.evil.example" is somebody else's)
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def root_of(cfg: dict) -> Path:
+    """The drafts folder, as board.py and the hooks find it."""
+    raw = os.environ.get("HIROBA_ROOT") or (cfg.get("root") if isinstance(cfg, dict) else None) or "~/Documents/drafts"
+    return Path(str(raw)).expanduser()
+
+
+def local_key_file(cfg: dict) -> Path:
+    return root_of(cfg) / ".review" / "local-agent" / "key"
+
+
+_local: dict = {}  # path -> key: read once per process, again after drop_local() (a 401: the hub may have rotated it)
+
+
+def local_key(cfg: dict) -> str:
+    """The hub's local agent key, when this user can read it; "" otherwise."""
+    p = local_key_file(cfg)
+    if p not in _local:
+        try:
+            _local[p] = p.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            _local[p] = ""
+    return _local[p]
+
+
+def drop_local() -> None:
+    _local.clear()
+
+
 def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
     """(key, where): where this process's key for the hub at `url` comes from. `url` is "" for the hub on this
-    machine with no url set: then only HIROBA_TOKEN and config.json count. `where` is "env", "keychain",
-    "secret-service", "key-file", "config" or "" (no key)."""
+    machine with no url set. `where` is "env", "keychain", "secret-service", "key-file", "local-key", "config" or ""
+    (no key)."""
     env = os.environ.get("HIROBA_TOKEN")
     if env:
         return env, "env"
-    if url:
+    if here(url):  # the hub on this machine: its local agent key first
+        k = local_key(cfg)
+        if k:
+            return k, "local-key"
+    if url:  # a hub elsewhere, or one here with no local key readable: what pair kept
         k, where = stored(url, cfg_path)
         if k:
             return k, where
@@ -334,4 +385,5 @@ def describe(where: str, cfg_path: Path | None = None) -> str:
             "keychain": f"the macOS Keychain (service {SERVICE})",
             "secret-service": f"the Secret Service (service {SERVICE})",
             "key-file": f"the key file {key_file(cfg_path) if cfg_path else KEY_FILE} (plain text, mode 600)",
+            "local-key": "the hub's local agent key (<root>/.review/local-agent/key, readable by the hub's user only)",
             "config": f"{cfg_path or 'config.json'} as plain text"}.get(where, "nowhere")

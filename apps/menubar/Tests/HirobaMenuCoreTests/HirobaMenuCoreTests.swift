@@ -19,7 +19,8 @@ final class HirobaMenuCoreTests: XCTestCase {
     func config(_ text: String?, environment: [String: String] = [:], stored: @escaping (String) -> String? = { _ in nil }) throws -> HubConfig {
         let f = dir.appendingPathComponent("config.json")
         if let text { try text.write(to: f, atomically: true, encoding: .utf8) }
-        return try HubConfig.load(from: f, environment: environment, stored: stored)
+        // the drafts folder is the test's own: never this Mac's ~/Documents/drafts and its local agent key
+        return try HubConfig.load(from: f, environment: ["HIROBA_ROOT": dir.path].merging(environment) { $1 }, stored: stored)
     }
 
     func sample() throws -> Summary {
@@ -43,10 +44,16 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(KeyStore.account(asked[0]), "http://jerry.local:8790")  // the account board.py pair wrote
         XCTAssertEqual(try config(text, environment: ["HIROBA_TOKEN": "env"], stored: keychain).token, "env")
         XCTAssertEqual(try config(text).token, "old")  // nothing kept: a token left in config.json, as before 0.24.0
-        // This Mac's own hub needs no key: the Keychain isn't asked.
+        // This Mac's own hub: its local agent key, never the Keychain; a token left in the file until there is one.
         asked = []
-        XCTAssertEqual(try config(#"{"port": 8790}"#, stored: keychain).token, "")
-        XCTAssertEqual(asked, [])
+        XCTAssertEqual(try config(#"{"port": 8790, "token": "hub-shared"}"#, stored: keychain).token, "hub-shared")
+        let lk = dir.appendingPathComponent(".review/local-agent")
+        try FileManager.default.createDirectory(at: lk, withIntermediateDirectories: true)
+        try "lk-1\n".write(to: lk.appendingPathComponent("key"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try config(#"{"port": 8790, "token": "hub-shared"}"#, stored: keychain).token, "lk-1")
+        XCTAssertEqual(try config(#"{"url": "http://127.0.0.1:8790"}"#, stored: keychain).token, "lk-1")
+        XCTAssertEqual(try config(#"{"url": "http://127.0.0.1.evil.example:8790"}"#, stored: keychain).token, "kc")
+        XCTAssertEqual(asked, ["http://127.0.0.1.evil.example:8790"])
     }
 
     func testTheKeychainIsReadThroughSecurityWithTheKeyOnStdoutOnly() throws {

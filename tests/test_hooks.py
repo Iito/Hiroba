@@ -174,7 +174,8 @@ class WakeHookGuardsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.wh = load_wake_hook()
         env = {"XDG_STATE_HOME": str(self.tmp / "state"), "HIROBA_CONFIG": str(self.tmp / "none.json"),
-               "HIROBA_URL": "http://127.0.0.1:9", "HIROBA_TOKEN": "t", "CODEX_HOME": str(self.tmp / "codex")}
+               "HIROBA_URL": "http://127.0.0.1:9", "HIROBA_TOKEN": "t", "CODEX_HOME": str(self.tmp / "codex"),
+               "HIROBA_ROOT": str(self.tmp / "drafts")}
         p = unittest.mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
