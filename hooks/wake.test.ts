@@ -35,6 +35,8 @@ interface Options {
   url?: string;
   /** The first long poll drops (the hub restarts): a connection error, not an answer. */
   dropOnce?: boolean;
+  /** Every POST /api/session through the host's fetch fails to connect. */
+  dropPost?: boolean;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -116,7 +118,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
       return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ proof }) } };
     }
     if (e.init?.method === "POST" && e.url.endsWith("/api/session")) {
-      if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
+      if (lan !== "host" || opts.dropPost === true) return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
       reports.push({ via: "host", auth: e.init?.headers?.["Authorization"] ?? "", body: JSON.parse(String(e.init?.body)) });
       return { value: { status: 200, ok: true, headers: {}, text: "{}" } };
     }
@@ -265,6 +267,18 @@ test("after a connection error the listener proves again before it gets the loca
   await clock.advance(30_000);
   expect(rig.proofAsks.length).toBeGreaterThan(before); // the yes was forgotten when the poll dropped
   expect(rig.auth.at(-1)).toBe("Bearer lk-1");
+  // and the dropped poll was not sent again by curl with the key: a squatter may hold the port by then
+  expect(rig.curls.filter((c) => c.stdin.includes("lk-1"))).toEqual([]);
+});
+
+test("a report to this machine's hub that fails to connect is not sent again by curl with the key", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", dropPost: true });
+  await $.session.start(start);
+  await clock.advance(2_000);
+  expect(rig.proofAsks.length).toBeGreaterThan(0);
+  expect(rig.reports.filter((r) => r.auth.includes("lk-1"))).toEqual([]);
 });
 
 test("with a proxy in the environment, a request to this machine's hub goes by curl --noproxy, the key on stdin", async ($, on) => {
