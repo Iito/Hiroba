@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DI_HOOKS = ROOT / "hooks"
+# Never this machine's secret store (Keychain, Secret Service): the hooks' key lookup leaves it out.
+os.environ["HIROBA_KEYSTORE"] = "off"
 BASH = shutil.which("bash")
 DIRNAME = shutil.which("dirname")
 
@@ -30,7 +32,7 @@ class HeartbeatNoJqTest(unittest.TestCase):
         for name, target in (("bash", BASH), ("dirname", DIRNAME), ("python3", sys.executable)):
             (self.bin / name).symlink_to(target)
         self.assertIsNone(shutil.which("jq", path=str(self.bin)), "jq must be absent for this test")
-        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp),
+        self.env = {"PATH": str(self.bin), "HOME": str(self.tmp), "HIROBA_KEYSTORE": "off",
                     "HIROBA_ROOT": str(self.root),
                     "CLAUDE_CONFIG_DIR": str(self.tmp / "cc"),
                     "HIROBA_CONFIG": str(self.tmp / "none.json")}
@@ -172,7 +174,8 @@ class WakeHookGuardsTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.wh = load_wake_hook()
         env = {"XDG_STATE_HOME": str(self.tmp / "state"), "HIROBA_CONFIG": str(self.tmp / "none.json"),
-               "HIROBA_URL": "http://127.0.0.1:9", "HIROBA_TOKEN": "t", "CODEX_HOME": str(self.tmp / "codex")}
+               "HIROBA_URL": "http://127.0.0.1:9", "HIROBA_TOKEN": "t", "CODEX_HOME": str(self.tmp / "codex"),
+               "HIROBA_ROOT": str(self.tmp / "drafts")}
         p = unittest.mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
@@ -191,12 +194,49 @@ class WakeHookGuardsTest(unittest.TestCase):
             calls.append(req.full_url.split("?")[0].rsplit("/", 1)[-1])
             raise OSError("down")
 
-        return calls, unittest.mock.patch.object(self.wh.urllib.request, "urlopen", refuse)
+        return calls, unittest.mock.patch.object(self.wh, "_open", refuse)
 
     def seed(self, sid="s-1", **extra):
         sf = self.wh._state_file("codex", sid)
         self.wh.save(sf, {"id": "k7q2", "name": "alpha", **extra})
         return sf
+
+    def test_the_key_is_looked_up_as_board_py_does_and_goes_in_a_header(self):
+        cfg = self.tmp / "none.json"
+        url = "http://192.0.2.1:9"  # a hub on another machine (never contacted: the requests are caught)
+        cfg.write_text(json.dumps({"url": url, "token": "from-config"}))
+        with unittest.mock.patch.dict(os.environ, {"HIROBA_URL": url}):
+            self.assertEqual(self.wh._hub(), (url, "t"))  # HIROBA_TOKEN first, as before
+        with unittest.mock.patch.dict(os.environ, {"HIROBA_TOKEN": "", "HIROBA_URL": url}):
+            self.assertEqual(self.wh._hub(), (url, "from-config"))
+            (self.tmp / "agent-keys.json").write_text(json.dumps({"keys": {url: "from-store"}}))
+            import keystore
+            keystore._cache.clear()
+            self.assertEqual(self.wh._hub(), (url, "from-store"))
+            sent = []
+
+            def look(req, timeout=None):
+                sent.append((req.full_url, req.get_header("Authorization")))
+                raise OSError("down")
+            with unittest.mock.patch.object(self.wh, "_open", look):
+                self.wh.ask("k7q2", 1)
+            self.assertEqual(sent[0][1], "Bearer from-store")
+            self.assertNotIn("from-store", sent[0][0])
+        # A hub on this machine (localhost, sent to 127.0.0.1): no local key to prove with, so config.json's token,
+        # the hub's own shared token here, never goes, nor what pair kept.
+        with unittest.mock.patch.dict(os.environ, {"HIROBA_TOKEN": "", "HIROBA_URL": "http://localhost:9"}):
+            self.assertEqual(self.wh._hub(), ("http://127.0.0.1:9", ""))
+
+    def test_a_connection_error_makes_the_listener_prove_again_and_loopback_skips_the_proxy(self):
+        self.wh._hub()  # puts the server folder on the path, as every call does
+        import keystore
+        keystore._proven[("http://127.0.0.1:9", "k")] = True
+        req = self.wh.urllib.request.Request("http://127.0.0.1:9/api/signal")
+        with unittest.mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "http_proxy": "http://127.0.0.1:1"}):
+            with self.assertRaises(OSError) as e:
+                self.wh._open(req, 2)
+        self.assertNotIn("127.0.0.1:1", str(e.exception))  # refused by :9 itself, not by the proxy
+        self.assertEqual(keystore._proven, {})
 
     def test_a_quiet_hub_is_not_asked_to_take_a_report(self):
         self.seed(quiet_until=2000)

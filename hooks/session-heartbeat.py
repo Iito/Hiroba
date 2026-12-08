@@ -100,6 +100,37 @@ def details(inp, event):
     return {k: v for k, v in out.items() if v}
 
 
+SERVER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "skills", "hiroba", "server")
+
+
+def agent_key(url, cfg, cfgfile):
+    """This machine's key for the hub: HIROBA_TOKEN, else (with a url) the OS secret store through keystore.py, else a
+    "token" left in config.json. At most one store read per run, and only for a hub on another machine."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import keystore
+        return keystore.lookup(url, cfg, Path(cfgfile))[0]
+    except Exception:
+        return os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+
+
+def pin(url):
+    """keystore.pin: a loopback url (localhost, ::1, 127.x) with its host made 127.0.0.1."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import keystore
+        return keystore.pin(url)
+    except Exception:
+        return url
+
+
+def noproxy(url):
+    """curl's --noproxy '*' for the hub on this machine (127.0.0.1): HTTP(S)_PROXY would see the key."""
+    return ["--noproxy", "*"] if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") else []
+
+
 def main():
     home = os.environ.get("HOME") or os.path.expanduser("~")
 
@@ -210,7 +241,8 @@ def main():
     obj.update(details(inp, event))  # the hub (or sync_sessions) folds these into the session's details
     hid, hname = prev.get("hid") or "", ""
     host = socket.gethostname().split(".")[0]  # not `hostname -s`: Git Bash's hostname has no -s
-    token = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    token = agent_key(url, cfg, cfgfile)
+    url = pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
     if hid:
         obj["hid"] = hid
 
@@ -220,7 +252,7 @@ def main():
         body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
         # The token goes in as a curl config on stdin (-K -): never on the command line (ps), and not
         # through <(...), which Git Bash's curl (a native Windows program) can't open.
-        cmd = ["curl", "-s", "--max-time", "3", "-X", "POST", "-H", "Content-Type: application/json",
+        cmd = ["curl", "-s", *noproxy(url), "--max-time", "3", "-X", "POST", "-H", "Content-Type: application/json",
                "-K", "-", "--data-binary", body, url + "/api/beat"]
         hdr = ('header = "Authorization: Bearer %s"\n' % token).encode("utf-8")
         if event == "SessionStart":
@@ -238,8 +270,8 @@ def main():
                 pass
     elif event == "SessionStart":
         try:
-            sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                            "skills", "hiroba", "server"))
+            if SERVER not in sys.path:
+                sys.path.insert(0, SERVER)
             import ids
             rec, _ = ids.ensure(Path(root), sid, host="", kind="claude", name=name, caller="local")
             hid, hname = rec["id"], rec.get("name") or ""
@@ -280,11 +312,11 @@ def main():
         # The reference store's index, when the server has one: 2 s at most, and nothing on any error.
         port = cfg.get("port", 8790)
         base = url or ("http://127.0.0.1:%s" % port)
-        tok = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+        tok = token
         ix = ""
         try:
             r = subprocess.run(
-                ["curl", "-sf", "--max-time", "2", "-K", "-", base + "/api/ref/index"],
+                ["curl", "-sf", *noproxy(base), "--max-time", "2", "-K", "-", base + "/api/ref/index"],
                 input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
             ix = (json.loads(r.stdout).get("text") or "") if r.stdout.strip() else ""

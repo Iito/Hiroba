@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 SERVER = Path(__file__).resolve().parents[1] / "skills" / "hiroba" / "server"
+os.environ["HIROBA_KEYSTORE"] = "off"  # never this machine's secret store: board.py's key lookup leaves it out
 sys.path.insert(0, str(SERVER))
 import ref  # noqa: E402
 import time  # noqa: E402

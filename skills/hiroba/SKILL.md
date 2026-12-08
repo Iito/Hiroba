@@ -22,6 +22,8 @@ A folder of Markdown files, `<root>/<platform>/<title>.md`, served on the LAN as
 
 One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`. Commas and apostrophes are fine; any other punctuation is refused with a 400 that names it.
 
+On the hub's own machine you can write the file into `<root>` yourself. From any machine, post it: `python3 <skill dir>/server/board.py post <file> --platform slack --title "<title>" --as <your id>` (see "Posting a draft"). Every card below posts the same way, with its folder as `--platform`.
+
 ~~~markdown
 Destination: #channel (C0123), thread ts 1795000000.000000 https://example.slack.com/archives/C0123/p1795000000000000
 
@@ -49,7 +51,7 @@ The exact text that gets sent, in the platform's format (<url|text> links, <@U12
 
 ## Writing a decision card
 
-Put decisions that belong to the user in `decisions/` as cards, rather than asking in chat.
+Put decisions that belong to the user in `decisions/` as cards, rather than asking in chat. From another machine, `board.py post <file> --platform decisions --title "[decision] ..." --as <your id>`.
 
 ```markdown
 Destination: where it applies (PR link, cluster, ticket)
@@ -218,7 +220,7 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 - The SessionStart note (it fires on start, resume and after a compaction) says "Hiroba: you are `k7q2` (hiroba-dev)" and every command in it uses the id. The hook gets the id before it prints: from the files on the hub's machine, or from the hub within 2 s on another. It keeps it as `hid` in its per-session state file, so a resume while the hub is down still has it. If no id can be had (an older hub, or the hub unreachable on a first start), the note falls back to the name, as 0.13 did, and the hub resolves the name when it can. Events after SessionStart never wait for an id.
 - `board.py whoami` prints your id and name. `board.py join --name <name>` registers a session that has no hook (a plain shell, a service) and prints its id. `board.py leave --as <id>` ends one made that way. Inside Claude Code `--as` can be left out: `board.py` reads `CLAUDE_CODE_SESSION_ID` (or `HIROBA_SESSION`, an id, for scripts) and asks the hub.
 - Sessions idle or silent for over 6 hours fold into a collapsed **Quiet** group on the Sessions page and drop off the Sessions page's main grid. A status leaves the board an hour after its session ends, or after 3 days of silence.
-- **On another machine** the same commands work over HTTP: set `url` and `token` in that machine's `~/.config/hiroba/config.json` (see "Cross-machine agents" below). The heartbeat hook then reports to the inbox too, and the board shows the machine's name next to the session.
+- **On another machine** the same commands work over HTTP once the user has paired it: `url` in that machine's `~/.config/hiroba/config.json`, its key in the OS secret store (see "Cross-machine agents" below). The heartbeat hook then reports to the inbox too, and the board shows the machine's name next to the session.
 - A session is live until it ends or stays silent for `session_forget_days` (Settings: "Forget a session after N days without activity", 1 to 365, default 3). After that its id, name history and machine binding are dropped. A dropped id is never issued again.
 - The names `user` and `hub` are reserved: `--as user` and `--as hub` are refused.
 - The hub logs wait times to `<root>/.review/metrics.jsonl`: when a card is posted, opened and clicked, when your poll's cursor passes a click or a message (so keep sending the cursor you were given), claims, blocker and state changes. Ids, paths, shas and times only: never a note, a message, a card's text or a prompt. `board.py metrics [--days 30] [--json]` prints the numbers; they are the reviewer's, so the hub answers it only on its own machine or in a signed-in browser, never for an agent key. Settings → Wait-time metrics turns the logging off.
@@ -285,6 +287,8 @@ One inbox server is the hub for agent sessions on every machine: they share the 
 ### Setup
 
 A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Connecting agent machines"). **Agents: never run `pair` on your own initiative.** It adds a machine to the user's inbox; run it only when the user asks. The hub refuses every other machine (403, even with a key) until the user turns on Settings → Machines → Other machines; that is the user's switch, never yours. With a `url` in `~/.config/hiroba/config.json` (or `HIROBA_URL`), every `board.py` command goes to that hub.
+
+The machine's key lives in the OS secret store (the macOS Keychain, the Secret Service on Linux), not in the config file. `board.py` and the hooks add it to every call: never read, print or copy it yourself. `board.py key status` says where it lives without showing it; `board.py doctor` checks it works. `HIROBA_TOKEN` in the environment still comes first.
 
 ### Presence and claims
 
@@ -354,7 +358,13 @@ Hiroba ships these three rules. The hub seeds them into the reference store (`ru
 
 ### Posting a draft
 
-An agent on another machine can drop a draft into the review queue instead of writing a file on the server's disk:
+An agent on another machine (or this one) drops a card into the review queue with `board.py post`, which adds the machine's key itself:
+
+```
+python3 <skill dir>/server/board.py post <file|-> --platform <folder> --title "<title>" [--as <your id>] [--overwrite]
+```
+
+It prints `posted <path>, owner <name> (<id>)` and any `warning:` lines, and exits 1 with the hub's message on a refusal (a bad title, `a draft with that title already exists` without `--overwrite`, a refused key). Inside Claude Code it finds your id from the session without `--as`. Never read the key yourself; for a client that can't run Python, the call it makes is:
 
 ```
 POST /api/draft
@@ -369,7 +379,7 @@ POST /api/draft
 
 ### API reference
 
-Every call sends `Authorization: Bearer <key>`, the machine's paired key or the shared token (in the header, never a query string: request paths are logged). Two gates apply: the hub must let the caller's machine in (`403`: Settings → Machines → Other machines is off, or the address is outside `allowed_ips` and the key isn't a paired machine's) **and** the call must carry a valid key (`401`). An address alone is never enough. Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call takes `as`, `from` or `to`, it accepts a session id or a name. A refusal about a session is JSON `{error, message, candidates?}`. The details are optional, plain text, at most 32 characters each (`model` 80, `effort` and `client` 16, `via` 8); the hub keeps only letters, digits and ` ._:/@+()[]-`. A missing or empty one means "no change", never "clear". Never send prompt text, environment variables, tokens or paths in them.
+Every call sends `Authorization: Bearer <key>`, the machine's paired key or the shared token (in the header, never a query string: request paths are logged). `board.py` finds it in `HIROBA_TOKEN`, then (hub on this machine) the hub's local agent key, then the OS secret store (service `dev.hiroba.agent-key`, account the hub url), then a `token` left in `config.json`. Two gates apply: the hub must let the caller's machine in (`403`: Settings → Machines → Other machines is off, or the address is outside `allowed_ips` and the key isn't a paired machine's) **and** the call must carry a valid key (`401`). An address alone is never enough (except on a hub with no token and no paired machine, where a direct call from its own machine needs none). On the hub's own machine `board.py` and the hooks send the hub's local agent key by themselves: never read or copy it. Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call takes `as`, `from` or `to`, it accepts a session id or a name. A refusal about a session is JSON `{error, message, candidates?}`. The details are optional, plain text, at most 32 characters each (`model` 80, `effort` and `client` 16, `via` 8); the hub keeps only letters, digits and ` ._:/@+()[]-`. A missing or empty one means "no change", never "clear". Never send prompt text, environment variables, tokens or paths in them.
 
 | Call | Body or query | Replies |
 |---|---|---|
@@ -384,6 +394,7 @@ Every call sends `Authorization: Bearer <key>`, the machine's paired key or the 
 | `GET /api/wait` | `?as=<id or name>&after=<click line, -1 = from now>&mafter=<message line>&timeout=<s, max 3000>`, optional `msgs=0`; key | `200 {lines, clicks, msg_lines, messages, msgs}`: `clicks` are log lines for your cards; `messages` come only with a valid key (`msgs` says so). Pass `lines` and `msg_lines` back next time |
 | `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id, warnings?}`, `409` exists |
 | `POST /api/image` | `data` (the file, base64), optional `alt`; a key | `201 {path, markdown, bytes, type}`: kept once under its sha in `.review/images`, served at `path`; `400` bad base64, `413` over 5 MB, `415` not a PNG, JPEG, GIF or WebP (checked by its bytes) |
+| `GET /api/local-proof` | `?nonce=<16-128 hex>`; only a direct connection from loopback | `200 {proof}`: HMAC-SHA256 of `"hiroba local-agent proof v1\n" + nonce` under the local agent key, which a client checks before it sends that key; `404` elsewhere or with no key |
 | `GET /api/summary` | a key | `200 {hub: {version, dev, update}, inbox: {need_you, go, decisions, drafts, records, findings, reports, older}, sessions: {live, working, idle, waiting, blocked}, listening}`: counts only, as the Inbox counts them, never a card's text or title; for the macOS menu bar app |
 | `POST /api/finding` | `path` (a card in `findings/`), `item` (`F1`...), `kind` (`fixed` `withdrawn` `tracked`), `ref` (one line, 1-300 characters); a key, not the reviewer's cookie | `200 {path, item, resolution, sha}` with the line written under that finding (replacing its earlier one), `400` bad item, kind or ref or no such finding, `404` not a `findings/` card |
 | `GET /api/board` | none; a key (or the signed-in browser, like the page) | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |

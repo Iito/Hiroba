@@ -1,7 +1,8 @@
 import Foundation
 
-/// Where the hub is and the key to ask it with, from the file `board.py` reads: `~/.config/hiroba/config.json`
-/// (or `HIROBA_CONFIG`). `url` and `token` for a hub on another machine; `port` for one on this Mac. `web_url`, which
+/// Where the hub is and the key to ask it with, as `board.py` finds them: `~/.config/hiroba/config.json` (or
+/// `HIROBA_CONFIG`), `url` for a hub on another machine, `port` for one on this Mac. The key: `HIROBA_TOKEN`, else for a
+/// `url` the one `board.py pair` kept in the Keychain (KeyStore), else a `token` left in the config file. `web_url`, which
 /// only this app reads, is where the browser opens the hub's pages, when that isn't `url`: the name behind an HTTPS
 /// proxy, say, where the passkeys and the sign-in are, while agents keep the LAN address.
 public struct HubConfig: Equatable {
@@ -31,19 +32,40 @@ public struct HubConfig: Equatable {
 
     /// The config, or this Mac's hub on its default port when the file is missing, empty or not a JSON object
     /// (as `board.py` reads it). Only an unusable `url` is an error.
-    public static func load(from file: URL) throws -> HubConfig {
+    /// `stored` finds the key kept for a hub url (KeyStore.stored by default; tests pass their own).
+    public static func load(from file: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+                            stored: ((String) -> String?)? = nil,
+                            prove: ((URL, String) -> Bool)? = nil) throws -> HubConfig {
         var obj: [String: Any] = [:]
         if let data = try? Data(contentsOf: file), !data.isEmpty,
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             obj = parsed
         }
-        let token = (obj["token"] as? String) ?? ""
+        let legacy = (obj["token"] as? String) ?? ""
+        let env = environment["HIROBA_TOKEN"] ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
-        if let url = try httpURL(obj["url"], key: "url") {
-            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web)
+        // The hub on this Mac (no url, or a loopback one), reached at 127.0.0.1 where it listens, never ::1: a key goes
+        // only to a listener that proved it holds the local agent key (KeyStore.proven), which a program on the hub's
+        // port can't: the local key, or HIROBA_TOKEN when set. HIROBA_TOKEN unproven only when this Mac's user can't
+        // read a local key (nothing to prove with). Never what pair kept, nor the config's token (the hub's own shared
+        // token here). A hub elsewhere: HIROBA_TOKEN, what pair kept, the config's token.
+        let check = prove ?? { KeyStore.proven(base: $0, key: $1) }
+        let hereToken = { (base: URL) -> String in
+            guard let key = KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
+                                              ?? (obj["root"] as? String) ?? "~/Documents/drafts") else { return env }
+            return check(base, key) ? (env.isEmpty ? key : env) : ""
+        }
+        if let given = try httpURL(obj["url"], key: "url") {
+            if isLoopback(given.host ?? "") {
+                let url = pinned(given)
+                return HubConfig(url: url, token: hereToken(url), local: true, web: web)
+            }
+            let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
+            return HubConfig(url: given, token: !env.isEmpty ? env : (find(given.absoluteString) ?? legacy), local: false, web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: token, local: true, web: web)
+        let url = URL(string: "http://127.0.0.1:\(port)")!
+        return HubConfig(url: url, token: hereToken(url), local: true, web: web)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.
@@ -57,8 +79,23 @@ public struct HubConfig: Equatable {
         return url
     }
 
+    /// keystore.py's loopback_host(): localhost, *.localhost, 127.x.x.x written as an address, ::1. The same set in
+    /// every client; each sends to 127.0.0.1 instead.
     static func isLoopback(_ host: String) -> Bool {
-        ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host.lowercased())
+        var h = host.lowercased()
+        if h.hasSuffix(".") { h.removeLast() }
+        h = h.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if h == "localhost" || h == "::1" || h.hasSuffix(".localhost") { return true }
+        let parts = h.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127"
+            && parts.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+    }
+
+    /// A loopback url with its host made 127.0.0.1.
+    static func pinned(_ url: URL) -> URL {
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        c.host = "127.0.0.1"
+        return c.url ?? url
     }
 }
 
