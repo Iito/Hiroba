@@ -7554,6 +7554,7 @@ class HirobaTest(unittest.TestCase):
     def test_the_hubs_own_agents_send_the_local_key_once_there_is_a_token_or_a_paired_machine(self):
         # Security-sensitive (has_key, keyless_local, the local agent key). The owner's rule: optional on the same
         # machine, mandatory elsewhere, and no address trusted once the hub has a key to give.
+        self.s.net._own = (1e18, {"127.0.0.1", "::1", "192.0.2.10"})  # loopback, and a LAN address of this machine
         key_file = self.s.ensure_local_key()
         self.assertEqual(key_file, self.tmp.resolve() / ".review" / "local-agent" / "key")
         self.assertEqual(key_file.parent.stat().st_mode & 0o777, 0o700)  # nobody but the hub's user gets in...
@@ -7591,7 +7592,20 @@ class HirobaTest(unittest.TestCase):
                 self.assertEqual(self.jcall("POST", "/api/message", body, headers={"X-Real-IP": "127.0.0.1",
                                                                                   "Host": "inbox.example.com"})[0], 403)
                 self.only_from()
+                # A copy of the key used from another machine (a synced or backed-up drafts folder) is worth nothing:
+                # directly, or through the trusted proxy, and never a way past allowed_ips.
+                via = lambda real: self.jcall("POST", "/api/message", body, headers={**mine, "X-Real-IP": real,
+                                                                                    "Host": "inbox.example.com"})[0]
+                self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5", headers=mine)[0], 401)
+                self.assertEqual(via("10.0.0.5"), 401)
+                self.assertEqual(via("192.0.2.10"), 201)  # the proxy saw one of this machine's own addresses
+                self.only_from("10.0.0.6")
+                self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5", headers=mine)[0], 403)
+                self.assertEqual(via("10.0.0.5"), 403)
+                self.only_from()
                 self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = set(), set()
+                # Direct from one of this machine's non-loopback addresses (a Docker bridge gateway is one) isn't enough.
+                self.assertEqual(self.jcall("POST", "/api/message", body, ip="192.0.2.10", headers=mine)[0], 401)
                 # A wrong key, or a key that isn't a bearer key, is refused.
                 for auth in ("Bearer wrong", "Bearer " + lk[:-1] + "x", lk):
                     self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401)
