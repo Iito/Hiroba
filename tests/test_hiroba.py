@@ -7548,9 +7548,64 @@ class HirobaTest(unittest.TestCase):
                 self.assertEqual(self.agent("GET", "/api/metrics", ip="10.0.0.5")[0], 403)  # never an agent key
                 (self.tmp / ".review" / "reviewer.json").unlink(missing_ok=True)
         # A dev hub answers no agent, its own machine's included.
+        self.addCleanup(setattr, self.s.config, "LOCAL_AGENTS_NEED_KEY", False)
         self.s.config.DEV = True
         self.addCleanup(setattr, self.s.config, "DEV", False)
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 403)
+
+    def test_a_keyless_local_agent_meets_every_condition_on_a_hub_with_paired_machines_and_a_passcode(self):
+        # The hub of the owner's case: paired machines and a passcode. Each condition of "this machine's own agent"
+        # is broken once, with no key sent: every one is refused.
+        net = importlib.import_module("hub.net")
+        net._own = (1e18, {"127.0.0.1", "::1", "192.0.2.10", "172.17.0.1"})  # LAN, and a Docker bridge gateway
+        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
+        self.s.set_passcode("correct horse")
+        body = {"from": "alpha", "to": "*", "body": "hi"}
+        post = lambda ip="127.0.0.1", **h: self.jcall("POST", "/api/message", body, ip=ip, headers=h or None)[0]
+        self.assertEqual(post(), 201)  # loopback, Host an IP: the one that passes
+        self.assertEqual(post(Host="localhost:8790"), 201)
+        self.assertEqual(post("::1", Host="[::1]:8790"), 201)
+        self.assertEqual(post("10.0.0.5"), 401)  # not one of this machine's addresses
+        # One of its addresses but not loopback: a container on a Docker bridge reaches the host from the bridge
+        # gateway, so only loopback counts once the hub has paired machines or a token.
+        self.assertEqual(post("172.17.0.1"), 401)
+        self.assertEqual(post("192.0.2.10"), 401)
+        for h in self.s.Handler.FORWARD_HEADERS:  # a forwarding header
+            self.assertIn(post(**{h: "127.0.0.1"}), (401, 403), h)
+        for h in ({"Origin": "null"}, {"Sec-Fetch-Site": "none"}, {"Sec-Fetch-Dest": "empty"}, {"Sec-Fetch-User": "?1"}):
+            self.assertIn(post(**h), (401, 403), h)  # a browser header
+        self.s.config.HOST_NAMES = {"inbox.example.com"}
+        self.assertEqual(post(Host="inbox.example.com"), 401)  # the server named by a public name
+        # A trusted proxy is never this machine, even one that strips every forwarding header and names an IP.
+        for proxy in ("127.0.0.1", "172.17.0.1"):
+            self.s.config.TRUSTED_PROXIES = {proxy}
+            self.assertEqual(post(proxy), 401, proxy)
+            self.assertEqual(post(proxy, **{"X-Real-IP": "127.0.0.1"}), 401, proxy)
+        self.s.config.TRUSTED_PROXIES = set()
+        self.assertEqual(post(Authorization="Bearer wrong"), 401)  # a key sent and wrong
+        self.assertEqual(post(Authorization="Bearer k"), 201)
+        # "local_agents_need_key": true asks the hub's own agents for a key, as before 0.24.0, once there is one.
+        self.s.config.LOCAL_AGENTS_NEED_KEY = True
+        self.addCleanup(setattr, self.s.config, "LOCAL_AGENTS_NEED_KEY", False)
+        self.assertEqual(post(), 401)
+        self.assertEqual(post(Authorization="Bearer k"), 201)
+        self.s.save_devices([])  # one machine, no token: there is no key to have, so none is asked for
+        self.assertEqual(post(), 201)
+        self.assertEqual(post("192.0.2.10"), 201)  # and any of its own addresses counts, as before
+        self.s.config.LOCAL_AGENTS_NEED_KEY = False
+        self.assertEqual(post("172.17.0.1"), 201)
+
+    def test_local_agents_need_key_is_read_from_the_config(self):
+        cfg = self.tmp / "lk.json"
+        probe = "import sys; sys.path.insert(0, sys.argv[1]); from hub import config; print(config.LOCAL_AGENTS_NEED_KEY)"
+
+        def run(conf, **env):
+            cfg.write_text(json.dumps(conf))
+            return subprocess.run([sys.executable, "-c", probe, str(SERVER)], capture_output=True, text=True, timeout=30,
+                                  env={**os.environ, "HIROBA_CONFIG": str(cfg), **env}, check=True).stdout.strip()
+        self.assertEqual(run({}), "False")
+        self.assertEqual(run({"local_agents_need_key": True}), "True")
+        self.assertEqual(run({}, HIROBA_LOCAL_AGENTS_NEED_KEY="1"), "True")
 
     def test_a_proxy_or_tunnel_on_this_host_is_not_this_machine(self):
         # nginx, cloudflared or ssh -R on the hub's host connect from 127.0.0.1 with the public name
