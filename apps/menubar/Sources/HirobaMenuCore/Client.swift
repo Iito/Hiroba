@@ -49,12 +49,9 @@ public enum Client {
         return .success(s)
     }
 
-    /// This Mac's hub straight, never through a proxy (it would see the key); a hub elsewhere as the system says.
-    static let direct: URLSession = {
-        let c = URLSessionConfiguration.ephemeral
-        c.connectionProxyDictionary = [:]
-        return URLSession(configuration: c)
-    }()
+    /// This Mac's hub straight, never through a proxy and never redirected (either could take the key elsewhere); a hub
+    /// elsewhere as the system says.
+    static var direct: URLSession { NoRedirect.session }  // no proxy, no redirect
 
     public static func fetch(_ config: HubConfig, session: URLSession? = nil) async -> Result<Summary, FetchError> {
         do {

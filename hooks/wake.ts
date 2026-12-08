@@ -215,8 +215,15 @@ export const hmacSha256Hex = async (key: string, message: string): Promise<strin
   return hex(await crypto.subtle.digest("SHA-256", outer));
 };
 
-/** keystore.py's proof(): what the hub answers to GET /api/local-proof?nonce=... */
-export const localProof = (key: string, nonce: string): Promise<string> => hmacSha256Hex(key, `hiroba local-agent proof v1\n${nonce}`);
+/** keystore.py's proof(): what the hub answers to GET /api/local-proof?nonce=..., bound to the port it was asked at. */
+export const localProof = (key: string, nonce: string, port: number): Promise<string> =>
+  hmacSha256Hex(key, `hiroba local-agent proof v2\n${nonce}\n${port}`);
+
+/** The port a url targets (keystore.py's _port_of). */
+export const portOf = (url: string): number => {
+  const u = new URL(url);
+  return u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+};
 
 const proofs = new Map<string, { ok: boolean; at: number }>();
 
@@ -237,14 +244,16 @@ const proven = async ($: EngineInterface, url: string, key: string): Promise<boo
     const ask = `${url}/api/local-proof?nonce=${nonce}`;
     let text = "";
     if (await bypassProxy($, url)) {
+      // no -L: curl follows no redirect
       const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
       text = run.exitCode === 0 ? run.stdout : "";
     } else {
-      const got = await $.http.fetch(ask, {});
+      // never a redirect: a squatter on this port could send the question on to the real hub
+      const got = await $.http.fetch(ask, { redirect: "manual" });
       text = got.ok ? got.text : "";
     }
     const proof: unknown = text !== "" ? (JSON.parse(text) as Record<string, unknown>)["proof"] : undefined;
-    const want = await localProof(key, nonce);
+    const want = await localProof(key, nonce, portOf(url)); // a proof relayed from another port doesn't match
     ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
   } catch {
     ok = false;
@@ -528,7 +537,8 @@ const getHub = async (
 ): Promise<{ status: number; ok: boolean; text: string }> => {
   if (!live.viaCurl && !(await bypassProxy($, url))) {
     try {
-      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+      // to this machine's hub, never a redirect: it could take the key somewhere else
+      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` }, ...(isLoopback(url) ? { redirect: "manual" as const } : {}) });
     } catch (first) {
       proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
       // This machine's hub: no second try with the key. Something else may hold the port now, and the key it carries
@@ -597,7 +607,8 @@ const postHub = async (
   const text = JSON.stringify(body);
   if (!live.viaCurl && !(await bypassProxy($, url))) {
     try {
-      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
+      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text,
+        ...(isLoopback(url) ? { redirect: "manual" as const } : {}) });
       return;
     } catch {
       proofs.clear(); // prove again before the next key

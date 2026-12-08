@@ -19,7 +19,9 @@ import unittest
 import unittest.mock
 from datetime import datetime, timedelta, timezone
 from unittest import mock
+import urllib.error
 import urllib.parse
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -7681,7 +7683,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}")[0], 404)  # no key yet
         lk = self.s.ensure_local_key().read_text().strip()
         code, d = self.jcall("GET", f"/api/local-proof?nonce={nonce}")
-        self.assertEqual((code, d), (200, {"proof": keystore.proof(lk, nonce)}))
+        self.assertEqual((code, d), (200, {"proof": keystore.proof(lk, nonce, self.s.config.PORT)}))
         self.assertNotIn(lk, json.dumps(d))
         # A proof for another nonce is another proof; a bad nonce is refused.
         self.assertNotEqual(self.jcall("GET", "/api/local-proof?nonce=" + "f" * 32)[1]["proof"], d["proof"])
@@ -7695,6 +7697,18 @@ class HirobaTest(unittest.TestCase):
         self.s.config.DEV = True
         self.addCleanup(setattr, self.s.config, "DEV", False)
         self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}")[0], 404)
+
+    def test_the_hub_binds_its_proof_to_the_port_it_was_asked_at(self):
+        lk = self.s.ensure_local_key().read_text().strip()
+        url = self.live()
+        port = urllib.parse.urlsplit(url).port
+        nonce = "ab" * 16
+        with urllib.request.urlopen(f"{url}/api/local-proof?nonce={nonce}", timeout=5) as r:
+            got = json.loads(r.read())["proof"]
+        keystore = self.s.board.keystore
+        self.assertEqual(got, keystore.proof(lk, nonce, port))
+        self.assertNotEqual(got, keystore.proof(lk, nonce, port + 1))
+        self.assertTrue(keystore.proven(url, lk))
 
     def test_a_program_squatting_on_the_hubs_port_never_gets_the_local_key(self):
         # While the hub is down anything may listen on 127.0.0.1:PORT, and on [::1]:PORT while it runs (it doesn't
@@ -7768,7 +7782,7 @@ class HirobaTest(unittest.TestCase):
                 record.append((who[0], u.path, h.headers.get("Authorization") or ""))
                 if u.path == "/api/local-proof":
                     nonce = urllib.parse.parse_qs(u.query)["nonce"][0]
-                    body = {"proof": self.s.board.keystore.proof(key, nonce) if who[1] else "0" * 64}
+                    body = {"proof": self.s.board.keystore.proof(key, nonce, h.server.server_address[1]) if who[1] else "0" * 64}
                 else:
                     time.sleep(0.2)
                     body = {"lines": 0, "clicks": [], "messages": [], "msg_lines": 0, "id": "k7q2", "name": "x"}
@@ -11227,6 +11241,53 @@ class KeystoreTest(unittest.TestCase):
             self.assertFalse(self.ks.here(u), u)
             self.assertEqual(self.ks.pin(u), u)
 
+    def test_a_proof_relayed_or_redirected_from_the_hub_on_another_port_is_not_proven(self):
+        # A squatter on the port the client targets (B) must not borrow the real hub's proof (on A): the proof names the
+        # port the hub was asked at, and no redirect is followed, on the proof or on a keyed request.
+        key = "k" * 64
+        hits = []
+
+        def server(answer):
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(h):
+                    hits.append((h.server.server_address[1], h.path, h.headers.get("Authorization") or ""))
+                    code, headers, body = answer(h)
+                    h.send_response(code)
+                    for k, v in headers.items():
+                        h.send_header(k, v)
+                    h.send_header("Content-Length", str(len(body)))
+                    h.end_headers()
+                    h.wfile.write(body)
+                do_POST = do_GET
+
+                def log_message(h, *a):
+                    pass
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            return srv.server_address[1]
+
+        def proof_for(port):
+            def answer(h):
+                nonce = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query).get("nonce", [""])[0]
+                return 200, {"Content-Type": "application/json"}, json.dumps({"proof": self.ks.proof(key, nonce, port)}).encode()
+            return answer
+        hub = server(lambda h: proof_for(h.server.server_address[1])(h))
+        relay = server(lambda h: proof_for(hub)(h))  # the hub's own answer, for the hub's port
+        target = server(lambda h: (200, {}, b"{}"))
+        redirect = server(lambda h: (302, {"Location": f"http://127.0.0.1:{target}{h.path}"}, b""))
+        self.assertTrue(self.ks.proven(f"http://127.0.0.1:{hub}", key))
+        self.assertFalse(self.ks.proven(f"http://127.0.0.1:{relay}", key))
+        self.assertFalse(self.ks.proven(f"http://127.0.0.1:{redirect}", key))
+        self.assertEqual([h for h in hits if h[0] == target], [])  # not followed
+        # A keyed request to this machine's hub follows no redirect either: the 302 is the answer.
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            self.ks.no_proxy_opener(f"http://127.0.0.1:{redirect}").open(
+                urllib.request.Request(f"http://127.0.0.1:{redirect}/api/board", headers={"Authorization": f"Bearer {key}"}), timeout=5)
+        self.assertEqual(e.exception.code, 302)
+        self.assertEqual([h for h in hits if h[0] == target], [])
+
     def test_proven_counts_any_odd_answer_as_not_proven(self):
         # A listener that answers anything but the right proof, in any shape, is not the hub: no exception escapes.
         answers = [b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n["a list"]',
@@ -11258,7 +11319,7 @@ class KeystoreTest(unittest.TestCase):
             def do_GET(h):
                 answers.append(h.headers.get("Authorization"))
                 nonce = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)["nonce"][0]
-                body = json.dumps({"proof": self.ks.proof(h.server.key, nonce)}).encode()
+                body = json.dumps({"proof": self.ks.proof(h.server.key, nonce, h.server.server_address[1])}).encode()
                 h.send_response(200)
                 h.end_headers()
                 h.wfile.write(body)

@@ -289,14 +289,33 @@ def hub_base(url: str, cfg: dict) -> str:
     return f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or (cfg.get('port') if isinstance(cfg, dict) else None) or 8790}"
 
 
-PROOF_LABEL = b"hiroba local-agent proof v1\n"
+PROOF_LABEL = b"hiroba local-agent proof v2\n"
 
 
-def proof(key: str, nonce: str) -> str:
-    """What the hub answers to GET /api/local-proof?nonce=...: HMAC-SHA256 of the nonce under the local agent key."""
+def proof(key: str, nonce: str, port: int) -> str:
+    """What the hub answers to GET /api/local-proof?nonce=...: HMAC-SHA256 under the local agent key of the nonce and
+    the port the hub was asked at. A proof relayed from the hub on another port (a squatter forwarding the question)
+    never matches the port the client asked."""
     import hashlib
     import hmac
-    return hmac.new(key.encode(), PROOF_LABEL + nonce.encode(), hashlib.sha256).hexdigest()
+    return hmac.new(key.encode(), PROOF_LABEL + nonce.encode() + b"\n" + str(int(port)).encode(), hashlib.sha256).hexdigest()
+
+
+def _port_of(base: str) -> int:
+    import urllib.parse
+    u = urllib.parse.urlsplit(base)
+    return u.port or (443 if u.scheme == "https" else 80)
+
+
+def direct_opener():
+    """urllib's opener for the hub on this machine: no proxy (it would see the key) and no redirect (a squatter on the
+    port could send the request on to the real hub, or the key somewhere else): a 3xx is an HTTPError, never followed."""
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
 _proven: dict = {}  # (base, key) -> bool, for this process only
@@ -313,11 +332,11 @@ def proven(base: str, key: str, timeout: float = READ_TIMEOUT) -> bool:
         nonce = secrets.token_hex(16)
         ok = False
         try:
-            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight there, never via a proxy
-            with direct.open(base + "/api/local-proof?nonce=" + nonce, timeout=timeout) as r:
+            with direct_opener().open(base + "/api/local-proof?nonce=" + nonce, timeout=timeout) as r:
                 got = json.loads(r.read()).get("proof")
             # bytes, so a non-ASCII answer is a plain mismatch rather than compare_digest's TypeError
-            ok = isinstance(got, str) and hmac.compare_digest(got.encode("utf-8", "replace"), proof(key, nonce).encode())
+            want = proof(key, nonce, _port_of(base))  # bound to the port asked: a relayed proof doesn't match
+            ok = isinstance(got, str) and hmac.compare_digest(got.encode("utf-8", "replace"), want.encode())
         except Exception:  # noqa: BLE001  anything at all (a list for JSON, a garbled reply, http.client's errors): no
             ok = False
         _proven[(base, key)] = ok
@@ -399,11 +418,11 @@ def forget_proof(base: str = "") -> None:
 
 
 def no_proxy_opener(url: str):
-    """urllib's opener for `url`: straight there, ignoring HTTP(S)_PROXY, for a hub on this machine (a proxy would
-    see the key); the default one, proxies and all, for a hub elsewhere."""
+    """urllib's opener for `url`: for a hub on this machine straight there, ignoring HTTP(S)_PROXY and following no
+    redirect (direct_opener); the default one, proxies and all, for a hub elsewhere."""
     import urllib.request
     if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") or here(url):
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return direct_opener()  # no proxy, no redirect
     return urllib.request.build_opener()
 
 
