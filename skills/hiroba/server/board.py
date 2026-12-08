@@ -545,12 +545,19 @@ def cmd_doctor(a, root: Path) -> None:
         elif lk.exists() and keystore.local_key(cfg):
             say("fail", f"agent key: the hub at {keystore.hub_base('' if local else url, cfg)} didn't prove it holds the local "
                         "agent key, so it isn't sent", "start the hub; if it runs, another program may be on its port")
+        elif isinstance(cfg.get("token"), str) and cfg.get("token"):
+            # 0.24.0: config.json's token is no longer sent to the hub on this machine (it could reach a program on the
+            # hub's port). Agents that relied on it get 401 until they can read the local key, or are told the token.
+            why = "can't be read by this user" if lk.exists() else "doesn't exist yet"
+            say("fail", f"agent key: the hub's local agent key {lk} {why}, and config.json's \"token\" is no longer sent "
+                        "to the hub on this machine: its agents get 401",
+                "update the hub before the plugin (it makes the key at start); run the agents as the hub's user; "
+                "or set HIROBA_TOKEN to that token for them")
         elif lk.exists():
             say("fail", f"agent key: can't read the hub's local agent key {lk}",
                 "run this as the user the hub runs as: only that user can read it")
         else:
-            say("warn", f"agent key: no local agent key at {lk} yet" + (
-                " (config.json's \"token\" is the hub's shared token, sent meanwhile)" if where == "config" else ""),
+            say("warn", f"agent key: no local agent key at {lk} yet",
                 "start or update the hub: it makes one. Until then only a hub with no token and no paired machine "
                 "lets this machine's agents in without a key")
     elif where in ("keychain", "secret-service", "env"):
