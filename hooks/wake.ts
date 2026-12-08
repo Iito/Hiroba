@@ -531,6 +531,10 @@ const getHub = async (
       return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     } catch (first) {
       proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
+      // This machine's hub: no second try with the key. Something else may hold the port now, and the key it carries
+      // was proven before the error; the next check proves again. (curl is for a LAN the host can't reach, never
+      // loopback.)
+      if (isLoopback(url) && token !== "") throw first;
       const got = await viaCurl($, live, url, token).catch(() => null);
       if (got === null) throw first;
       live.viaCurl = true;
@@ -596,7 +600,8 @@ const postHub = async (
       await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
       return;
     } catch {
-      proofs.clear(); // fall through to curl, and prove again before the next key
+      proofs.clear(); // prove again before the next key
+      if (isLoopback(url) && token !== "") return; // no second try with the key on this machine (see getHub)
     }
   }
   const quoted = token.replace(/[\\"]/g, "");
