@@ -58,7 +58,7 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
         device_for_token, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
-        pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
+        pair_start, pending_pairs, revoke_device, save_devices, touch_device)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
 from hub.samples import seed_dev_samples
 from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WAIT, PASSCODE_MIN, REVIEWER,

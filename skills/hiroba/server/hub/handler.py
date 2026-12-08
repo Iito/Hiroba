@@ -31,7 +31,7 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, is_agent_path, listening, load_devices, pair_approve,
-                         pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
+                         pair_deny, pair_poll, pair_start, revoke_device, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
                           passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
@@ -962,25 +962,32 @@ class Handler(BaseHTTPRequestHandler):
                              "by": rec.get("name") or rec["id"]})
 
     def has_key(self) -> bool:
-        """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
-        a machine's own key from pairing. Sends nothing, so a caller can serve less instead of refusing."""
+        """Whether the request may act as an agent: it carries a valid key (the shared TOKEN from the config file, or
+        a machine's own key from pairing), or it sends none and is this machine's own agent. Sends nothing, so a
+        caller can serve less instead of refusing."""
         if config.DEV:  # no token, paired key or same-machine rule: a dev hub answers no agent
             return False
         sent = self.bearer()
-        # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
-        # the connection. A non-ASCII token can't match the hex TOKEN anyway.
-        try:
-            if config.TOKEN and hmac.compare_digest(sent, config.TOKEN):
+        # "Authorization: Bearer" with nothing after it is no key (board.py and the hooks send that when they have
+        # none); any other Authorization header is a key, and must be a right one.
+        if sent or str(self.headers.get("Authorization") or "").strip() not in ("", "Bearer"):
+            # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
+            # the connection. A non-ASCII token can't match the hex TOKEN anyway.
+            try:
+                if config.TOKEN and hmac.compare_digest(sent, config.TOKEN):
+                    return True
+            except TypeError:
+                pass
+            dev = device_for_token(sent)
+            if dev:
+                touch_device(dev, self.client_ip())
                 return True
-        except TypeError:
-            pass
-        dev = device_for_token(sent)
-        if dev:
-            touch_device(dev, self.client_ip())
-            return True
-        # One machine, no token, no pairing: a direct connection from this machine's own address is
-        # keyed. It could write <root> itself, so there is nothing it can do that it couldn't already.
-        return single_machine() and self.is_local()
+            return False  # a key sent and wrong is refused, even from this machine: never quietly ignored
+        # No key: this machine's own agent (a direct connection from one of its addresses, no proxy, no forwarding
+        # header, no browser header: is_local) needs none, whatever else the hub has (a token, paired machines, a
+        # passcode). It could write <root> itself, so there is nothing it can do that it couldn't already. It is
+        # never the reviewer: pages and approvals ask browser_ok, which a passcode holds to the sign-in.
+        return self.is_local()
 
     def is_local(self) -> bool:
         """This machine's own agent: a direct connection from here (direct_from_here) that no browser made."""

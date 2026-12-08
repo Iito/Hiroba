@@ -184,11 +184,6 @@ def revoke_device(dev_id: str) -> bool:
         return True
 
 
-def single_machine() -> bool:
-    """A hub with no shared token and no paired machine: one computer, nothing to tell apart."""
-    return not config.TOKEN and not load_devices()
-
-
 def listening(who: str | None = None) -> bool:
     # Waiting now, or seen in the last minute (board.py wait re-arms between long-polls).
     if who is None:
