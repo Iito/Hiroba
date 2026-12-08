@@ -316,8 +316,9 @@ def proven(base: str, key: str, timeout: float = READ_TIMEOUT) -> bool:
             direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight there, never via a proxy
             with direct.open(base + "/api/local-proof?nonce=" + nonce, timeout=timeout) as r:
                 got = json.loads(r.read()).get("proof")
-            ok = isinstance(got, str) and hmac.compare_digest(got, proof(key, nonce))
-        except (OSError, ValueError, AttributeError):
+            # bytes, so a non-ASCII answer is a plain mismatch rather than compare_digest's TypeError
+            ok = isinstance(got, str) and hmac.compare_digest(got.encode("utf-8", "replace"), proof(key, nonce).encode())
+        except Exception:  # noqa: BLE001  anything at all (a list for JSON, a garbled reply, http.client's errors): no
             ok = False
         _proven[(base, key)] = ok
     return _proven[(base, key)]
@@ -352,7 +353,7 @@ def drop_local() -> None:
     _proven.clear()
 
 
-def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
+def lookup(url: str, cfg: dict, cfg_path: Path, base: str | None = None) -> tuple:
     """(key, where): what this process sends the hub at `url`, and where it came from. `where` is "env", "keychain",
     "secret-service", "key-file", "local-key", "config", "unproven" (the listener on this machine didn't prove it
     holds the local key: nothing is sent) or "" (no key).
@@ -361,17 +362,21 @@ def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
     local agent key, since anything may listen on a loopback port: the local key, or HIROBA_TOKEN when it is set.
     HIROBA_TOKEN is still sent when this process can't read a local key (nothing to prove with): the user chose it.
     What pair kept and a "token" in config.json are never sent there; for this machine's hub that "token" is the
-    hub's own shared token. For a hub elsewhere: HIROBA_TOKEN, the store, the key file, config.json's token."""
+    hub's own shared token. For a hub elsewhere: HIROBA_TOKEN, the store, the key file, config.json's token.
+
+    `base` is where the caller will send the request (default hub_base(url, cfg)): the proof is asked of exactly that
+    host and port, never of another address the key then goes to."""
+    base = (base or hub_base(url, cfg)).rstrip("/")
     env = os.environ.get("HIROBA_TOKEN")
     if here(url):
         k = local_key(cfg)
         if not k:
             return (env, "env") if env else ("", "")
-        if not proven(hub_base(url, cfg), k):
+        if not proven(base, k):
             # The hub may have rotated its key since this process read the file: read it again, once.
             _local.pop(local_key_file(cfg), None)
             fresh = local_key(cfg)
-            if not fresh or fresh == k or not proven(hub_base(url, cfg), fresh):
+            if not fresh or fresh == k or not proven(base, fresh):
                 return "", "unproven"
             k = fresh
         return (env, "env") if env else (k, "local-key")
