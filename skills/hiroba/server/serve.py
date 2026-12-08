@@ -58,7 +58,7 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
         device_for_token, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
-        pair_start, pending_pairs, revoke_device, save_devices, touch_device)  # noqa: F401
+        pair_start, pending_pairs, revoke_device, save_devices, touch_device, ensure_local_key, is_local_key, local_key, single_machine)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
 from hub.samples import seed_dev_samples
 from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WAIT, PASSCODE_MIN, REVIEWER,
@@ -145,6 +145,11 @@ def main() -> None:
     start_migration()
     migrate_lan()  # write down whether other machines are let in, once, before the first request
     seed_dev_samples()  # a dev hub only: its sample cards are back to their shipped text
+    try:
+        ensure_local_key()  # this machine's agents send it; a dev hub removes one its copy of prod's cards brought
+    except OSError as e:
+        print(f"warning: no local agent key ({e.strerror or e}): this machine's agents need a paired key or the token",
+              flush=True)
     sock = handed_socket()
     if sock and wider_than_host(sock.getsockname()[0], HOST):
         # Never serve on a wider address than configured: a host of 127.0.0.1 behind a socket unit
@@ -189,6 +194,7 @@ def main() -> None:
 
 USAGE = """usage: serve.py              serve the inbox (settings from the environment and the config file)
        serve.py set-passcode  set the reviewer passcode (reads it from the terminal)
+       serve.py local-key rotate   a new local agent key (this machine's agents pick it up; never printed)
        serve.py --help        this text
 """
 
@@ -197,5 +203,9 @@ if __name__ == "__main__":
         print(USAGE, end="")
     elif sys.argv[1:] == ["set-passcode"]:
         cli_set_passcode()
+    elif sys.argv[1:] == ["local-key", "rotate"]:
+        p = ensure_local_key(rotate=True)
+        print(f"a new local agent key is in {p}: this machine's agents read it at their next call" if p else
+              "a dev hub has no local agent key: it answers no agent")
     else:
         main()

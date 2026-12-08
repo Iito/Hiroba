@@ -61,6 +61,15 @@ public enum KeyStore {
         return key
     }
 
+    /// The hub's local agent key, `<root>/.review/local-agent/key`, which only the hub's user can read; nil without one.
+    public static func localKey(root: String) -> String? {
+        let base = URL(fileURLWithPath: (root as NSString).expandingTildeInPath)
+        let f = base.appendingPathComponent(".review/local-agent/key")
+        guard let text = try? String(contentsOf: f, encoding: .utf8) else { return nil }
+        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.isEmpty ? nil : key
+    }
+
     private static var cache: [String: (key: String?, at: Date)] = [:]
     private static let lock = NSLock()
 

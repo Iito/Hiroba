@@ -180,6 +180,13 @@ const storedKey = async ($: EngineInterface, url: string, file: string): Promise
   return key;
 };
 
+/** A url naming this machine by loopback (keystore.py's here(), without the host name: no program runs for it). */
+export const isLoopback = (url: string): boolean => {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
+  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
+};
+
 const configOf = async ($: EngineInterface): Promise<Config> => {
   const home = (await $.env.get("HOME")) ?? "";
   const file = (await $.env.get("HIROBA_CONFIG")) ?? `${home}/.config/hiroba/config.json`;
@@ -195,7 +202,12 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
   const legacy = typeof parsed["token"] === "string" ? parsed["token"] : "";
   const env = (await $.env.get("HIROBA_TOKEN")) ?? "";
-  const token = env !== "" ? env : ((configured !== "" ? await storedKey($, configured, file) : "") || legacy);
+  // keystore.py's order: the OS store for a hub elsewhere, the hub's local agent key for one on this machine (read
+  // every check, so a rotation is picked up at the next one), else a token left in config.json.
+  const isHere = configured === "" || isLoopback(configured);
+  const root = (await $.env.get("HIROBA_ROOT")) || (typeof parsed["root"] === "string" ? parsed["root"] : "") || `${home}/Documents/drafts`;
+  const local = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
+  const token = env !== "" ? env : (local || (configured !== "" ? await storedKey($, configured, file) : "") || legacy);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };

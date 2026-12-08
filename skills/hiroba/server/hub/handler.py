@@ -31,7 +31,7 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, is_agent_path, listening, load_devices, pair_approve,
-                         pair_deny, pair_poll, pair_start, revoke_device, touch_device)
+                         is_local_key, pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
                           passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
@@ -360,7 +360,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(403, b"forbidden: the proxy must send X-Real-IP", "text/plain")
             return False
         if not config.allowed_from(self.client_ip()):
-            if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
+            if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and (
+                    device_for_token(self.bearer()) or is_local_key(self.bearer())):
                 return True
             self.send(403, b"forbidden", "text/plain")
             return False
@@ -982,35 +983,20 @@ class Handler(BaseHTTPRequestHandler):
             if dev:
                 touch_device(dev, self.client_ip())
                 return True
+            if is_local_key(sent):  # this machine's own agent, through any path: a paired machine's rights, never the reviewer
+                return True
             return False  # a key sent and wrong is refused, even from this machine: never quietly ignored
         return self.keyless_local()
 
     def keyless_local(self) -> bool:
-        """This machine's own agent, sending no key: let in without one (0.24.0), whatever else the hub has (a token,
-        paired machines, a passcode). It is never the reviewer: pages and approvals ask browser_ok, which a passcode
-        holds to the sign-in. Every condition of is_local (one of this machine's addresses, not through a trusted
-        proxy, no forwarding header, the server named by an IP address, localhost or its own name, no browser
-        header), and on top of it:
-        - never from a trusted proxy's address, even one that strips the forwarding headers and names the server by
-          IP (a proxy on this host, or in a container whose bridge gateway is one of this machine's addresses);
-        - from loopback only, once the hub has a token or a paired machine: a container on a Docker bridge reaches
-          the host from the bridge gateway, one of this machine's own addresses, and must not pass as local. With
-          neither (one machine), any of its addresses, as before 0.24.0;
-        - "local_agents_need_key": true in the config turns the first case off: then the hub's own agents need a
-          key whenever the hub has one to give (a token or a paired machine), as before 0.24.0."""
-        if not self.is_local():
+        """This machine's own agent, sending no key, on a hub with no token and no paired machine (single_machine):
+        let in by its address alone, as before 0.24.0. Once the hub has a token or a paired machine, its own agents
+        send the local agent key instead (the file only the hub's user can read), and a key-less request is refused,
+        from here or anywhere. A trusted proxy's address never counts, even one that strips the forwarding headers
+        and names the server by IP: the local key works through it."""
+        if not single_machine() or not self.is_local():
             return False
-        peer = self.client_address[0].removeprefix("::ffff:")
-        if peer in config.TRUSTED_PROXIES:
-            return False
-        if not config.TOKEN and not load_devices():
-            return True  # one machine: nothing to tell apart, and no key to have
-        if config.LOCAL_AGENTS_NEED_KEY:
-            return False
-        try:
-            return ipaddress.ip_address(peer).is_loopback
-        except ValueError:
-            return False
+        return self.client_address[0].removeprefix("::ffff:") not in config.TRUSTED_PROXIES
 
     def is_local(self) -> bool:
         """This machine's own agent: a direct connection from here (direct_from_here) that no browser made."""
@@ -1028,7 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
         dev = None if config.DEV else device_for_token(self.bearer())
         if dev:
             return "dev:" + dev["id"]
-        return "local" if self.is_local() else "shared"
+        return "local" if self.is_local() or is_local_key(self.bearer()) else "shared"
 
     def devices(self) -> set:
         return {d["id"] for d in load_devices()}

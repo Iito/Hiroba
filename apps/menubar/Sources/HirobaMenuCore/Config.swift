@@ -43,13 +43,19 @@ public struct HubConfig: Equatable {
         let legacy = (obj["token"] as? String) ?? ""
         let env = environment["HIROBA_TOKEN"] ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
+        // The hub on this Mac (no url, or a loopback one): the local agent key it keeps, read at every refresh, so a
+        // rotation is picked up. A hub elsewhere: the key `board.py pair` kept.
+        let local = { KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
+                                             ?? (obj["root"] as? String) ?? "~/Documents/drafts") }
         if let url = try httpURL(obj["url"], key: "url") {
+            let here = isLoopback(url.host ?? "")
             let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
-            let token = !env.isEmpty ? env : (find(url.absoluteString) ?? legacy)
-            return HubConfig(url: url, token: token, local: isLoopback(url.host ?? ""), web: web)
+            let token = !env.isEmpty ? env : ((here ? local() : nil) ?? find(url.absoluteString) ?? legacy)
+            return HubConfig(url: url, token: token, local: here, web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: env.isEmpty ? legacy : env, local: true, web: web)
+        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: !env.isEmpty ? env : (local() ?? legacy),
+                         local: true, web: web)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.
