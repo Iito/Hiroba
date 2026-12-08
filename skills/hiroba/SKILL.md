@@ -22,6 +22,8 @@ A folder of Markdown files, `<root>/<platform>/<title>.md`, served on the LAN as
 
 One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`. Commas and apostrophes are fine; any other punctuation is refused with a 400 that names it.
 
+On the hub's own machine you can write the file into `<root>` yourself. From any machine, post it: `python3 <skill dir>/server/board.py post <file> --platform slack --title "<title>" --as <your id>` (see "Posting a draft"). Every card below posts the same way, with its folder as `--platform`.
+
 ~~~markdown
 Destination: #channel (C0123), thread ts 1795000000.000000 https://example.slack.com/archives/C0123/p1795000000000000
 
@@ -49,7 +51,7 @@ The exact text that gets sent, in the platform's format (<url|text> links, <@U12
 
 ## Writing a decision card
 
-Put decisions that belong to the user in `decisions/` as cards, rather than asking in chat.
+Put decisions that belong to the user in `decisions/` as cards, rather than asking in chat. From another machine, `board.py post <file> --platform decisions --title "[decision] ..." --as <your id>`.
 
 ```markdown
 Destination: where it applies (PR link, cluster, ticket)
@@ -354,7 +356,13 @@ Hiroba ships these three rules. The hub seeds them into the reference store (`ru
 
 ### Posting a draft
 
-An agent on another machine can drop a draft into the review queue instead of writing a file on the server's disk:
+An agent on another machine (or this one) drops a card into the review queue with `board.py post`, which adds the machine's key itself:
+
+```
+python3 <skill dir>/server/board.py post <file|-> --platform <folder> --title "<title>" [--as <your id>] [--overwrite]
+```
+
+It prints `posted <path>, owner <name> (<id>)` and any `warning:` lines, and exits 1 with the hub's message on a refusal (a bad title, `a draft with that title already exists` without `--overwrite`, a refused key). Inside Claude Code it finds your id from the session without `--as`. Never read the key yourself; for a client that can't run Python, the call it makes is:
 
 ```
 POST /api/draft
