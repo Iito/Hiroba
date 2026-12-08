@@ -6087,6 +6087,7 @@ class HirobaTest(unittest.TestCase):
         cfg.write_text(json.dumps({"url": url, "token": "secret-abc"}))
         os.chmod(cfg, 0o644)
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
+        env["HIROBA_KEYSTORE"] = "off"  # never this machine's Keychain
         doctor = lambda **kw: subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env={**env, "HIROBA_CONFIG": str(cfg), **kw},
                                              capture_output=True, text=True, timeout=30)
         r = doctor()
@@ -6110,7 +6111,7 @@ class HirobaTest(unittest.TestCase):
         cfg = self.tmp / "doc" / "config.json"
         cfg.parent.mkdir()
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
-        env.update(HIROBA_CONFIG=str(cfg), HIROBA_PORT=str(port), HIROBA_ROOT=str(self.tmp))
+        env.update(HIROBA_CONFIG=str(cfg), HIROBA_PORT=str(port), HIROBA_ROOT=str(self.tmp), HIROBA_KEYSTORE="off")
         for content, code, says in ((None, 0, "no config file"), ("", 0, "all good"), ("{}", 0, "all good"),
                                     ('{"token": "secret-abc"', 1, "isn't valid JSON"),
                                     ("[]", 1, "isn't a JSON object"), ("null", 1, "isn't a JSON object")):
@@ -8643,7 +8644,8 @@ class HirobaTest(unittest.TestCase):
     def test_history_local_mode_writes_the_same_events_without_a_hub(self):
         cli = [sys.executable, str(SERVER / "board.py")]
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
-        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(self.tmp / "none.json"), XDG_STATE_HOME=str(self.tmp / "st"))
+        env.update(HIROBA_ROOT=str(self.tmp), HIROBA_CONFIG=str(self.tmp / "none.json"), XDG_STATE_HOME=str(self.tmp / "st"),
+                   HIROBA_KEYSTORE="off")
         # Local mode means no hub answers: a hub running on this machine's default port would take the join.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
