@@ -22,6 +22,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "skills" / "hiroba" / "server"
+# The suite never reads or writes this machine's secret store (the Keychain, the Secret Service): keystore.py leaves it
+# out of every board.py, hook and hub these tests start. Tests of the store itself replace its backend.
+os.environ["HIROBA_KEYSTORE"] = "off"
 try:
     import cryptography  # noqa: F401  (passkeys need it; the hub's container has it, a bare python3 may not)
     HAS_CRYPTO = True
@@ -3794,6 +3797,21 @@ class HirobaTest(unittest.TestCase):
         hid = self.s.ids.by_sid(self.tmp, "r7", host)["id"]
         self.assertTrue(ctx.startswith("Hiroba: you are `%s` (laptop-task)." % hid), ctx[:80])
         self.assertIn('wait --as "%s" running' % hid, ctx)
+
+    def test_the_heartbeat_sends_the_key_board_py_pair_kept_not_a_config_token(self):
+        self.s.config.TOKEN = "secret-abc"
+        url = self.live()
+        env = self.beat_env(url)
+        del env["HIROBA_TOKEN"]
+        cfg = Path(env["HIROBA_CONFIG"])
+        cfg.write_text(json.dumps({"url": url, "token": "stale-config-token"}))
+        keys = cfg.parent / "agent-keys.json"  # what pair --key-file keeps; the Keychain is off in the suite
+        keys.write_text(json.dumps({"keys": {url: "wrong-key"}}))
+        ctx, _ = self.beat_hook(env, "k1")
+        self.assertNotIn("Hiroba: you are", ctx)  # the stored key went out, and the hub refused it
+        keys.write_text(json.dumps({"keys": {url: "secret-abc"}}))
+        ctx, _ = self.beat_hook(env, "k2")
+        self.assertTrue(ctx.startswith("Hiroba: you are `"), ctx[:60])
 
     def test_the_heartbeat_against_a_hub_without_ids_keeps_the_name(self):
         self.s.config.TOKEN = "secret-abc"
@@ -10428,6 +10446,167 @@ process.stdout.write(JSON.stringify(log.filter(l=>!l.startsWith('listen:')||cfg.
         self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), ui={"classes": ["nav-open"]}), [])
         self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), ui={"selectors": {".mz": 1}}), [])
         self.assertEqual(self.run_js(self.swipe(5, 300, 110, 320), standalone=False), [])
+
+
+class KeystoreTest(unittest.TestCase):
+    """keystore.py, where this machine's agent key lives. The OS tools are replaced by a fake that answers the way
+    /usr/bin/security and secret-tool do: no test reads or writes this machine's real Keychain or Secret Service."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SERVER))
+        self.addCleanup(sys.path.remove, str(SERVER))
+        import keystore
+        self.ks = importlib.reload(keystore)
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.cfg = self.tmp / "config.json"
+        self.calls = []  # (argv, stdin)
+        self.items = {}  # (service, account) -> key, what the fake store holds
+        p = mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": ""})
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("HIROBA_TOKEN", None)
+
+    def fake_run(self, argv, data=None, timeout=10):
+        self.calls.append((list(argv), data))
+        if argv[0] == self.ks.SECURITY:
+            if argv[1] == "-i":  # one command line on stdin
+                m = re.fullmatch(r'add-generic-password -U -s "([^"]+)" -a "([^"]+)" -l "[^"]+" -w "([^"]+)"\n', data)
+                if not m:
+                    return 1, "bad command"
+                self.items[(m[1], m[2])] = m[3]
+                return 0, ""
+            opt = dict(zip(argv[2::2], argv[3::2]))
+            k = (opt.get("-s"), opt.get("-a"))
+            if argv[1] == "find-generic-password":
+                return (0, self.items[k] + "\n") if k in self.items else (44, "could not be found")
+            if argv[1] == "delete-generic-password":
+                return (0, "") if self.items.pop(k, None) is not None else (44, "could not be found")
+        if argv[0] == "/usr/bin/secret-tool":
+            attrs = [a for a in argv[2:] if not a.startswith("--")]
+            k = (dict(zip(attrs[::2], attrs[1::2])).get("service"), dict(zip(attrs[::2], attrs[1::2])).get("account"))
+            if argv[1] == "store":
+                self.items[k] = data
+                return 0, ""
+            if argv[1] == "lookup":
+                return (0, self.items[k]) if k in self.items else (1, "")
+            if argv[1] == "clear":
+                self.items.pop(k, None)
+                return 0, ""
+        return None, "no such tool"
+
+    def on(self, platform):
+        """Pretend to be macOS or Linux (with secret-tool and a session bus), with the fake tools."""
+        for p in (mock.patch.object(self.ks, "_run", self.fake_run), mock.patch.object(self.ks.sys, "platform", platform),
+                  mock.patch.object(self.ks.os.path, "exists", lambda p: p == self.ks.SECURITY),
+                  mock.patch.object(self.ks.shutil, "which", lambda t: "/usr/bin/secret-tool" if t == "secret-tool" else None),
+                  mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus"})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_account_is_the_url_in_one_spelling_and_a_space_goes_after_a_hash(self):
+        a = self.ks.account
+        self.assertEqual(a("HTTP://Jerry.Local:8790/"), "http://jerry.local:8790")
+        self.assertEqual(a(" http://jerry.local:8790// "), "http://jerry.local:8790")
+        self.assertEqual(a("https://Inbox.Example.com/Hub/"), "https://inbox.example.com/Hub")  # a path keeps its case
+        self.assertEqual(a("http://jerry.local:8790", "work"), "http://jerry.local:8790#work")  # 0.25.0's key per space
+
+    def test_on_a_mac_the_key_goes_to_the_keychain_through_stdin_never_argv(self):
+        self.on("darwin")
+        url, key = "http://jerry.local:8790", "ab" * 32
+        self.assertEqual(self.ks.save(url, key, self.cfg), "keychain")
+        self.assertEqual(self.items, {(self.ks.SERVICE, url): key})
+        for argv, _ in self.calls:
+            self.assertNotIn(key, " ".join(argv))
+        self.assertEqual(self.calls[0][0], [self.ks.SECURITY, "-i"])
+        self.assertIn(key, self.calls[0][1])
+        self.ks._cache.clear()
+        self.calls.clear()
+        self.assertEqual(self.ks.lookup(url + "/", {"token": "old"}, self.cfg), (key, "keychain"))
+        self.assertEqual(self.calls, [([self.ks.SECURITY, "find-generic-password", "-s", self.ks.SERVICE, "-a", url, "-w"], None)])
+        self.ks.lookup(url, {}, self.cfg)
+        self.assertEqual(len(self.calls), 1)  # one store read per process
+        self.assertEqual(self.ks.forget(url, self.cfg), ["keychain"])
+        self.assertEqual(self.items, {})
+        self.assertEqual(self.ks.lookup(url, {"token": "old"}, self.cfg), ("old", "config"))
+        self.assertEqual(self.ks.forget(url, self.cfg), [])
+        # A key or url that could break out of the quoted command line is refused, never written.
+        for bad_url, bad_key in ((url, 'k" -T "/bin/sh'), ('http://x" -T "', key), (url, "a b")):
+            with self.assertRaises(self.ks.StoreError):
+                self.ks.save(bad_url, bad_key, self.cfg)
+        self.assertEqual(self.items, {})
+
+    def test_a_keychain_that_keeps_nothing_or_fails_is_an_error_not_a_plain_file(self):
+        self.on("darwin")
+        with mock.patch.object(self.ks.Keychain, "set", lambda s, a, k: None):  # answers 0, keeps nothing (locked)
+            with self.assertRaises(self.ks.StoreError):
+                self.ks.save("http://h:1", "k1", self.cfg)
+        with mock.patch.object(self.ks, "_run", lambda argv, data=None, timeout=10: (36, "User interaction is not allowed.")):
+            with self.assertRaises(self.ks.StoreError):
+                self.ks.save("http://h:1", "k1", self.cfg)
+            self.assertEqual(self.ks.stored("http://h:1", self.cfg), ("", ""))  # a store that can't answer holds nothing
+        self.assertFalse(self.ks.key_file(self.cfg).exists())
+        self.assertFalse(self.cfg.exists())
+
+    def test_on_linux_the_secret_service_gets_the_key_on_stdin(self):
+        self.on("linux")
+        url, key = "http://jerry.local:8790", "cd" * 32
+        self.assertEqual(self.ks.save(url, key, self.cfg), "secret-service")
+        argv, data = self.calls[0]
+        self.assertEqual(argv[:2], ["/usr/bin/secret-tool", "store"])
+        self.assertEqual(argv[-4:], ["service", self.ks.SERVICE, "account", url])
+        self.assertNotIn(key, " ".join(argv))
+        self.assertEqual(data, key)
+        self.ks._cache.clear()
+        self.assertEqual(self.ks.lookup(url, {}, self.cfg), (key, "secret-service"))
+        self.assertEqual(self.ks.forget(url, self.cfg), ["secret-service"])
+        self.assertEqual(self.items, {})
+
+    def test_which_store_and_why_there_is_none(self):
+        self.on("linux")
+        self.assertIsInstance(self.ks.backend(), self.ks.SecretService)
+        with mock.patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": ""}), \
+                mock.patch.object(self.ks, "_session_bus", lambda: False):
+            self.assertIsNone(self.ks.backend())
+            self.assertIn("no session bus", self.ks.missing())
+        with mock.patch.object(self.ks.shutil, "which", lambda t: None):
+            self.assertIsNone(self.ks.backend())
+            self.assertIn("libsecret-tools", self.ks.missing())
+        with mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": "off"}):
+            self.assertIsNone(self.ks.backend())
+            self.assertIn("HIROBA_KEYSTORE=off", self.ks.missing())
+        with mock.patch.object(self.ks.sys, "platform", "darwin"):
+            self.assertIsInstance(self.ks.backend(), self.ks.Keychain)
+        with mock.patch.object(self.ks.sys, "platform", "win32"):
+            self.assertIsNone(self.ks.backend())
+            self.assertTrue(self.ks.plaintext_config_ok())  # Windows keeps the key in config.json, as before
+        self.assertFalse(self.ks.plaintext_config_ok())
+        with self.assertRaises(self.ks.StoreError):  # no store: an error that says why, never a quiet plain file
+            with mock.patch.dict(os.environ, {"HIROBA_KEYSTORE": "off"}):
+                self.ks.save("http://h:1", "k1", self.cfg)
+        self.assertFalse(self.ks.key_file(self.cfg).exists())
+
+    def test_the_lookup_order_env_store_key_file_config_and_no_store_without_a_url(self):
+        self.on("darwin")
+        url = "http://jerry.local:8790"
+        cfg = {"url": url, "token": "from-config"}
+        self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("from-config", "config"))
+        self.ks._cache.clear()
+        self.assertEqual(self.ks.save(url, "from-file", self.cfg, use_file=True), "key-file")
+        self.assertEqual(self.ks.key_file(self.cfg).stat().st_mode & 0o777, 0o600)
+        self.ks._cache.clear()
+        self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("from-file", "key-file"))
+        self.items[(self.ks.SERVICE, url)] = "from-store"
+        self.ks._cache.clear()
+        self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("from-store", "keychain"))
+        with mock.patch.dict(os.environ, {"HIROBA_TOKEN": "from-env"}):
+            self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("from-env", "env"))
+        self.calls.clear()
+        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("from-config", "config"))  # the hub here: no store read
+        self.assertEqual(self.calls, [])
+        # Saving to the store leaves no plain copy behind in the key file.
+        self.assertEqual(self.ks.save(url, "newer", self.cfg), "keychain")
+        self.assertFalse(self.ks.key_file(self.cfg).exists())
 
 
 class BoardMsgTextTest(unittest.TestCase):
