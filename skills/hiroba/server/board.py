@@ -11,6 +11,7 @@
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
   board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
+  board.py post FILE|- --platform P --title T [--as NAME] [--overwrite]   # post a card through the hub, with the key
   board.py metrics [--days 30] [--json]                     # wait times: card to click, click to pickup... (the reviewer's)
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
@@ -696,6 +697,48 @@ def cmd_image(a, root: Path) -> None:
     print(d["markdown"])
 
 
+def cmd_post(a, root: Path) -> None:
+    """Post a card (a draft, a decision, findings, a report) through POST /api/draft, with this machine's key, on this
+    machine or another: the hub checks the title, records the owner and lints the card. Prints its path and owner."""
+    if a.file == "-":
+        content = sys.stdin.read()
+    else:
+        f = Path(a.file).expanduser()
+        try:
+            content = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            sys.exit(f"can't read {f}: {getattr(e, 'strerror', None) or e}")
+    body = {"platform": a.platform, "title": a.title, "content": content}
+    sid = a.sid or session_id()
+    if sid and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+        sys.exit("--sid is a host session id: letters, digits, _ and -, up to 64")
+    raw = _hint(a)
+    if raw:
+        body["as"] = raw
+    elif sid:  # only the host's session id: look it up, never register a stranger, and post unowned if it is unknown
+        import urllib.parse
+        code, d = http("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5, fatal=False)
+        if code == 200 and isinstance(d, dict) and d.get("id"):
+            body["as"] = d["id"]
+    if sid:
+        body["sid"] = sid
+    if a.overwrite:
+        body["overwrite"] = True
+    code, d = http("POST", "/api/draft", body, timeout=30)
+    if code != 201 or not isinstance(d, dict) or "path" not in d:
+        if 400 <= code < 500 and isinstance(d, str) and d.strip():
+            sys.exit(d.strip())  # the hub's own words: a bad title, a card of that title exists (409)...
+        _fail(code, d)
+    owner = d.get("owner") or d.get("owner_id") or ""
+    if owner and d.get("owner_id") and d["owner_id"] != owner:
+        owner += f" ({d['owner_id']})"
+    if not owner:  # nothing sent as the owner: an overwrite keeps the card's, a new card has none
+        owner = "unchanged" if a.overwrite else "none (pass --as to own it)"
+    print(f"posted {d['path']}, owner {owner}")
+    for w in d.get("warnings") or []:
+        print(f"warning: {w}")
+
+
 def cmd_release(a, root: Path) -> None:
     who = me(a, root, files=not remote()[0])
     if remote()[0]:
@@ -1229,6 +1272,13 @@ def main() -> None:
     im = sub.add_parser("image", help="send an image for a card to the hub and print the Markdown line that shows it")
     im.add_argument("file", help="a PNG, JPEG, GIF or WebP file, up to 5 MB")
     im.add_argument("--alt", help="the image's text for screen readers and broken loads (default: the file name)")
+    po = sub.add_parser("post", help="post a card (draft, decision, findings, report) to the hub with this machine's key")
+    po.add_argument("file", help='the card file (Markdown, UTF-8), or "-" to read it from stdin')
+    po.add_argument("--platform", required=True, help="its folder: slack, github, decisions, findings, reports...")
+    po.add_argument("--title", required=True, help="its title, the file name without .md")
+    po.add_argument("--as", dest="name", help="your session id or name, the card's owner (default: this Claude Code session)")
+    po.add_argument("--sid", help="your host session id (default: CLAUDE_CODE_SESSION_ID)")
+    po.add_argument("--overwrite", action="store_true", help="replace the card of that title (else the hub answers 409)")
     sub.add_parser("list")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
@@ -1304,7 +1354,7 @@ def main() -> None:
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
-     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref,
+     "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref,
      "metrics": cmd_metrics}[a.cmd](a, _root())
 
 

@@ -7216,6 +7216,37 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("pass --as", r.stderr)
         self.assertNotIn("secret-abc", r.stdout + r.stderr)
 
+    def test_board_py_post_sends_a_card_with_the_key_and_says_what_the_hub_said(self):
+        self.s.config.TOKEN = "secret-abc"
+        url = self.live()
+        i = self.hub_id("abc-123", "alpha")
+        env, state = self.cli_env(url)
+        card = state / "card.md"
+        card.write_text("Destination: #general\n\n## Draft (markdown)\n\nHello\n", encoding="utf-8")
+        r = self.board_cli(env, "post", str(card), "--platform", "slack", "--title", "[reply] hello", "--as", i)
+        self.assertEqual(r.stdout.splitlines()[0], f"posted slack/[reply] hello.md, owner alpha ({i})")
+        self.assertEqual((self.tmp / "slack" / "[reply] hello.md").read_text(), card.read_text())
+        self.assertEqual(self.s.card_owners()["slack/[reply] hello.md"][2], i)
+        # Inside Claude Code the session id finds the owner; stdin works too.
+        r = self.board_cli({**env, "CLAUDE_CODE_SESSION_ID": "abc-123"}, "post", "-", "--platform", "decisions",
+                           "--title", "pick one", inp="## Decision\n\n- **(a) Yes.**\n")
+        self.assertIn(f"posted decisions/pick one.md, owner alpha ({i})", r.stdout)
+        # Refusals exit 1 with the hub's own words: a card that exists, a bad title, a wrong key. Never the key.
+        r = self.board_cli(env, "post", str(card), "--platform", "slack", "--title", "[reply] hello", check=False)
+        self.assertEqual((r.returncode, r.stderr.strip()), (1, "a draft with that title already exists"))
+        self.assertIn("posted slack/[reply] hello.md, owner unchanged", self.board_cli(
+            env, "post", str(card), "--platform", "slack", "--title", "[reply] hello", "--overwrite").stdout)
+        self.assertEqual(self.s.card_owners()["slack/[reply] hello.md"][2], i)  # an overwrite with no --as keeps the owner
+        r = self.board_cli(env, "post", str(card), "--platform", "slack", "--title", "a?b", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("?", r.stderr)
+        self.assertNotIn("inbox error", r.stderr)
+        r = self.board_cli({**env, "HIROBA_TOKEN": "wrong"}, "post", str(card), "--platform", "slack", "--title", "x", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused", r.stderr)
+        self.assertNotIn("wrong", r.stdout + r.stderr)
+        self.assertFalse((self.tmp / "slack" / "x.md").exists())
+
     def test_board_py_against_a_hub_without_session_ids_works_by_name(self):
         self.s.config.TOKEN = "secret-abc"
 
