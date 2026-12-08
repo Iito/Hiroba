@@ -80,14 +80,37 @@ public enum KeyStore {
 
     private static var proofs: [String: (ok: Bool, at: Date)] = [:]
 
+    /// Forget every proven listener, after a connection error: the next key goes only after a new proof.
+    public static func forgetProofs() {
+        lock.lock()
+        proofs.removeAll()
+        lock.unlock()
+    }
+
+    /// Whether a proven yes is held for this listener and key (for tests).
+    public static func isProven(base: URL, key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return proofs[base.absoluteString + " " + key]?.ok == true
+    }
+
+    /// Record an answer as if asked (for tests).
+    public static func remember(base: URL, key: String, ok: Bool) {
+        lock.lock()
+        proofs[base.absoluteString + " " + key] = (ok, Date())
+        lock.unlock()
+    }
+
     /// Whether whatever answers at `base` holds the local key: GET /api/local-proof with a fresh nonce and no key,
-    /// 2 s at most. A yes stands for the app's life, a no for a minute. Blocks: call it off the main actor.
+    /// 2 s at most. Asked at every refresh; a no stands for a minute. Blocks: call it off the main actor.
     public static func proven(base: URL, key: String) -> Bool {
         let id = base.absoluteString + " " + key
         lock.lock()
         let hit = proofs[id]
         lock.unlock()
-        if let hit, hit.ok || Date().timeIntervalSince(hit.at) < 60 { return hit.ok }
+        // A no stands for a minute; a yes is never reused: every refresh proves again, as the hub may have stopped
+        // and something else taken its port in between.
+        if let hit, !hit.ok, Date().timeIntervalSince(hit.at) < 60 { return false }
         var bytes = [UInt8](repeating: 0, count: 16)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
         let nonce = bytes.map { String(format: "%02x", $0) }.joined()

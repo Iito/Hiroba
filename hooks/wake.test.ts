@@ -33,6 +33,8 @@ interface Options {
   squatter?: boolean;
   /** The url config.json gives, instead of none. */
   url?: string;
+  /** The first long poll drops (the hub restarts): a connection error, not an answer. */
+  dropOnce?: boolean;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -53,6 +55,8 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   const curls: { argv: readonly string[]; stdin: string }[] = [];
   const stores: (readonly string[])[] = [];
   const proofAsks: string[] = [];
+  const proofCurls: (readonly string[])[] = [];
+  const fetched: string[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
@@ -72,6 +76,12 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { status: 200, text: JSON.stringify(next ?? empty(0, 0)) };
   };
   on("process.run", async (_$, e) => {
+    if (String(e.argv.at(-1)).includes("/api/local-proof?")) {
+      proofAsks.push(String(e.argv.at(-1)));
+      proofCurls.push(e.argv);
+      const nonce = /nonce=([0-9a-f]+)/.exec(String(e.argv.at(-1)))?.[1] ?? "";
+      return { value: { exitCode: 0, stdout: JSON.stringify({ proof: await localProof(opts.localKey ?? "", nonce) }), stderr: "" } };
+    }
     if (e.argv[0] === "/usr/bin/security" || e.argv[0] === "secret-tool") {
       stores.push(e.argv);
       if (e.argv[0] === "secret-tool") throw new Error("ENOENT"); // a Mac: no secret-tool
@@ -98,6 +108,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { value: { exitCode: 0, stdout: `${got.text}\n${got.status}`, stderr: "" } };
   });
   on("http.fetch", async (_$, e) => {
+    fetched.push(e.url);
     if (e.url.includes("/api/local-proof?")) {
       proofAsks.push(e.url);
       const nonce = /nonce=([0-9a-f]+)/.exec(e.url)?.[1] ?? "";
@@ -115,6 +126,10 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
       return { value: { status: got.status, ok: got.status < 300, headers: {}, text: got.text } };
     }
     if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
+    if (opts.dropOnce === true && e.url.includes("/api/wait?")) {
+      opts.dropOnce = false;
+      return { deny: "socket hang up" };
+    }
     if (e.url.includes("/api/signal?")) signals.push(e.url);
     if (e.url.includes("/api/signal?")) return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(signal) } };
     urls.push(e.url);
@@ -156,7 +171,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks, proofCurls, fetched };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -215,9 +230,12 @@ test("for the hub on this machine the local agent key goes out, the store is nev
   expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
   expect(rig.auth[0]).toBe("Bearer lk-1");
   expect(rig.stores).toEqual([]);
+  const asked = rig.proofAsks.length;
   opts.localKey = "lk-2"; // serve.py local-key rotate
   await clock.advance(30_000);
   expect(rig.auth.at(-1)).toBe("Bearer lk-2");
+  // a yes is never reused: every check proves again, with no error seen in between
+  expect(rig.proofAsks.length).toBeGreaterThan(asked);
 });
 
 test("a listener that can't prove it holds the local key never gets it, and a loopback url goes to 127.0.0.1", async ($, on) => {
@@ -230,7 +248,40 @@ test("a listener that can't prove it holds the local key never gets it, and a lo
   expect(rig.proofAsks[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\/api\/local-proof\?nonce=[0-9a-f]{32}$/);
   expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
   expect(rig.auth.some((a) => a.includes("lk-1"))).toBe(false);
-  expect(rig.auth[0]).toBe("Bearer hub-shared"); // what config.json holds, as before
+  // nor config.json's token (the hub's shared token, on this machine): no proof, no key at all
+  expect(rig.auth.some((a) => a.includes("hub-shared"))).toBe(false);
+  expect(rig.auth[0]).toBe("Bearer ");
+});
+
+test("after a connection error the listener proves again before it gets the local key", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "host", undefined, { localKey: "lk-1", dropOnce: true });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  await clock.advance(1_000);
+  const before = rig.proofAsks.length;
+  expect(before).toBeGreaterThan(0);
+  await clock.advance(30_000);
+  expect(rig.proofAsks.length).toBeGreaterThan(before); // the yes was forgotten when the poll dropped
+  expect(rig.auth.at(-1)).toBe("Bearer lk-1");
+});
+
+test("with a proxy in the environment, a request to this machine's hub goes by curl --noproxy, the key on stdin", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", HTTPS_PROXY: "http://proxy.example:3128" });
+  const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1" });
+  await $.session.start(start);
+  await clock.advance(2_000);
+  expect(rig.proofAsks.length).toBeGreaterThan(0);
+  expect(rig.proofCurls.every((argv) => argv.includes("--noproxy"))).toBe(true);
+  expect(rig.fetched).toEqual([]); // nothing, keyed or not, went through the host's fetch, which may honour the proxy
+  const keyed = rig.curls.filter((c) => c.stdin.includes("lk-1"));
+  expect(keyed.length).toBeGreaterThan(0);
+  for (const c of keyed) {
+    expect(c.argv.slice(0, 4)).toEqual(["/usr/bin/curl", "-sS", "--noproxy", "*"]);
+    expect(c.argv.join(" ")).not.toMatch(/lk-1/);
+  }
 });
 
 test("HMAC-SHA256 and the proof agree with RFC 4231 and keystore.py", async () => {

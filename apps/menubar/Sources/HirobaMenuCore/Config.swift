@@ -44,27 +44,28 @@ public struct HubConfig: Equatable {
         let legacy = (obj["token"] as? String) ?? ""
         let env = environment["HIROBA_TOKEN"] ?? ""
         let web = try httpURL(obj["web_url"], key: "web_url")
-        // The hub on this Mac (no url, or a loopback one): the local agent key it keeps, read at every refresh, so a
-        // rotation is picked up. A hub elsewhere: the key `board.py pair` kept.
-        // Sent only to a listener that proved it holds it (KeyStore.proven): a program on the hub's port while the
-        // hub is down can't. A loopback url goes to 127.0.0.1, where the hub listens, never ::1.
+        // The hub on this Mac (no url, or a loopback one), reached at 127.0.0.1 where it listens, never ::1: a key goes
+        // only to a listener that proved it holds the local agent key (KeyStore.proven), which a program on the hub's
+        // port can't: the local key, or HIROBA_TOKEN when set. HIROBA_TOKEN unproven only when this Mac's user can't
+        // read a local key (nothing to prove with). Never what pair kept, nor the config's token (the hub's own shared
+        // token here). A hub elsewhere: HIROBA_TOKEN, what pair kept, the config's token.
         let check = prove ?? { KeyStore.proven(base: $0, key: $1) }
-        let local = { (base: URL) -> String? in
+        let hereToken = { (base: URL) -> String in
             guard let key = KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
-                                              ?? (obj["root"] as? String) ?? "~/Documents/drafts"),
-                  check(base, key) else { return nil }
-            return key
+                                              ?? (obj["root"] as? String) ?? "~/Documents/drafts") else { return env }
+            return check(base, key) ? (env.isEmpty ? key : env) : ""
         }
         if let given = try httpURL(obj["url"], key: "url") {
-            let here = isLoopback(given.host ?? "")
-            let url = here ? pinned(given) : given
+            if isLoopback(given.host ?? "") {
+                let url = pinned(given)
+                return HubConfig(url: url, token: hereToken(url), local: true, web: web)
+            }
             let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
-            let token = !env.isEmpty ? env : ((here ? local(url) : nil) ?? find(given.absoluteString) ?? legacy)
-            return HubConfig(url: url, token: token, local: here, web: web)
+            return HubConfig(url: given, token: !env.isEmpty ? env : (find(given.absoluteString) ?? legacy), local: false, web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
         let url = URL(string: "http://127.0.0.1:\(port)")!
-        return HubConfig(url: url, token: !env.isEmpty ? env : (local(url) ?? legacy), local: true, web: web)
+        return HubConfig(url: url, token: hereToken(url), local: true, web: web)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.

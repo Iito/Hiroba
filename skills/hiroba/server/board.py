@@ -388,25 +388,36 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
     import urllib.request
+    if token is None:
+        # Every request proves the listener anew: the hub can stop and something else take its port between two
+        # requests without this process seeing any error (a long poll that ended normally, then a new connection).
+        keystore.forget_proof()
     cfg_url, cfg_token = remote()
     given_url, looked_up = url, token is None
     # A loopback url goes to 127.0.0.1, where the hub listens: never to whatever answers on ::1 for "localhost".
     url = keystore.pin(url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}")
     token = cfg_token if token is None else token
-    req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    from http.client import HTTPException  # a reply cut short (the hub stopped mid-answer): a connection error too
+    opener = keystore.no_proxy_opener(url)  # a hub on this machine: straight there, never through HTTP(S)_PROXY
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
     deadline, delay = time.time() + (RETRY_FOR if fatal else 0), 0.25
     while True:
+        req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with opener.open(req, timeout=timeout) as r:
                 code, raw = r.status, r.read()
             break
         except urllib.error.HTTPError as e:
             code, raw = e.code, e.read()
             break
-        except (urllib.error.URLError, OSError) as e:
+        except (urllib.error.URLError, OSError, HTTPException) as e:
             reason = getattr(e, "reason", e)
+            # Whatever listened may be gone (a hub restart, a crash): something else may take the port before the
+            # next request, so the listener proves again before it gets a key.
+            keystore.forget_proof()
+            if looked_up:
+                token = remote()[1]
             if time.time() < deadline and may_retry(path, reason):
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
@@ -421,6 +432,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     if code == 401:
         cfg_url = remote()[0]
         where = keystore.lookup(cfg_url, _config(), _config_path())[1]
+        if looked_up and where == "unproven":
+            sys.exit(f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
+                     "agent key). Is the hub running? Another program may hold its port.")
         if looked_up and where == "local-key":
             # The hub may have rotated its local key since this process read it: read it again, once. A 401 comes
             # before the hub does anything, so sending the request again is safe.
@@ -452,7 +466,7 @@ def _probe(url: str, path: str, token: str, timeout: float = 5) -> tuple:
     import urllib.request
     req = urllib.request.Request(url + path, headers={"Authorization": f"Bearer {token}"} if token else {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with keystore.no_proxy_opener(url).open(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
