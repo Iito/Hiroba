@@ -115,6 +115,17 @@ def agent_key(url, cfg, cfgfile):
         return os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
 
 
+def pin(url):
+    """keystore.pin: a loopback url (localhost, ::1, 127.x) with its host made 127.0.0.1."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import keystore
+        return keystore.pin(url)
+    except Exception:
+        return url
+
+
 def main():
     home = os.environ.get("HOME") or os.path.expanduser("~")
 
@@ -226,6 +237,7 @@ def main():
     hid, hname = prev.get("hid") or "", ""
     host = socket.gethostname().split(".")[0]  # not `hostname -s`: Git Bash's hostname has no -s
     token = agent_key(url, cfg, cfgfile)
+    url = pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
     if hid:
         obj["hid"] = hid
 

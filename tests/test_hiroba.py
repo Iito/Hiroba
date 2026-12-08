@@ -2,6 +2,7 @@ import base64
 import contextlib
 import hashlib
 import html
+import http.server
 import importlib
 import io
 import json
@@ -7598,7 +7599,9 @@ class HirobaTest(unittest.TestCase):
                                                                                     "Host": "inbox.example.com"})[0]
                 self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5", headers=mine)[0], 401)
                 self.assertEqual(via("10.0.0.5"), 401)
-                self.assertEqual(via("192.0.2.10"), 201)  # the proxy saw one of this machine's own addresses
+                self.assertEqual(via("127.0.0.1"), 201)
+                # One of this machine's own addresses behind the proxy is not loopback (a Docker bridge gateway is one).
+                self.assertEqual(via("192.0.2.10"), 401)
                 self.only_from("10.0.0.6")
                 self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5", headers=mine)[0], 403)
                 self.assertEqual(via("10.0.0.5"), 403)
@@ -7606,6 +7609,11 @@ class HirobaTest(unittest.TestCase):
                 self.s.config.TRUSTED_PROXIES, self.s.config.HOST_NAMES = set(), set()
                 # Direct from one of this machine's non-loopback addresses (a Docker bridge gateway is one) isn't enough.
                 self.assertEqual(self.jcall("POST", "/api/message", body, ip="192.0.2.10", headers=mine)[0], 401)
+                # From loopback with a forwarding header and no trusted proxy (an nginx on this host passing a remote
+                # client on), the key is refused: it never came from this machine's own agent.
+                for h in self.s.Handler.FORWARD_HEADERS:
+                    self.assertIn(self.jcall("POST", "/api/message", body, headers={**mine, h: "203.0.113.9"})[0], (401, 403), h)
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={**mine, "X-Real-IP": "127.0.0.1"})[0], 401)
                 # A wrong key, or a key that isn't a bearer key, is refused.
                 for auth in ("Bearer wrong", "Bearer " + lk[:-1] + "x", lk):
                     self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401)
@@ -7646,6 +7654,86 @@ class HirobaTest(unittest.TestCase):
         self.assertIsNone(self.s.ensure_local_key())
         self.assertFalse(key_file.parent.exists())
 
+    def test_the_hub_proves_it_holds_the_local_key_before_a_client_sends_it(self):
+        keystore = self.s.board.keystore
+        nonce = "0123456789abcdef" * 2
+        self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}")[0], 404)  # no key yet
+        lk = self.s.ensure_local_key().read_text().strip()
+        code, d = self.jcall("GET", f"/api/local-proof?nonce={nonce}")
+        self.assertEqual((code, d), (200, {"proof": keystore.proof(lk, nonce)}))
+        self.assertNotIn(lk, json.dumps(d))
+        # A proof for another nonce is another proof; a bad nonce is refused.
+        self.assertNotEqual(self.jcall("GET", "/api/local-proof?nonce=" + "f" * 32)[1]["proof"], d["proof"])
+        for bad in ("", "short", "XYZ" * 8, "0" * 200):
+            self.assertEqual(self.call("GET", f"/api/local-proof?nonce={bad}")[0], 400, bad)
+        # Only to this machine's own direct connection: never another machine, a forwarded request or a dev hub.
+        self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}", ip="10.0.0.5")[0], 404)
+        self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}", headers={"X-Forwarded-For": "10.0.0.5"})[0], 404)
+        self.proxied()
+        self.assertEqual(self.via_proxy("GET", f"/api/local-proof?nonce={nonce}", real="127.0.0.1")[0], 404)
+        self.s.config.DEV = True
+        self.addCleanup(setattr, self.s.config, "DEV", False)
+        self.assertEqual(self.call("GET", f"/api/local-proof?nonce={nonce}")[0], 404)
+
+    def test_a_program_squatting_on_the_hubs_port_never_gets_the_local_key(self):
+        # While the hub is down anything may listen on 127.0.0.1:PORT, and on [::1]:PORT while it runs (it doesn't
+        # bind IPv6). Clients send to 127.0.0.1 only, and only after the listener proved it holds the key.
+        self.s.config.TOKEN = "secret-abc"
+        lk = self.s.ensure_local_key().read_text().strip()
+        got = []
+
+        class Squat(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                got.append((h.path, h.headers.get("Authorization")))
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.end_headers()
+                h.wfile.write(json.dumps({"proof": "0" * 64, "id": "k7q2", "messages": []}).encode())
+            do_POST = do_GET
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Squat)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        port = srv.server_address[1]
+        v6 = []  # a second squatter on [::1]:PORT, which the hub never binds: "localhost" may resolve there first
+
+        class Six(http.server.ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        class SixSquat(Squat):
+            def do_GET(h):
+                v6.append(h.path)
+                Squat.do_GET(h)
+            do_POST = do_GET
+        try:
+            srv6 = Six(("::1", port), SixSquat)
+            threading.Thread(target=srv6.serve_forever, daemon=True).start()
+            self.addCleanup(srv6.server_close)
+            self.addCleanup(srv6.shutdown)
+        except OSError:
+            srv6 = None
+        cfg, env = self.client_env({"port": port, "url": f"http://localhost:{port}"})
+        env.update(HIROBA_ROOT=str(self.tmp))
+        self.store_cli(None, "send", "--as", "a", "--to", "b", "hi", env=env, check=False)
+        self.store_cli(None, "join", env=env, check=False)
+        self.assertTrue(got)
+        self.assertFalse([g for g in got if g[1] and lk in g[1]], got)  # the squatter got no key
+        self.assertTrue(all(p.startswith("/api/") for p, _ in got))
+        # The hooks: the heartbeat at session start and wake-hook.py's calls.
+        hook = ROOT / "hooks" / "session-heartbeat.py"
+        subprocess.run([sys.executable, str(hook)], env={**env, "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}, capture_output=True,
+                       text=True, timeout=20, input=json.dumps({"session_id": "sq1", "hook_event_name": "SessionStart", "cwd": "/tmp"}))
+        self.assertFalse([g for g in got if g[1] and lk in g[1]], got)
+        if srv6 is not None:
+            self.assertEqual(v6, [])  # nothing went to ::1: board.py and the hooks send to 127.0.0.1
+        # The url is pinned to 127.0.0.1 whatever loopback name it gives.
+        for u in ("http://localhost:8790", "http://[::1]:8790/", "http://hub.localhost:8790", "http://127.0.0.2:8790/x"):
+            self.assertTrue(self.s.board.keystore.pin(u).startswith("http://127.0.0.1:8790"), u)
+        self.assertEqual(self.s.board.keystore.pin("http://jerry.local:8790"), "http://jerry.local:8790")
+
     def test_serve_py_local_key_rotate_writes_a_new_key_and_never_prints_it(self):
         cfg = self.tmp / "hub.json"
         cfg.write_text("{}")
@@ -7661,6 +7749,13 @@ class HirobaTest(unittest.TestCase):
         run()
         self.assertNotEqual(f.read_text().strip(), first)
         self.assertEqual(f.stat().st_mode & 0o777, 0o600)
+        # As another user than the one owning .review (the hub's), it refuses: the file would be theirs.
+        second = f.read_text()
+        me = os.geteuid()
+        with mock.patch.object(self.s.os, "geteuid", lambda: me + 1), self.assertRaises(SystemExit) as e:
+            self.s.cli_local_key_rotate()
+        self.assertIn("run this as the user the hub runs as", str(e.exception))
+        self.assertEqual(f.read_text(), second)
 
     def test_board_py_sends_the_local_key_and_reads_it_again_after_a_401(self):
         self.s.config.TOKEN = "secret-abc"
@@ -10886,6 +10981,10 @@ class KeystoreTest(unittest.TestCase):
 
     def test_the_hub_on_this_machine_gets_its_local_key_and_one_elsewhere_never_does(self):
         self.on("darwin")
+        proved = []
+        p = mock.patch.object(self.ks, "proven", lambda base, key: proved.append(base) or True)  # the hub proved it
+        p.start()
+        self.addCleanup(p.stop)
         lk = self.tmp / ".review" / "local-agent" / "key"
         lk.parent.mkdir(parents=True)
         lk.write_text("local-1\n")
@@ -10902,6 +11001,50 @@ class KeystoreTest(unittest.TestCase):
         self.ks.drop_local()
         self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("stored-1", "keychain"))  # none here: what pair kept
         self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("legacy", "config"))
+        self.assertEqual(set(proved), {"http://127.0.0.1:8790"})  # asked of 127.0.0.1, whatever loopback name the url had
+        p.stop()
+        # A listener that can't prove it holds the key never gets it: the lookup goes on to what pair kept.
+        lk.write_text("local-1\n")
+        self.ks.drop_local()
+        with mock.patch.object(self.ks, "proven", lambda base, key: False):
+            self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("stored-1", "keychain"))
+
+    def test_the_loopback_set_is_the_one_every_client_uses_and_goes_to_127_0_0_1(self):
+        for u in ("http://localhost:1", "http://LOCALHOST:1", "http://hub.localhost:1", "http://127.0.0.1:1",
+                  "http://127.1.2.3:1", "http://[::1]:1"):
+            self.assertTrue(self.ks.here(u), u)
+            self.assertTrue(self.ks.pin(u).startswith("http://127.0.0.1:1"), u)
+        for u in ("http://127.0.0.1.evil.example:1", "http://jerry.local:1", "http://192.168.1.2:1",
+                  "http://localhost.evil.example:1", "http://[::ffff:127.0.0.1]:1"):
+            self.assertFalse(self.ks.here(u), u)
+            self.assertEqual(self.ks.pin(u), u)
+
+    def test_proven_asks_127_0_0_1_once_and_trusts_only_a_right_answer(self):
+        answers = []
+
+        class Hub(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                answers.append(h.headers.get("Authorization"))
+                nonce = urllib.parse.parse_qs(urllib.parse.urlsplit(h.path).query)["nonce"][0]
+                body = json.dumps({"proof": self.ks.proof(h.server.key, nonce)}).encode()
+                h.send_response(200)
+                h.end_headers()
+                h.wfile.write(body)
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        srv.key = "k" * 64
+        self.assertTrue(self.ks.proven(base, "k" * 64))
+        self.assertTrue(self.ks.proven(base, "k" * 64))
+        self.assertEqual(answers, [None])  # once per process, and no key sent with the question
+        srv.key = "x" * 64  # a listener that doesn't hold this key
+        self.assertFalse(self.ks.proven(base, "j" * 64))
+        self.assertFalse(self.ks.proven("http://127.0.0.1:9", "k" * 64))  # nobody there
 
     def test_on_linux_the_secret_service_gets_the_key_on_stdin(self):
         self.on("linux")

@@ -34,7 +34,8 @@ public struct HubConfig: Equatable {
     /// (as `board.py` reads it). Only an unusable `url` is an error.
     /// `stored` finds the key kept for a hub url (KeyStore.stored by default; tests pass their own).
     public static func load(from file: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
-                            stored: ((String) -> String?)? = nil) throws -> HubConfig {
+                            stored: ((String) -> String?)? = nil,
+                            prove: ((URL, String) -> Bool)? = nil) throws -> HubConfig {
         var obj: [String: Any] = [:]
         if let data = try? Data(contentsOf: file), !data.isEmpty,
            let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -45,17 +46,25 @@ public struct HubConfig: Equatable {
         let web = try httpURL(obj["web_url"], key: "web_url")
         // The hub on this Mac (no url, or a loopback one): the local agent key it keeps, read at every refresh, so a
         // rotation is picked up. A hub elsewhere: the key `board.py pair` kept.
-        let local = { KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
-                                             ?? (obj["root"] as? String) ?? "~/Documents/drafts") }
-        if let url = try httpURL(obj["url"], key: "url") {
-            let here = isLoopback(url.host ?? "")
+        // Sent only to a listener that proved it holds it (KeyStore.proven): a program on the hub's port while the
+        // hub is down can't. A loopback url goes to 127.0.0.1, where the hub listens, never ::1.
+        let check = prove ?? { KeyStore.proven(base: $0, key: $1) }
+        let local = { (base: URL) -> String? in
+            guard let key = KeyStore.localKey(root: (environment["HIROBA_ROOT"].flatMap { $0.isEmpty ? nil : $0 })
+                                              ?? (obj["root"] as? String) ?? "~/Documents/drafts"),
+                  check(base, key) else { return nil }
+            return key
+        }
+        if let given = try httpURL(obj["url"], key: "url") {
+            let here = isLoopback(given.host ?? "")
+            let url = here ? pinned(given) : given
             let find = stored ?? { KeyStore.stored(url: $0, config: file, environment: environment) }
-            let token = !env.isEmpty ? env : ((here ? local() : nil) ?? find(url.absoluteString) ?? legacy)
+            let token = !env.isEmpty ? env : ((here ? local(url) : nil) ?? find(given.absoluteString) ?? legacy)
             return HubConfig(url: url, token: token, local: here, web: web)
         }
         let port = (obj["port"] as? Int) ?? Int((obj["port"] as? String) ?? "") ?? 8790
-        return HubConfig(url: URL(string: "http://127.0.0.1:\(port)")!, token: !env.isEmpty ? env : (local() ?? legacy),
-                         local: true, web: web)
+        let url = URL(string: "http://127.0.0.1:\(port)")!
+        return HubConfig(url: url, token: !env.isEmpty ? env : (local(url) ?? legacy), local: true, web: web)
     }
 
     /// An http(s) URL with a host, its trailing slash dropped; nil when the key is missing or empty.
@@ -69,8 +78,23 @@ public struct HubConfig: Equatable {
         return url
     }
 
+    /// keystore.py's loopback_host(): localhost, *.localhost, 127.x.x.x written as an address, ::1. The same set in
+    /// every client; each sends to 127.0.0.1 instead.
     static func isLoopback(_ host: String) -> Bool {
-        ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host.lowercased())
+        var h = host.lowercased()
+        if h.hasSuffix(".") { h.removeLast() }
+        h = h.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        if h == "localhost" || h == "::1" || h.hasSuffix(".localhost") { return true }
+        let parts = h.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127"
+            && parts.allSatisfy { !$0.isEmpty && $0.count <= 3 && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+    }
+
+    /// A loopback url with its host made 127.0.0.1.
+    static func pinned(_ url: URL) -> URL {
+        guard var c = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return url }
+        c.host = "127.0.0.1"
+        return c.url ?? url
     }
 }
 

@@ -31,7 +31,7 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, finding_
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (device_for_token, is_agent_path, listening, load_devices, pair_approve,
-                         is_local_key, pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
+                         is_local_key, local_key, pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
                           passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
@@ -464,6 +464,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, b"forbidden: unexpected host", "text/plain")
         if url.path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
+        if url.path == "/api/local-proof":  # asked before a key is sent, so it can't need one
+            return self.local_proof(url.query)
         if url.path == "/api/pair/poll":  # the asking machine has no key yet; see pair_start_req
             if not self.allowed():
                 return
@@ -989,20 +991,41 @@ class Handler(BaseHTTPRequestHandler):
         return self.keyless_local()
 
     def local_key_ok(self) -> bool:
-        """The request carries the local agent key AND its client is this machine: a direct connection from loopback
-        (or, on a hub with no token and no paired machine, from one of its own addresses), or a trusted proxy that
-        says the client is loopback or one of this machine's addresses. A copy of the key used from anywhere else (a
-        drafts folder synced to the cloud, a backup) is worth nothing: 401, and never a way past allowed_ips."""
+        """The request carries the local agent key AND its client is this machine. With no forwarding header: a
+        direct connection from loopback (or, on a hub with no token and no paired machine, from one of its own
+        addresses). With one: only through a trusted proxy (via_proxy) that says the client is loopback; a proxy on
+        this host that isn't trusted, or one that says "one of this machine's addresses" (a Docker bridge gateway is
+        one), never counts. A copy of the key used from anywhere else (a drafts folder synced to the cloud, a backup) is
+        worth nothing: 401, and never a way past allowed_ips."""
         if not is_local_key(self.bearer()):
             return False
         try:
             ip = ipaddress.ip_address(self.client_ip())
         except ValueError:
             return False
+        if any(self.headers.get(h) is not None for h in self.FORWARD_HEADERS):
+            return self.via_proxy() and ip.is_loopback
         if ip.is_loopback:
-            return True  # direct from loopback, or a trusted proxy that saw loopback
-        own = self.client_ip() in own_addresses()
-        return own and (self.via_proxy() or single_machine())
+            return True
+        return single_machine() and self.client_ip() in own_addresses()
+
+    def local_proof(self, query: str) -> None:
+        """GET /api/local-proof?nonce=<16-128 hex>: HMAC-SHA256 of the nonce under the local agent key, so a client can
+        tell the hub from a program squatting on its port before it sends the key. Only to a direct, unforwarded
+        connection from loopback (where this machine's agents connect); 404 to anyone else, on a dev hub, or with no
+        key. It reveals nothing about the key: HMAC is a one-way function of it."""
+        nonce = (urllib.parse.parse_qs(query).get("nonce") or [""])[0]
+        key = "" if config.DEV else local_key()
+        try:
+            loop = ipaddress.ip_address(self.client_address[0].removeprefix("::ffff:")).is_loopback
+        except ValueError:
+            loop = False
+        if not key or not loop or any(self.headers.get(h) is not None for h in self.FORWARD_HEADERS):
+            return self.send(404, b"not found", "text/plain")
+        if not re.fullmatch(r"[0-9a-f]{16,128}", nonce):
+            return self.send(400, b"bad request: nonce is 16 to 128 lowercase hex characters", "text/plain")
+        mac = hmac.new(key.encode(), b"hiroba local-agent proof v1\n" + nonce.encode(), hashlib.sha256).hexdigest()
+        self.send_json(200, {"proof": mac})
 
     def keyless_local(self) -> bool:
         """This machine's own agent, sending no key, on a hub with no token and no paired machine (single_machine):

@@ -192,6 +192,18 @@ def main() -> None:
     print("Stopped", flush=True)
 
 
+def cli_local_key_rotate() -> None:
+    """serve.py local-key rotate: a new local agent key, written as the user the hub runs as. Run by anyone else (root
+    included), the file would belong to them and the hub, or its agents, couldn't read it: refused."""
+    rev = config.REVIEW
+    if hasattr(os, "geteuid") and rev.exists() and rev.stat().st_uid != os.geteuid():
+        sys.exit(f"run this as the user the hub runs as, the owner of {rev}: as anyone else the new key would be "
+                 "theirs, and the hub and its agents couldn't read it")
+    p = ensure_local_key(rotate=True)
+    print(f"a new local agent key is in {p}: this machine's agents read it at their next call" if p else
+          "a dev hub has no local agent key: it answers no agent")
+
+
 USAGE = """usage: serve.py              serve the inbox (settings from the environment and the config file)
        serve.py set-passcode  set the reviewer passcode (reads it from the terminal)
        serve.py local-key rotate   a new local agent key (this machine's agents pick it up; never printed)
@@ -204,8 +216,6 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["set-passcode"]:
         cli_set_passcode()
     elif sys.argv[1:] == ["local-key", "rotate"]:
-        p = ensure_local_key(rotate=True)
-        print(f"a new local agent key is in {p}: this machine's agents read it at their next call" if p else
-              "a dev hub has no local agent key: it answers no agent")
+        cli_local_key_rotate()
     else:
         main()

@@ -1,7 +1,7 @@
 // The wake module under `claude plugin test`: a mocked hub behind $.http.fetch.
 import type { On } from "claude-code";
 import { expect, mock, test, type MockClock } from "claude-code/testing";
-import { ASK_NOTE, compactOf, compactRow, isLoopback, isPerson, messageLine, noticeOf, shortOf, withAskNote } from "./wake.ts";
+import { ASK_NOTE, compactOf, compactRow, hmacSha256Hex, isLoopback, isPerson, localProof, messageLine, noticeOf, pinLoopback, shortOf, withAskNote } from "./wake.ts";
 
 interface Page {
   lines: number;
@@ -29,6 +29,10 @@ interface Options {
   noLegacy?: boolean;
   /** The hub is on this machine (no url) and keeps this local agent key in <root>/.review/local-agent/key. */
   localKey?: string;
+  /** Something else answers on the hub's port: it can't prove it holds the local key. */
+  squatter?: boolean;
+  /** The url config.json gives, instead of none. */
+  url?: string;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -48,6 +52,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   };
   const curls: { argv: readonly string[]; stdin: string }[] = [];
   const stores: (readonly string[])[] = [];
+  const proofAsks: string[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
   const submitted: string[] = [];
@@ -93,6 +98,12 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     return { value: { exitCode: 0, stdout: `${got.text}\n${got.status}`, stderr: "" } };
   });
   on("http.fetch", async (_$, e) => {
+    if (e.url.includes("/api/local-proof?")) {
+      proofAsks.push(e.url);
+      const nonce = /nonce=([0-9a-f]+)/.exec(e.url)?.[1] ?? "";
+      const proof = opts.squatter === true ? "0".repeat(64) : await localProof(opts.localKey ?? "", nonce);
+      return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify({ proof }) } };
+    }
     if (e.init?.method === "POST" && e.url.endsWith("/api/session")) {
       if (lan !== "host") return { deny: "connect EHOSTUNREACH 192.0.2.10:8790" };
       reports.push({ via: "host", auth: e.init?.headers?.["Authorization"] ?? "", body: JSON.parse(String(e.init?.body)) });
@@ -118,7 +129,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   });
   on("fs.read", (_$, e) => {
     if (e.path === "/home/t/.config/hiroba/config.json" && opts.config !== false)
-      return { value: JSON.stringify(opts.localKey !== undefined ? { port: 8790, root: "~/drafts", token: "hub-shared" }
+      return { value: JSON.stringify(opts.localKey !== undefined ? { port: 8790, root: "~/drafts", token: "hub-shared", ...(opts.url !== undefined ? { url: opts.url } : {}) }
         : opts.noLegacy === true ? { url: "http://HUB.test:8790/" } : { url: "http://hub.test:8790/", token: "k-123" }) };
     if (e.path === "/home/t/drafts/.review/local-agent/key" && opts.localKey !== undefined) return { value: `${opts.localKey}\n` };
     if (e.path === "/home/t/.config/hiroba/agent-keys.json" && opts.keyFile !== undefined)
@@ -145,7 +156,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -207,6 +218,29 @@ test("for the hub on this machine the local agent key goes out, the store is nev
   opts.localKey = "lk-2"; // serve.py local-key rotate
   await clock.advance(30_000);
   expect(rig.auth.at(-1)).toBe("Bearer lk-2");
+});
+
+test("a listener that can't prove it holds the local key never gets it, and a loopback url goes to 127.0.0.1", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", squatter: true, url: "http://localhost:8790/" });
+  await $.session.start(start);
+  await clock.advance(1_000);
+  await clock.advance(1_000); // the proof is one more round trip before the first check
+  expect(rig.proofAsks[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\/api\/local-proof\?nonce=[0-9a-f]{32}$/);
+  expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
+  expect(rig.auth.some((a) => a.includes("lk-1"))).toBe(false);
+  expect(rig.auth[0]).toBe("Bearer hub-shared"); // what config.json holds, as before
+});
+
+test("HMAC-SHA256 and the proof agree with RFC 4231 and keystore.py", async () => {
+  expect(await hmacSha256Hex("key", "The quick brown fox jumps over the lazy dog")).toBe("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+  expect(await hmacSha256Hex("k".repeat(100), "x")).toBe(await hmacSha256Hex("k".repeat(100), "x"));
+  // keystore.proof("lk-1", "0123456789abcdef" * 2), computed in Python
+  expect(await localProof("lk-1", "0123456789abcdef0123456789abcdef")).toBe("40ad71683ce84b44dd3f95d5c2f520591be340facd18924ad18101fc4807d80c");
+  expect(pinLoopback("http://[::1]:8790/x")).toBe("http://127.0.0.1:8790/x");
+  expect(pinLoopback("http://hub.localhost:8790")).toBe("http://127.0.0.1:8790");
+  expect(pinLoopback("http://jerry.local:8790")).toBe("http://jerry.local:8790");
 });
 
 test("isLoopback names this machine by address only", () => {

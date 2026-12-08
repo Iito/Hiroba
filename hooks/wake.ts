@@ -187,6 +187,62 @@ export const isLoopback = (url: string): boolean => {
   return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
 };
 
+/** A loopback url with its host made 127.0.0.1, where the hub listens ("localhost" may resolve to ::1, where it
+ * doesn't, and anyone may). keystore.py's pin(). Any other url as it is. */
+export const pinLoopback = (url: string): string =>
+  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
+
+const hex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** HMAC-SHA256 (RFC 2104) over crypto.subtle.digest, the one hash this environment has. */
+export const hmacSha256Hex = async (key: string, message: string): Promise<string> => {
+  const enc = new TextEncoder();
+  let k = enc.encode(key);
+  if (k.length > 64) k = new Uint8Array(await crypto.subtle.digest("SHA-256", k));
+  const pad = (x: number) => {
+    const out = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) out[i] = (k[i] ?? 0) ^ x;
+    return out;
+  };
+  const m = enc.encode(message);
+  const inner = new Uint8Array(64 + m.length);
+  inner.set(pad(0x36));
+  inner.set(m, 64);
+  const ih = new Uint8Array(await crypto.subtle.digest("SHA-256", inner));
+  const outer = new Uint8Array(64 + 32);
+  outer.set(pad(0x5c));
+  outer.set(ih, 64);
+  return hex(await crypto.subtle.digest("SHA-256", outer));
+};
+
+/** keystore.py's proof(): what the hub answers to GET /api/local-proof?nonce=... */
+export const localProof = (key: string, nonce: string): Promise<string> => hmacSha256Hex(key, `hiroba local-agent proof v1\n${nonce}`);
+
+const proofs = new Map<string, { ok: boolean; at: number }>();
+
+/**
+ * Whether whatever answers at `url` holds the local agent key, asked before the key is sent: a program squatting on
+ * the hub's port while the hub is down can't answer. A yes stands for the module's life; a no is asked again after a
+ * minute (the hub may start). The question carries no key.
+ */
+const proven = async ($: EngineInterface, url: string, key: string): Promise<boolean> => {
+  const id = `${url} ${key}`;
+  const known = proofs.get(id);
+  if (known !== undefined && (known.ok || Date.now() - known.at < KEY_TTL_MS)) return known.ok;
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)).buffer as ArrayBuffer);
+  let ok = false;
+  try {
+    const got = await $.http.fetch(`${url}/api/local-proof?nonce=${nonce}`, {});
+    const proof: unknown = got.ok ? (JSON.parse(got.text) as Record<string, unknown>)["proof"] : undefined;
+    const want = await localProof(key, nonce);
+    ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
+  } catch {
+    ok = false;
+  }
+  proofs.set(id, { ok, at: Date.now() });
+  return ok;
+};
+
 const configOf = async ($: EngineInterface): Promise<Config> => {
   const home = (await $.env.get("HOME")) ?? "";
   const file = (await $.env.get("HIROBA_CONFIG")) ?? `${home}/.config/hiroba/config.json`;
@@ -199,14 +255,15 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   }
   const port = typeof parsed["port"] === "number" ? parsed["port"] : 8790;
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
-  const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
+  const url = pinLoopback((configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, ""));
   const legacy = typeof parsed["token"] === "string" ? parsed["token"] : "";
   const env = (await $.env.get("HIROBA_TOKEN")) ?? "";
   // keystore.py's order: the OS store for a hub elsewhere, the hub's local agent key for one on this machine (read
   // every check, so a rotation is picked up at the next one), else a token left in config.json.
   const isHere = configured === "" || isLoopback(configured);
   const root = (await $.env.get("HIROBA_ROOT")) || (typeof parsed["root"] === "string" ? parsed["root"] : "") || `${home}/Documents/drafts`;
-  const local = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
+  const read = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
+  const local = read !== "" && env === "" && (await proven($, url, read)) ? read : "";
   const token = env !== "" ? env : (local || (configured !== "" ? await storedKey($, configured, file) : "") || legacy);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
@@ -694,6 +751,7 @@ const watchdog = async ($: EngineInterface, live: Live): Promise<void> => {
 
 export const register: Register = (on, options) => {
   storeKeys.clear();
+  proofs.clear();
   const seconds = Number(options["waitSeconds"] ?? 25);
   const live: Live = {
     sid: "",

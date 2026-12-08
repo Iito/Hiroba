@@ -16,11 +16,13 @@ final class HirobaMenuCoreTests: XCTestCase {
 
     /// The config as the app reads it, with no environment and an empty Keychain unless a test passes one: no test
     /// ever reads this Mac's real Keychain.
-    func config(_ text: String?, environment: [String: String] = [:], stored: @escaping (String) -> String? = { _ in nil }) throws -> HubConfig {
+    func config(_ text: String?, environment: [String: String] = [:], stored: @escaping (String) -> String? = { _ in nil },
+                prove: @escaping (URL, String) -> Bool = { _, _ in true }) throws -> HubConfig {
         let f = dir.appendingPathComponent("config.json")
         if let text { try text.write(to: f, atomically: true, encoding: .utf8) }
         // the drafts folder is the test's own: never this Mac's ~/Documents/drafts and its local agent key
-        return try HubConfig.load(from: f, environment: ["HIROBA_ROOT": dir.path].merging(environment) { $1 }, stored: stored)
+        return try HubConfig.load(from: f, environment: ["HIROBA_ROOT": dir.path].merging(environment) { $1 }, stored: stored,
+                                  prove: prove)
     }
 
     func sample() throws -> Summary {
@@ -54,6 +56,27 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(try config(#"{"url": "http://127.0.0.1:8790"}"#, stored: keychain).token, "lk-1")
         XCTAssertEqual(try config(#"{"url": "http://127.0.0.1.evil.example:8790"}"#, stored: keychain).token, "kc")
         XCTAssertEqual(asked, ["http://127.0.0.1.evil.example:8790"])
+        // A loopback url goes to 127.0.0.1, and the local key only to a listener that proved it holds it.
+        var proved: [String] = []
+        let c = try config(#"{"url": "http://localhost:8790", "token": "hub-shared"}"#, stored: { _ in nil },
+                           prove: { base, _ in proved.append(base.absoluteString); return false })
+        XCTAssertEqual(c.url.absoluteString, "http://127.0.0.1:8790")
+        XCTAssertEqual(c.token, "hub-shared")
+        XCTAssertEqual(proved, ["http://127.0.0.1:8790"])
+    }
+
+    func testTheLoopbackSetAndTheProofAgreeWithKeystorePy() {
+        for h in ["localhost", "LOCALHOST", "hub.localhost", "127.0.0.1", "127.1.2.3", "::1", "[::1]"] {
+            XCTAssertTrue(HubConfig.isLoopback(h), h)
+        }
+        for h in ["127.0.0.1.evil.example", "jerry.local", "192.168.1.2", "127.0.0", "localhost.evil.example", ""] {
+            XCTAssertFalse(HubConfig.isLoopback(h), h)
+        }
+        XCTAssertEqual(HubConfig.pinned(URL(string: "http://[::1]:8790/x")!).absoluteString, "http://127.0.0.1:8790/x")
+        // keystore.proof("lk-1", "0123456789abcdef" * 2), computed in Python
+        XCTAssertEqual(KeyStore.proof(key: "lk-1", nonce: "0123456789abcdef0123456789abcdef"),
+                       "40ad71683ce84b44dd3f95d5c2f520591be340facd18924ad18101fc4807d80c")
+        XCTAssertFalse(KeyStore.proven(base: URL(string: "http://127.0.0.1:9")!, key: "k"))  // nobody there
     }
 
     func testTheKeychainIsReadThroughSecurityWithTheKeyOnStdoutOnly() throws {
