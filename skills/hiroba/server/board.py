@@ -10,6 +10,7 @@
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
+  board.py key status|migrate|forget                        # where that key lives (the OS secret store), never the key
   board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
   board.py post FILE|- --platform P --title T [--as NAME] [--overwrite]   # post a card through the hub, with the key
   board.py metrics [--days 30] [--json]                     # wait times: card to click, click to pickup... (the reviewer's)
@@ -18,9 +19,9 @@ Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbo
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
 HIROBA_ROOT or ~/.config/hiroba/config.json, as serve.py reads it.
 
-Remote mode: with a url (HIROBA_URL, or "url" in config.json) and a token (HIROBA_TOKEN,
-or "token"), every command goes to that inbox over HTTP instead, so agents on other machines share
-the same board. The core functions take the root explicitly so serve.py serves them too: one
+Remote mode: with a url (HIROBA_URL, or "url" in config.json) and this machine's key (HIROBA_TOKEN, else the
+OS secret store, see keystore.py), every command goes to that inbox over HTTP instead, so agents on other machines
+share the same board. The core functions take the root explicitly so serve.py serves them too: one
 implementation for local agents (files) and remote ones (HTTP).
 """
 from __future__ import annotations
@@ -40,6 +41,7 @@ from pathlib import Path
 
 import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
+import keystore  # keystore.py next to this file: this machine's agent key, in the OS secret store
 import metricslog  # metricslog.py next to this file: wait-time metrics (ids and times only)
 
 
@@ -304,10 +306,18 @@ def held_msg(cur: dict) -> str:
 
 def remote() -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
-    another machine: every command goes over HTTP instead of touching local files."""
+    another machine: every command goes over HTTP instead of touching local files. The key: HIROBA_TOKEN, else
+    the secret store for that url, else a "token" left in config.json (keystore.lookup)."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
-    return url, os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
+    return url, keystore.lookup(url, cfg, _config_path())[0]
+
+
+def _same_machine(url: str) -> bool:
+    """A url naming this machine by its loopback address: the hub runs here, and needs no key from its own agents."""
+    import urllib.parse
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    return host == "localhost" or host == "::1" or host.startswith("127.")
 
 
 RETRY_FOR = 5.0
@@ -358,7 +368,11 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     except ValueError:
         data = raw.decode(errors="replace")
     if code == 401:
-        sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
+        cfg_url = remote()[0]
+        where = keystore.lookup(cfg_url, _config(), _config_path())[1]
+        sys.exit(f"the hub refused this machine's key ({keystore.describe(where, _config_path())}): "
+                 "`board.py key status` says where it lives; if the machine was revoked, the user pairs it again" if where
+                 else "the hub wants a key from this machine and it has none: the user pairs it with board.py pair")
     if code == 403 and data == "forbidden":  # the address check; other 403s explain themselves
         sys.exit("the inbox refused this machine's address: turn on Settings -> Machines -> Other machines, "
                  "and if the hub's config has allowed_ips, add this machine's address to it")
@@ -446,6 +460,37 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn", f"the drafts folder {root} doesn't exist yet", "it's created when the server starts")
     else:
         say("ok", f"remote mode: hub at {url}")
+    # Where the key lives. Never the key itself.
+    _, where = keystore.lookup("" if local else url, cfg, cfg_path)
+    keyless = False  # said already that there is no key: the probe's 401 below says nothing new
+    if local:
+        say("ok", "agent key: none needed on the hub's own machine" + (
+            f" (config.json's \"token\" is the hub's shared token)" if where == "config" else ""))
+    elif where in ("keychain", "secret-service", "env"):
+        say("ok", f"agent key: in {keystore.describe(where, cfg_path)}")
+    elif where == "key-file":
+        say("warn", f"agent key: in {keystore.describe(where, cfg_path)}, outside any secret store",
+            "board.py key migrate, once the machine has one" if keystore.backend() is None else "board.py key migrate")
+    elif where == "config":
+        if keystore.backend() is not None:
+            say("warn", f"agent key: in {cfg_path} as plain text", "move it into the secret store: board.py key migrate")
+        else:
+            say("warn" if not keystore.plaintext_config_ok() else "ok",
+                f"agent key: in {cfg_path} as plain text ({keystore.missing()})",
+                "" if keystore.plaintext_config_ok() else f"board.py key migrate --key-file, or set up a secret store")
+    elif _same_machine(url):
+        say("ok", "agent key: none needed, the hub is on this machine")
+    else:
+        b = keystore.backend()
+        err = ""
+        if b is not None:
+            try:
+                b.get(keystore.account(url))
+            except keystore.StoreError as e:
+                err = f" ({e})"
+        keyless = True
+        say("fail", f"agent key: none for {url}{err}",
+            f"the user pairs this machine: python3 {Path(__file__).resolve()} pair --url {url}  (and types the PIN in Settings -> Machines)")
     code, body = _probe(url, "/login", "")
     if code is None:
         say("fail", f"can't reach the hub at {url}: {body}",
@@ -456,7 +501,9 @@ def cmd_doctor(a, root: Path) -> None:
     say("ok" if code == 200 else "warn", f"hub answers ({code})")
     # /api/session checks the key and never writes; an unknown sid is a 404 behind a good key.
     code, body = _probe(url, "/api/session?sid=hiroba-doctor-probe", token)
-    if code in (401,):
+    if code == 401 and keyless:
+        pass
+    elif code in (401,):
         say("fail", "the hub refused this machine's key" if token else "no key for the hub",
             f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
     elif code == 403 and body.strip() == b"forbidden":
@@ -1090,6 +1137,11 @@ def cmd_pair(a, root: Path) -> None:
     if not url:
         sys.exit("pass --url http://<inbox host>:8790, the inbox to pair with")
     name = a.name or re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
+    # Where the key will go, settled before the hub is asked: an approved key that can't be kept is a wasted pairing.
+    if not a.key_file and keystore.backend() is None and not keystore.plaintext_config_ok():
+        sys.exit(f"Nowhere safe to keep this machine's key: {keystore.missing()}.\n"
+                 f"Fix that and run board.py pair again, or pass --key-file to keep it in "
+                 f"{keystore.key_file(_config_path())} (plain text, mode 600; board.py doctor will warn).")
     code, d = http("POST", "/api/pair/start", {"name": name}, url=url, token="")
     if code != 201:
         _fail(code, d)
@@ -1111,18 +1163,104 @@ def cmd_pair(a, root: Path) -> None:
             sys.exit(f"pairing {r['status']}")
         break
     cfgp = _config_path()
+    if keystore.backend() is None and not a.key_file:  # Windows, as before 0.24.0: the key in config.json
+        _config_edit(lambda cfg: cfg.update(url=url, token=r["token"]))
+        print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp} "
+              f"({keystore.missing()}: the key is in that file as plain text, mode 600)")
+    else:
+        try:
+            where = keystore.save(url, r["token"], cfgp, use_file=a.key_file)
+        except keystore.StoreError as e:
+            sys.exit(f"Paired, but the key couldn't be kept: {e}. Revoke {r['name']} in Settings -> Machines, "
+                     "fix that, and pair again.")
+        # The url, and no "token": the one config.json held was for this pairing's predecessor, and pair always replaced it.
+        _config_edit(lambda cfg: (cfg.update(url=url), cfg.pop("token", None)))
+        print(f"Paired as {r['name']}: saved the inbox url to {cfgp} and this machine's key to "
+              f"{keystore.describe(where, cfgp)}, under {keystore.account(url)}")
+    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
+        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
+
+
+def _config_edit(change) -> None:
+    """Rewrite config.json with change(cfg) applied: read just before the write, so a field another program set a
+    moment ago stays, written to a 0600 temporary file (never readable by others, even for a moment; UTF-8 with no
+    BOM) and moved over the old one in one step."""
+    cfgp = _config_path()
     cfg = _config()
-    cfg.update(url=url, token=r["token"])
+    change(cfg)
     cfgp.parent.mkdir(parents=True, exist_ok=True)
-    tmp = cfgp.with_name(cfgp.name + ".tmp")
-    # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
+    tmp = cfgp.with_name(f"{cfgp.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as h:
         json.dump(cfg, h, indent=1)
     os.replace(tmp, cfgp)
-    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}")
-    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
-        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
+
+
+def cmd_key(a, root: Path) -> None:
+    """Where this machine's agent key lives (never the key itself), and moving or removing it."""
+    cfgp = _config_path()
+    cfg = _config()
+    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    legacy = cfg.get("token") if isinstance(cfg.get("token"), str) and cfg.get("token") else ""
+    if a.key_cmd == "status":
+        key, where = keystore.lookup(url, cfg, cfgp)
+        if not url:
+            print("no hub url: the hub runs on this machine, and its own agents need no key")
+            if legacy:
+                print(f"{cfgp} has a \"token\": the hub's shared token, which serve.py reads there; it is not moved")
+            return
+        print(f"hub {url} (account {keystore.account(url)})")
+        b = keystore.backend()
+        print(f"secret store: {b.title if b else 'none (' + keystore.missing() + ')'}")
+        if b is not None:
+            try:
+                b.get(keystore.account(url))
+            except keystore.StoreError as e:
+                print(f"secret store error: {e}")
+        print(f"key: {keystore.describe(where, cfgp)}" if key else
+              ("key: none needed, the hub is on this machine" if _same_machine(url) else
+               "key: none: the user pairs this machine with board.py pair"))
+        if legacy and where != "config":
+            print(f"also: a \"token\" in {cfgp}, unused while the key above exists: board.py key migrate, or forget")
+        elif where == "config" and b is not None:
+            print("move it out of the plain file: board.py key migrate")
+        return
+    if not url:
+        sys.exit("no hub url: the hub runs on this machine and its own agents need no key. A \"token\" in "
+                 f"{cfgp} is the hub's shared token (serve.py reads it there): leave it")
+    if a.key_cmd == "migrate":
+        if not legacy:
+            k, where = keystore.stored(url, cfgp)
+            sys.exit(f"nothing to move: {cfgp} holds no \"token\"" + (f"; the key is in {keystore.describe(where, cfgp)}" if k else ""))
+        if _same_machine(url):
+            sys.exit(f"{url} is this machine: a \"token\" in {cfgp} may be the hub's own shared token (serve.py reads it "
+                     "there), so it stays. This machine's agents need no key for it.")
+        if not a.key_file and keystore.backend() is None:
+            sys.exit(f"Nowhere safe to move it: {keystore.missing()}. Fix that, or pass --key-file to keep it in "
+                     f"{keystore.key_file(cfgp)} (plain text, mode 600).")
+        held, where = keystore.stored(url, cfgp)
+        if held and held != legacy:
+            sys.exit(f"{keystore.describe(where, cfgp)} already holds a different key for {url}, the one board.py uses. "
+                     f"Remove \"token\" from {cfgp} by hand, or run board.py key forget first to move this one in.")
+        try:
+            where = keystore.save(url, legacy, cfgp, use_file=a.key_file)
+        except keystore.StoreError as e:
+            sys.exit(f"the key stays in {cfgp}: {e}")
+        # Only a token that is still the one just moved goes: a newer one written meanwhile stays for the next migrate.
+        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
+        print(f"moved the key for {url} from {cfgp} to {keystore.describe(where, cfgp)}")
+        return
+    try:  # forget
+        gone = keystore.forget(url, cfgp)
+    except keystore.StoreError as e:
+        sys.exit(str(e))
+    if legacy and not _same_machine(url):
+        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
+        gone.append("config")
+    print(f"removed the key for {url} from " + ", ".join(keystore.describe(g, cfgp) for g in gone) if gone else
+          f"no key for {url} was kept here")
+    if gone:
+        print("The hub still knows the machine: revoke it in Settings -> Machines to cut its key there too.")
 
 
 def _text(v: str | None) -> str | None:
@@ -1314,6 +1452,14 @@ def main() -> None:
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
+    p.add_argument("--key-file", action="store_true",
+                   help="keep the key in agent-keys.json next to config.json (plain text, mode 600), for a machine with no secret store")
+    k = sub.add_parser("key", help="where this machine's agent key lives (never the key), moving it out of config.json, removing it")
+    ks = k.add_subparsers(dest="key_cmd", required=True)
+    ks.add_parser("status", help="where the key for the hub lives: the Keychain, the Secret Service, a key file, config.json")
+    x = ks.add_parser("migrate", help="move a \"token\" out of config.json into the secret store")
+    x.add_argument("--key-file", action="store_true", help="into agent-keys.json instead (plain text, mode 600), with no secret store")
+    ks.add_parser("forget", help="remove the key for the hub from this machine")
     rf = sub.add_parser("ref", help="the shared reference: look up before asking, record what got settled")
     rs = rf.add_subparsers(dest="ref_cmd", required=True)
     x = rs.add_parser("search", help="ranked matches: kind/id, title, snippet")
@@ -1354,7 +1500,7 @@ def main() -> None:
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
-     "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref,
+     "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "key": cmd_key, "ref": cmd_ref,
      "metrics": cmd_metrics}[a.cmd](a, _root())
 
 

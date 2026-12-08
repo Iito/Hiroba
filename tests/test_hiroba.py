@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import hashlib
 import html
 import importlib
@@ -3755,7 +3756,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0)  # the board read is allowlist-only, like the page
         r = cli("status", "--as", "laptop-1", "--task", "x", HIROBA_TOKEN="wrong")
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("refused the token", r.stderr)
+        self.assertIn("refused this machine's key (HIROBA_TOKEN in the environment)", r.stderr)
         self.assertIn("can't reach the inbox", cli("list", HIROBA_URL="http://127.0.0.1:9").stderr)
         hook = ROOT / "hooks" / "session-heartbeat.sh"
         ev = json.dumps({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret",
@@ -4619,21 +4620,56 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("GET", f"/api/pair/poll?id={rid}", ip="10.0.0.21")[1], {"status": "expired"})
         self.assertEqual(self.jcall("POST", "/api/pair/start", {"name": "m25"}, ip="10.0.0.25")[0], 201)
 
-    def test_board_py_pair_saves_the_key_in_the_config_file(self):
-        url = self.live()
+    # board.py with a stand-in for the OS secret store: a JSON file playing the Keychain, so no test touches the real one.
+    FAKE_STORE = (
+        "import json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import keystore\n"
+        "class Fake:\n"
+        "    name, title = 'keychain', 'the macOS Keychain'\n"
+        "    def __init__(s, p): s.p = p\n"
+        "    def _d(s):\n"
+        "        try:\n"
+        "            return json.load(open(s.p))\n"
+        "        except (OSError, ValueError):\n"
+        "            return {}\n"
+        "    def get(s, a): return s._d().get(a, '')\n"
+        "    def set(s, a, k):\n"
+        "        d = s._d(); d[a] = k; json.dump(d, open(s.p, 'w'))\n"
+        "    def delete(s, a):\n"
+        "        d = s._d(); had = d.pop(a, None) is not None; json.dump(d, open(s.p, 'w')); return had\n"
+        "fake = Fake(sys.argv[2])\n"
+        "keystore.backend = lambda: fake\n"
+        "sys.argv = ['board.py'] + sys.argv[3:]\n"
+        "import board\n"
+        "board.main()\n")
+
+    def store_cli(self, store, *argv, env=None, check=True, popen=False):
+        """board.py with the fake store at `store` (None: no secret store at all, as on a headless Linux box)."""
+        cmd = [sys.executable, "-c", self.FAKE_STORE, str(SERVER), str(store), *argv] if store else \
+            [sys.executable, str(SERVER / "board.py"), *argv]
+        if popen:
+            return subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def client_env(self, cfg_data):
         cfg = self.tmp / "client" / "config.json"
-        cfg.parent.mkdir()
-        cfg.write_text(json.dumps({"root": "/somewhere"}))
-        env = {**os.environ, "HIROBA_CONFIG": str(cfg)}
-        env.pop("HIROBA_TOKEN", None)
-        env.pop("HIROBA_URL", None)
-        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac"],
-                             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cfg.parent.mkdir(exist_ok=True)
+        cfg.write_text(json.dumps(cfg_data))
+        env = {**os.environ, "HIROBA_CONFIG": str(cfg), "XDG_STATE_HOME": str(self.tmp / "client" / "state")}
+        for k in ("HIROBA_TOKEN", "HIROBA_URL", "CLAUDE_CODE_SESSION_ID", "HIROBA_SESSION"):
+            env.pop(k, None)
+        return cfg, env
+
+    def pair_cli(self, store, env, url, *extra):
+        p = self.store_cli(store, "pair", "--url", url, "--name", "cli-mac", *extra, env=env, popen=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         pin = None
         for _ in range(20):
-            line = p.stdout.readline()
-            m = re.search(r"\b(\d{3}-\d{3})\b", line)
+            m = re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline())
             if m:
                 pin = m.group(1)
                 break
@@ -4641,15 +4677,103 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin})[0], 200)
         out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, err)
-        self.assertIn("Paired as cli-mac", out)
+        return out
+
+    def test_board_py_pair_saves_the_key_in_the_secret_store_never_the_config_file(self):
+        url = self.live()
+        store = self.tmp / "client-keychain.json"
+        cfg, env = self.client_env({"root": "/somewhere", "token": "an-old-key"})
+        out = self.pair_cli(store, env, url)
+        self.assertIn(f"Paired as cli-mac: saved the inbox url to {cfg} and this machine's key to the macOS Keychain", out)
+        key = json.loads(store.read_text())[url]  # the account is the url
+        self.assertRegex(key, r"^[0-9a-f]{64}$")
+        self.assertNotIn(key, out)
         saved = json.loads(cfg.read_text())
-        self.assertEqual((saved["url"], saved["root"], len(saved["token"])), (url, "/somewhere", 64))
+        self.assertEqual(saved, {"root": "/somewhere", "url": url})  # the url, the other fields, and no key at all
         self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
         self.assertFalse(cfg.read_bytes().startswith(b"\xef\xbb\xbf"))
-        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "status", "--as", "cli-mac", "--task", "paired"],
-                           env=env, capture_output=True, text=True, timeout=20)
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.store_cli(store, "status", "--as", "cli-mac", "--task", "paired", env=env)
         self.assertEqual(json.loads((self.tmp / ".sessions" / "by-id" / f"{self.id_of('cli-mac')}.json").read_text())["task"], "paired")
+        # It is the store's key that goes out: with another one there, the hub refuses it.
+        store.write_text(json.dumps({url: "0" * 64}))
+        r = self.store_cli(store, "status", "--as", "cli-mac", "--task", "x", env=env, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused this machine's key (the macOS Keychain", r.stderr)
+        self.assertNotIn("0" * 64, r.stdout + r.stderr)
+
+    def test_board_py_pair_with_no_secret_store_refuses_before_asking_unless_told_to_use_a_key_file(self):
+        url = self.live()
+        cfg, env = self.client_env({})
+        env["HIROBA_KEYSTORE"] = "off"  # what a machine with no secret store gets from keystore.backend()
+        r = self.store_cli(None, "pair", "--url", url, env=env, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("Nowhere safe to keep this machine's key", r.stderr)
+        self.assertIn("--key-file", r.stderr)
+        self.assertEqual(self.s.PAIRS, {})  # the hub was never asked: no pairing wasted
+        self.assertEqual(json.loads(cfg.read_text()), {})
+        out = self.pair_cli(None, env, url, "--key-file")
+        kf = cfg.parent / "agent-keys.json"
+        self.assertIn(f"the key file {kf} (plain text, mode 600)", out)
+        self.assertEqual(kf.stat().st_mode & 0o777, 0o600)
+        self.assertRegex(json.loads(kf.read_text())["keys"][url], r"^[0-9a-f]{64}$")
+        self.assertEqual(json.loads(cfg.read_text()), {"url": url})
+        r = self.store_cli(None, "doctor", env=env, check=False)
+        self.assertRegex(r.stdout, r"warn  agent key: in the key file .*agent-keys\.json \(plain text, mode 600\), outside any secret store")
+        self.assertNotIn(json.loads(kf.read_text())["keys"][url], r.stdout + r.stderr)
+
+    def test_board_py_key_status_migrate_and_forget_never_print_the_key(self):
+        url = "http://jerry.invalid:8790"
+        store = self.tmp / "client-keychain.json"
+        cfg, env = self.client_env({"url": url + "/", "token": "legacy-key-123", "root": "/r"})
+        out = self.store_cli(store, "key", "status", env=env).stdout
+        self.assertIn(f"hub {url} (account {url})", out)
+        self.assertIn(f"key: {cfg} as plain text", out)
+        self.assertIn("board.py key migrate", out)
+        r = self.store_cli(store, "doctor", env=env, check=False)
+        self.assertIn(f"warn  agent key: in {cfg} as plain text", r.stdout)
+        # migrate: into the store, out of the file, the other fields kept
+        self.assertEqual(self.store_cli(store, "key", "migrate", env=env).stdout.strip(),
+                         f"moved the key for {url} from {cfg} to the macOS Keychain (service dev.hiroba.agent-key)")
+        self.assertEqual(json.loads(store.read_text()), {url: "legacy-key-123"})
+        self.assertEqual(json.loads(cfg.read_text()), {"url": url + "/", "root": "/r"})
+        self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+        self.assertIn("key: the macOS Keychain", self.store_cli(store, "key", "status", env=env).stdout)
+        self.assertIn("nothing to move", self.store_cli(store, "key", "migrate", env=env, check=False).stderr)
+        # A different key in the file than in the store: the store's is the one in use, so nothing is overwritten.
+        cfg.write_text(json.dumps({"url": url, "token": "other-key-456"}))
+        r = self.store_cli(store, "key", "migrate", env=env, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("already holds a different key", r.stderr)
+        self.assertEqual(json.loads(store.read_text()), {url: "legacy-key-123"})
+        # forget: from the store and the file
+        out = self.store_cli(store, "key", "forget", env=env).stdout
+        self.assertIn(f"removed the key for {url} from the macOS Keychain", out)
+        self.assertIn("revoke it in Settings -> Machines", out)
+        self.assertEqual(json.loads(store.read_text()), {})
+        self.assertEqual(json.loads(cfg.read_text()), {"url": url})
+        self.assertIn("key: none", self.store_cli(store, "key", "status", env=env).stdout)
+        # doctor: a hub on another machine and no key anywhere is a failure, said once (the hub's 401 adds nothing)
+        r = self.store_cli(store, "doctor", env=env, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(f"fail  agent key: none for {url}", r.stdout)
+        board, out = self.s.board, io.StringIO()
+        probe = lambda u, path, token, timeout=5: (401, b"unauthorized") if path.startswith("/api/session") else (200, b"")
+        with mock.patch.dict(os.environ, {"HIROBA_CONFIG": str(cfg)}), mock.patch.object(board, "_probe", probe), \
+                contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            board.keystore._cache.clear()
+            board.cmd_doctor(None, self.tmp)
+        self.assertEqual(out.getvalue().count("fail  "), 1, out.getvalue())
+        for r in [r] + [self.store_cli(store, "key", c, env=env, check=False) for c in ("status", "migrate", "forget")]:
+            for secret in ("legacy-key-123", "other-key-456"):
+                self.assertNotIn(secret, r.stdout + r.stderr)
+        # On the hub's own machine (no url) a "token" is the hub's shared token: never moved or removed.
+        cfg.write_text(json.dumps({"token": "hub-shared", "port": 8790}))
+        self.assertIn("its own agents need no key", self.store_cli(store, "key", "status", env=env).stdout)
+        for c in ("migrate", "forget"):
+            self.assertIn("leave it", self.store_cli(store, "key", c, env=env, check=False).stderr)
+        cfg.write_text(json.dumps({"url": "http://127.0.0.1:8790", "token": "hub-shared"}))
+        self.assertIn("is this machine", self.store_cli(store, "key", "migrate", env=env, check=False).stderr)
+        self.assertEqual(json.loads(cfg.read_text())["token"], "hub-shared")
 
     def test_task_statuses_go_away_with_their_session(self):
         now = int(time.time())
