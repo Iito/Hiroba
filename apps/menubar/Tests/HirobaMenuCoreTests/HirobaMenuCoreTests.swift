@@ -48,7 +48,9 @@ final class HirobaMenuCoreTests: XCTestCase {
         XCTAssertEqual(try config(text).token, "old")  // nothing kept: a token left in config.json, as before 0.24.0
         // This Mac's own hub: its local agent key, never the Keychain; a token left in the file until there is one.
         asked = []
-        XCTAssertEqual(try config(#"{"port": 8790, "token": "hub-shared"}"#, stored: keychain).token, "hub-shared")
+        // no local key to prove with: no key at all (the config's token is the hub's own shared token here)
+        XCTAssertEqual(try config(#"{"port": 8790, "token": "hub-shared"}"#, stored: keychain).token, "")
+        XCTAssertEqual(try config(#"{"port": 8790}"#, environment: ["HIROBA_TOKEN": "env"], stored: keychain).token, "env")
         let lk = dir.appendingPathComponent(".review/local-agent")
         try FileManager.default.createDirectory(at: lk, withIntermediateDirectories: true)
         try "lk-1\n".write(to: lk.appendingPathComponent("key"), atomically: true, encoding: .utf8)
@@ -61,8 +63,23 @@ final class HirobaMenuCoreTests: XCTestCase {
         let c = try config(#"{"url": "http://localhost:8790", "token": "hub-shared"}"#, stored: { _ in nil },
                            prove: { base, _ in proved.append(base.absoluteString); return false })
         XCTAssertEqual(c.url.absoluteString, "http://127.0.0.1:8790")
-        XCTAssertEqual(c.token, "hub-shared")
+        XCTAssertEqual(c.token, "")  // no proof, no key: not the local key, not the config's token
+        XCTAssertEqual(try config(#"{"url": "http://localhost:8790"}"#, environment: ["HIROBA_TOKEN": "env"],
+                                  prove: { _, _ in false }).token, "")
         XCTAssertEqual(proved, ["http://127.0.0.1:8790"])
+    }
+
+    func testAConnectionErrorForgetsTheProofAndThisMacsHubIsReachedWithNoProxy() async {
+        let base = URL(string: "http://127.0.0.1:9")!
+        KeyStore.remember(base: base, key: "k", ok: true)
+        XCTAssertTrue(KeyStore.isProven(base: base, key: "k"))
+        let r = await Client.fetch(HubConfig(url: base, token: "k", local: true))
+        guard case .failure(.unreachable) = r else { return XCTFail("\(r)") }
+        XCTAssertFalse(KeyStore.isProven(base: base, key: "k"))  // asked again before the next key
+        XCTAssertEqual(Client.direct.configuration.connectionProxyDictionary?.count, 0)
+        // and a yes is never reused, error or not: the listener is asked again (here nobody answers)
+        KeyStore.remember(base: base, key: "k", ok: true)
+        XCTAssertFalse(KeyStore.proven(base: base, key: "k"))
     }
 
     func testTheLoopbackSetAndTheProofAgreeWithKeystorePy() {

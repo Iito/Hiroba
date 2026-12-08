@@ -304,7 +304,8 @@ _proven: dict = {}  # (base, key) -> bool, for this process only
 
 def proven(base: str, key: str, timeout: float = READ_TIMEOUT) -> bool:
     """Whether whatever answers at `base` holds the local agent key, asked before the key is sent: a program squatting
-    on the hub's port while the hub is down can't answer. Once per process and hub."""
+    on the hub's port while the hub is down can't answer. The answer stands until forget_proof(), which board.py and
+    the hooks call before each request (and after a connection error), so every keyed request follows a fresh proof."""
     import hmac
     import secrets
     import urllib.request
@@ -352,24 +353,53 @@ def drop_local() -> None:
 
 
 def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
-    """(key, where): where this process's key for the hub at `url` comes from. `url` is "" for the hub on this
-    machine with no url set. `where` is "env", "keychain", "secret-service", "key-file", "local-key", "config" or ""
-    (no key)."""
+    """(key, where): what this process sends the hub at `url`, and where it came from. `where` is "env", "keychain",
+    "secret-service", "key-file", "local-key", "config", "unproven" (the listener on this machine didn't prove it
+    holds the local key: nothing is sent) or "" (no key).
+
+    For the hub on this machine (no url, or a loopback one) a key goes only to a listener that proved it holds the
+    local agent key, since anything may listen on a loopback port: the local key, or HIROBA_TOKEN when it is set.
+    HIROBA_TOKEN is still sent when this process can't read a local key (nothing to prove with): the user chose it.
+    What pair kept and a "token" in config.json are never sent there; for this machine's hub that "token" is the
+    hub's own shared token. For a hub elsewhere: HIROBA_TOKEN, the store, the key file, config.json's token."""
     env = os.environ.get("HIROBA_TOKEN")
+    if here(url):
+        k = local_key(cfg)
+        if not k:
+            return (env, "env") if env else ("", "")
+        if not proven(hub_base(url, cfg), k):
+            # The hub may have rotated its key since this process read the file: read it again, once.
+            _local.pop(local_key_file(cfg), None)
+            fresh = local_key(cfg)
+            if not fresh or fresh == k or not proven(hub_base(url, cfg), fresh):
+                return "", "unproven"
+            k = fresh
+        return (env, "env") if env else (k, "local-key")
     if env:
         return env, "env"
-    if here(url):  # the hub on this machine: its local agent key first, once the hub has proven it holds it
-        k = local_key(cfg)
-        if k and proven(hub_base(url, cfg), k):
-            return k, "local-key"
-    if url:  # a hub elsewhere, or one here with no local key readable: what pair kept
-        k, where = stored(url, cfg_path)
-        if k:
-            return k, where
+    k, where = stored(url, cfg_path)
+    if k:
+        return k, where
     tok = cfg.get("token") if isinstance(cfg, dict) else None
     if isinstance(tok, str) and tok:
         return tok, "config"
     return "", ""
+
+
+def forget_proof(base: str = "") -> None:
+    """Forget a proven listener (all of them with no base) after a connection error: the hub may have stopped and
+    something else taken its port, so the next keyed request proves again."""
+    for k in [k for k in _proven if not base or k[0] == base]:
+        _proven.pop(k, None)
+
+
+def no_proxy_opener(url: str):
+    """urllib's opener for `url`: straight there, ignoring HTTP(S)_PROXY, for a hub on this machine (a proxy would
+    see the key); the default one, proxies and all, for a hub elsewhere."""
+    import urllib.request
+    if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") or here(url):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener()
 
 
 def save(url: str, key: str, cfg_path: Path, use_file: bool = False) -> str:
@@ -445,4 +475,5 @@ def describe(where: str, cfg_path: Path | None = None) -> str:
             "secret-service": f"the Secret Service (service {SERVICE})",
             "key-file": f"the key file {key_file(cfg_path) if cfg_path else KEY_FILE} (plain text, mode 600)",
             "local-key": "the hub's local agent key (<root>/.review/local-agent/key, readable by the hub's user only)",
+            "unproven": "nothing: the listener on this machine's hub port didn't prove it holds the local agent key",
             "config": f"{cfg_path or 'config.json'} as plain text"}.get(where, "nowhere")

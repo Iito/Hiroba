@@ -49,11 +49,20 @@ public enum Client {
         return .success(s)
     }
 
-    public static func fetch(_ config: HubConfig, session: URLSession = .shared) async -> Result<Summary, FetchError> {
+    /// This Mac's hub straight, never through a proxy (it would see the key); a hub elsewhere as the system says.
+    static let direct: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.connectionProxyDictionary = [:]
+        return URLSession(configuration: c)
+    }()
+
+    public static func fetch(_ config: HubConfig, session: URLSession? = nil) async -> Result<Summary, FetchError> {
         do {
-            let (data, resp) = try await session.data(for: request(config))
+            let (data, resp) = try await (session ?? (config.local ? direct : .shared)).data(for: request(config))
             return decode(status: (resp as? HTTPURLResponse)?.statusCode ?? 0, body: data)
         } catch {
+            // Whatever listened may be gone (a hub restart): it proves again before the next key goes there.
+            KeyStore.forgetProofs()
             return .failure(.unreachable(error.localizedDescription))
         }
     }

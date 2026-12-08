@@ -270,11 +270,38 @@ def _hub() -> tuple:
         if str(SERVER) not in sys.path:
             sys.path.insert(0, str(SERVER))
         import keystore
+        keystore.forget_proof()  # proven anew for every request: the hub may have stopped since the last one
         key = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser())[0]
         url = keystore.pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
     except Exception:
         key = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
     return url, key
+
+
+def _forget_proof() -> None:
+    try:
+        import keystore
+        keystore.forget_proof()
+    except Exception:
+        pass
+
+
+def _open(req, timeout: float):
+    """Send a request to the hub: straight to a hub on this machine, never through HTTP(S)_PROXY, and after a
+    connection error the listener proves again before the next key goes to it (keystore.forget_proof)."""
+    try:
+        if str(SERVER) not in sys.path:
+            sys.path.insert(0, str(SERVER))
+        import keystore
+    except Exception:
+        return urllib.request.urlopen(req, timeout=timeout)
+    try:
+        return keystore.no_proxy_opener(req.full_url).open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        keystore.forget_proof()
+        raise
 
 
 def _post_session(body: dict, timeout: float = 3.0):
@@ -284,7 +311,7 @@ def _post_session(body: dict, timeout: float = 3.0):
     req = urllib.request.Request(url + "/api/session", data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             d = json.loads(r.read())
         # The id and name go into the agent's prompt and into commands it is told to run, so only
         # what the hub could have issued is taken: an id of ids.py's shape, a name as agent_name makes it.
@@ -292,6 +319,7 @@ def _post_session(body: dict, timeout: float = 3.0):
             return None
         return {**d, "name": norm(d.get("name"))}
     except (OSError, ValueError):
+        _forget_proof()  # whatever listened may be gone: prove again before the next key
         return None
 
 
@@ -309,12 +337,13 @@ def ask(name: str, timeout: float, alts=()):
                                 "mafter": _cursor(name, "inbox", 0, alts)})
     req = urllib.request.Request(url + "/api/signal?" + q, headers={"Authorization": "Bearer " + token})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             d = json.loads(r.read())
         return d if isinstance(d, dict) and isinstance(d.get("cursor"), dict) else "the inbox sent an answer I can't read"
     except urllib.error.HTTPError as e:
         return "the inbox refused this machine's key" if e.code in (401, 403) else "the inbox answered %d" % e.code
     except (OSError, ValueError):
+        _forget_proof()  # whatever listened may be gone: prove again before the next key
         return "the inbox can't be reached"
 
 
@@ -510,14 +539,16 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
     while True:
         after, mafter = _cursor(who, "clicks", -1, alts), _cursor(who, "inbox", 0, alts)
         q = urllib.parse.urlencode({"as": who, "after": after, "mafter": mafter, "timeout": 25, "wake": 1, "msgs": 1})
+        url, token = _hub()  # proven once per process, again after a connection error
         req = urllib.request.Request(url + "/api/wait?" + q, headers={"Authorization": "Bearer " + token})
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
+            with _open(req, 60) as r:
                 d = json.loads(r.read())
             if fails >= FAILS_BEFORE_NOTICE:
                 print("hiroba watch: the inbox answers again", file=sys.stderr, flush=True)
             fails = 0
         except (OSError, ValueError) as e:
+            _forget_proof()  # whatever listened may be gone: prove again before the next key
             fails += 1
             if fails == FAILS_BEFORE_NOTICE:  # said once, never silently: a service manager's log shows it
                 print("hiroba watch: NOT delivering to \"%s\": %s" % (ident, getattr(e, "reason", e)), file=sys.stderr, flush=True)

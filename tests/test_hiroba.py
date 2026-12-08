@@ -3614,6 +3614,27 @@ class HirobaTest(unittest.TestCase):
 
     # ---------- agent hub: presence and claims over HTTP ----------
 
+    def elsewhere(self):
+        """A real server reached by this machine's LAN address, not loopback: a hub on "another machine" to a client
+        (since 0.24.0 a loopback hub gets only the local agent key, after a proof). Skips with no LAN address."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+                u.connect(("192.0.2.1", 9))  # no packet is sent: this only picks the address a route would use
+                lan = u.getsockname()[0]
+        except OSError:
+            lan = ""
+        if not lan or lan.startswith("127.") or lan == "0.0.0.0":
+            self.skipTest("this machine has no LAN address")
+
+        class Quiet(self.s.Handler):
+            def log_message(h, *a):
+                pass
+        srv = self.s.ThreadingHTTPServer(("0.0.0.0", 0), Quiet)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return f"http://{lan}:{srv.server_address[1]}"
+
     def live(self, port=0):
         """A real server on a free port, for tests that drive it the way another machine would."""
         class Quiet(self.s.Handler):
@@ -3802,7 +3823,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_the_heartbeat_sends_the_key_board_py_pair_kept_not_a_config_token(self):
         self.s.config.TOKEN = "secret-abc"
-        url = self.live()
+        url = self.elsewhere()
         env = self.beat_env(url)
         del env["HIROBA_TOKEN"]
         cfg = Path(env["HIROBA_CONFIG"])
@@ -4683,7 +4704,7 @@ class HirobaTest(unittest.TestCase):
         return out
 
     def test_board_py_pair_saves_the_key_in_the_secret_store_never_the_config_file(self):
-        url = self.live()
+        url = self.elsewhere()
         store = self.tmp / "client-keychain.json"
         cfg, env = self.client_env({"root": "/somewhere"})
         out = self.pair_cli(store, env, url)
@@ -4706,7 +4727,7 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("0" * 64, r.stdout + r.stderr)
 
     def test_board_py_pair_checks_the_store_works_and_never_takes_the_hubs_own_token(self):
-        url = self.live()
+        url = self.elsewhere()
         store = self.tmp / "client-keychain.json"
         cfg, env = self.client_env({})
         # A store that refuses a write (a locked keyring) is found out before the hub is asked: no pairing is wasted.
@@ -4720,7 +4741,7 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads(cfg.read_text()), {"trusted_proxies": ["172.17.0.2"], "token": "hub-shared", "url": url})
 
     def test_board_py_pair_with_no_secret_store_refuses_before_asking_unless_told_to_use_a_key_file(self):
-        url = self.live()
+        url = self.elsewhere()
         cfg, env = self.client_env({})
         env["HIROBA_KEYSTORE"] = "off"  # what a machine with no secret store gets from keystore.backend()
         r = self.store_cli(None, "pair", "--url", url, env=env, check=False)
@@ -6115,7 +6136,7 @@ class HirobaTest(unittest.TestCase):
 
     def test_doctor_says_what_is_wrong_and_never_prints_the_key(self):
         self.s.config.TOKEN = "secret-abc"
-        url = self.live()
+        url = self.elsewhere()
         cfg = self.tmp / "doc" / "config.json"
         cfg.parent.mkdir()
         cfg.write_text(json.dumps({"url": url, "token": "secret-abc"}))
@@ -7715,24 +7736,135 @@ class HirobaTest(unittest.TestCase):
             self.addCleanup(srv6.shutdown)
         except OSError:
             srv6 = None
-        cfg, env = self.client_env({"port": port, "url": f"http://localhost:{port}"})
+        # config.json also holds the hub's shared token: it must not go to the squatter either (no proof, no key)
+        cfg, env = self.client_env({"port": port, "url": f"http://localhost:{port}", "token": "hub-shared-token"})
         env.update(HIROBA_ROOT=str(self.tmp))
         self.store_cli(None, "send", "--as", "a", "--to", "b", "hi", env=env, check=False)
         self.store_cli(None, "join", env=env, check=False)
         self.assertTrue(got)
-        self.assertFalse([g for g in got if g[1] and lk in g[1]], got)  # the squatter got no key
+        self.assertFalse([g for g in got if g[1] and (lk in g[1] or "hub-shared-token" in g[1])], got)  # no key at all
         self.assertTrue(all(p.startswith("/api/") for p, _ in got))
         # The hooks: the heartbeat at session start and wake-hook.py's calls.
         hook = ROOT / "hooks" / "session-heartbeat.py"
         subprocess.run([sys.executable, str(hook)], env={**env, "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}, capture_output=True,
                        text=True, timeout=20, input=json.dumps({"session_id": "sq1", "hook_event_name": "SessionStart", "cwd": "/tmp"}))
-        self.assertFalse([g for g in got if g[1] and lk in g[1]], got)
+        self.assertFalse([g for g in got if g[1] and (lk in g[1] or "hub-shared-token" in g[1])], got)
         if srv6 is not None:
             self.assertEqual(v6, [])  # nothing went to ::1: board.py and the hooks send to 127.0.0.1
         # The url is pinned to 127.0.0.1 whatever loopback name it gives.
         for u in ("http://localhost:8790", "http://[::1]:8790/", "http://hub.localhost:8790", "http://127.0.0.2:8790/x"):
             self.assertTrue(self.s.board.keystore.pin(u).startswith("http://127.0.0.1:8790"), u)
         self.assertEqual(self.s.board.keystore.pin("http://jerry.local:8790"), "http://jerry.local:8790")
+
+    def stand_in(self, key, label, record, port=0, prove=True):
+        """A listener on 127.0.0.1 recording (label, path, Authorization): the hub's stand-in when it answers the proof
+        for `key`, a squatter when not. srv.who = [label, prove] can be changed while it runs: another program on the
+        same port, with no connection error for the client to see."""
+        who = [label, prove]
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):
+                u = urllib.parse.urlsplit(h.path)
+                record.append((who[0], u.path, h.headers.get("Authorization") or ""))
+                if u.path == "/api/local-proof":
+                    nonce = urllib.parse.parse_qs(u.query)["nonce"][0]
+                    body = {"proof": self.s.board.keystore.proof(key, nonce) if who[1] else "0" * 64}
+                else:
+                    time.sleep(0.2)
+                    body = {"lines": 0, "clicks": [], "messages": [], "msg_lines": 0, "id": "k7q2", "name": "x"}
+                raw = json.dumps(body).encode()
+                h.send_response(200)
+                h.send_header("Content-Type", "application/json")
+                h.send_header("Content-Length", str(len(raw)))
+                h.end_headers()
+                h.wfile.write(raw)
+            do_POST = do_GET
+
+            def log_message(h, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+        srv.who = who
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        return srv
+
+    def test_every_keyed_request_follows_a_fresh_proof_even_with_no_error_in_between(self):
+        # A long poll ends normally, the hub is gone, and the next connection reaches another program: no error is ever
+        # seen. Each request proves the listener anew, so the new one gets no key.
+        key = "e" * 64
+        (self.tmp / ".review" / "local-agent").mkdir(parents=True)
+        (self.tmp / ".review" / "local-agent" / "key").write_text(key)
+        hits = []
+        srv = self.stand_in(key, "hub", hits)
+        self.addCleanup(srv.shutdown)
+        cfg, env = self.client_env({"port": srv.server_address[1]})
+        env.update(HIROBA_ROOT=str(self.tmp))
+        p = self.store_cli(None, "wait", "--clicks-only", "--timeout", "3", env=env, popen=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        deadline = time.time() + 10
+        while not any(h[0] == "hub" and h[1] == "/api/wait" for h in hits) and time.time() < deadline:
+            time.sleep(0.05)
+        srv.who[:] = ["squatter", False]
+        p.communicate(timeout=30)
+        self.assertTrue([h for h in hits if h[0] == "hub" and key in h[2]], hits)
+        self.assertTrue([h for h in hits if h[0] == "squatter" and h[1] == "/api/wait"], hits)
+        self.assertFalse([h for h in hits if h[0] == "squatter" and key in h[2]], hits)
+
+    def test_a_connection_error_forgets_the_proof(self):
+        keystore = self.s.board.keystore
+        keystore._proven[("http://127.0.0.1:9", "k")] = True
+        self.assertEqual(self.s.board.http("GET", "/api/board", url="http://127.0.0.1:9", token="x", fatal=False)[0], None)
+        self.assertEqual(keystore._proven, {})
+
+    def test_after_the_hub_goes_away_a_long_poll_proves_again_before_the_key_goes_out(self):
+        # board.py wait proves the hub, the hub stops (an update, a crash), a squatter takes the port: the poll's
+        # connection error forgets the proof, the squatter can't give a new one, and gets no key.
+        key = "e" * 64
+        (self.tmp / ".review" / "local-agent").mkdir(parents=True)
+        (self.tmp / ".review" / "local-agent" / "key").write_text(key)
+        hits = []
+        hub = self.stand_in(key, "hub", hits)
+        port = hub.server_address[1]
+        cfg, env = self.client_env({"port": port})
+        env.update(HIROBA_ROOT=str(self.tmp))
+        p = self.store_cli(None, "wait", "--clicks-only", "--timeout", "5", env=env, popen=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        deadline = time.time() + 10
+        while not any(h[0] == "hub" and h[1] == "/api/wait" for h in hits) and time.time() < deadline:
+            time.sleep(0.05)
+        hub.shutdown()
+        hub.server_close()
+        squat = self.stand_in(key, "squatter", hits, port=port, prove=False)
+        self.addCleanup(squat.shutdown)
+        p.communicate(timeout=30)
+        self.assertTrue([h for h in hits if h[0] == "hub" and key in h[2]], hits)  # the proven hub got it
+        self.assertTrue([h for h in hits if h[0] == "squatter"], hits)  # the poll did reach the squatter...
+        self.assertFalse([h for h in hits if h[0] == "squatter" and key in h[2]], hits)  # ...with no key
+
+    def test_requests_to_this_machines_hub_never_go_through_a_proxy(self):
+        key = "e" * 64
+        (self.tmp / ".review" / "local-agent").mkdir(parents=True)
+        (self.tmp / ".review" / "local-agent" / "key").write_text(key)
+        hits = []
+        hub = self.stand_in(key, "hub", hits)
+        self.addCleanup(hub.shutdown)
+        proxy = self.stand_in(key, "PROXY", hits, prove=False)
+        self.addCleanup(proxy.shutdown)
+        port, pport = hub.server_address[1], proxy.server_address[1]
+        cfg, env = self.client_env({"url": f"http://localhost:{port}"})
+        via = f"http://127.0.0.1:{pport}"
+        env.update(HIROBA_ROOT=str(self.tmp), HTTP_PROXY=via, http_proxy=via, HTTPS_PROXY=via, https_proxy=via, ALL_PROXY=via)
+        env.pop("NO_PROXY", None)
+        env.pop("no_proxy", None)
+        self.store_cli(None, "send", "--as", "a", "--to", "b", "hi", env=env, check=False)
+        self.store_cli(None, "doctor", env=env, check=False)
+        hook = ROOT / "hooks" / "session-heartbeat.py"
+        for event in ("SessionStart", "UserPromptSubmit"):
+            subprocess.run([sys.executable, str(hook)], env={**env, "CLAUDE_CONFIG_DIR": str(self.tmp / "cc")}, capture_output=True,
+                           text=True, timeout=20, input=json.dumps({"session_id": "px1", "hook_event_name": event, "cwd": "/tmp"}))
+        time.sleep(0.5)  # the heartbeat's report goes in the background
+        self.assertTrue([h for h in hits if h[0] == "hub" and key in h[2]], hits)
+        self.assertEqual([h for h in hits if h[0] == "PROXY"], [])
 
     def test_serve_py_local_key_rotate_writes_a_new_key_and_never_prints_it(self):
         cfg = self.tmp / "hub.json"
@@ -10999,15 +11131,25 @@ class KeystoreTest(unittest.TestCase):
         self.assertFalse(self.ks.here("http://127.0.0.1.evil.example"))
         lk.unlink()
         self.ks.drop_local()
-        self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("stored-1", "keychain"))  # none here: what pair kept
-        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("legacy", "config"))
+        # No local key here to prove with: nothing, not what pair kept nor config.json's token (the hub's own shared
+        # token on its machine); HIROBA_TOKEN, which the user set, still goes.
+        self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("", ""))
+        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("", ""))
+        with mock.patch.dict(os.environ, {"HIROBA_TOKEN": "env-1"}):
+            self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("env-1", "env"))
         self.assertEqual(set(proved), {"http://127.0.0.1:8790"})  # asked of 127.0.0.1, whatever loopback name the url had
         p.stop()
         # A listener that can't prove it holds the key never gets it: the lookup goes on to what pair kept.
         lk.write_text("local-1\n")
         self.ks.drop_local()
         with mock.patch.object(self.ks, "proven", lambda base, key: False):
-            self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("stored-1", "keychain"))
+            # a failed proof sends no key at all: not the local key, the store's, config.json's, nor HIROBA_TOKEN
+            self.assertEqual(self.ks.lookup("http://127.0.0.1:8790", cfg, self.cfg), ("", "unproven"))
+            self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("", "unproven"))
+            with mock.patch.dict(os.environ, {"HIROBA_TOKEN": "env-1"}):
+                self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("", "unproven"))
+        with mock.patch.object(self.ks, "proven", lambda base, key: True), mock.patch.dict(os.environ, {"HIROBA_TOKEN": "env-1"}):
+            self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("env-1", "env"))  # proven: the user's choice goes
 
     def test_the_loopback_set_is_the_one_every_client_uses_and_goes_to_127_0_0_1(self):
         for u in ("http://localhost:1", "http://LOCALHOST:1", "http://hub.localhost:1", "http://127.0.0.1:1",
@@ -11100,7 +11242,7 @@ class KeystoreTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"HIROBA_TOKEN": "from-env"}):
             self.assertEqual(self.ks.lookup(url, cfg, self.cfg), ("from-env", "env"))
         self.calls.clear()
-        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("from-config", "config"))  # the hub here: no store read
+        self.assertEqual(self.ks.lookup("", cfg, self.cfg), ("", ""))  # the hub here: no store read, no config token
         self.assertEqual(self.calls, [])
         # Saving to the store leaves no plain copy behind in the key file.
         self.assertEqual(self.ks.save(url, "newer", self.cfg), "keychain")

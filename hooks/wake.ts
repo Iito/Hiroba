@@ -222,18 +222,28 @@ const proofs = new Map<string, { ok: boolean; at: number }>();
 
 /**
  * Whether whatever answers at `url` holds the local agent key, asked before the key is sent: a program squatting on
- * the hub's port while the hub is down can't answer. A yes stands for the module's life; a no is asked again after a
+ * the hub's port while the hub is down can't answer. Asked at every check (a yes is never reused); a no stands for a
  * minute (the hub may start). The question carries no key.
  */
 const proven = async ($: EngineInterface, url: string, key: string): Promise<boolean> => {
   const id = `${url} ${key}`;
   const known = proofs.get(id);
-  if (known !== undefined && (known.ok || Date.now() - known.at < KEY_TTL_MS)) return known.ok;
+  // A no stands for a minute; a yes is never reused: the hub may have stopped since, and something else taken its
+  // port, with no error seen here. Each check proves again before the key goes out.
+  if (known !== undefined && !known.ok && Date.now() - known.at < KEY_TTL_MS) return false;
   const nonce = hex(crypto.getRandomValues(new Uint8Array(16)).buffer as ArrayBuffer);
   let ok = false;
   try {
-    const got = await $.http.fetch(`${url}/api/local-proof?nonce=${nonce}`, {});
-    const proof: unknown = got.ok ? (JSON.parse(got.text) as Record<string, unknown>)["proof"] : undefined;
+    const ask = `${url}/api/local-proof?nonce=${nonce}`;
+    let text = "";
+    if (await bypassProxy($, url)) {
+      const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
+      text = run.exitCode === 0 ? run.stdout : "";
+    } else {
+      const got = await $.http.fetch(ask, {});
+      text = got.ok ? got.text : "";
+    }
+    const proof: unknown = text !== "" ? (JSON.parse(text) as Record<string, unknown>)["proof"] : undefined;
     const want = await localProof(key, nonce);
     ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
   } catch {
@@ -262,9 +272,13 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   // every check, so a rotation is picked up at the next one), else a token left in config.json.
   const isHere = configured === "" || isLoopback(configured);
   const root = (await $.env.get("HIROBA_ROOT")) || (typeof parsed["root"] === "string" ? parsed["root"] : "") || `${home}/Documents/drafts`;
+  // keystore.lookup(): for this machine's hub a key goes only to a listener that proved it holds the local key (the
+  // local key, or HIROBA_TOKEN when set); HIROBA_TOKEN goes unproven only when there is no local key to prove with.
+  // What pair kept and config.json's token never go there.
   const read = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
-  const local = read !== "" && env === "" && (await proven($, url, read)) ? read : "";
-  const token = env !== "" ? env : (local || (configured !== "" ? await storedKey($, configured, file) : "") || legacy);
+  const token = isHere
+    ? (read === "" ? env : (await proven($, url, read)) ? (env !== "" ? env : read) : "")
+    : (env !== "" ? env : (await storedKey($, configured, file)) || legacy);
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "";
   return { url, token, isGuess };
@@ -512,10 +526,11 @@ const getHub = async (
   url: string,
   token: string,
 ): Promise<{ status: number; ok: boolean; text: string }> => {
-  if (!live.viaCurl) {
+  if (!live.viaCurl && !(await bypassProxy($, url))) {
     try {
       return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     } catch (first) {
+      proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
       const got = await viaCurl($, live, url, token).catch(() => null);
       if (got === null) throw first;
       live.viaCurl = true;
@@ -525,6 +540,24 @@ const getHub = async (
   return viaCurl($, live, url, token);
 };
 
+/** A proxy in the environment, and a url on this machine: go by curl --noproxy, so the proxy never sees the key. */
+const bypassProxy = async ($: EngineInterface, url: string): Promise<boolean> => {
+  if (!isLoopback(url)) return false;
+  // each name spelled out: the engine lists the variables a module reads
+  const set = [
+    await $.env.get("HTTP_PROXY"),
+    await $.env.get("http_proxy"),
+    await $.env.get("HTTPS_PROXY"),
+    await $.env.get("https_proxy"),
+    await $.env.get("ALL_PROXY"),
+    await $.env.get("all_proxy"),
+  ];
+  return set.some((v) => (v ?? "") !== "");
+};
+
+/** curl's --noproxy '*' for a url on this machine: HTTP(S)_PROXY never sees the local key. */
+const noProxy = (url: string): string[] => (isLoopback(url) ? ["--noproxy", "*"] : []);
+
 const viaCurl = async (
   $: EngineInterface,
   live: Live,
@@ -533,12 +566,15 @@ const viaCurl = async (
 ): Promise<{ status: number; ok: boolean; text: string }> => {
   const quoted = token.replace(/[\\"]/g, "");
   const run = await $.process.run(
-    ["/usr/bin/curl", "-sS", "--max-time", String(live.waitSeconds + 15), "-K", "-", "-w", "\n%{http_code}", url],
+    ["/usr/bin/curl", "-sS", ...noProxy(url), "--max-time", String(live.waitSeconds + 15), "-K", "-", "-w", "\n%{http_code}", url],
     { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: (live.waitSeconds + 20) * 1000 },
   );
   const cut = run.stdout.lastIndexOf("\n");
   const status = Number(run.stdout.slice(cut + 1));
-  if (run.exitCode !== 0 || cut < 0 || !Number.isInteger(status) || status < 100) throw new Error("curl couldn't reach the hub");
+  if (run.exitCode !== 0 || cut < 0 || !Number.isInteger(status) || status < 100) {
+    proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
+    throw new Error("curl couldn't reach the hub");
+  }
   return { status, ok: status >= 200 && status < 300, text: run.stdout.slice(0, cut) };
 };
 
@@ -555,17 +591,17 @@ const postHub = async (
   body: Record<string, string>,
 ): Promise<void> => {
   const text = JSON.stringify(body);
-  if (!live.viaCurl) {
+  if (!live.viaCurl && !(await bypassProxy($, url))) {
     try {
       await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
       return;
     } catch {
-      // fall through to curl
+      proofs.clear(); // fall through to curl, and prove again before the next key
     }
   }
   const quoted = token.replace(/[\\"]/g, "");
   await $.process.run(
-    ["/usr/bin/curl", "-sS", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
+    ["/usr/bin/curl", "-sS", ...noProxy(url), "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
     { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: 8000 },
   );
 };

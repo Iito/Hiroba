@@ -126,6 +126,11 @@ def pin(url):
         return url
 
 
+def noproxy(url):
+    """curl's --noproxy '*' for the hub on this machine (127.0.0.1): HTTP(S)_PROXY would see the key."""
+    return ["--noproxy", "*"] if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") else []
+
+
 def main():
     home = os.environ.get("HOME") or os.path.expanduser("~")
 
@@ -247,7 +252,7 @@ def main():
         body = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":"))
         # The token goes in as a curl config on stdin (-K -): never on the command line (ps), and not
         # through <(...), which Git Bash's curl (a native Windows program) can't open.
-        cmd = ["curl", "-s", "--max-time", "3", "-X", "POST", "-H", "Content-Type: application/json",
+        cmd = ["curl", "-s", *noproxy(url), "--max-time", "3", "-X", "POST", "-H", "Content-Type: application/json",
                "-K", "-", "--data-binary", body, url + "/api/beat"]
         hdr = ('header = "Authorization: Bearer %s"\n' % token).encode("utf-8")
         if event == "SessionStart":
@@ -311,7 +316,7 @@ def main():
         ix = ""
         try:
             r = subprocess.run(
-                ["curl", "-sf", "--max-time", "2", "-K", "-", base + "/api/ref/index"],
+                ["curl", "-sf", *noproxy(base), "--max-time", "2", "-K", "-", base + "/api/ref/index"],
                 input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
             ix = (json.loads(r.stdout).get("text") or "") if r.stdout.strip() else ""
