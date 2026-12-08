@@ -983,7 +983,7 @@ class HirobaTest(unittest.TestCase):
         # Messages ride along only with a key; without one the call still serves clicks.
         self.s.config.TOKEN = "secret-abc"
         self.s.post_message("beta", "alpha", "ping")
-        d = self.api("/api/wait?as=alpha&after=3&timeout=0")
+        d = self.api("/api/wait?as=alpha&after=3&timeout=0", **self.PAGE_FETCH)  # a page: not an agent, no key
         self.assertEqual((d["msgs"], d["messages"], d["msg_lines"]), (False, [], 0))
         d = self.agent("GET", "/api/wait?as=alpha&after=3&mafter=0&timeout=0")[1]
         self.assertEqual((d["msgs"], d["msg_lines"], [m["body"] for m in d["messages"]]), (True, 1, ["ping"]))
@@ -1104,7 +1104,7 @@ class HirobaTest(unittest.TestCase):
         # Once the session has polled, its own cursor is the default.
         self.agent("GET", "/api/wait?as=alpha&after=1&mafter=1&timeout=0")
         self.assertEqual(sig()["pending"], 2)
-        self.assertEqual(self.call("GET", "/api/signal?as=alpha")[0], 401)
+        self.assertEqual(self.call("GET", "/api/signal?as=alpha", ip="10.0.0.5")[0], 401)
         self.assertEqual(self.agent("GET", "/api/signal?as=alpha", token="wrong")[0], 401)
         self.assertEqual(self.agent("GET", "/api/signal?as=user")[0], 400)
         self.assertEqual(self.agent("GET", "/api/signal?as=alpha&after=x")[0], 400)
@@ -3573,7 +3573,7 @@ class HirobaTest(unittest.TestCase):
     def test_draft_endpoint_token_gate(self):
         self.s.config.TOKEN = "secret-abc"
         body = {"platform": "github", "title": "A", "content": "hi"}
-        self.assertEqual(self.call("POST", "/api/draft", body)[0], 401)  # no header
+        self.assertEqual(self.call("POST", "/api/draft", body, ip="10.0.0.6")[0], 401)  # no header, from another machine
         self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "Bearer nope"})[0], 401)
         self.assertEqual(self.call("POST", "/api/draft", body, headers={"Authorization": "secret-abc"})[0], 401)  # no "Bearer "
         # A key works from any address; allowed_ips runs first, so a filtered address never reaches the key check.
@@ -4027,6 +4027,7 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("&lt;b&gt;<a href='https://y.io/z'", html)
 
     def test_links_in_plain_html_are_real_links_not_raw_markdown(self):
+        self.s.config.TOKEN = "secret-abc"  # hub_id sends it: a key sent and wrong is refused, even from here
         # Status points on the board.
         a = self.hub_id("s-links", "alpha")
         self.s.board.set_status(self.tmp, a, "task", points=["see https://github.com/o/r/pull/42"], from_cwd=False, label="alpha")
@@ -7507,13 +7508,49 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)
         self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5")[0], 401)
 
-    def test_the_tokenless_local_rule_is_off_once_a_token_or_a_paired_machine_exists(self):
+    def test_this_machines_own_agent_needs_no_key_whatever_else_the_hub_has(self):
+        # 0.24.0: a token, paired machines or a passcode no longer make the hub's own agents carry a key. Security-
+        # sensitive (has_key): what stays shut is checked here too.
         body = {"from": "alpha", "to": "*", "body": "hi"}
-        self.s.config.TOKEN = "secret-abc"
-        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
-        self.s.config.TOKEN = ""
-        self.s.save_devices([{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}])
-        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 401)
+        dev = [{"id": "aa", "name": "laptop", "token_sha": self.s.sha(b"k"), "ip": "10.0.0.9"}]
+        for token, devices, passcode in ((False, False, False), (True, False, False), (False, True, False),
+                                         (False, False, True), (True, True, True)):
+            with self.subTest(token=token, devices=devices, passcode=passcode):
+                self.s.config.TOKEN = "secret-abc" if token else ""
+                self.s.save_devices(dev if devices else [])
+                if passcode:
+                    self.s.set_passcode("correct horse")
+                self.assertEqual(self.jcall("POST", "/api/message", body)[0], 201)  # board.py here, no key
+                self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": "Bearer "})[0], 201)
+                self.assertEqual(self.jcall("GET", "/api/summary")[0], 200)  # the menu bar app on the hub's Mac
+                # A key sent and wrong is refused, never ignored; so is an Authorization that isn't a bearer key.
+                for auth in ("Bearer wrong", "Bearer k2", "secret-abc", "Basic eDp5"):
+                    self.assertEqual(self.jcall("POST", "/api/message", body, headers={"Authorization": auth})[0], 401, auth)
+                if token:
+                    self.assertEqual(self.agent("POST", "/api/message", body)[0], 201)
+                # Never another machine, a proxied request claiming to be this one, or a browser here.
+                self.assertEqual(self.jcall("POST", "/api/message", body, ip="10.0.0.5")[0], 401)
+                for h in ({"X-Forwarded-For": "127.0.0.1"}, {"X-Real-IP": "127.0.0.1"}, {"Forwarded": "for=127.0.0.1"},
+                          {"Origin": "http://127.0.0.1:8790"}, {"Sec-Fetch-Site": "same-origin"}):
+                    self.assertIn(self.jcall("POST", "/api/message", body, headers=h)[0], (401, 403), h)
+                self.proxied()
+                self.assertIn(self.via_proxy("POST", "/api/message", body, real="127.0.0.1")[0], (401, 403))
+                self.assertIn(self.via_proxy("POST", "/api/message", body, real="127.0.0.1", Origin=None)[0], (401, 403))
+                self.s.config.HOST_NAMES, self.s.config.TRUSTED_PROXIES = set(), set()
+                if passcode:
+                    # A key-less local request is an agent, never the reviewer: no page, no approval, no settings write.
+                    self.assertEqual(self.call("GET", "/")[0], 302)
+                    rel = "decisions/[decision] pr 7.md"
+                    self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "accepted", "sha": self.sha(rel)})[0], 401)
+                    self.assertEqual(self.call("POST", "/api/settings", {"other_machines": False})[0], 401)
+                    self.assertEqual(self.call("POST", "/api/pair/approve", {"pin": "123-456"})[0], 401)
+                self.assertEqual(self.call("GET", "/api/metrics")[0], 200)  # the hub's own machine, as built
+                self.assertEqual(self.agent("GET", "/api/metrics", ip="10.0.0.5")[0], 403)  # never an agent key
+                (self.tmp / ".review" / "reviewer.json").unlink(missing_ok=True)
+        # A dev hub answers no agent, its own machine's included.
+        self.s.config.DEV = True
+        self.addCleanup(setattr, self.s.config, "DEV", False)
+        self.assertEqual(self.jcall("POST", "/api/message", body)[0], 403)
 
     def test_a_proxy_or_tunnel_on_this_host_is_not_this_machine(self):
         # nginx, cloudflared or ssh -R on the hub's host connect from 127.0.0.1 with the public name
@@ -7896,6 +7933,7 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(ids.migrated(self.tmp))
 
     def test_the_migration_runs_once(self):
+        self.s.config.TOKEN = "secret-abc"  # hub_id sends it: a key sent and wrong is refused, even from here
         self.old_tree()
         self.s.migrate_ids()
         backup = (self.tmp / ".review" / "polls.pre-ids.json")
@@ -8776,12 +8814,18 @@ class HirobaTest(unittest.TestCase):
 
     def test_an_unkeyed_wait_or_a_signal_never_writes_an_alias_or_folds_a_named_session(self):
         self.s.config.TOKEN = "secret-abc"
-        host = self.hub_id("abc-123", "alpha")
+        # registered with the shared token from another machine: since 0.24.0 every caller on this one is keyed or
+        # a browser, so the unkeyed caller below is a page's script
+        code, d = self.agent("POST", "/api/beat", {"sid": "abc-123", "state": "idle", "name": "alpha"}, ip="10.0.0.7")
+        self.assertEqual(code, 200, d)
+        host = d["id"]
         named = self.named("coordinator")[0]
         reg = self.tmp / ".review" / "ids.json"
         before = json.loads(reg.read_text())
-        # no key: an unkeyed long poll, by name and sid
-        code, _ = self.call("GET", f"/api/wait?as=coordinator&sid=abc-123&after=0&timeout=0")
+        # no key: an unkeyed long poll, by name and sid; from another machine it needs a key at all
+        code, _ = self.call("GET", f"/api/wait?as=coordinator&sid=abc-123&after=0&timeout=0", ip="10.0.0.5")
+        self.assertEqual(code, 401)
+        code, _ = self.call("GET", f"/api/wait?as=coordinator&sid=abc-123&after=0&timeout=0", headers=self.PAGE_FETCH)
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(reg.read_text()), before)
         code, d = self.agent("GET", "/api/signal?as=coordinator&sid=abc-123")
@@ -9600,8 +9644,9 @@ class HirobaTest(unittest.TestCase):
         cookie = self.signed_in()
         self.s.config.TOKEN = "secret-abc"
         body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "x", "as": self.hub_id("s-fixer", "fixer")}
-        self.assertEqual(self.call("POST", "/api/finding", body)[0], 401)
-        self.assertEqual(self.call("POST", "/api/finding", body, headers=cookie)[0], 401)  # the reviewer's cookie isn't a key
+        self.assertEqual(self.call("POST", "/api/finding", body, ip="10.0.0.5")[0], 401)
+        self.assertEqual(self.call("POST", "/api/finding", body, ip="10.0.0.5", headers=cookie)[0], 401)  # the reviewer's cookie isn't a key
+        self.assertEqual(self.call("POST", "/api/finding", body, headers={**cookie, **self.PAGE_FETCH})[0], 401)  # nor here
         self.assertEqual(self.agent("POST", "/api/finding", body, token="wrong")[0], 401)
         self.assertNotIn("Fixed:** x", (self.tmp / rel).read_text())
         self.assertEqual(self.agent("POST", "/api/finding", body)[0], 200)  # a key works with the passcode set
