@@ -502,12 +502,14 @@ class BranchTrackTest(UpdaterTest):
     def make_prod(self):
         prod = self.t / "prod"
         (prod / ".review" / "update").mkdir(parents=True)
+        (prod / ".review" / "local-agent").mkdir()
         for name, text in {"card.md": "prod card\n", ".review/state.json": "{}\n", ".review/decisions.jsonl": "{\"a\":1}\n",
                            ".review/reviewer.json": "PROD-PASSCODE", ".review/devices.json": "PROD-DEVICES",
                            ".review/push.json": "PROD-PUSH", ".review/vapid.json": "PROD-VAPID",
                            ".review/polls.json": "PROD-POLLS", ".review/reference.sqlite3": "PROD-DB",
                            ".review/reference.sqlite3-wal": "PROD-WAL", ".review/update/request.json": "PROD-REQUEST",
-                           ".review/update/status.json": "PROD-STATUS", ".watch_cursor": "9", "half.tmp": "x"}.items():
+                           ".review/update/status.json": "PROD-STATUS", ".watch_cursor": "9", "half.tmp": "x",
+                           ".review/local-agent/key": "PROD-LOCAL-KEY"}.items():
             (prod / name).write_text(text)
         (prod / "outside-link").symlink_to("/etc/hosts")
         dev = self.t / "drafts"
@@ -815,7 +817,7 @@ class BranchTrackTest(UpdaterTest):
         # Nothing secret or device-bound came across, and the dev files of those names survived --delete.
         self.assertEqual((dev / ".review" / "reviewer.json").read_text(), "DEV-PASSCODE")
         self.assertEqual((dev / ".review" / "devices.json").read_text(), "DEV-DEVICES")
-        for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal"):
+        for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal", "local-agent"):
             self.assertFalse((dev / ".review" / name).exists(), name)
         for name in (".watch_cursor", "half.tmp", "outside-link"):
             self.assertFalse((dev / name).exists(), name)
