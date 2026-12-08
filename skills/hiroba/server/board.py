@@ -510,7 +510,7 @@ def cmd_doctor(a, root: Path) -> None:
         say("fail", "the hub refuses this machine's address",
             "turn on Settings -> Machines -> Other machines on the hub, and add this address to allowed_ips if it has one")
     elif code in (200, 404):
-        say("ok", "agent API accepts this machine's key")
+        say("ok", "agent API accepts this machine's key" if token else "agent API accepts this machine, no key needed")
     else:
         say("warn", f"agent API answered {code}: {body[:120].decode(errors='replace')}")
     code, body = _probe(url, "/api/ref/index", token)
