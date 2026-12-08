@@ -888,7 +888,8 @@ def check_min_base(tip: str) -> None:
 # request and status (a copied request.json would start the dev updater), the polls file, a local reference
 # database, the push watcher's cursor, and half-written temp files.
 COPY_EXCLUDES = ["/.review/reviewer.json", "/.review/devices.json", "/.review/push.json", "/.review/vapid.json",
-                 "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp"]
+                 "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp",
+                 "/.review/local-agent/"]
 
 
 def sync_cards() -> None:
