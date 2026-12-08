@@ -271,6 +271,7 @@ def _hub() -> tuple:
             sys.path.insert(0, str(SERVER))
         import keystore
         key = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser())[0]
+        url = keystore.pin(url)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
     except Exception:
         key = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
     return url, key

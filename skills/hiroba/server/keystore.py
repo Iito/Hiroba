@@ -249,19 +249,77 @@ def stored(url: str, cfg_path: Path) -> tuple:
     return found
 
 
+# The hosts every client (this file, wake.ts, the Pi extension, the menu bar app) counts as this machine, and sends to
+# 127.0.0.1 instead: localhost, *.localhost, 127.x.x.x written as an address, ::1. Not a host name, and not a name that
+# only starts like an address ("127.0.0.1.evil.example" is somebody else's).
+LOOPBACK_RE = re.compile(r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def loopback_host(host: str) -> bool:
+    host = (host or "").lower().rstrip(".").strip("[]")
+    return host in ("localhost", "::1") or host.endswith(".localhost") or bool(LOOPBACK_RE.fullmatch(host))
+
+
 def here(url: str) -> bool:
-    """Whether a hub url is this machine: none at all, or loopback (localhost, 127.x.x.x, ::1). Not by host name:
-    every client (wake.ts, the Pi extension, the menu bar app) decides the same way, with no lookup."""
+    """Whether a hub url is this machine: none at all, or a loopback host (loopback_host). No lookup, so every
+    client decides the same way."""
     import urllib.parse
     if not url:
         return True
-    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
-    if host == "localhost" or host.endswith(".localhost"):
-        return True
-    try:  # an address, not a name that starts like one ("127.0.0.1.evil.example" is somebody else's)
-        return ipaddress.ip_address(host).is_loopback
+    try:
+        return loopback_host(urllib.parse.urlsplit(url).hostname or "")
     except ValueError:
         return False
+
+
+def pin(url: str) -> str:
+    """A loopback url with its host made 127.0.0.1, the address the hub always listens on: "localhost" may resolve to
+    ::1 first, where the hub doesn't listen and anyone may. Any other url as it is."""
+    import urllib.parse
+    if not url or not here(url):
+        return url
+    u = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((u.scheme, "127.0.0.1" + (f":{u.port}" if u.port else ""), u.path, u.query, u.fragment))
+
+
+def hub_base(url: str, cfg: dict) -> str:
+    """Where this process reaches the hub: the url (pinned), or this machine's hub on its port."""
+    if url:
+        return pin(url).rstrip("/")
+    return f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or (cfg.get('port') if isinstance(cfg, dict) else None) or 8790}"
+
+
+PROOF_LABEL = b"hiroba local-agent proof v1\n"
+
+
+def proof(key: str, nonce: str) -> str:
+    """What the hub answers to GET /api/local-proof?nonce=...: HMAC-SHA256 of the nonce under the local agent key."""
+    import hashlib
+    import hmac
+    return hmac.new(key.encode(), PROOF_LABEL + nonce.encode(), hashlib.sha256).hexdigest()
+
+
+_proven: dict = {}  # (base, key) -> bool, for this process only
+
+
+def proven(base: str, key: str, timeout: float = READ_TIMEOUT) -> bool:
+    """Whether whatever answers at `base` holds the local agent key, asked before the key is sent: a program squatting
+    on the hub's port while the hub is down can't answer. Once per process and hub."""
+    import hmac
+    import secrets
+    import urllib.request
+    if (base, key) not in _proven:
+        nonce = secrets.token_hex(16)
+        ok = False
+        try:
+            direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # straight there, never via a proxy
+            with direct.open(base + "/api/local-proof?nonce=" + nonce, timeout=timeout) as r:
+                got = json.loads(r.read()).get("proof")
+            ok = isinstance(got, str) and hmac.compare_digest(got, proof(key, nonce))
+        except (OSError, ValueError, AttributeError):
+            ok = False
+        _proven[(base, key)] = ok
+    return _proven[(base, key)]
 
 
 def root_of(cfg: dict) -> Path:
@@ -290,6 +348,7 @@ def local_key(cfg: dict) -> str:
 
 def drop_local() -> None:
     _local.clear()
+    _proven.clear()
 
 
 def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
@@ -299,9 +358,9 @@ def lookup(url: str, cfg: dict, cfg_path: Path) -> tuple:
     env = os.environ.get("HIROBA_TOKEN")
     if env:
         return env, "env"
-    if here(url):  # the hub on this machine: its local agent key first
+    if here(url):  # the hub on this machine: its local agent key first, once the hub has proven it holds it
         k = local_key(cfg)
-        if k:
+        if k and proven(hub_base(url, cfg), k):
             return k, "local-key"
     if url:  # a hub elsewhere, or one here with no local key readable: what pair kept
         k, where = stored(url, cfg_path)

@@ -390,7 +390,8 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     import urllib.request
     cfg_url, cfg_token = remote()
     given_url, looked_up = url, token is None
-    url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
+    # A loopback url goes to 127.0.0.1, where the hub listens: never to whatever answers on ::1 for "localhost".
+    url = keystore.pin(url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}")
     token = cfg_token if token is None else token
     req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
@@ -517,6 +518,7 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn", f"the drafts folder {root} doesn't exist yet", "it's created when the server starts")
     else:
         say("ok", f"remote mode: hub at {url}")
+        url = keystore.pin(url)
     # Where the key lives. Never the key itself.
     _, where = keystore.lookup("" if local else url, cfg, cfg_path)
     keyless = False  # said already that there is no key: the probe's 401 below says nothing new
@@ -526,6 +528,9 @@ def cmd_doctor(a, root: Path) -> None:
             say("ok", "agent key: the hub's local agent key, " + str(lk))
         elif where == "env":
             say("ok", "agent key: HIROBA_TOKEN in the environment")
+        elif lk.exists() and keystore.local_key(cfg):
+            say("fail", f"agent key: the hub at {keystore.hub_base('' if local else url, cfg)} didn't prove it holds the local "
+                        "agent key, so it isn't sent", "start the hub; if it runs, another program may be on its port")
         elif lk.exists():
             say("fail", f"agent key: can't read the hub's local agent key {lk}",
                 "run this as the user the hub runs as: only that user can read it")

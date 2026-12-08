@@ -12,6 +12,7 @@
  * alias, which folds it into this session. A hub with no session ids is followed by name, as before.
  */
 import { execFile } from "node:child_process";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
@@ -61,6 +62,35 @@ export const accountOf = (url: string): string => {
   return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
 };
 const storeKeys = new Map<string, { key: string; at: number }>();
+/** A loopback url with its host made 127.0.0.1, where the hub listens, never ::1 (keystore.py's pin()). */
+export const pinLoopback = (url: string): string =>
+  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
+
+/** keystore.py's proof(): HMAC-SHA256 of the nonce under the local agent key. */
+export const localProof = (key: string, nonce: string): string =>
+  createHmac("sha256", key).update(`hiroba local-agent proof v1\n${nonce}`).digest("hex");
+
+const proofs = new Map<string, { ok: boolean; at: number }>();
+
+/** Whether whatever answers at `url` holds the local key, asked (with no key) before it is sent. */
+export const proven = async (url: string, key: string): Promise<boolean> => {
+  const id = `${url} ${key}`;
+  const known = proofs.get(id);
+  if (known !== undefined && (known.ok || Date.now() - known.at < 60_000)) return known.ok;
+  const nonce = randomBytes(16).toString("hex");
+  let ok = false;
+  try {
+    const answer = await fetch(`${url}/api/local-proof?nonce=${nonce}`, { signal: AbortSignal.timeout(2_000) });
+    const got = answer.ok ? (await answer.json())?.proof : undefined;
+    const want = Buffer.from(localProof(key, nonce));
+    ok = typeof got === "string" && got.length === want.length && timingSafeEqual(Buffer.from(got), want);
+  } catch {
+    ok = false;
+  }
+  proofs.set(id, { ok, at: Date.now() });
+  return ok;
+};
+
 /** A url naming this machine by loopback (keystore.py's here()). */
 export const isLoopback = (url: string): boolean => {
   const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
@@ -112,7 +142,7 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
     cfg = {};
   }
   const configured = String(process.env.HIROBA_URL || cfg.url || "").replace(/\/+$/, "");
-  const url = configured || `http://127.0.0.1:${cfg.port ?? 8790}`;
+  const url = pinLoopback(configured || `http://127.0.0.1:${cfg.port ?? 8790}`);
   // board.py's order: HIROBA_TOKEN, the secret store for a hub elsewhere, the hub's local agent key for one on this
   // machine (read every call, so a rotation is picked up), else a "token" left in config.json.
   const isHere = configured === "" || isLoopback(configured);
@@ -121,6 +151,7 @@ const configOf = async (): Promise<{ url: string; token: string }> => {
     const root = String(process.env.HIROBA_ROOT || cfg.root || join(homedir(), "Documents", "drafts")).replace(/^~(?=\/|$)/, homedir());
     try {
       local = (await readFile(join(root, ".review", "local-agent", "key"), "utf8")).trim();
+      if (local !== "" && (process.env.HIROBA_TOKEN || !(await proven(url, local)))) local = "";
     } catch {
       local = "";
     }

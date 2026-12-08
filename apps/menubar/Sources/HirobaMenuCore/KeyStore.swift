@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// This Mac's agent key for a hub, where `board.py pair` keeps it (skills/hiroba/server/keystore.py): the login
@@ -68,6 +69,50 @@ public enum KeyStore {
         guard let text = try? String(contentsOf: f, encoding: .utf8) else { return nil }
         let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return key.isEmpty ? nil : key
+    }
+
+    /// keystore.py's proof(): HMAC-SHA256 of the nonce under the local agent key.
+    public static func proof(key: String, nonce: String) -> String {
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("hiroba local-agent proof v1\n\(nonce)".utf8),
+                                                  using: SymmetricKey(data: Data(key.utf8)))
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static var proofs: [String: (ok: Bool, at: Date)] = [:]
+
+    /// Whether whatever answers at `base` holds the local key: GET /api/local-proof with a fresh nonce and no key,
+    /// 2 s at most. A yes stands for the app's life, a no for a minute. Blocks: call it off the main actor.
+    public static func proven(base: URL, key: String) -> Bool {
+        let id = base.absoluteString + " " + key
+        lock.lock()
+        let hit = proofs[id]
+        lock.unlock()
+        if let hit, hit.ok || Date().timeIntervalSince(hit.at) < 60 { return hit.ok }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let nonce = bytes.map { String(format: "%02x", $0) }.joined()
+        var req = URLRequest(url: base.appendingPathComponent("api/local-proof"), cachePolicy: .reloadIgnoringLocalCacheData,
+                             timeoutInterval: 2)
+        req.url = URL(string: req.url!.absoluteString + "?nonce=" + nonce)
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]  // straight to the hub, never via a proxy
+        var got: String?
+        let done = DispatchSemaphore(value: 0)
+        URLSession(configuration: config).dataTask(with: req) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200, let data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                got = obj["proof"] as? String
+            }
+            done.signal()
+        }.resume()
+        _ = done.wait(timeout: .now() + 3)
+        let want = proof(key: key, nonce: nonce)
+        let ok = got.map { Data($0.utf8).count == Data(want.utf8).count
+            && zip(Data($0.utf8), Data(want.utf8)).reduce(UInt8(0)) { $0 | ($1.0 ^ $1.1) } == 0 } ?? false
+        lock.lock()
+        proofs[id] = (ok, Date())
+        lock.unlock()
+        return ok
     }
 
     private static var cache: [String: (key: String?, at: Date)] = [:]
