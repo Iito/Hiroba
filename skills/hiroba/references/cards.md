@@ -1,12 +1,14 @@
 # Cards: decisions, go cards, findings and reports
 
-Read this before writing a card in `decisions/`, `findings/` or `reports/`. Which card fits what you have is the "Which card" table in [../SKILL.md](../SKILL.md#which-card). Every card posts like a draft: `board.py post <file> --platform <folder> --title "<title>" --as <your id>` ([remote.md](remote.md#posting-a-card)).
+Read this before writing a card in `decisions/`, `findings/` or `reports/`. Which card fits what you have is the "Which card" table in [../SKILL.md](../SKILL.md#which-card). Every card posts like a draft: `board.py post <file> --platform <folder> --title "<title>" --as <your id>` ([remote.md](remote.md#posting-a-card)). A card's title follows the same rules as a draft's ([drafts.md](drafts.md#writing-a-draft)): `/` and `:` become `-`, commas and apostrophes are fine, other punctuation is refused, at most 200 bytes.
 
 ## Decision cards
 
 Put decisions that belong to the user in `decisions/` as cards, rather than asking in chat. From another machine, `board.py post <file> --platform decisions --title "[decision] ..." --as <your id>`. Start from [../templates/decision.md](../templates/decision.md).
 
-- Options **must** be bullets of the form `- **(x) Title.**` to get buttons.
+- Options **must** be bullets of the form `- **(x) Title.**` to get buttons: a `-` or `*`, one space, then in bold a lowercase letter in parentheses, the title and a full stop. The title can't hold a `*`. Text after the bold is the option's description.
+- The `Options:` line above them is optional plain text; it does nothing.
+- The Recommendation is a bold line with the colon inside the bold, `**Recommendation: (b).**`, then why. Put it in its own paragraph after the options (with several questions, after that question's options). Only the first Recommendation line of a question is read.
 - Options are **mutually exclusive** by default: the user picks one. If they're meant to be combined, put `(choose any)` in the text before the options.
 - Every letter in the `**Recommendation: ...**` line gets preselected, so name only the letters you want. Letters after a clause break ("(b), changed from (a)") don't count. Put "later" items in the sentence after it.
 - A card with no options gets **Go ahead** / **Not now**.
@@ -39,6 +41,8 @@ A card can ask several questions. Open each one with `**1. Question.**` on its o
 
 ## Go cards: production changes
 
+A `[go]` card is for a change to production itself: a deploy, a restart, a migration, a change to prod config or data. A plan, a PR to open, or a choice between approaches is a `[decision]` card; a decision that publishes to main becomes a prod go by itself (see "Publishing" below).
+
 **Production changes** get a go card: a file in `decisions/` named `[go] <title>.md` with a line `Go line: "<the exact change, in one line>"` (everything after the colon is read, to the end of the line; the quotes are optional). Start from [../templates/go.md](../templates/go.md). The page shows it in red at the top of the Inbox, and a pick or Go needs a second click, **Confirm prod go**, which names that line (the card's title if there is none). The hub refuses the approval without it, and the log marks it (see [clicks.md](clicks.md)).
 
 ## Publishing from a decision card
@@ -53,7 +57,7 @@ A `[done] <title>.md` file is a record the reviewer only acknowledges. A card wh
 
 ## Findings cards
 
-One file in `findings/` per review pass (about ten findings at most; start a new card instead of growing one). Start from [../templates/findings.md](../templates/findings.md). Each finding is a `### F<n>. Title` section. You pick the ids: never renumber or reuse one. Text inside a code fence (``` or ~~~) is never read as a heading or a resolution line, so a `# comment` or a `### F2.` in a code block stays part of its finding.
+One file in `findings/` per review pass (about ten findings at most; start a new card instead of growing one). Start from [../templates/findings.md](../templates/findings.md), and post it from any machine with `board.py post <file> --platform findings --title "<what was reviewed>" --as <your id>`. Each finding is a `### F<n>. Title` section. You pick the ids: never renumber or reuse one. Text inside a code fence (``` or ~~~) is never read as a heading or a resolution line, so a `# comment` or a `### F2.` in a code block stays part of its finding.
 
 - `Severity: high|low` is optional (default normal). Say what you found, where, how to check it, and what you'd do.
 - The user answers each finding on its own: **Fix**, **Later**, **Won't fix** or **Ask**. There is no whole-card Accept or Reject. Editing one finding keeps the verdicts on the others; editing a finding's own text makes it undecided again.
