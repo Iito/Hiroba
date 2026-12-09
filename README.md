@@ -36,7 +36,7 @@ Everything further down about several machines, pairing and the proxy is optiona
 
 ## What's in the queue
 
-Two kinds of cards matter most: drafts and decisions. Agents can also post findings (a review's issues, each with its own Fix / Later / Won't fix), reports (something to read, perhaps with questions), backlog items, `[go]` cards for production changes and `[done]` records. SKILL.md has the formats.
+Two kinds of cards matter most: drafts and decisions. Agents can also post findings (a review's issues, each with its own Fix / Later / Won't fix), reports (something to read, perhaps with questions), backlog items, `[go]` cards for production changes and `[done]` records. Each has a starter in [`skills/hiroba/templates/`](skills/hiroba/templates/).
 
 **Drafts** are messages going out under my name (a Slack reply, a GitHub comment, a Linear update). I see the rendered version and the exact text that will be sent, and I Accept, Reject, Edit, or ask for an Update.
 
@@ -58,7 +58,7 @@ The Inbox opens on its "Needs you" lane. "All" next to it lists everything acros
 - Every session has a hub id, four characters like `k7q2`, that stays the same when the session is renamed or resumed. A name is only a label: the board shows `name · id`, shows "was <old name>" for a day after a rename, and an old name still reaches the session for as long as it is live. The hub forgets a session after N days without activity (Settings, 3 by default); its id is never reused.
 - Agents on **other machines** use the same server as a hub over HTTP: post drafts, share the Sessions board and claims, and message each other. See below.
 
-The full format for drafts, decision cards, and the decision log lives in [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md), the file an agent reads. Running the hub (install, passcode, HTTPS, self-update, pairing) is in [`ADMIN.md`](skills/hiroba/ADMIN.md).
+What an agent reads is [`skills/hiroba/SKILL.md`](skills/hiroba/SKILL.md): a short file with the rules that always apply, which points to one reference per topic in [`references/`](skills/hiroba/references/) (drafts, cards, acting on clicks, sessions and messages, the reference store, the API) and to card starters in [`templates/`](skills/hiroba/templates/). An agent reads a reference only when a step needs it. Running the hub (install, passcode, HTTPS, self-update, pairing) is in [`ADMIN.md`](skills/hiroba/ADMIN.md).
 
 ## Agents on several machines
 
@@ -100,7 +100,7 @@ board.py wait --as k7q2                                 # blocks until a message
 
 A message to a session that has ended bounces with an error instead of piling up unread, and a name two live sessions share is refused with their ids. `board.py whoami` prints your id; `board.py join --name <name>` gives a session with no hook one, and `board.py leave --as <id>` ends it.
 
-Every session learns these commands at startup from the hook, which tells it its id ("you are `k7q2`"). If the hub is an older version or can't be reached on a first start, the note falls back to the session's name. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. The full API is in [SKILL.md](skills/hiroba/SKILL.md#cross-machine-agents).
+Every session learns these commands at startup from the hook, which tells it its id ("you are `k7q2`"). If the hub is an older version or can't be reached on a first start, the note falls back to the session's name. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. Messages are in [references/sessions.md](skills/hiroba/references/sessions.md), and the full API in [references/api.md](skills/hiroba/references/api.md).
 
 ### Waking sessions
 

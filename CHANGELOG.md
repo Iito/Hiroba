@@ -55,6 +55,10 @@ Two entries are marked BREAKING (see "Agent keys"): `board.py pair` on a Linux m
 - The push watcher no longer rewrites `push.json` every 5 seconds once a device is subscribed; it writes only when the set of cards changes.
 - Pages now link `marked.min.js` and `preview.js` with a `?v=` hash like the other scripts, so a browser keeps them for good instead of fetching both on every page.
 
+### Skill
+
+- **SKILL.md is now a short router, and the details live in files it points to.** It was about 8,700 words, and every agent loaded all of it whenever the skill triggered, though a turn usually needs one or two sections. It is now about 1,350 words: what Hiroba is, the rules that always apply, the default rules, which card to use, and which file to read for which job. The rest moved to `skills/hiroba/references/`, one topic each (`drafts.md`, `cards.md`, `clicks.md`, `sessions.md`, `watching.md`, `reference-store.md`, `remote.md`, `api.md`, `page.md`), and the example cards became starters to copy in `skills/hiroba/templates/` (`draft-slack.md`, `decision.md`, `go.md`, `findings.md`, `report.md`). Nothing an agent relies on changed: every rule, command, call and card format is still there, and the plugin ships the new folders with SKILL.md. A test checks that every link in them resolves, that SKILL.md stays under 2,000 words, and that each template lints clean and parses as the card it starts.
+
 ## 0.23.1
 
 - **Ask, or Not now with a reason, sets the card aside until its agent answers.** Before, an Ask left the card in Needs you while the answer was on its way, and a Not now with a reason came back as soon as the agent touched the card. Now the card waits as "waiting": the Inbox folds such cards under "Waiting for an answer", with what you asked and how long ago, and they don't count in "need you" or in the menu bar app. The agent's rewrite brings the card back; Reopen does it by hand. A card you already answered keeps your answer, and a question after a Not now no longer brings back a session's blocker. The `decisions.jsonl` lines and wake-ups are unchanged.
