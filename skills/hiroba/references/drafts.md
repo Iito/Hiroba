@@ -4,7 +4,7 @@ Read this before writing a message for Slack, GitHub, Linear, email or any other
 
 ## Before writing: read the settings
 
-`GET http://127.0.0.1:<port>/api/settings` returns what the reviewer set on the Settings page. `board.py` has no command for it, and the call needs the machine's key, which you must not handle. On the hub's own machine with no reviewer passcode, a plain `curl -s http://127.0.0.1:<port>/api/settings` answers without one. Otherwise ask the user which voice and platform to use, or write the draft and say in its notes what you assumed. The answer holds:
+Run `python3 <skill dir>/server/board.py settings`, from any machine. It prints what the reviewer set on the Settings page: the voice, each platform you may draft for with its connection and notes, and the features. `--json` prints the hub's reply (`GET /api/settings`) as it is. `board.py` adds the key itself, and leaves out, with a warning, any value that looks like a key, token or password. The reply holds:
 
 - `voice`: `sender`, `tone` (with `tone_text`), `language` and free-text `instructions`. Write every draft in that voice. Tone `persona` means: use the user's own voice/persona skill if there is one.
 - `enabled_platforms`, and `platform_info` (label, color, preview format, folder) for each. Write a draft into the folder of its platform; a platform the reviewer added (say `discord/`) works the same as a built-in one.
