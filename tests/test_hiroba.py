@@ -7503,6 +7503,56 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn("wrong", r.stdout + r.stderr)
         self.assertFalse((self.tmp / "slack" / "x.md").exists())
 
+    def test_board_py_settings_prints_the_voice_and_platforms_and_never_a_key(self):
+        # What an agent reads before a draft, through http(): the same key, proof and no-redirect rules as every call.
+        leak = "xoxb-1234567890-abcdefghij"  # a Slack token the reviewer pasted into a note by mistake
+        body = {"features": {"board": False}, "voice": {"sender": "Sam", "tone": "formal", "language": "English",
+                                                         "instructions": "Short sentences."},
+                "platforms": {"jira": {"enabled": True, "connection": "Jira MCP", "notes": "Project ABC only."},
+                              "slack": {"enabled": True, "connection": "", "notes": "bot " + leak}}}
+        self.assertEqual(self.call("POST", "/api/settings", body)[0], 200)
+        self.s.config.TOKEN = "secret-abc"
+        self.s.set_passcode("correct horse")  # else this machine counts as the reviewer's browser and needs no key
+        url = self.live()
+        env, _ = self.cli_env(url)
+        r = self.board_cli(env, "settings")
+        out = r.stdout
+        for want in ("  sender: Sam", "  tone: formal (", "  language: English", "  instructions: Short sentences.",
+                     "  jira/  Jira, previewed as markdown", "    connection: Jira MCP", "    notes: Project ABC only.",
+                     "  slack/  Slack", "    connection: (none: draft only, do not send)"):
+            self.assertIn(want, out)
+        self.assertIn("board", out.split("  off: ", 1)[1])
+        self.assertNotIn("teams/", out)  # not enabled
+        # Anything key-like is left out, by its field's path, never shown; the key itself never is either.
+        self.assertIn("warning: left out platforms.slack.notes: it looks like a key, token or password", r.stderr)
+        for secret in (leak, "secret-abc"):
+            self.assertNotIn(secret, out + r.stderr)
+        r = self.board_cli(env, "settings", "--json")
+        got, want = json.loads(r.stdout), self.s.settings_api()
+        self.assertIn(leak, want["platforms"]["slack"]["notes"])
+        del want["platforms"]["slack"]["notes"]
+        self.assertEqual(got, want)  # the reply as is, minus that one field
+        self.assertNotIn(leak, r.stdout + r.stderr)
+        # A string under a key-like field name goes too, whatever it holds; a flag named so stays (exposure.shared_token).
+        dropped = []
+        self.assertEqual(self.s.board._no_secrets({"p": {"api_key": "plain", "token": "x", "shared_token": True, "notes": "n"},
+                                                   "l": ["ok"]}, "", dropped),
+                         {"p": {"shared_token": True, "notes": "n"}, "l": ["ok"]})
+        self.assertEqual(dropped, ["p.api_key", "p.token"])
+        # A wrong key: refused, and never printed.
+        r = self.board_cli({**env, "HIROBA_TOKEN": "wrong-key-123"}, "settings", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("refused", r.stderr)
+        self.assertNotIn("wrong-key-123", r.stdout + r.stderr)
+        # On the hub's own machine, with no key configured: the local agent key, after the hub proves it holds it.
+        port = urllib.parse.urlsplit(url).port
+        lk = self.s.ensure_local_key().read_text().strip()
+        _cfg, lenv = self.client_env({"port": port})
+        lenv.update(HIROBA_ROOT=str(self.tmp), HIROBA_PORT=str(port))
+        r = self.store_cli(None, "settings", env=lenv)
+        self.assertIn("    connection: Jira MCP", r.stdout)
+        self.assertNotIn(lk, r.stdout + r.stderr)
+
     def test_board_py_against_a_hub_without_session_ids_works_by_name(self):
         self.s.config.TOKEN = "secret-abc"
 

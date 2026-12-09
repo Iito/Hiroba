@@ -14,6 +14,7 @@
   board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
   board.py post FILE|- --platform P --title T [--as NAME] [--overwrite]   # post a card through the hub, with the key
   board.py metrics [--days 30] [--json]                     # wait times: card to click, click to pickup... (the reviewer's)
+  board.py settings [--json]                                # the reviewer's voice, platforms (how each is sent), features
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
@@ -720,6 +721,76 @@ def _label(who: dict) -> str:
 def _short_host() -> str:
     import socket
     return re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
+
+
+# A field name that may hold a credential: its string value is never printed, whatever it is.
+_SECRET_FIELD = re.compile(r"(?i)token|secret|passw(?:or)?d|passcode|api[_-]?key|credential|private[_-]?key|(?:^|_)key$")
+
+
+def _no_secrets(v, where: str, dropped: list):
+    """`v` with every string that could be a credential left out: one under a key-like field name, or one that reads as
+    a key, token or password (ref.py's patterns, the reference store's own check). `dropped` gets each field's path,
+    never its value. The hub's settings reply carries none today; this keeps it so if one ever does."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            path = f"{where}.{k}" if where else str(k)
+            if isinstance(x, str) and (_SECRET_FIELD.search(str(k)) or _looks_secret(x)):
+                dropped.append(path)
+                continue
+            out[k] = _no_secrets(x, path, dropped)
+        return out
+    if isinstance(v, list):
+        out = []
+        for n, x in enumerate(v):
+            if isinstance(x, str) and _looks_secret(x):
+                dropped.append(f"{where}[{n}]")
+                continue
+            out.append(_no_secrets(x, f"{where}[{n}]", dropped))
+        return out
+    return v
+
+
+def _looks_secret(text: str) -> bool:
+    import ref  # ref.py next to this file: stdlib only, imported only here
+    return ref.secret_in(text) is not None
+
+
+def cmd_settings(a, root: Path) -> None:
+    """What the reviewer set on the Settings page, read through the hub with this machine's key: the voice to write
+    in, the platforms an agent may draft for and how each is sent, and the features the pages show."""
+    code, d = http("GET", "/api/settings")
+    if code != 200 or not isinstance(d, dict):
+        _fail(code, d)
+    dropped: list = []
+    d = _no_secrets(d, "", dropped)
+    for path in dropped:
+        print(f"warning: left out {path}: it looks like a key, token or password", file=sys.stderr)
+    if a.json:
+        return print(json.dumps(d, ensure_ascii=False, indent=1))
+    voice = d.get("voice") or {}
+    tone = voice.get("tone", "")
+    print("Voice")
+    print(f"  sender: {voice.get('sender') or '(not set)'}")
+    print(f"  tone: {tone}" + (f" ({d['tone_text']})" if d.get("tone_text") else ""))
+    print(f"  language: {voice.get('language') or '(not set)'}")
+    if voice.get("instructions"):
+        print(f"  instructions: {voice['instructions']}")
+    platforms = d.get("platforms") or {}
+    enabled = d.get("enabled_platforms") or [k for k, v in platforms.items() if isinstance(v, dict) and v.get("enabled")]
+    print("Platforms you may draft for")
+    for k in enabled:
+        p = platforms.get(k) or {}
+        print(f"  {k}/  {p.get('label', k)}, previewed as {p.get('format', 'text')}")
+        print(f"    connection: {p.get('connection') or '(none: draft only, do not send)'}")
+        if p.get("notes"):
+            print(f"    notes: {p['notes']}")
+    if not enabled:
+        print("  (none)")
+    feats = d.get("features") or {}
+    print("Features")
+    print("  on: " + (", ".join(k for k, v in feats.items() if v) or "(none)"))
+    print("  off: " + (", ".join(k for k, v in feats.items() if not v) or "(none)"))
 
 
 def cmd_whoami(a, root: Path) -> None:
@@ -1541,6 +1612,8 @@ def main() -> None:
     po.add_argument("--sid", help="your host session id (default: CLAUDE_CODE_SESSION_ID)")
     po.add_argument("--overwrite", action="store_true", help="replace the card of that title (else the hub answers 409)")
     sub.add_parser("list")
+    st = sub.add_parser("settings", help="what the reviewer set: the voice, the platforms you may draft for and how each is sent")
+    st.add_argument("--json", action="store_true", help="the hub's reply as JSON, anything key-like left out")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
     m.add_argument("--as", dest="name")
@@ -1624,7 +1697,7 @@ def main() -> None:
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
      "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "key": cmd_key, "ref": cmd_ref,
-     "metrics": cmd_metrics}[a.cmd](a, _root())
+     "metrics": cmd_metrics, "settings": cmd_settings}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

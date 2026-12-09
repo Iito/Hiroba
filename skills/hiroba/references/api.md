@@ -26,6 +26,7 @@ Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call 
 | `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id, warnings?}`, `409` exists |
 | `POST /api/image` | `data` (the file, base64), optional `alt`; a key | `201 {path, markdown, bytes, type}`: kept once under its sha in `.review/images`, served at `path`; `400` bad base64, `413` over 5 MB, `415` not a PNG, JPEG, GIF or WebP (checked by its bytes) |
 | `GET /api/local-proof` | `?nonce=<16-128 hex>`; only a direct connection from loopback | `200 {proof}`: HMAC-SHA256 of `"hiroba local-agent proof v2\n" + nonce + "\n" + <the port the hub was asked at>` under the local agent key, which a client checks before it sends that key; `404` elsewhere or with no key |
+| `GET /api/settings` | a key (or the signed-in browser) | `200` what the reviewer set, including `voice`, `platforms` (each with `label`, `color`, `format`, `enabled`, `connection`, `notes`), `enabled_platforms`, `platform_info`, `tone_text`, `features`, and `exposure` for `board.py doctor`; `board.py settings` prints it |
 | `GET /api/sha` | `?path=<root-relative card path>`; a key | `200 {sha}`: the card's sha256 now, `""` when there is no such file |
 | `GET /api/summary` | a key | `200 {hub: {version, dev, update}, inbox: {need_you, go, decisions, drafts, records, findings, reports, older}, sessions: {live, working, idle, waiting, blocked}, listening}`: counts only, as the Inbox counts them, never a card's text or title; for the macOS menu bar app |
 | `POST /api/finding` | `path` (a card in `findings/`), `item` (`F1`...), `kind` (`fixed` `withdrawn` `tracked`), `ref` (one line, 1-300 characters); a key, not the reviewer's cookie | `200 {path, item, resolution, sha}` with the line written under that finding (replacing its earlier one), `400` bad item, kind or ref or no such finding, `404` not a `findings/` card |
@@ -40,4 +41,4 @@ Bodies are JSON; names match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. Wherever a call 
 | `POST /api/ref/propose` | `as`, `ref` (rule/ or decision/), `title`, `body`, optional `from` | `201 {card}` |
 | `GET /api/ref/index` | none | `200 {counts, entries, text}` |
 
-`GET /api/settings` (the reviewer's voice and platforms) is in [drafts.md](drafts.md#before-writing-read-the-settings); `GET /api/listening` (who is waiting) is in [watching.md](watching.md#boardpy-wait).
+What to do with the settings is in [drafts.md](drafts.md#before-writing-read-the-settings); `GET /api/listening` (who is waiting) is in [watching.md](watching.md#boardpy-wait).
