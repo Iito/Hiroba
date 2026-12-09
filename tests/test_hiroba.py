@@ -3089,6 +3089,58 @@ class HirobaTest(unittest.TestCase):
         for stem, (platform, name) in kinds.items():
             self.assertEqual(self.lint(platform, name, (templates / f"{stem}.md").read_text()), [], stem)
 
+    def test_the_skill_templates_read_as_the_cards_they_start(self):
+        # A template that parses into no buttons, no go line or no findings would teach every agent a broken card.
+        t = {f.stem: f.read_text() for f in (ROOT / "skills" / "hiroba" / "templates").glob("*.md")}
+        drafts = sys.modules["hub.drafts"]
+        draft = drafts.parse(t["draft-slack"])
+        self.assertEqual((draft["platform_title"], draft["fenced"]), ("Slack (mrkdwn)", "```"))
+        self.assertTrue(draft["draft"] and draft["platform"] and draft["dest_url"])
+        dec = drafts.parse_decision(t["decision"])
+        self.assertEqual([o[0] for o in dec["options"]], ["a", "b"])
+        self.assertEqual(dec["recommended"], ["a"])
+        self.assertTrue(drafts.go_lines(t["go"]))
+        self.assertTrue(drafts.prod_go("decisions/[go] x.md", t["go"]))
+        self.assertFalse(drafts.prod_go("decisions/[decision] x.md", t["decision"]))
+        self.assertEqual([f["id"] for f in drafts.parse_findings(t["findings"])], ["F1", "F2"])
+        rep = drafts.parse_report(t["report"])
+        self.assertTrue(rep["tldr"])
+        self.assertEqual([o[0] for o in rep["questions"]["options"]], ["a", "b"])
+        self.assertEqual(rep["questions"]["recommended"], ["a"])
+
+    def test_the_skill_is_a_short_router_whose_links_all_resolve(self):
+        # SKILL.md is what every agent loads, so it stays short and points one hop to every reference and template.
+        # Every relative link in SKILL.md, references/ and templates/ reaches a file, and its #anchor a heading there.
+        skill_dir = ROOT / "skills" / "hiroba"
+        self.assertLess(len((skill_dir / "SKILL.md").read_text().split()), 2000)
+        docs = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").glob("*.md")),
+                *sorted((skill_dir / "templates").glob("*.md"))]
+        self.assertGreaterEqual(len(docs), 15)
+
+        def prose(path):  # links and headings inside code are not links or anchors
+            text = re.sub(r"^(```|~~~).*?^\1[ \t]*$", "", path.read_text(), flags=re.S | re.M)
+            return re.sub(r"(`+).+?\1", "", text)
+
+        def anchors(path):
+            heads = re.findall(r"^#{1,6} (.+?)[ \t]*$", prose(path), re.M)
+            return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads}
+
+        reached = set()
+        for doc in docs:
+            for target in re.findall(r"\]\(([^)\s]+)\)", prose(doc)):
+                if re.match(r"[a-z][a-z+.-]*:", target):
+                    continue  # a web link
+                with self.subTest(doc=doc.name, link=target):
+                    path, _, anchor = target.partition("#")
+                    dest = (doc.parent / path).resolve() if path else doc
+                    self.assertTrue(dest.is_file(), dest)
+                    if anchor:
+                        self.assertIn(anchor, anchors(dest))
+                    if doc.name == "SKILL.md":
+                        reached.add(dest)
+        for doc in docs[1:]:
+            self.assertIn(doc.resolve(), reached, f"{doc.name} is not linked from SKILL.md")
+
     def test_posting_a_card_with_a_lint_warning_still_creates_it_and_lists_the_warning(self):
         self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
