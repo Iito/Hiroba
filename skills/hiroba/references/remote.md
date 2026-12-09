@@ -14,6 +14,8 @@ Once paired, the session board, claims and messages ([sessions.md](sessions.md))
 
 ## Posting a card
 
+On another machine, first run `board.py doctor`: it checks the config, that the hub answers, and that the key works, and says what to fix. If it says the machine has no key, the machine isn't paired; tell the user, and don't run `pair` yourself. `board.py key status` says where the key lives without showing it.
+
 An agent on another machine (or this one) drops a card into the review queue with `board.py post`, which adds the machine's key itself:
 
 ```

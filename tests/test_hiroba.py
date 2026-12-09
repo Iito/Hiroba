@@ -3084,7 +3084,7 @@ class HirobaTest(unittest.TestCase):
         # The skill's templates are what agents copy: each one lints clean as the card it starts.
         templates = ROOT / "skills" / "hiroba" / "templates"
         kinds = {"draft-slack": ("slack", "x"), "decision": ("decisions", "[decision] x"), "go": ("decisions", "[go] x"),
-                 "findings": ("findings", "x"), "report": ("reports", "x")}
+                 "findings": ("findings", "x"), "report": ("reports", "x"), "backlog": ("backlog", "x")}
         self.assertEqual(sorted(f.stem for f in templates.glob("*.md")), sorted(kinds))
         for stem, (platform, name) in kinds.items():
             self.assertEqual(self.lint(platform, name, (templates / f"{stem}.md").read_text()), [], stem)

@@ -4,7 +4,7 @@ Read this before writing a message for Slack, GitHub, Linear, email or any other
 
 ## Before writing: read the settings
 
-`GET http://127.0.0.1:<port>/api/settings`, with your key (`board.py` sends it), returns what the reviewer set on the Settings page:
+`GET http://127.0.0.1:<port>/api/settings` returns what the reviewer set on the Settings page. `board.py` has no command for it, and the call needs the machine's key, which you must not handle. On the hub's own machine with no reviewer passcode, a plain `curl -s http://127.0.0.1:<port>/api/settings` answers without one. Otherwise ask the user which voice and platform to use, or write the draft and say in its notes what you assumed. The answer holds:
 
 - `voice`: `sender`, `tone` (with `tone_text`), `language` and free-text `instructions`. Write every draft in that voice. Tone `persona` means: use the user's own voice/persona skill if there is one.
 - `enabled_platforms`, and `platform_info` (label, color, preview format, folder) for each. Write a draft into the folder of its platform; a platform the reviewer added (say `discord/`) works the same as a built-in one.
@@ -13,7 +13,7 @@ Read this before writing a message for Slack, GitHub, Linear, email or any other
 
 ## Writing a draft
 
-One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`. Commas and apostrophes are fine; any other punctuation is refused with a 400 that names it.
+One file per outgoing message, in the folder for its destination platform (`slack/`, `github/`, `linear/`, `others/`...). Title: the thread name, PR title or ticket title, optionally prefixed `[reply]`, `[comment]`, `[approval]` or `[requests]`. Replace `/` and `:` in titles with `-`. Commas and apostrophes are fine; any other punctuation is refused with a 400 that names it. A title is at most 200 bytes in UTF-8 (about 66 Japanese characters). These rules apply to every card, not only drafts.
 
 On the hub's own machine you can write the file into `<root>` yourself. From any machine, post it: `python3 <skill dir>/server/board.py post <file> --platform slack --title "<title>" --as <your id>` (see [remote.md](remote.md#posting-a-card)). Every card posts the same way, with its folder as `--platform`.
 

@@ -6,11 +6,11 @@ Destination: where it applies (PR link, cluster, ticket)
 
 The facts, with numbers and their time windows.
 
-Options:
-- **(a) Short title.** What it does, the cost, the risk.
+Options (this label is optional plain text):
+- **(a) Short title.** What it does, the cost, the risk. Keep the bullet's start exactly as here: a dash, a space, then bold `(a) Title.`; that is what makes a button.
 - **(b) Short title.** ...
 
-**Recommendation: (a).** Why.
+**Recommendation: (a).** Why. Keep this line bold, with the colon inside the bold, as its own paragraph after the options: every letter in it is preselected.
 
 ## Context
 
