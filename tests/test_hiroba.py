@@ -558,8 +558,8 @@ class HirobaTest(unittest.TestCase):
                 card = self.put(f"slack/{name}.md", text)
                 self.approve({"path": card, "action": "accepted", "sha": self.sha(card)})
                 self.assertEqual(self.closed_text(card, "**Resolved:** sent\n\n" + text)[0], "pending")
-        # SKILL.md says what an agent may add to a closed card, and nothing else.
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        # The skill's clicks reference says what an agent may add to a closed card, and nothing else.
+        skill = (ROOT / "skills" / "hiroba" / "references" / "clicks.md").read_text()
         self.assertIn("- Don't edit a closed card (accepted, rejected, set aside with Not now, decided, read)", skill)
         self.assertIn("never touch its body or its platform text: any other edit makes it pending again", skill)
         self.assertIn("add it only as one block of lines at the very top of the card, followed by a blank line", skill)
@@ -724,7 +724,7 @@ class HirobaTest(unittest.TestCase):
         for top in ("Sent: <s>\n\n", "**Done:** a > b\n\n", "Posted: <https://x.example/1>\n\n"):
             with self.subTest(top=top):
                 self.assertEqual(self.closed_text(rel, top + base)[0], "pending")
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        skill = (ROOT / "skills" / "hiroba" / "references" / "clicks.md").read_text()
         self.assertIn("never a go line, an option, a Recommendation or HTML (no `<` or `>`)", skill)
 
     def test_a_decided_go_card_keeps_its_destination_and_go_line(self):
@@ -1776,8 +1776,8 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("Waiting for an answer (1 · oldest today)", g)
         self.assertNotIn("gone", g)
         self.assertEqual(tm._waiting_group([gone], {}, {}), "")
-        # SKILL.md: a card that holds the user's answer is never rewritten to answer a question.
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        # The skill (references/clicks.md): a card that holds the user's answer is never rewritten to answer a question.
+        skill = (ROOT / "skills" / "hiroba" / "references" / "clicks.md").read_text()
         row = next(l for l in skill.splitlines() if l.startswith("| `asked` |"))
         self.assertIn("If the card already holds the user's go, Accept or pick for this text, do NOT rewrite it", row)
         self.assertIn("Answer where the user reads you instead", row)
@@ -1843,8 +1843,8 @@ class HirobaTest(unittest.TestCase):
         self.assertNotIn(rel, json.loads((self.tmp / ".review" / "state.json").read_text()))
         self.assertIn("status pending", self.call("GET", url)[1])
         # Not now with a reason is a request: the card waits for the agent, and Reopen brings it back too. A time or a
-        # condition is not: SKILL.md tells the agent to leave the card untouched until then.
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
+        # condition is not: the skill (references/clicks.md) tells the agent to leave the card untouched until then.
+        skill = (ROOT / "skills" / "hiroba" / "references" / "clicks.md").read_text()
         row = next(l for l in skill.splitlines() if l.startswith("| `dismissed` |"))
         self.assertIn('A time or a condition ("tomorrow 9:30", "after the release") means leave the card untouched until then: '
                       "don't answer in its notes, which brings it straight back.", row)
@@ -3081,11 +3081,13 @@ class HirobaTest(unittest.TestCase):
         self.assertTrue(files)
         for f in files:
             self.assertEqual(self.lint(f.parent.name, f.stem, f.read_text()), [], f.name)
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
-        for m in re.finditer(r"~~~markdown\n(.*?)\n~~~", skill, re.S):
-            self.assertEqual(self.lint("slack", "x", m.group(1)), [], m.group(1)[:30])
-        dec = re.search(r"## Writing a decision card.*?```markdown\n(.*?)\n```", skill, re.S)
-        self.assertEqual(self.lint_dec(dec.group(1)), [])
+        # The skill's templates are what agents copy: each one lints clean as the card it starts.
+        templates = ROOT / "skills" / "hiroba" / "templates"
+        kinds = {"draft-slack": ("slack", "x"), "decision": ("decisions", "[decision] x"), "go": ("decisions", "[go] x"),
+                 "findings": ("findings", "x"), "report": ("reports", "x")}
+        self.assertEqual(sorted(f.stem for f in templates.glob("*.md")), sorted(kinds))
+        for stem, (platform, name) in kinds.items():
+            self.assertEqual(self.lint(platform, name, (templates / f"{stem}.md").read_text()), [], stem)
 
     def test_posting_a_card_with_a_lint_warning_still_creates_it_and_lists_the_warning(self):
         self.s.config.TOKEN = "secret-abc"

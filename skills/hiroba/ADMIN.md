@@ -1,6 +1,6 @@
 # Hiroba: running the hub
 
-Installing, securing and updating the hub, and connecting machines to it. Agents writing drafts and cards, or messaging other sessions, need SKILL.md only; read this when the user asks to install, configure, pair or update.
+Installing, securing and updating the hub, and connecting machines to it. Agents writing drafts and cards, or messaging other sessions, need SKILL.md and the files it points to only; read this when the user asks to install, configure, pair or update.
 
 `board.py doctor` checks a machine's setup end to end and says what to fix.
 
