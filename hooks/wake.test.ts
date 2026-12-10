@@ -37,8 +37,10 @@ interface Options {
   dropOnce?: boolean;
   /** The proof is the real hub's answer for another port, relayed by a squatter. */
   relayedFrom?: number;
-  /** Every POST /api/session through the host's fetch fails to connect. */
+  /** Every POST /api/session fails to connect, by the host's fetch or by curl. */
   dropPost?: boolean;
+  /** The first long poll by curl gets no answer (the hub restarts). */
+  curlDropOnce?: boolean;
 }
 
 /** The engine beneath the module: a hub that answers pages in order, held on the clock like a long-poll. */
@@ -62,6 +64,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
   const proofCurls: (readonly string[])[] = [];
   const fetched: string[] = [];
   const proofRedirect: string[] = [];
+  const allCurls: { url: string; argv: readonly string[]; stdin: string }[] = [];
   const keyedRedirect: string[] = [];
   const urls: string[] = [];
   const auth: string[] = [];
@@ -86,8 +89,16 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
       proofAsks.push(String(e.argv.at(-1)));
       proofCurls.push(e.argv);
       const nonce = /nonce=([0-9a-f]+)/.exec(String(e.argv.at(-1)))?.[1] ?? "";
-      return { value: { exitCode: 0, stdout: JSON.stringify({ proof: await localProof(opts.localKey ?? "", nonce, portOf(String(e.argv.at(-1)))) }), stderr: "" } };
+      const proof = opts.squatter === true ? "0".repeat(64)
+        : await localProof(opts.localKey ?? "", nonce, opts.relayedFrom ?? portOf(String(e.argv.at(-1)))); // relayedFrom: the hub on another port answered
+      return { value: { exitCode: 0, stdout: JSON.stringify({ proof }), stderr: "" } };
     }
+    if (e.argv[0] === "/usr/bin/curl") allCurls.push({ url: String(e.argv.at(-1)), argv: e.argv, stdin: e.init?.stdin ?? "" });
+    if (opts.curlDropOnce === true && e.argv[0] === "/usr/bin/curl" && String(e.argv.at(-1)).includes("/api/wait?")) {
+      opts.curlDropOnce = false;
+      return { value: { exitCode: 52, stdout: "", stderr: "Empty reply from server" } };
+    }
+    if (opts.dropPost === true && e.argv.includes("POST")) return { value: { exitCode: 7, stdout: "", stderr: "Failed to connect" } };
     if (e.argv[0] === "/usr/bin/security" || e.argv[0] === "secret-tool") {
       stores.push(e.argv);
       if (e.argv[0] === "secret-tool") throw new Error("ENOENT"); // a Mac: no secret-tool
@@ -180,7 +191,7 @@ const hub = (on: On, clock: MockClock, pages: (Page | number)[], lan: "host" | "
     status.push(e.text);
     return { value: undefined };
   });
-  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks, proofCurls, fetched, proofRedirect, keyedRedirect };
+  return { reports, urls, auth, submitted, read, session: appended, status, store, curls, lookups, signals, stores, proofAsks, proofCurls, fetched, proofRedirect, keyedRedirect, allCurls };
 };
 const done = { reason: "answer", answer: "ok", durationMs: 1, isAborted: false } as const;
 const start = { cwd: "/", surface: "terminal", isInteractive: true } as const;
@@ -229,21 +240,33 @@ test("the key file is read when the store has nothing, and HIROBA_KEYSTORE=off l
   expect(rig.auth[0]).toBe("Bearer kf-789");
 });
 
-test("for the hub on this machine the local agent key goes out, the store is never asked, and a rotation is read", async ($, on) => {
+/** The requests that carried `key`: by curl (where every keyed request to this machine's hub goes) or by fetch. */
+const keyed = (rig: ReturnType<typeof hub>, key: string) => ({
+  curl: rig.allCurls.filter((c) => c.stdin.includes(key)),
+  fetch: rig.auth.filter((a) => a.includes(key)),
+});
+
+test("for the hub on this machine the local agent key goes out by curl, the store is never asked, and a rotation is read", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
   const opts = { keychain: "kc-456", localKey: "lk-1" };
-  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "host", undefined, opts);
+  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "curl", undefined, opts);
   await $.session.start(start);
-  await clock.advance(1_000);
-  expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
-  expect(rig.auth[0]).toBe("Bearer lk-1");
-  expect(rig.keyedRedirect.every((r) => r === "manual")).toBe(true); // a keyed request here follows no redirect
+  await clock.advance(2_000);
+  const first = keyed(rig, "lk-1");
+  expect(first.curl.length).toBeGreaterThan(0);
+  expect(first.fetch).toEqual([]); // never the engine's fetch: Claude Code 2.1.332 would follow a redirect
+  for (const c of first.curl) {
+    expect(c.url).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
+    expect(c.argv).toContain("--noproxy");
+    expect(c.argv.some((a) => a === "-L" || a === "--location")).toBe(false);
+    expect(c.argv.join(" ")).not.toMatch(/lk-1/);
+  }
   expect(rig.stores).toEqual([]);
   const asked = rig.proofAsks.length;
   opts.localKey = "lk-2"; // serve.py local-key rotate
   await clock.advance(30_000);
-  expect(rig.auth.at(-1)).toBe("Bearer lk-2");
+  expect(keyed(rig, "lk-2").curl.length).toBeGreaterThan(0);
   // a yes is never reused: every check proves again, with no error seen in between
   expect(rig.proofAsks.length).toBeGreaterThan(asked);
 });
@@ -251,42 +274,46 @@ test("for the hub on this machine the local agent key goes out, the store is nev
 test("a listener that can't prove it holds the local key never gets it, and a loopback url goes to 127.0.0.1", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
-  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", squatter: true, url: "http://localhost:8790/" });
-  await $.session.start(start);
-  await clock.advance(1_000);
-  await clock.advance(1_000); // the proof is one more round trip before the first check
-  expect(rig.proofAsks[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\/api\/local-proof\?nonce=[0-9a-f]{32}$/);
-  expect(rig.urls[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\//);
-  expect(rig.auth.some((a) => a.includes("lk-1"))).toBe(false);
-  // nor config.json's token (the hub's shared token, on this machine): no proof, no key at all
-  expect(rig.auth.some((a) => a.includes("hub-shared"))).toBe(false);
-  expect(rig.auth[0]).toBe("Bearer ");
-});
-
-test("after a connection error the listener proves again before it gets the local key", async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 });
-  mock.env(on, { HOME: "/home/t" });
-  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "host", undefined, { localKey: "lk-1", dropOnce: true });
-  await $.session.start(start);
-  await clock.advance(1_000);
-  await clock.advance(1_000);
-  const before = rig.proofAsks.length;
-  expect(before).toBeGreaterThan(0);
-  await clock.advance(30_000);
-  expect(rig.proofAsks.length).toBeGreaterThan(before); // the yes was forgotten when the poll dropped
-  expect(rig.auth.at(-1)).toBe("Bearer lk-1");
-  // and the dropped poll was not sent again by curl with the key: a squatter may hold the port by then
-  expect(rig.curls.filter((c) => c.stdin.includes("lk-1"))).toEqual([]);
-});
-
-test("a report to this machine's hub that fails to connect is not sent again by curl with the key", async ($, on) => {
-  const clock = mock.clock(on, { now: 1_000_000 });
-  mock.env(on, { HOME: "/home/t" });
-  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", dropPost: true });
+  const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1", squatter: true, url: "http://localhost:8790/" });
   await $.session.start(start);
   await clock.advance(2_000);
-  expect(rig.proofAsks.length).toBeGreaterThan(0);
+  expect(rig.proofAsks[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\/api\/local-proof\?nonce=[0-9a-f]{32}$/);
+  expect(rig.allCurls.length).toBeGreaterThan(0);
+  expect(rig.allCurls.every((c) => c.url.startsWith("http://127.0.0.1:8790/"))).toBe(true);
+  expect(keyed(rig, "lk-1")).toEqual({ curl: [], fetch: [] });
+  // nor config.json's token (the hub's shared token, on this machine): no proof, no key at all
+  expect(keyed(rig, "hub-shared")).toEqual({ curl: [], fetch: [] });
+});
+
+test("after a connection error the listener proves again before it gets the local key, and nothing is resent", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "curl", undefined, { localKey: "lk-1", curlDropOnce: true });
+  await $.session.start(start);
+  await clock.advance(2_000);
+  const before = rig.proofAsks.length;
+  const sent = keyed(rig, "lk-1").curl.length;
+  expect(before).toBeGreaterThan(0);
+  expect(sent).toBeGreaterThan(0);
+  // the dropped poll was the last keyed request until a new proof: not retried by curl, nor by the engine's fetch
+  const waits = keyed(rig, "lk-1").curl.filter((c) => c.url.includes("/api/wait?"));
+  expect(waits.length).toBe(1);
+  expect(keyed(rig, "lk-1").fetch).toEqual([]);
+  await clock.advance(30_000);
+  expect(rig.proofAsks.length).toBeGreaterThan(before); // the yes was forgotten when the poll dropped
+  expect(keyed(rig, "lk-1").curl.length).toBeGreaterThan(sent);
+});
+
+test("a report to this machine's hub that fails to connect is not sent again with the key", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1", dropPost: true });
+  await $.session.start(start);
+  await clock.advance(2_000);
+  const posts = keyed(rig, "lk-1").curl.filter((c) => c.argv.includes("POST"));
+  expect(posts.length).toBe(1); // tried once, by curl
   expect(rig.reports.filter((r) => r.auth.includes("lk-1"))).toEqual([]);
+  expect(keyed(rig, "lk-1").fetch).toEqual([]);
 });
 
 test("with a proxy in the environment, a request to this machine's hub goes by curl --noproxy, the key on stdin", async ($, on) => {
@@ -298,9 +325,9 @@ test("with a proxy in the environment, a request to this machine's hub goes by c
   expect(rig.proofAsks.length).toBeGreaterThan(0);
   expect(rig.proofCurls.every((argv) => argv.includes("--noproxy"))).toBe(true);
   expect(rig.fetched).toEqual([]); // nothing, keyed or not, went through the host's fetch, which may honour the proxy
-  const keyed = rig.curls.filter((c) => c.stdin.includes("lk-1"));
-  expect(keyed.length).toBeGreaterThan(0);
-  for (const c of keyed) {
+  const sent = keyed(rig, "lk-1").curl;
+  expect(sent.length).toBeGreaterThan(0);
+  for (const c of sent) {
     expect(c.argv.slice(0, 4)).toEqual(["/usr/bin/curl", "-sS", "--noproxy", "*"]);
     expect(c.argv.join(" ")).not.toMatch(/lk-1/);
   }
@@ -309,12 +336,13 @@ test("with a proxy in the environment, a request to this machine's hub goes by c
 test("a proof relayed from the hub on another port is refused, and the proof follows no redirect", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
-  const rig = hub(on, clock, [empty(1, 0)], "host", undefined, { localKey: "lk-1", relayedFrom: 18790 });
+  const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1", relayedFrom: 18790 });
   await $.session.start(start);
   await clock.advance(2_000);
   expect(rig.proofAsks.length).toBeGreaterThan(0);
-  expect(rig.proofRedirect.every((r) => r === "manual")).toBe(true);
-  expect(rig.auth.some((a) => a.includes("lk-1"))).toBe(false);
+  expect(rig.proofCurls.every((argv) => !argv.includes("-L") && !argv.includes("--location"))).toBe(true);
+  expect(rig.fetched.filter((u) => u.includes("/api/local-proof"))).toEqual([]); // never by the engine's fetch
+  expect(keyed(rig, "lk-1")).toEqual({ curl: [], fetch: [] });
 });
 
 test("HMAC-SHA256 and the proof agree with RFC 4231 and keystore.py", async () => {
