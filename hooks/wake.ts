@@ -242,16 +242,10 @@ const proven = async ($: EngineInterface, url: string, key: string): Promise<boo
   let ok = false;
   try {
     const ask = `${url}/api/local-proof?nonce=${nonce}`;
-    let text = "";
-    if (await bypassProxy($, url)) {
-      // no -L: curl follows no redirect
-      const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
-      text = run.exitCode === 0 ? run.stdout : "";
-    } else {
-      // never a redirect: a squatter on this port could send the question on to the real hub
-      const got = await $.http.fetch(ask, { redirect: "manual" });
-      text = got.ok ? got.text : "";
-    }
+    // By curl, whatever the engine: no redirect (no -L; a squatter on this port could send the question on to the real
+    // hub) and no proxy. keyedHere says why not $.http.fetch.
+    const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
+    const text = run.exitCode === 0 ? run.stdout : "";
     const proof: unknown = text !== "" ? (JSON.parse(text) as Record<string, unknown>)["proof"] : undefined;
     const want = await localProof(key, nonce, portOf(url)); // a proof relayed from another port doesn't match
     ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
@@ -535,39 +529,28 @@ const getHub = async (
   url: string,
   token: string,
 ): Promise<{ status: number; ok: boolean; text: string }> => {
-  if (!live.viaCurl && !(await bypassProxy($, url))) {
+  if (!live.viaCurl && !keyedHere(url, token)) {
     try {
-      // to this machine's hub, never a redirect: it could take the key somewhere else
-      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` }, ...(isLoopback(url) ? { redirect: "manual" as const } : {}) });
+      return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` } });
     } catch (first) {
-      proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
-      // This machine's hub: no second try with the key. Something else may hold the port now, and the key it carries
-      // was proven before the error; the next check proves again. (curl is for a LAN the host can't reach, never
-      // loopback.)
-      if (isLoopback(url) && token !== "") throw first;
       const got = await viaCurl($, live, url, token).catch(() => null);
       if (got === null) throw first;
       live.viaCurl = true;
       return got;
     }
   }
+  // This machine's hub with a key: curl only, once. A failure is not sent again (something else may hold the port by
+  // then); viaCurl forgets the proof, and the next check proves anew.
   return viaCurl($, live, url, token);
 };
 
-/** A proxy in the environment, and a url on this machine: go by curl --noproxy, so the proxy never sees the key. */
-const bypassProxy = async ($: EngineInterface, url: string): Promise<boolean> => {
-  if (!isLoopback(url)) return false;
-  // each name spelled out: the engine lists the variables a module reads
-  const set = [
-    await $.env.get("HTTP_PROXY"),
-    await $.env.get("http_proxy"),
-    await $.env.get("HTTPS_PROXY"),
-    await $.env.get("https_proxy"),
-    await $.env.get("ALL_PROXY"),
-    await $.env.get("all_proxy"),
-  ];
-  return set.some((v) => (v ?? "") !== "");
-};
+/**
+ * A request that carries a key to this machine's hub goes by /usr/bin/curl, never the engine's fetch: curl follows no
+ * redirect (no -L) and no proxy (--noproxy '*'), whatever the engine version. Claude Code 2.1.332's $.http.fetch drops
+ * the `redirect: "manual"` option (later versions keep it), and a followed redirect could take the key to another
+ * listener; a proxy would see it.
+ */
+const keyedHere = (url: string, token: string): boolean => isLoopback(url) && token !== "";
 
 /** curl's --noproxy '*' for a url on this machine: HTTP(S)_PROXY never sees the local key. */
 const noProxy = (url: string): string[] => (isLoopback(url) ? ["--noproxy", "*"] : []);
@@ -605,21 +588,20 @@ const postHub = async (
   body: Record<string, string>,
 ): Promise<void> => {
   const text = JSON.stringify(body);
-  if (!live.viaCurl && !(await bypassProxy($, url))) {
+  if (!live.viaCurl && !keyedHere(url, token)) {
     try {
-      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text,
-        ...(isLoopback(url) ? { redirect: "manual" as const } : {}) });
+      await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text });
       return;
     } catch {
-      proofs.clear(); // prove again before the next key
-      if (isLoopback(url) && token !== "") return; // no second try with the key on this machine (see getHub)
+      // fall through to curl
     }
   }
   const quoted = token.replace(/[\\"]/g, "");
-  await $.process.run(
+  const run = await $.process.run(
     ["/usr/bin/curl", "-sS", ...noProxy(url), "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
     { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: 8000 },
   );
+  if (run.exitCode !== 0) proofs.clear(); // whatever listened may be gone: prove again before the next key
 };
 
 /**
