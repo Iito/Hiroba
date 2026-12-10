@@ -29,6 +29,9 @@ SERVER = ROOT / "skills" / "hiroba" / "server"
 # The suite never reads or writes this machine's secret store (the Keychain, the Secret Service): keystore.py leaves it
 # out of every board.py, hook and hub these tests start. Tests of the store itself replace its backend.
 os.environ["HIROBA_KEYSTORE"] = "off"
+# The time a 1-2 MB card may take through the prod go reader or the lint. A linear pass takes 0.1 to 0.4 s on a Mac and
+# up to 1.4 s on a busy CI runner; the quadratic paths these tests guard against took 5 s to minutes on the same cards.
+LINEAR_BOUND = 4.0
 try:
     import cryptography  # noqa: F401  (passkeys need it; the hub's container has it, a bare python3 may not)
     HAS_CRYPTO = True
@@ -2772,13 +2775,14 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_card_built_to_slow_the_prod_go_check_is_read_in_one_pass(self):
         """Empty labels whose list items are labels again, long runs of * or _ before a label, and 2 MB cards of
-        the shapes that cost most: each read in well under a second, and what the confirm step shows stays short."""
+        the shapes that cost most: each read in one linear pass (under LINEAR_BOUND), and what the confirm step shows
+        stays short."""
         from hub import drafts
         def timed(text):
             drafts._READ_CACHE.clear()  # time the reading itself, not the cache
             t0 = time.perf_counter()
             got = drafts.prod_go("decisions/[decision] x.md", text), drafts.confirm_text(text, "x")
-            self.assertLess(time.perf_counter() - t0, 1.0, repr(text[:30]))
+            self.assertLess(time.perf_counter() - t0, LINEAR_BOUND, repr(text[:30]))
             return got
         for unit in ("- Publish:\n", "- publish\n", "- **Merge:**\n", "1. Push:\n", "> - Publish:\n"):
             self.assertTrue(timed(unit * 40000)[0], unit)  # each an empty label: a step that names no branch
@@ -3047,7 +3051,7 @@ class HirobaTest(unittest.TestCase):
             for name in ("[decision] x", "[go] x"):
                 t0 = time.monotonic()
                 self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, 1.0, (name, text[:20]))
+                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (name, text[:20]))
 
     def test_lint_stays_fast_on_the_click_paths_worst_shapes(self):
         # The shapes the prod go reader is tested on (empty labels in long lists, runs of backticks, labels on one long
@@ -3066,7 +3070,7 @@ class HirobaTest(unittest.TestCase):
             for name in ("[decision] x", "[go] x"):
                 t0 = time.monotonic()
                 self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, 1.0, (shape, name))
+                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (shape, name))
 
     def test_lint_stays_fast_on_pathological_input(self):
         fenced = "Destination: x\n\n## Draft (markdown)\n\n```\n" + "## h\n" * 20000 + "```\n" + "\n```\n## g\n```\n" * 8000 + "\n## Slack (mrkdwn)\n\nHi\n"
