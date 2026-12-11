@@ -29,9 +29,31 @@ SERVER = ROOT / "skills" / "hiroba" / "server"
 # The suite never reads or writes this machine's secret store (the Keychain, the Secret Service): keystore.py leaves it
 # out of every board.py, hook and hub these tests start. Tests of the store itself replace its backend.
 os.environ["HIROBA_KEYSTORE"] = "off"
+
+
+def _slowness() -> float:
+    """How many times slower than a recent Mac this machine runs Python, at least 1: the time bounds below were set
+    on a Mac, and a self-update runs these tests on the hub's own host first (a Raspberry Pi is about 6 times slower,
+    and busier with the other test workers), where a fixed bound would refuse a good release. HIROBA_TEST_SLOW sets it."""
+    given = os.environ.get("HIROBA_TEST_SLOW", "")
+    try:
+        return max(1.0, float(given))
+    except ValueError:
+        pass
+
+    def once():
+        t0, n = time.perf_counter(), 0
+        for i in range(200_000):
+            n += i * i % 7
+        return time.perf_counter() - t0
+    return max(1.0, min(once() for _ in range(3)) / 0.008)  # about 0.0075 s on a recent Mac, 0.044 s on a Pi 4
+
+
+SLOW = _slowness()
 # The time a 1-2 MB card may take through the prod go reader or the lint. A linear pass takes 0.1 to 0.4 s on a Mac and
-# up to 1.4 s on a busy CI runner; the quadratic paths these tests guard against took 5 s to minutes on the same cards.
-LINEAR_BOUND = 4.0
+# up to 1.4 s on a busy CI runner; the quadratic paths these tests guard against took 5 s to minutes on the same cards,
+# and take that many times longer on a slower machine too, so the bound scales with SLOW.
+LINEAR_BOUND = 4.0 * SLOW
 try:
     import cryptography  # noqa: F401  (passkeys need it; the hub's container has it, a bare python3 may not)
     HAS_CRYPTO = True
@@ -1429,7 +1451,7 @@ class HirobaTest(unittest.TestCase):
         w2 = subprocess.Popen([sys.executable, "-c", quick] + cmd[1:], env=dead, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: w2.poll() is None and w2.kill())
-        time.sleep(1.5)
+        time.sleep(1.5 * SLOW)
         self.assertIsNone(w2.poll())  # still trying
         w2.kill()
         stdout, stderr = w2.communicate(timeout=10)
@@ -2763,7 +2785,7 @@ class HirobaTest(unittest.TestCase):
                      "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
             t0 = time.perf_counter()
             prod_go("decisions/[decision] x.md", text), confirm_text(text, "x"), self.s.parse_decision(text)
-            self.assertLess(time.perf_counter() - t0, 1.0, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
+            self.assertLess(time.perf_counter() - t0, 1.0 * SLOW, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
         # The Inbox works out each card's kind once per render, not once per group it is sorted into.
         today = importlib.import_module("hub.pages.today")
         self.go_card()
@@ -3078,7 +3100,7 @@ class HirobaTest(unittest.TestCase):
         for platform, text in (("slack", fenced), ("decisions", deep), ("decisions", "(" * 200000 + " pick any\n\n" + deep)):
             t0 = time.monotonic()
             self.lint(platform, "[decision] x", text)
-            self.assertLess(time.monotonic() - t0, 1.0, platform)
+            self.assertLess(time.monotonic() - t0, 1.0 * SLOW, platform)
 
     def test_the_shipped_sample_cards_have_no_lint_warnings(self):
         files = sorted(self.SAMPLES.glob("*/*.md"))
@@ -7283,7 +7305,7 @@ class HirobaTest(unittest.TestCase):
         r = cli("send", "--as", "alpha", "--to", "beta", "-", inp="the parser is yours\nI'm on the lexer")
         self.assertRegex(r.stdout.strip(), r"^sent #1 to beta \([a-z2-9]{4}\)$")
         out, _ = waiter.communicate(timeout=10)
-        self.assertLess(time.time() - start, 5)  # woken by the message, not by the 15s deadline
+        self.assertLess(time.time() - start, min(5 * SLOW, 9))  # woken by the message, not by the 15s deadline
         self.assertRegex(out, r"#1 from alpha \([a-z2-9]{4}\) at")
         self.assertIn("the parser is yours\n    I'm on the lexer", out)
         self.assertEqual(cli("inbox", "--as", "beta").stdout.strip(), "no new messages")  # cursor moved on
@@ -7380,7 +7402,7 @@ class HirobaTest(unittest.TestCase):
         start = time.time()
         click(mine, "yours   with a line separator")
         out, _ = w.communicate(timeout=10)
-        self.assertLess(time.time() - start, 5)
+        self.assertLess(time.time() - start, min(5 * SLOW, 9))
         self.assertEqual([json.loads(l)["note"] for l in out.strip().split("\n")], ["yours   with a line separator"])
         self.assertEqual(int(cursor.read_text()), 3)
         w = waiting()  # the same command wakes for a message
