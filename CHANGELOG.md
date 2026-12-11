@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## 0.24.1
+
+- **A hub on a slow machine installs this release.** A self-update runs the new version's tests on the hub's own host first, and 0.24.0's tests held the prod go reader, the card lint and a few CLI waits to time bounds set on a Mac. A Raspberry Pi is about 6 times slower, so 8 of them failed there and the update to 0.24.0 stopped at "docker run failed (1)", leaving the hub on 0.23.1. The bounds now scale with how fast the machine runs Python, measured at the start of the tests (`HIROBA_TEST_SLOW` sets it). Nothing else changed: update from 0.23.1 straight to 0.24.1.
+
 ## 0.24.0
 
 Two entries are marked BREAKING (see "Agent keys"): `board.py pair` on a Linux machine with no Secret Service now refuses unless told `--key-file`, and agents on the hub's own machine no longer send `config.json`'s `token` to it. **Update the hub before the plugin.** No other setting, file or call an agent or admin used has gone away. Five behaviours do change, and each entry says so: Postgres search results, kind words in a search, a decision answer that skips a question, more cards that need Confirm prod go, and a wrong agent key sent from the hub's own machine, now refused instead of ignored.
