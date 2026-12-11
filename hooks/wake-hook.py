@@ -467,17 +467,59 @@ def _urlopen(url: str):
     return key_urlopen(url, space, https_only(cfg))
 
 
+SERVER = Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server"
+
+
+_LOOPBACK = re.compile(r"127\.\d{1,3}\.\d{1,3}\.\d{1,3}")
+
+
+def _on_this_machine(url: str) -> bool:
+    """keystore.here() without keystore: no url, or a loopback host (localhost, *.localhost, 127.x.x.x, ::1)."""
+    if not url:
+        return True
+    try:
+        host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return True  # can't tell: treat it as this machine, which sends nothing unproven
+    return host in ("localhost", "::1") or host.endswith(".localhost") or bool(_LOOPBACK.fullmatch(host))
+
+
 def _hub() -> tuple:
-    """(url, key, why not). The key is that of the space this folder works in, as board.py chooses it, so the session
-    and its board.py commands use one key. A spaces map the hook can't follow sends no key at all, never the wrong one.
-    A key of a space other than personal goes only over HTTPS or to this machine's loopback: to any other url nothing
-    is sent, and `why not` says so."""
+    """(url, key, why not). The url: keystore.hub_base, the configured one with a loopback host made 127.0.0.1, or this
+    machine's hub on its port. The key is that of the space this folder works in, as board.py chooses it, so the
+    session and its board.py commands use one key; a spaces map the hook can't follow sends no key at all, never the
+    wrong one. The base space's key is keystore.lookup's (proven at exactly that url for a hub on this machine); a key
+    from space_keys goes to a hub on this machine only once the listener proved it holds the local agent key. A key of
+    a space other than personal goes only over HTTPS or to this machine's loopback: to any other url nothing is sent,
+    and `why not` says so."""
     cfg = _config()
-    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "http://127.0.0.1:%s" % cfg.get("port", 8790)).rstrip("/")
+    configured = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    url = configured or "http://127.0.0.1:%s" % (os.environ.get("HIROBA_PORT") or cfg.get("port") or 8790)
     try:
         space, token, _why = space_key(cfg)
     except SpaceError:
         return url, "", ""
+    keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+    paired = bool(token) and (keys.get(space) or {}).get("token") == token and token != os.environ.get("HIROBA_TOKEN")
+    try:
+        if str(SERVER) not in sys.path:
+            sys.path.insert(0, str(SERVER))
+        import keystore
+        keystore.forget_proof()  # proven anew for every request: the hub may have stopped since the last one
+        url = keystore.hub_base(configured, cfg)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+        if not paired:
+            token = keystore.lookup(configured, cfg, Path(os.environ.get("HIROBA_CONFIG", "~/.config/hiroba/config.json")).expanduser(),
+                                    base=url)[0]
+        elif keystore.here(configured):
+            local = keystore.local_key(cfg)
+            if local and not keystore.proven(url, local):
+                return url, "", ("this machine's hub did not prove it holds the local agent key, so the key of the space "
+                                 "%s was not sent: something else may be listening on its port" % (space or "personal"))
+    except Exception:
+        if _on_this_machine(configured):
+            return url, "", ""  # nothing to prove a listener here with: it gets no key
+        if not paired:
+            token = os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
     if space not in ("", "personal") and clear_url(url):
         return url, "", ("the key of the space %s goes only over HTTPS or to this machine, and the hub's url is %s: "
                          "set \"url\" in config.json to the hub's https name" % (space, url))
@@ -501,6 +543,35 @@ def _personal() -> bool:
         return False
 
 
+def _forget_proof() -> None:
+    try:
+        import keystore
+        keystore.forget_proof()
+    except Exception:
+        pass
+
+
+def _open(req, timeout: float):
+    """Send a request to the hub. To a hub on this machine: straight there, never through HTTP(S)_PROXY and following
+    no redirect, and after a connection error the listener proves again before the next key goes to it
+    (keystore.forget_proof). To a hub elsewhere: _urlopen, as the key of the space this folder works in may go."""
+    if not _on_this_machine(req.full_url):
+        return _urlopen(req.full_url)(req, timeout=timeout)
+    try:
+        if str(SERVER) not in sys.path:
+            sys.path.insert(0, str(SERVER))
+        import keystore
+    except Exception:
+        return _urlopen(req.full_url)(req, timeout=timeout)
+    try:
+        return keystore.direct_opener().open(req, timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except Exception:
+        keystore.forget_proof()
+        raise
+
+
 def _post_session(body: dict, timeout: float = 3.0):
     """POST /api/session: the hub's record for the session, or None (unreachable, refused, or a hub
     without ids). The key goes in a header only."""
@@ -510,7 +581,7 @@ def _post_session(body: dict, timeout: float = 3.0):
     req = urllib.request.Request(url + "/api/session", data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"})
     try:
-        with _urlopen(url)(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             d = json.loads(r.read())
         if isinstance(d, dict) and d.get("https_only") is True and _personal():
             _told_https_only()
@@ -520,6 +591,7 @@ def _post_session(body: dict, timeout: float = 3.0):
             return None
         return {**d, "name": norm(d.get("name"))}
     except (OSError, ValueError):
+        _forget_proof()  # whatever listened may be gone: prove again before the next key
         return None
 
 
@@ -539,7 +611,7 @@ def ask(name: str, timeout: float, alts=()):
                                 "mafter": _cursor(name, "inbox", 0, alts)})
     req = urllib.request.Request(url + "/api/signal?" + q, headers={"Authorization": "Bearer " + token})
     try:
-        with _urlopen(url)(req, timeout=timeout) as r:
+        with _open(req, timeout) as r:
             d = json.loads(r.read())
         return d if isinstance(d, dict) and isinstance(d.get("cursor"), dict) else "the inbox sent an answer I can't read"
     except urllib.error.HTTPError as e:
@@ -553,6 +625,7 @@ def ask(name: str, timeout: float, alts=()):
                 return "the inbox serves this machine's key only over HTTPS: set \"url\" in config.json to its https name"
         return "the inbox refused this machine's key" if e.code in (401, 403) else "the inbox answered %d" % e.code
     except (OSError, ValueError):
+        _forget_proof()  # whatever listened may be gone: prove again before the next key
         return "the inbox can't be reached"
 
 
@@ -739,7 +812,6 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
     if why_not:
         print("hiroba watch: NOT delivering to \"%s\": %s" % (name, why_not), file=sys.stderr, flush=True)
         return
-    urlopen = _urlopen(url)
     # `name` may be an id or a name: ask the hub once who that is. An old hub can't say, and keeps the name.
     rec = _post_session({"as": name})
     who = rec["id"] if rec else name
@@ -752,14 +824,19 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
     while True:
         after, mafter = _cursor(who, "clicks", -1, alts), _cursor(who, "inbox", 0, alts)
         q = urllib.parse.urlencode({"as": who, "after": after, "mafter": mafter, "timeout": 25, "wake": 1, "msgs": 1})
+        url, token, why_not = _hub()  # proven anew for every request, as a connection error may mean a new listener
+        if why_not:
+            print("hiroba watch: NOT delivering to \"%s\": %s" % (name, why_not), file=sys.stderr, flush=True)
+            return
         req = urllib.request.Request(url + "/api/wait?" + q, headers={"Authorization": "Bearer " + token})
         try:
-            with urlopen(req, timeout=60) as r:
+            with _open(req, 60) as r:
                 d = json.loads(r.read())
             if fails >= FAILS_BEFORE_NOTICE:
                 print("hiroba watch: the inbox answers again", file=sys.stderr, flush=True)
             fails = 0
         except (OSError, ValueError) as e:
+            _forget_proof()  # whatever listened may be gone: prove again before the next key
             fails += 1
             if fails == FAILS_BEFORE_NOTICE:  # said once, never silently: a service manager's log shows it
                 print("hiroba watch: NOT delivering to \"%s\": %s" % (ident, getattr(e, "reason", e)), file=sys.stderr, flush=True)

@@ -12,6 +12,7 @@ import ids
 import sessionlog
 from hub.config import CLICK, DECISIONS, LISTENERS, REVIEW, ROOT, STOPPING, WAKE
 from hub.store import _from_end, _rec, _scope, clicks_for, jsonl_lines
+from hub import metrics
 
 
 # ---------- agent messages ----------
@@ -246,8 +247,10 @@ def note_poll(key: str, kind: str, after: int) -> None:
         return
     with POLLS_LOCK:
         d = polls()
+        prev = d.get(key, {}).get(kind)
         d.setdefault(key, {}).update({kind: after, kind + "_ts": int(time.time())})
         _save_polls(d)
+    metrics.note_pickups(key, kind, prev, after)  # what this cursor passed was picked up by now (never raises)
 
 
 def _higher(a: dict, b: dict) -> dict:
@@ -344,6 +347,7 @@ def wait_both(who, after: int, mafter: int, timeout: float, msgs: bool, wake: bo
         note_poll(key, "msg", mafter)
         _listen(key, 1)
     with CLICK:
+        metrics.listener_arrives()  # before it counts: ends a stretch with no agent listening
         LISTENERS.setdefault(key, {"active": 0, "ts": 0})["active"] += 1
     try:
         # Checked and slept on under WAKE, which every click and message takes to notify,

@@ -29,6 +29,8 @@ FEATURES = {
     "history": ("Version history", "Every version of a draft, and what changed since your last click.", True),
     "reference": ("Reference", "The Reference page: the facts, rules and decisions agents look up (needs database_url).", True),
     "listening_banner": ("No-agent banner", "The banner shown while no agent is waiting for clicks.", True),
+    "metrics": ("Wait-time metrics", "Log when cards, clicks and messages are seen and picked up, to .review/metrics.jsonl: "
+                "ids and times only, never text. Off stops the logging; board.py metrics still reads what is there.", True),
 }
 TONES = {
     "persona": "Write as me, using my voice/persona skill if there is one",

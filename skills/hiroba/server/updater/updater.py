@@ -891,7 +891,7 @@ def check_min_base(tip: str) -> None:
 # unlock, and its space sorting. The dev hub makes a throwaway key of its own to try encryption.
 COPY_EXCLUDES = ["/.review/reviewer.json", "/.review/devices.json", "/.review/push.json", "/.review/vapid.json",
                  "/.review/update/", "/.review/polls.json", "/.review/reference.sqlite3*", "/.watch_cursor", "*.tmp",
-                 "/.review/keys.json", "/.review/ref_pending.jsonl", "/.review/space_sort.json"]
+                 "/.review/keys.json", "/.review/ref_pending.jsonl", "/.review/space_sort.json", "/.review/local-agent/"]
 
 
 def sync_cards() -> None:

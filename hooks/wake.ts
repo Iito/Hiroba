@@ -10,9 +10,11 @@
  * - At most MAX_STARTS turns in a row are started without the person typing.
  * - The cursor and the undelivered queue live in $.store, so a restart re-delivers instead of dropping.
  *
- * The hub URL and this machine's key come from ~/.config/hiroba/config.json (the file board.py
- * reads), with the same HIROBA_* overrides. With no configuration at all it tries http://127.0.0.1:8790
- * quietly. The key is only ever put in the Authorization header (or curl's stdin).
+ * The hub URL comes from ~/.config/hiroba/config.json (the file board.py reads), with the same HIROBA_*
+ * overrides; this machine's key as board.py finds it (skills/hiroba/server/keystore.py): HIROBA_TOKEN, else for a
+ * configured url the OS secret store (the macOS Keychain through /usr/bin/security, the Secret Service through
+ * secret-tool) or the key file agent-keys.json, else a "token" left in config.json. With no configuration at all it
+ * tries http://127.0.0.1:8790 quietly. The key is only ever put in the Authorization header (or curl's stdin).
  *
  * Who am I: the hub's id (a rename moves nothing), "legacy" (a hub with no ids: follow the title as
  * 0.13 did), or "unknown" (the hub has ids but not this session yet: look again soon, deliver nothing).
@@ -131,14 +133,15 @@ const readText = async ($: EngineInterface, path: string): Promise<string> => {
  * <state>/hiroba/space/<sid>, so this module waits with the key the hub bound the session to. The same rules as
  * space_key: only personal (or no space) may use the top-level token, any other space needs a key of its own, and
  * with no pin (the heartbeat found no safe choice, or hasn't run yet) no key is sent. null: config.json sets no spaces,
- * so the top-level token, as before. `space` is the pinned space ("" when none).
+ * so the base space's key, as before. `space` is the pinned space ("" when none); `from` says where its key comes
+ * from: "space" (space_keys), "top" (the base space's key, found as keystore.py finds it) or "none" (no key).
  */
 const spaceToken = async (
   $: EngineInterface,
   home: string,
   parsed: Record<string, unknown>,
   top: string,
-): Promise<{ space: string; token: string } | null> => {
+): Promise<{ space: string; token: string; from: "space" | "top" | "none" } | null> => {
   const keys = parsed["space_keys"];
   const def = parsed["default_space"];
   if ((typeof keys !== "object" || keys === null) && (typeof def !== "string" || def === "")) return null;
@@ -150,7 +153,7 @@ const spaceToken = async (
   } catch {
     sid = "";
   }
-  const none = { space: "", token: "" };
+  const none = { space: "", token: "", from: "none" as const };
   if (!/^[\w.-]{1,128}$/.test(sid)) return none;
   let pinned: string;
   try {
@@ -162,8 +165,8 @@ const spaceToken = async (
   }
   const entry: unknown = pinned !== "" && Object.hasOwn(map, pinned) ? map[pinned] : undefined;
   const own = typeof entry === "object" && entry !== null ? (entry as Record<string, unknown>)["token"] : undefined;
-  if (typeof own === "string" && own !== "") return { space: pinned, token: own };
-  return { space: pinned, token: pinned === "" || pinned === "personal" ? top : "" };
+  if (typeof own === "string" && own !== "") return { space: pinned, token: own, from: "space" };
+  return pinned === "" || pinned === "personal" ? { space: pinned, token: top, from: "top" } : { space: pinned, token: "", from: "none" };
 };
 
 /**
@@ -211,6 +214,142 @@ export const viaProxy = (url: string, env: Readonly<Record<string, string | unde
   return !lists.every((l) => l.split(",").map((x) => x.trim().toLowerCase().replace(/^\[|\]$/g, "")).includes(host));
 };
 
+/** keystore.py's SERVICE: the store's name for Hiroba agent keys. */
+const KEY_SERVICE = "dev.hiroba.agent-key";
+/** How long a store answer stands before it is asked again: a pairing or a `board.py key forget` shows within this. */
+const KEY_TTL_MS = 60_000;
+
+/** keystore.py's account(): the hub url with its scheme and host in lower case and no trailing slash. */
+export const accountOf = (url: string): string => {
+  const u = url.trim().replace(/\/+$/, "");
+  const at = u.indexOf("://");
+  if (at < 0) return u;
+  const rest = u.slice(at + 3);
+  const cut = rest.indexOf("/");
+  const host = cut < 0 ? rest : rest.slice(0, cut);
+  return `${u.slice(0, at).toLowerCase()}://${host.toLowerCase()}${cut < 0 ? "" : rest.slice(cut)}`;
+};
+
+const storeKeys = new Map<string, { key: string; at: number }>();
+
+/**
+ * This machine's key for the hub at `url` from the OS secret store, else the key file next to the config: the same
+ * places keystore.py writes. Read through the store's own command line tool (no prompt for an item it created), the
+ * key on its stdout only, never in an argument. At most one read a minute per hub.
+ */
+const storedKey = async ($: EngineInterface, url: string, file: string): Promise<string> => {
+  const account = accountOf(url);
+  const now = Date.now();
+  const known = storeKeys.get(account);
+  if (known !== undefined && now - known.at < KEY_TTL_MS) return known.key;
+  let key = "";
+  if (((await $.env.get("HIROBA_KEYSTORE")) ?? "").trim().toLowerCase() !== "off") {
+    const tries = [
+      ["/usr/bin/security", "find-generic-password", "-s", KEY_SERVICE, "-a", account, "-w"],
+      ["secret-tool", "lookup", "service", KEY_SERVICE, "account", account],
+    ];
+    for (const argv of tries) {
+      try {
+        const run = await $.process.run(argv, { timeoutMs: 2_000 }); // a hook has 5 s in all
+        if (run.exitCode === 0 && run.stdout.trim() !== "") {
+          key = run.stdout.trim();
+          break;
+        }
+      } catch {
+        // not this platform's tool
+      }
+    }
+  }
+  if (key === "") {
+    try {
+      const kept: unknown = JSON.parse(await readText($, file.replace(/[^/\\]*$/, "agent-keys.json")));
+      const keys = typeof kept === "object" && kept !== null ? (kept as Record<string, unknown>)["keys"] : undefined;
+      const found = typeof keys === "object" && keys !== null ? (keys as Record<string, unknown>)[account] : undefined;
+      if (typeof found === "string") key = found;
+    } catch {
+      key = "";
+    }
+  }
+  storeKeys.set(account, { key, at: now });
+  return key;
+};
+
+/** A url naming this machine by loopback (keystore.py's here(), without the host name: no program runs for it). */
+export const isLoopback = (url: string): boolean => {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
+  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
+};
+
+/** A loopback url with its host made 127.0.0.1, where the hub listens ("localhost" may resolve to ::1, where it
+ * doesn't, and anyone may). keystore.py's pin(). Any other url as it is. */
+export const pinLoopback = (url: string): string =>
+  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
+
+const hex = (bytes: ArrayBuffer): string => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+/** HMAC-SHA256 (RFC 2104) over crypto.subtle.digest, the one hash this environment has. */
+export const hmacSha256Hex = async (key: string, message: string): Promise<string> => {
+  const enc = new TextEncoder();
+  let k = enc.encode(key);
+  if (k.length > 64) k = new Uint8Array(await crypto.subtle.digest("SHA-256", k));
+  const pad = (x: number) => {
+    const out = new Uint8Array(64);
+    for (let i = 0; i < 64; i++) out[i] = (k[i] ?? 0) ^ x;
+    return out;
+  };
+  const m = enc.encode(message);
+  const inner = new Uint8Array(64 + m.length);
+  inner.set(pad(0x36));
+  inner.set(m, 64);
+  const ih = new Uint8Array(await crypto.subtle.digest("SHA-256", inner));
+  const outer = new Uint8Array(64 + 32);
+  outer.set(pad(0x5c));
+  outer.set(ih, 64);
+  return hex(await crypto.subtle.digest("SHA-256", outer));
+};
+
+/** keystore.py's proof(): what the hub answers to GET /api/local-proof?nonce=..., bound to the port it was asked at. */
+export const localProof = (key: string, nonce: string, port: number): Promise<string> =>
+  hmacSha256Hex(key, `hiroba local-agent proof v2\n${nonce}\n${port}`);
+
+/** The port a url targets (keystore.py's _port_of). */
+export const portOf = (url: string): number => {
+  const u = new URL(url);
+  return u.port !== "" ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+};
+
+const proofs = new Map<string, { ok: boolean; at: number }>();
+
+/**
+ * Whether whatever answers at `url` holds the local agent key, asked before the key is sent: a program squatting on
+ * the hub's port while the hub is down can't answer. Asked at every check (a yes is never reused); a no stands for a
+ * minute (the hub may start). The question carries no key.
+ */
+const proven = async ($: EngineInterface, url: string, key: string): Promise<boolean> => {
+  const id = `${url} ${key}`;
+  const known = proofs.get(id);
+  // A no stands for a minute; a yes is never reused: the hub may have stopped since, and something else taken its
+  // port, with no error seen here. Each check proves again before the key goes out.
+  if (known !== undefined && !known.ok && Date.now() - known.at < KEY_TTL_MS) return false;
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(16)).buffer as ArrayBuffer);
+  let ok = false;
+  try {
+    const ask = `${url}/api/local-proof?nonce=${nonce}`;
+    // By curl, whatever the engine: no redirect (no -L; a squatter on this port could send the question on to the real
+    // hub) and no proxy. keyedHere says why not $.http.fetch.
+    const run = await $.process.run(["/usr/bin/curl", "-sf", "--noproxy", "*", "--max-time", "2", ask], { timeoutMs: 4_000 });
+    const text = run.exitCode === 0 ? run.stdout : "";
+    const proof: unknown = text !== "" ? (JSON.parse(text) as Record<string, unknown>)["proof"] : undefined;
+    const want = await localProof(key, nonce, portOf(url)); // a proof relayed from another port doesn't match
+    ok = typeof proof === "string" && proof.length === want.length && [...want].reduce((d, c, i) => d | (c.charCodeAt(0) ^ proof.charCodeAt(i)), 0) === 0;
+  } catch {
+    ok = false;
+  }
+  proofs.set(id, { ok, at: Date.now() });
+  return ok;
+};
+
 const configOf = async ($: EngineInterface): Promise<Config> => {
   const home = (await $.env.get("HOME")) ?? "";
   const file = (await $.env.get("HIROBA_CONFIG")) ?? `${home}/.config/hiroba/config.json`;
@@ -223,14 +362,36 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   }
   const port = typeof parsed["port"] === "number" ? parsed["port"] : 8790;
   const configured = (await $.env.get("HIROBA_URL")) ?? (typeof parsed["url"] === "string" ? parsed["url"] : "");
-  const url = (configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, "");
+  const url = pinLoopback((configured === "" ? `http://127.0.0.1:${port}` : configured).replace(/\/+$/, ""));
   const top = typeof parsed["token"] === "string" ? parsed["token"] : "";
   const fromEnv = await $.env.get("HIROBA_TOKEN");
   const chosen = fromEnv === undefined ? await spaceToken($, home, parsed, top) : null;
   const isSpaceKey = chosen !== null && chosen.token !== "" && chosen.space !== "" && chosen.space !== "personal";
+  const isHere = configured === "" || isLoopback(configured);
+  const root = (await $.env.get("HIROBA_ROOT")) || (typeof parsed["root"] === "string" ? parsed["root"] : "") || `${home}/Documents/drafts`;
+  const read = isHere ? (await readText($, `${root.replace(/^~(?=\/|$)/, home)}/.review/local-agent/key`)).trim() : "";
+  let token = "";
+  let isUnproven = false;
+  if (chosen === null || chosen.from === "top") {
+    // The base space: keystore.py's order. For this machine's hub a key goes only to a listener that proved it holds
+    // the local key (the local key, or HIROBA_TOKEN when set); HIROBA_TOKEN goes unproven only when there is no local
+    // key to prove with; what pair kept and config.json's token never go there. For a hub elsewhere: HIROBA_TOKEN, the
+    // OS store, else a token left in config.json. The local key is read every check, so a rotation shows at the next.
+    const env = fromEnv ?? "";
+    token = isHere
+      ? (read === "" ? env : (await proven($, url, read)) ? (env !== "" ? env : read) : "")
+      : (env !== "" ? env : (await storedKey($, configured, file)) || top);
+  } else if (chosen.from === "space") {
+    // A key from space_keys: to this machine's hub only once the listener proved it holds the local key.
+    token = chosen.token;
+    if (isHere && read !== "" && !(await proven($, url, read))) {
+      token = "";
+      isUnproven = true;
+    }
+  }
   // The personal key too, once config.json says "https_only": true (set by hand, or recorded by board.py or the
   // heartbeat hook when the hub said it serves that key only over HTTPS).
-  const isStrict = !isSpaceKey && parsed["https_only"] === true && (fromEnv ?? chosen?.token ?? top) !== "";
+  const isStrict = !isSpaceKey && parsed["https_only"] === true && token !== "";
   const isOwnKey = isSpaceKey || isStrict;
   const which = isSpaceKey ? `the key of the space ${chosen.space}` : "the personal key";
   const env: Record<string, string | undefined> = {
@@ -238,12 +399,14 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
     all_proxy: await $.env.get("all_proxy"), ALL_PROXY: await $.env.get("ALL_PROXY"),
     no_proxy: await $.env.get("no_proxy"), NO_PROXY: await $.env.get("NO_PROXY"),
   };
-  const blocked = isOwnKey && isClear(url)
-    ? `${which} goes only over HTTPS or to this machine${isStrict ? ' on this hub ("https_only": true in config.json)' : ""}, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
-    : isOwnKey && viaProxy(url, env)
-      ? `${which} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name`
-      : "";
-  const token = blocked !== "" ? "" : (fromEnv ?? chosen?.token ?? top);
+  const blocked = isUnproven
+    ? `this machine's hub did not prove it holds the local agent key, so ${which} was not sent: something else may be listening on its port`
+    : isOwnKey && isClear(url)
+      ? `${which} goes only over HTTPS or to this machine${isStrict ? ' on this hub ("https_only": true in config.json)' : ""}, and the hub's url is ${url}: set "url" in config.json to the hub's https name`
+      : isOwnKey && viaProxy(url, env)
+        ? `${which} would go to ${url} through the proxy the environment names (http_proxy), in the clear: add ${new URL(url).hostname} to NO_PROXY, or set "url" in config.json to the hub's https name`
+        : "";
+  if (blocked !== "") token = "";
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "" && blocked === "";
   return { url, token, isGuess, isOwnKey, blocked };
@@ -493,7 +656,9 @@ const getHub = async (
   token: string,
   isOwnKey = false,
 ): Promise<{ status: number; ok: boolean; text: string }> => {
-  if (!live.viaCurl || isOwnKey) {
+  // A keyed request to this machine's hub goes by curl (keyedHere); a key of a space other than personal to a hub
+  // elsewhere never does (isOwnKey).
+  if (!keyedHere(url, token) && (!live.viaCurl || isOwnKey)) {
     try {
       // Such a key never follows a redirect: the hub's API doesn't redirect, and the key would go along.
       return await $.http.fetch(url, { headers: { Authorization: `Bearer ${token}` }, ...(isOwnKey ? { redirect: "manual" as const } : {}) });
@@ -505,8 +670,21 @@ const getHub = async (
       return got;
     }
   }
+  // This machine's hub with a key: curl only, once. A failure is not sent again (something else may hold the port by
+  // then); viaCurl forgets the proof, and the next check proves anew.
   return viaCurl($, live, url, token);
 };
+
+/**
+ * A request that carries a key to this machine's hub goes by /usr/bin/curl, never the engine's fetch: curl follows no
+ * redirect (no -L) and no proxy (--noproxy '*'), whatever the engine version. Claude Code 2.1.332's $.http.fetch drops
+ * the `redirect: "manual"` option (later versions keep it), and a followed redirect could take the key to another
+ * listener; a proxy would see it.
+ */
+const keyedHere = (url: string, token: string): boolean => isLoopback(url) && token !== "";
+
+/** curl's --noproxy '*' for a url on this machine: HTTP(S)_PROXY never sees the local key. */
+const noProxy = (url: string): string[] => (isLoopback(url) ? ["--noproxy", "*"] : []);
 
 const viaCurl = async (
   $: EngineInterface,
@@ -516,12 +694,15 @@ const viaCurl = async (
 ): Promise<{ status: number; ok: boolean; text: string }> => {
   const quoted = token.replace(/[\\"]/g, "");
   const run = await $.process.run(
-    ["/usr/bin/curl", "-sS", "--max-time", String(live.waitSeconds + 15), "-K", "-", "-w", "\n%{http_code}", url],
+    ["/usr/bin/curl", "-sS", ...noProxy(url), "--max-time", String(live.waitSeconds + 15), "-K", "-", "-w", "\n%{http_code}", url],
     { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: (live.waitSeconds + 20) * 1000 },
   );
   const cut = run.stdout.lastIndexOf("\n");
   const status = Number(run.stdout.slice(cut + 1));
-  if (run.exitCode !== 0 || cut < 0 || !Number.isInteger(status) || status < 100) throw new Error("curl couldn't reach the hub");
+  if (run.exitCode !== 0 || cut < 0 || !Number.isInteger(status) || status < 100) {
+    proofs.clear(); // whatever listened may be gone: prove again before the next key goes there
+    throw new Error("curl couldn't reach the hub");
+  }
   return { status, ok: status >= 200 && status < 300, text: run.stdout.slice(0, cut) };
 };
 
@@ -539,7 +720,9 @@ const postHub = async (
   isOwnKey = false,
 ): Promise<void> => {
   const text = JSON.stringify(body);
-  if (!live.viaCurl || isOwnKey) {
+  // A keyed request to this machine's hub goes by curl (keyedHere); a key of a space other than personal to a hub
+  // elsewhere never does (isOwnKey).
+  if (!keyedHere(url, token) && (!live.viaCurl || isOwnKey)) {
     try {
       await $.http.fetch(url, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: text,
                                 ...(isOwnKey ? { redirect: "manual" as const } : {}) });
@@ -550,10 +733,11 @@ const postHub = async (
     }
   }
   const quoted = token.replace(/[\\"]/g, "");
-  await $.process.run(
-    ["/usr/bin/curl", "-sS", "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
+  const run = await $.process.run(
+    ["/usr/bin/curl", "-sS", ...noProxy(url), "--max-time", "5", "-X", "POST", "-H", "Content-Type: application/json", "-K", "-", "--data-binary", text, url],
     { stdin: `header = "Authorization: Bearer ${quoted}"\n`, timeoutMs: 8000 },
   );
+  if (run.exitCode !== 0) proofs.clear(); // whatever listened may be gone: prove again before the next key
 };
 
 /**
@@ -738,6 +922,8 @@ const watchdog = async ($: EngineInterface, live: Live): Promise<void> => {
 };
 
 export const register: Register = (on, options) => {
+  storeKeys.clear();
+  proofs.clear();
   const seconds = Number(options["waitSeconds"] ?? 25);
   const live: Live = {
     sid: "",

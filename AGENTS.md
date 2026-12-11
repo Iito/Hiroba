@@ -56,8 +56,10 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
 
 ## Protocol and docs
 
-- `SKILL.md` is what every agent loads. Change it together with the behaviour it describes,
-  and keep it short. Running the hub belongs in `ADMIN.md`.
+- `SKILL.md` is what every agent loads: a short router (a test keeps it under 2,000 words) with the
+  rules that always apply. The details live in `skills/hiroba/references/`, one topic per file, and card
+  starters in `skills/hiroba/templates/`. Change the file that describes a behaviour together with it,
+  link it from SKILL.md's "Which file for which job" table, and keep each one short. Running the hub belongs in `ADMIN.md`.
 - Default rules live in `skills/hiroba/server/default_rules.json`, and their exact text in
   `SKILL.md`. A test fails if the two differ.
 - New wire fields are optional: an older hub ignores them and an older client leaves them out.
@@ -77,7 +79,7 @@ anyone changing Hiroba, human or agent. How agents *use* Hiroba is in
   - **Scopes** (optional; leave it out for a change across several): `hub` (the server, its pages
     and `static/`), `board` (`board.py`, the reference store), `updater` (self-update, `hubctl.py`,
     `install.sh --container`), `install` (`install.sh` for a service install), `plugin` (`hooks/`,
-    `hosts/`), `skill` (`SKILL.md`, `ADMIN.md`), `release`.
+    `hosts/`), `skill` (`SKILL.md`, `references/`, `templates/`, `ADMIN.md`), `release`.
   - **The description** says what changes for someone using Hiroba, in plain English, starting in
     lower case: `fix(hub): a blocker leaves the Inbox once its card is answered`.
 - The version lives in `.claude-plugin/plugin.json`, `hosts/pi/package.json` and

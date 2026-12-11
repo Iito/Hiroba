@@ -23,7 +23,7 @@ import webpush  # webpush.py next to serve.py: notifications to the reviewer's d
 import board  # board.py next to serve.py: the session-board core, shared with the CLI
 import ids  # ids.py next to serve.py: session ids, shared with the CLI and the heartbeat hook
 import sessionlog  # sessionlog.py next to serve.py: per-session details and history
-from hub import config, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
+from hub import config, metrics, sessions  # config.TOKEN etc. and sessions.BORN are read through their module, never by name
 from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
@@ -31,7 +31,7 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_own
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (ClearScope, device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
-                         session_scope, session_space,
+                         session_scope, session_space, is_local_key, local_key,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
@@ -425,7 +425,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send(403, b"forbidden: the proxy must send X-Real-IP", "text/plain")
             return False
         if not config.allowed_from(self.client_ip()):
-            if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and device_for_token(self.bearer()):
+            if not config.DEV and is_agent_path(urllib.parse.urlparse(self.path).path) and (
+                    device_for_token(self.bearer()) or self.local_key_ok()):
                 return True
             self.send(403, b"forbidden", "text/plain")
             return False
@@ -438,6 +439,9 @@ class Handler(BaseHTTPRequestHandler):
     # Reads that agents make as well as the pages, so a key or a signed-in browser. The agent API (AGENT_PATHS and
     # the reference) is in this class too; its handlers then hold it to the key where only an agent may act.
     SHARED_GETS = {"/api/settings", "/api/update", "/api/listening", "/api/sha"}
+    # Reads for the reviewer alone: a signed-in browser, or a program on the hub's own machine (board.py metrics there).
+    # An agent key never opens them: the numbers say how the reviewer works.
+    REVIEWER_GETS = {"/api/metrics"}
 
     def browser_ok(self) -> bool:
         """A browser the reviewer signed in. A hub with no passcode has no one to sign in, so only this machine
@@ -452,6 +456,15 @@ class Handler(BaseHTTPRequestHandler):
         /login, anything else gets 401."""
         if path in self.OPEN_PATHS or (get and path.startswith("/_static/")):
             return True
+        if path in self.REVIEWER_GETS:
+            if get and config.DEV and self.is_local():  # a dev hub answers no agent or program, as for the agent API
+                self.send(403, config.DEV_AGENT_MSG.encode(), "text/plain")
+                return False
+            if get and (self.browser_ok() or self.is_local()):
+                return True
+            self.send(403, b"Only the signed-in reviewer, or the hub's own machine, can read this: an agent key does not.",
+                      "text/plain")
+            return False
         shared = is_agent_path(path) or (get and path in self.SHARED_GETS)
         if shared and config.DEV and self.is_local():
             # A dev hub answers no agent: not even this machine's own, which with no passcode would pass as the
@@ -516,6 +529,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, b"forbidden: unexpected host", "text/plain")
         if url.path.startswith("/api/pair/") and config.DEV:
             return self.send(403, b"dev hub: pairing is off", "text/plain")
+        if url.path == "/api/local-proof":  # asked before a key is sent, so it can't need one
+            return self.local_proof(url.query)
         if url.path == "/api/pair/poll":  # the asking machine has no key yet; see pair_start_req
             if not self.allowed():
                 return
@@ -607,6 +622,14 @@ class Handler(BaseHTTPRequestHandler):
             if code == 302:
                 return self.send(302, b"", "text/plain", {"Location": where})
             return self.send(code, body)
+        if url.path == "/api/metrics":  # admit() let only the reviewer or this machine in
+            try:
+                days = float(urllib.parse.parse_qs(url.query).get("days", ["30"])[0])
+            except ValueError:
+                days = -1
+            if not 1 <= days <= 3650:  # also refuses nan and inf
+                return self.send(400, b"bad request: days is a number from 1 to 3650", "text/plain")
+            return self.send_json(200, metrics.report(days))
         if url.path == "/api/summary":  # the macOS menu bar app: counts only, behind the agent key
             if not self.token_ok():
                 return
@@ -904,6 +927,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.decision_item(rel, data, body)
         # Refuse to act on a version the reviewer didn't see (e.g. the agent revised it meanwhile).
         if body.get("sha") != sha(data):
+            if path == "/api/decision" and body.get("action") in SIGNAL and SHA_HEX.fullmatch(str(body.get("sha") or "")):
+                # metrics: a click the card's rewrite overtook. Only a known action and a real sha: both come from the
+                # request, so anything else could be text.
+                metrics.log("click.stale", path=rel.as_posix(), sha=body["sha"], now_sha=sha(data), action=body["action"],
+                            by="reviewer")
             return self.send(409, b"The draft changed since you opened it. Reload first.", "text/plain")
         if path == "/api/decision" and body.get("action") in SIGNAL:
             bad = self.report_click(rel, data, body["action"], note)
@@ -912,6 +940,7 @@ class Handler(BaseHTTPRequestHandler):
             # "confirmed" in the log means the hub held this version to Confirm prod go and got it, nothing less
             got = record(rel.as_posix(), body["action"], note, data, confirmed=prod and body.get("confirmed") is True)
             if got is None:
+                metrics.log("click.refused", path=rel.as_posix(), sha=sha(data), action=body["action"], by="reviewer")
                 return self.send(409, b"This card already has an answer for this version: reopen it to change it.", "text/plain")
             if got.get("replay") and got.get("sha") != sha(data):
                 # The approval is for an earlier text, to which the agent only added a record: never a receipt that
@@ -989,8 +1018,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "verdict" and note.split("|", 1)[0].strip().lower() not in VERDICT_WORDS:
             return self.send(400, b"bad request: a verdict note starts with fix, later or wontfix", "text/plain")
         if body.get("sha") != fin["sha"]:
+            if SHA_HEX.fullmatch(str(body.get("sha") or "")):  # the action is checked above; the sha must be one too
+                metrics.log("click.stale", path=rel.as_posix(), item=item, sha=body["sha"], now_sha=fin["sha"], action=action,
+                            by="reviewer")
             return self.send(409, b"The finding changed since you opened it. Reload first.", "text/plain")
         if not record(rel.as_posix(), action, note, data, item=item, item_sha=fin["sha"], once=action == "verdict"):
+            metrics.log("click.refused", path=rel.as_posix(), item=item, sha=fin["sha"], action=action, by="reviewer")
             return self.send(409, b"already decided: undo first", "text/plain")
         self.send(200, b"ok", "text/plain")
 
@@ -1066,25 +1099,84 @@ class Handler(BaseHTTPRequestHandler):
         return held[0] if rec is not None and scope.sees(rec) else "another session"
 
     def has_key(self) -> bool:
-        """Whether the request carries a valid agent key: the shared TOKEN from the config file, or
-        a machine's own key from pairing. Sends nothing, so a caller can serve less instead of refusing."""
+        """Whether the request may act as an agent: it carries a valid key (the shared TOKEN from the config file, or
+        a machine's own key from pairing), or it sends none and is this machine's own agent. Sends nothing, so a
+        caller can serve less instead of refusing."""
         if config.DEV:  # no token, paired key or same-machine rule: a dev hub answers no agent
             return False
         sent = self.bearer()
-        # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
-        # the connection. A non-ASCII token can't match the hex TOKEN anyway.
-        try:
-            if config.TOKEN and hmac.compare_digest(sent, config.TOKEN):
+        # "Authorization: Bearer" with nothing after it is no key (board.py and the hooks send that when they have
+        # none); any other Authorization header is a key, and must be a right one.
+        if sent or str(self.headers.get("Authorization") or "").strip() not in ("", "Bearer"):
+            # compare_digest raises TypeError on a non-ASCII str: a garbled bearer must not match, nor drop
+            # the connection. A non-ASCII token can't match the hex TOKEN anyway.
+            try:
+                if config.TOKEN and hmac.compare_digest(sent, config.TOKEN):
+                    return True
+            except TypeError:
+                pass
+            dev = device_for_token(sent)
+            if dev:
+                touch_device(dev, self.client_ip())
                 return True
-        except TypeError:
-            pass
-        dev = device_for_token(sent)
-        if dev:
-            touch_device(dev, self.client_ip())
+            if self.local_key_ok():  # this machine's own agent: a paired machine's rights here, never the reviewer
+                return True
+            return False  # a key sent and wrong is refused, even from this machine: never quietly ignored
+        return self.keyless_local()
+
+    def local_key_ok(self) -> bool:
+        """The request carries the local agent key AND its client is this machine. With no forwarding header: a
+        direct connection from loopback (or, on a hub with no token and no paired machine, from one of its own
+        addresses). With one: only through a trusted proxy (via_proxy) that says the client is loopback; a proxy on
+        this host that isn't trusted, or one that says "one of this machine's addresses" (a Docker bridge gateway is
+        one), never counts. A copy of the key used from anywhere else (a drafts folder synced to the cloud, a backup) is
+        worth nothing: 401, and never a way past allowed_ips."""
+        if not is_local_key(self.bearer()):
+            return False
+        try:
+            ip = ipaddress.ip_address(self.client_ip())
+        except ValueError:
+            return False
+        if any(self.headers.get(h) is not None for h in self.FORWARD_HEADERS):
+            return self.via_proxy() and ip.is_loopback
+        if ip.is_loopback:
             return True
-        # One machine, no token, no pairing: a direct connection from this machine's own address is
-        # keyed. It could write <root> itself, so there is nothing it can do that it couldn't already.
-        return single_machine() and self.is_local()
+        return single_machine() and self.client_ip() in own_addresses()
+
+    def local_proof(self, query: str) -> None:
+        """GET /api/local-proof?nonce=<16-128 hex>: HMAC-SHA256 of the nonce and this hub's port under the local agent key, so a client can
+        tell the hub from a program squatting on its port before it sends the key. Only to a direct, unforwarded
+        connection from loopback (where this machine's agents connect); 404 to anyone else, on a dev hub, or with no
+        key. It reveals nothing about the key: HMAC is a one-way function of it."""
+        nonce = (urllib.parse.parse_qs(query).get("nonce") or [""])[0]
+        key = "" if config.DEV else local_key()
+        try:
+            loop = ipaddress.ip_address(self.client_address[0].removeprefix("::ffff:")).is_loopback
+        except ValueError:
+            loop = False
+        if not key or not loop or any(self.headers.get(h) is not None for h in self.FORWARD_HEADERS):
+            return self.send(404, b"not found", "text/plain")
+        if not re.fullmatch(r"[0-9a-f]{16,128}", nonce):
+            return self.send(400, b"bad request: nonce is 16 to 128 lowercase hex characters", "text/plain")
+        # Bound to the port this connection reached (the hub's own listening port): a squatter on another port that
+        # relays the question here gets a proof for this port, which never matches the one its client asked.
+        try:
+            port = self.connection.getsockname()[1]
+        except (AttributeError, OSError, IndexError):
+            port = config.PORT
+        mac = hmac.new(key.encode(), b"hiroba local-agent proof v2\n" + nonce.encode() + b"\n" + str(port).encode(),
+                       hashlib.sha256).hexdigest()
+        self.send_json(200, {"proof": mac})
+
+    def keyless_local(self) -> bool:
+        """This machine's own agent, sending no key, on a hub with no token and no paired machine (single_machine):
+        let in by its address alone, as before 0.24.0. Once the hub has a token or a paired machine, its own agents
+        send the local agent key instead (the file only the hub's user can read), and a key-less request is refused,
+        from here or anywhere. A trusted proxy's address never counts, even one that strips the forwarding headers
+        and names the server by IP: the local key works through it."""
+        if not single_machine() or not self.is_local():
+            return False
+        return self.client_address[0].removeprefix("::ffff:") not in config.TRUSTED_PROXIES
 
     def is_local(self) -> bool:
         """This machine's own agent: a direct connection from here (direct_from_here) that no browser made."""
@@ -1102,7 +1194,7 @@ class Handler(BaseHTTPRequestHandler):
         dev = None if config.DEV else device_for_token(self.bearer())
         if dev:
             return "dev:" + dev["id"]
-        return "local" if self.is_local() else "shared"
+        return "local" if self.is_local() or self.local_key_ok() else "shared"
 
     def devices(self) -> set:
         return {d["id"] for d in load_devices()}
@@ -1755,6 +1847,7 @@ class Handler(BaseHTTPRequestHandler):
             board.write(SESSIONS / f"{sid}.json", beat)
             sessionlog.update_meta(ROOT, rec["id"], sessionlog.clean_fields(body))  # optional details, never the prompt
             sessionlog.life(ROOT, rec["id"], state != "ended", new="new" in events)
+            metrics.note_state(rec["id"], state, beat["ts"])
             if beat["event"] == "UserPromptSubmit":
                 sessionlog.bump(ROOT, rec["id"], "turns")
             fold_merged()
@@ -1905,6 +1998,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
                     owned = (owner, rec["id"]) if rec else None
+        metrics.note_post(relp, sha(content.replace("\r\n", "\n").encode()), rec["id"] if rec else "")
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": relp}
@@ -2020,6 +2114,7 @@ class Handler(BaseHTTPRequestHandler):
                 view = f"<div class='card'><h3>Notes</h3>{md(extra)}</div>" + view
 
         snapshot(relp, data)
+        metrics.note_view(relp, sha(data))  # the reviewer opened this version's page (logged once per version)
         hist = history(relp)
         vers = versions(relp)
         cur_sha = sha(data)

@@ -10,15 +10,19 @@
   board.py inbox --as NAME [--wait [SECONDS]] [--json]      # your new messages; --wait blocks until one lands
   board.py wait --as NAME [--timeout S] [--clicks-only]    # block until a click on your card or a message for you
   board.py pair --url http://HOST:8790 [--name NAME]        # get this machine its own key: enter the PIN on /settings
+  board.py key status|migrate|forget                        # where that key lives (the OS secret store), never the key
   board.py image FILE [--alt TEXT]                          # an image for a card: prints the Markdown line that shows it
+  board.py post FILE|- --platform P --title T [--as NAME] [--overwrite]   # post a card through the hub, with the key
+  board.py metrics [--days 30] [--json]                     # wait times: card to click, click to pickup... (the reviewer's)
+  board.py settings [--json]                                # the reviewer's voice, platforms (how each is sent), features
 
 Files live under <root>/.sessions (status) and <root>/.claims (leases); the inbox's /board page
 reads them together with the heartbeats hooks/session-heartbeat.sh writes. <root> comes from
 HIROBA_ROOT or ~/.config/hiroba/config.json, as serve.py reads it.
 
-Remote mode: with a url (HIROBA_URL, or "url" in config.json) and a token (HIROBA_TOKEN,
-or "token"), every command goes to that inbox over HTTP instead, so agents on other machines share
-the same board. The core functions take the root explicitly so serve.py serves them too: one
+Remote mode: with a url (HIROBA_URL, or "url" in config.json) and this machine's key (HIROBA_TOKEN, else the
+OS secret store, see keystore.py), every command goes to that inbox over HTTP instead, so agents on other machines
+share the same board. The core functions take the root explicitly so serve.py serves them too: one
 implementation for local agents (files) and remote ones (HTTP).
 """
 from __future__ import annotations
@@ -40,6 +44,8 @@ from pathlib import Path
 
 import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
+import keystore  # keystore.py next to this file: this machine's agent key, in the OS secret store
+import metricslog  # metricslog.py next to this file: wait-time metrics (ids and times only)
 
 
 def _config_path() -> Path:
@@ -169,6 +175,7 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         pts.append({"ts": now, "text": p[:300]})
         evs.append(("point", p))
     d["points"] = pts[-5:]
+    was_blocked = bool(d.get("blocker"))
     if blocker:
         if blocker[:300] != d.get("blocker"):
             d["blocker_since"] = now  # when this blocker was first reported, not the last status call
@@ -183,6 +190,9 @@ def set_status(root: Path, who: str, task: str | None = None, card: str | None =
         d["sid"] = sid
     d.update(id=who, name=label or who, ts=now)
     write(f, d)
+    if was_blocked != bool(d.get("blocker")):  # metrics: only the change, never the blocker's text
+        metricslog.log(root, "session.blocker", now, session=_survivor(root, who) or who,
+                       state="set" if d.get("blocker") else "cleared")
     if summary:   # meta + the `summary` event, written once here for the hub and the local CLI alike
         sessionlog.set_summary(root, _survivor(root, who), summary, now=now)
     if evs:
@@ -213,17 +223,31 @@ def claim(root: Path, card: str, who: str, ttl: int = 7200, note: str = "", from
         if f.exists() and not cur:
             return False, {"card": rel, "owner": "?", "note": "unreadable claim file"}
         mine = bool(cur) and (cur.get("owner_id") == who if cur.get("owner_id") else cur.get("owner") in aka)
-        if cur and not mine and cur.get("expires", 0) >= now:
-            return False, cur
-        for sp in reads:  # a space this one reads: its live claim holds the card here too, and says who has it
+        refused = cur if cur and not mine and cur.get("expires", 0) >= now else None
+        for sp in () if refused else reads:  # a space this one reads: its live claim holds the card here too, and says who
             other = read(claim_file(root, rel, sp))
             if other and other.get("owner_id") != who and other.get("expires", 0) >= now:
-                return False, other
-        if mine:
-            new["since"] = cur.get("since", now)
-        write(f, new)
+                refused = other
+                break
+        if refused is None:
+            if mine:
+                new["since"] = cur.get("since", now)
+            if metricslog.is_card(root, rel) or (mine and cur.get("is_card") is True):
+                new["is_card"] = True  # metrics: its release or expiry is named by the card even once the file is gone
+            write(f, new)
+    # Metrics after the lock is let go, naming a card path or else only a salted hash of the key.
+    what = metricslog.claim_target(root, rel, True if new.get("is_card") else None)
+    gone_what = metricslog.claim_target(root, rel, True if cur.get("is_card") is True else None)
+    if refused is not None:
+        metricslog.log(root, "claim.refused", now, session=who, holder=refused.get("owner_id") or "", since=refused.get("since"),
+                       **(gone_what if refused is cur else metricslog.claim_target(root, rel, True if refused.get("is_card") is True else None)))
+        return False, refused
+    if cur and not mine and isinstance(cur.get("expires"), (int, float)):   # taken over: it ran out at its expiry
+        metricslog.log(root, "claim.expired", cur["expires"], session=cur.get("owner_id") or "", since=cur.get("since"),
+                       **gone_what)
     if not mine:   # a renewal of my own claim is not news
         sessionlog.append(root, _survivor(root, who), "claim", now=now, card=rel, ttl=ttl)
+        metricslog.log(root, "claim.taken", now, session=who, ttl=ttl, since=now, **what)
     return True, new
 
 
@@ -243,6 +267,7 @@ def release(root: Path, card: str, who: str, from_cwd: bool = True, aka=(), spac
             return "held", cur
         f.unlink()
     sessionlog.append(root, _survivor(root, who), "release", card=cur.get("card") or rel)
+    metricslog.log(root, "claim.released", session=who, since=cur.get("since"), **metricslog.claim_target(root, cur.get("card") or rel, True if cur.get("is_card") is True else None))
     return "released", cur
 
 
@@ -336,13 +361,15 @@ def held_msg(cur: dict) -> str:
 def remote() -> tuple:
     """(url, token). A url (HIROBA_URL, or "url" in config.json) means the inbox runs on
     another machine: every command goes over HTTP instead of touching local files. The token is the key of the
-    space this session works in (space_key)."""
+    space this session works in (space_key): one kept under space_keys, else the base space's key as
+    keystore.lookup finds it (HIROBA_TOKEN, the secret store for that url, a "token" left in config.json)."""
     url, _space, token = remote_key()
     return url, token
 
 
-def remote_key() -> tuple:
-    """(url, space, token): remote() with the space the token is the key of ("" for the top-level token)."""
+def _space_choice() -> tuple:
+    """(url, space, token, paired): the url and the space this session works in, and its key when it is one kept
+    under space_keys (paired); else token is "" and the base space's key is keystore.lookup's."""
     cfg = _config()
     url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
     if not url:
@@ -351,8 +378,72 @@ def remote_key() -> tuple:
         space, token, _why = space_key(cfg, sid=os.environ.get("CLAUDE_CODE_SESSION_ID"))
     except SpaceError as e:
         sys.exit(f"hiroba: {e}")
-    return url, space, token
+    keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+    entry = keys.get(space) if isinstance(keys.get(space), dict) else {}
+    paired = bool(token) and entry.get("token") == token and token != os.environ.get("HIROBA_TOKEN")
+    return url, space, token if paired else "", paired
 
+
+def remote_key() -> tuple:
+    """(url, space, token): remote() with the space the token is the key of ("" for the base space's key)."""
+    url, space, token, paired = _space_choice()
+    return url, space, token if paired else keystore.lookup(url, _config(), _config_path())[0]
+
+
+# Settings only serve.py reads: a config.json with one of them is the hub's own, and its "token" is the hub's shared token.
+HUB_FIELDS = ("allowed_ips", "allowed_macs", "database_read_only", "database_url", "dev", "host", "hostnames",
+              "trusted_proxies", "watch_cursor")
+
+
+def _own_url(url: str) -> bool:
+    """Whether a url names this machine: loopback, its own host name, or a name or address that resolves to one of
+    its own addresses (hub.net reads them the way the hub does)."""
+    import socket
+    import urllib.parse
+    if _same_machine(url):
+        return True
+    host = (urllib.parse.urlsplit(url).hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        from hub import net
+        if host in net.own_names():
+            return True
+        mine = net.own_addresses()
+    except Exception:  # noqa: BLE001  no hub package next to this file: judge by loopback alone
+        return False
+    try:
+        found = {a[4][0].split("%")[0] for a in socket.getaddrinfo(host, None)}
+    except (OSError, UnicodeError):
+        return False
+    return bool(found & mine)
+
+
+def _hub_config(cfg: dict, url: str) -> str:
+    """Why this config.json is the hub's own (serve.py reads its "token" as the shared token), or "" when it isn't:
+    a setting only the hub reads, a root that holds the hub's data, or a url that names this machine."""
+    fields = [k for k in HUB_FIELDS if k in cfg]
+    if fields:
+        return f"it has {', '.join(fields)}, settings only the hub reads"
+    root = cfg.get("root")
+    if isinstance(root, str) and root and (Path(root).expanduser() / ".review").is_dir():
+        return f"its root {root} holds a hub's data (.review)"
+    if url and _own_url(url):
+        return f"{url} is this machine"
+    return ""
+
+
+def _same_machine(url: str) -> bool:
+    """A url naming this machine by its loopback address: the hub runs here, and needs no key from its own agents."""
+    import urllib.parse
+    host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    import ipaddress
+    try:  # an address, not a name that starts like one ("127.0.0.1.evil.example")
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 # ---------- a key of a space other than personal goes only over HTTPS, or to this machine ----------
 # A hub serves a sealed space only over HTTPS or loopback, and refuses its key over plain HTTP from the LAN: by then
@@ -672,11 +763,30 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
     import urllib.request
-    cfg_url, space, cfg_token = remote_key()
-    url = url or cfg_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or _config().get('port') or 8790}"
-    strict = https_only(_config())
     if token is None:
-        token = cfg_token
+        # Every request proves the listener anew: the hub can stop and something else take its port between two
+        # requests without this process seeing any error (a long poll that ended normally, then a new connection).
+        keystore.forget_proof()
+    cfg = _config()
+    cfg_url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    space_url, space, space_token, paired = _space_choice()
+    given_url, looked_up = url, token is None
+    # A loopback url goes to 127.0.0.1, where the hub listens: never to whatever answers on ::1 for "localhost".
+    url = keystore.pin(url or space_url or f"http://127.0.0.1:{os.environ.get('HIROBA_PORT') or cfg.get('port') or 8790}")
+    strict = https_only(cfg)
+    paired = paired and looked_up
+
+    def key_for_this_request() -> str:
+        # proven at exactly the host and port the request goes to
+        if paired:  # a key from space_keys: to this machine's hub only once the listener proved it holds the local key
+            local = keystore.local_key(_config()) if keystore.here(url) else ""
+            return "" if local and not keystore.proven(url, local) else space_token
+        return keystore.lookup(cfg_url, _config(), _config_path(), base=url)[0]
+    if looked_up:
+        token = key_for_this_request()
+        if paired and not token:
+            sys.exit(f"hiroba: no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it "
+                     "holds no local agent key). Is the hub running? Another program may hold its port.")
         problem = clear_key_problem(url, space, strict)
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
@@ -684,12 +794,15 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         # Pairing sends no key, but its poll's reply carries the new one, maybe of a space: past any proxy over plain
         # http, and across no redirect to elsewhere, as a space's key goes (key_urlopen).
         space = "(pairing)" if path.startswith("/api/pair/") else ""
-    urlopen = key_urlopen(url, space, strict)
-    req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    from http.client import HTTPException  # a reply cut short (the hub stopped mid-answer): a connection error too
+    # A hub on this machine: straight there, never through HTTP(S)_PROXY and following no redirect. Elsewhere as the
+    # key of `space` may go (key_urlopen).
+    urlopen = keystore.no_proxy_opener(url).open if keystore.here(url) else key_urlopen(url, space, strict)
     # A server restart is a second or two without an answer: keep trying for ~5 s (see may_retry).
     deadline, delay = time.time() + (RETRY_FOR if fatal else 0), 0.25
     while True:
+        req = urllib.request.Request(url + path, method=method, data=json.dumps(body).encode() if body is not None else None,
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
         try:
             with urlopen(req, timeout=timeout) as r:
                 code, raw = r.status, r.read()
@@ -697,8 +810,13 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         except urllib.error.HTTPError as e:
             code, raw = e.code, e.read()
             break
-        except (urllib.error.URLError, OSError) as e:
+        except (urllib.error.URLError, OSError, HTTPException) as e:
             reason = getattr(e, "reason", e)
+            # Whatever listened may be gone (a hub restart, a crash): something else may take the port before the
+            # next request, so the listener proves again before it gets a key.
+            keystore.forget_proof()
+            if looked_up:
+                token = key_for_this_request()
             if time.time() < deadline and may_retry(path, reason):
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
@@ -714,7 +832,23 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
         sys.exit("the inbox on this machine has spaces, so board.py talks to it with a key, as any machine does: "
                  "pair this machine (board.py pair --space <space>) or set the shared token in the config")
     if code == 401:
-        sys.exit("the inbox refused the token: set \"token\" in ~/.config/hiroba/config.json or HIROBA_TOKEN")
+        if paired:
+            sys.exit(f"the hub refused the key of the space {space} (space_keys.{space} in {_config_path()}): if the "
+                     f"machine was revoked, the user pairs it again with board.py pair --space {space}")
+        where = keystore.lookup(cfg_url, _config(), _config_path(), base=url)[1]
+        if looked_up and where == "unproven":
+            sys.exit(f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
+                     "agent key). Is the hub running? Another program may hold its port.")
+        if looked_up and where == "local-key":
+            # The hub may have rotated its local key since this process read it: read it again, once. A 401 comes
+            # before the hub does anything, so sending the request again is safe.
+            keystore.drop_local()
+            fresh = key_for_this_request()
+            if fresh and fresh != token:
+                return http(method, path, body, timeout, fatal, url=given_url, token=fresh)
+        sys.exit(f"the hub refused this machine's key ({keystore.describe(where, _config_path())}): "
+                 "`board.py key status` says where it lives; if the machine was revoked, the user pairs it again" if where
+                 else "the hub wants a key from this machine and it has none: the user pairs it with board.py pair")
     personal = token and space in ("", "personal") and not path.startswith("/api/pair/")
     if code == 403 and isinstance(data, str) and data.startswith(HTTPS_ONLY_403.decode()):
         # The key went in the clear this once; recorded, so it never goes that way again (and doctor fails the url).
@@ -750,7 +884,8 @@ def _probe(url: str, path: str, token: str, timeout: float = 5) -> tuple:
     if token and clear_key_problem(url, space, https_only(_config())):
         return None, "not sent: " + clear_key_problem(url, space, https_only(_config()))
     try:
-        with key_urlopen(url, space, https_only(_config()))(req, timeout=timeout) as r:
+        opener = keystore.no_proxy_opener(url).open if keystore.here(url) else key_urlopen(url, space, https_only(_config()))
+        with opener(req, timeout=timeout) as r:
             return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, e.read()
@@ -790,9 +925,17 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
     if space and space != hub_space:
         say("fail", f"this folder maps to the space {space}, but its key is a {hub_space} key",
             f"pair a key for it: board.py pair --space {space}, saved under space_keys.{space}.token")
-    top = cfg.get("token") if isinstance(cfg.get("token"), str) else ""
-    keys = [("top-level key", top)] + [(f"key of {n}", sp["token"]) for n, sp in spaces.items()
-                                        if isinstance(sp, dict) and isinstance(sp.get("token"), str) and sp["token"]]
+    # This machine's own key as the commands find it (keystore.lookup: the secret store, the key file, config.json's
+    # token for a hub elsewhere; for the hub on this machine the local key, proven first), never config.json's token
+    # to this machine's hub, where it is the hub's own.
+    own = keystore.lookup(url, cfg, _config_path(), base=url)[0]
+    keys = [("machine's own key", own)] + [(f"key of {n}", sp["token"]) for n, sp in spaces.items()
+                                           if isinstance(sp, dict) and isinstance(sp.get("token"), str) and sp["token"]]
+    local = keystore.local_key(cfg) if keystore.here(url) else ""
+    if local and not keystore.proven(url, local):
+        say("fail", f"the hub at {url} didn't prove it holds the local agent key, so no key's space was checked",
+            "start the hub; if it runs, another program may be on its port")
+        return
     for label, tok in keys:
         if not tok:
             continue
@@ -810,7 +953,7 @@ def _doctor_spaces(say, url: str, cfg: dict, space: str, why: str, index: bytes)
         elif label.startswith("key of ") and label[7:] != got:
             say("fail", f"the {label} is a {got} key on the hub", f"pair again: board.py pair --space {label[7:]}")
         elif not label.startswith("key of ") and got != "personal":  # sent as personal's: over plain http too
-            say("fail", f"the top-level key is a {got} key on the hub, and board.py and the hooks treat the top-level key "
+            say("fail", f"the machine's own key is a {got} key on the hub, and board.py and the hooks treat that key "
                         "as personal's", f"move it to space_keys.{got}.token in the config (a url with https), or pair "
                         f"again: board.py pair --space {got}")
         else:
@@ -951,6 +1094,70 @@ def cmd_doctor(a, root: Path) -> None:
             say("warn", f"the drafts folder {root} doesn't exist yet", "it's created when the server starts")
     else:
         say("ok", f"remote mode: hub at {url}")
+        url = keystore.pin(url)
+    # Where the key lives. Never the key itself. A key kept under space_keys is sent as it is (to a hub on this
+    # machine once it proved itself); any other is the base space's, as keystore.lookup finds it.
+    keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+    entry = keys.get(space) if isinstance(keys.get(space), dict) else {}
+    paired = bool(token) and entry.get("token") == token and token != os.environ.get("HIROBA_TOKEN")
+    key, where = keystore.lookup("" if local else url, cfg, cfg_path)
+    if not paired:
+        token = key
+    keyless = False  # said already that there is no key: the probe's 401 below says nothing new
+    if paired:
+        say("ok", f"agent key: the key of the space {space}, under space_keys.{space} in {cfg_path}")
+        lk = keystore.local_key(cfg) if local or keystore.here(url) else ""
+        if lk and not keystore.proven(url, lk):
+            token = ""
+            say("fail", f"the hub at {url} didn't prove it holds the local agent key, so the key of the space {space} "
+                        "isn't sent", "start the hub; if it runs, another program may be on its port")
+    elif (local or keystore.here(url)) and where not in ("keychain", "secret-service", "key-file"):
+        lk = keystore.local_key_file(cfg)
+        if where == "local-key":
+            say("ok", "agent key: the hub's local agent key, " + str(lk))
+        elif where == "env":
+            say("ok", "agent key: HIROBA_TOKEN in the environment")
+        elif lk.exists() and keystore.local_key(cfg):
+            say("fail", f"agent key: the hub at {keystore.hub_base('' if local else url, cfg)} didn't prove it holds the local "
+                        "agent key, so it isn't sent", "start the hub; if it runs, another program may be on its port")
+        elif isinstance(cfg.get("token"), str) and cfg.get("token"):
+            # 0.24.0: config.json's token is no longer sent to the hub on this machine (it could reach a program on the
+            # hub's port). Agents that relied on it get 401 until they can read the local key, or are told the token.
+            why = "can't be read by this user" if lk.exists() else "doesn't exist yet"
+            say("fail", f"agent key: the hub's local agent key {lk} {why}, and config.json's \"token\" is no longer sent "
+                        "to the hub on this machine: its agents get 401",
+                "update the hub before the plugin (it makes the key at start); run the agents as the hub's user; "
+                "or set HIROBA_TOKEN to that token for them")
+        elif lk.exists():
+            say("fail", f"agent key: can't read the hub's local agent key {lk}",
+                "run this as the user the hub runs as: only that user can read it")
+        else:
+            say("warn", f"agent key: no local agent key at {lk} yet",
+                "start or update the hub: it makes one. Until then only a hub with no token and no paired machine "
+                "lets this machine's agents in without a key")
+    elif where in ("keychain", "secret-service", "env"):
+        say("ok", f"agent key: in {keystore.describe(where, cfg_path)}")
+    elif where == "key-file":
+        say("warn", f"agent key: in {keystore.describe(where, cfg_path)}, outside any secret store",
+            "board.py key migrate, once the machine has one" if keystore.backend() is None else "board.py key migrate")
+    elif where == "config":
+        if keystore.backend() is not None:
+            say("warn", f"agent key: in {cfg_path} as plain text", "move it into the secret store: board.py key migrate")
+        else:
+            say("warn" if not keystore.plaintext_config_ok() else "ok",
+                f"agent key: in {cfg_path} as plain text ({keystore.missing()})",
+                "" if keystore.plaintext_config_ok() else f"board.py key migrate --key-file, or set up a secret store")
+    else:
+        b = keystore.backend()
+        err = ""
+        if b is not None:
+            try:
+                b.get(keystore.account(url))
+            except keystore.StoreError as e:
+                err = f" ({e})"
+        keyless = True
+        say("fail", f"agent key: none for {url}{err}",
+            f"the user pairs this machine: python3 {Path(__file__).resolve()} pair --url {url}  (and types the PIN in Settings -> Machines)")
     code, body = _probe(url, "/login", "")
     if code is None:
         say("fail", f"can't reach the hub at {url}: {body}",
@@ -970,6 +1177,8 @@ def cmd_doctor(a, root: Path) -> None:
         say("fail", "the hub serves this key's space only over HTTPS: the key just crossed the network in the clear"
             + (", and \"https_only\": true is now set in the config, so it isn't sent that way again" if kept else ""),
             "set \"url\" in the config to the hub's https name")
+    elif code == 401 and keyless:
+        pass
     elif code in (401,):
         say("fail", "the hub refused this machine's key" if token else "no key for the hub",
             f"pair this machine: python3 {Path(__file__).resolve()} pair --url {url}  (the user types the PIN in Settings -> Machines)")
@@ -977,7 +1186,7 @@ def cmd_doctor(a, root: Path) -> None:
         say("fail", "the hub refuses this machine's address",
             "turn on Settings -> Machines -> Other machines on the hub, and add this address to allowed_ips if it has one")
     elif code in (200, 404):
-        say("ok", "agent API accepts this machine's key")
+        say("ok", "agent API accepts this machine's key" if token else "agent API accepts this machine, no key needed")
     else:
         say("warn", f"agent API answered {code}: {body[:120].decode(errors='replace')}")
     code, body = _probe(url, "/api/ref/index", token)
@@ -1110,6 +1319,76 @@ def _short_host() -> str:
     return re.sub(r"[^\w.-]", "-", socket.gethostname().split(".")[0]).strip("-._") or "machine"
 
 
+# A field name that may hold a credential: its string value is never printed, whatever it is.
+_SECRET_FIELD = re.compile(r"(?i)token|secret|passw(?:or)?d|passcode|api[_-]?key|credential|private[_-]?key|(?:^|_)key$")
+
+
+def _no_secrets(v, where: str, dropped: list):
+    """`v` with every string that could be a credential left out: one under a key-like field name, or one that reads as
+    a key, token or password (ref.py's patterns, the reference store's own check). `dropped` gets each field's path,
+    never its value. The hub's settings reply carries none today; this keeps it so if one ever does."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            path = f"{where}.{k}" if where else str(k)
+            if isinstance(x, str) and (_SECRET_FIELD.search(str(k)) or _looks_secret(x)):
+                dropped.append(path)
+                continue
+            out[k] = _no_secrets(x, path, dropped)
+        return out
+    if isinstance(v, list):
+        out = []
+        for n, x in enumerate(v):
+            if isinstance(x, str) and _looks_secret(x):
+                dropped.append(f"{where}[{n}]")
+                continue
+            out.append(_no_secrets(x, f"{where}[{n}]", dropped))
+        return out
+    return v
+
+
+def _looks_secret(text: str) -> bool:
+    import ref  # ref.py next to this file: stdlib only, imported only here
+    return ref.secret_in(text) is not None
+
+
+def cmd_settings(a, root: Path) -> None:
+    """What the reviewer set on the Settings page, read through the hub with this machine's key: the voice to write
+    in, the platforms an agent may draft for and how each is sent, and the features the pages show."""
+    code, d = http("GET", "/api/settings")
+    if code != 200 or not isinstance(d, dict):
+        _fail(code, d)
+    dropped: list = []
+    d = _no_secrets(d, "", dropped)
+    for path in dropped:
+        print(f"warning: left out {path}: it looks like a key, token or password", file=sys.stderr)
+    if a.json:
+        return print(json.dumps(d, ensure_ascii=False, indent=1))
+    voice = d.get("voice") or {}
+    tone = voice.get("tone", "")
+    print("Voice")
+    print(f"  sender: {voice.get('sender') or '(not set)'}")
+    print(f"  tone: {tone}" + (f" ({d['tone_text']})" if d.get("tone_text") else ""))
+    print(f"  language: {voice.get('language') or '(not set)'}")
+    if voice.get("instructions"):
+        print(f"  instructions: {voice['instructions']}")
+    platforms = d.get("platforms") or {}
+    enabled = d.get("enabled_platforms") or [k for k, v in platforms.items() if isinstance(v, dict) and v.get("enabled")]
+    print("Platforms you may draft for")
+    for k in enabled:
+        p = platforms.get(k) or {}
+        print(f"  {k}/  {p.get('label', k)}, previewed as {p.get('format', 'text')}")
+        print(f"    connection: {p.get('connection') or '(none: draft only, do not send)'}")
+        if p.get("notes"):
+            print(f"    notes: {p['notes']}")
+    if not enabled:
+        print("  (none)")
+    feats = d.get("features") or {}
+    print("Features")
+    print("  on: " + (", ".join(k for k, v in feats.items() if v) or "(none)"))
+    print("  off: " + (", ".join(k for k, v in feats.items() if not v) or "(none)"))
+
+
 def cmd_whoami(a, root: Path) -> None:
     who = me(a, root)
     if who.get("legacy"):
@@ -1230,6 +1509,48 @@ def cmd_image(a, root: Path) -> None:
     if code != 201:
         sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
     print(d["markdown"])
+
+
+def cmd_post(a, root: Path) -> None:
+    """Post a card (a draft, a decision, findings, a report) through POST /api/draft, with this machine's key, on this
+    machine or another: the hub checks the title, records the owner and lints the card. Prints its path and owner."""
+    if a.file == "-":
+        content = sys.stdin.read()
+    else:
+        f = Path(a.file).expanduser()
+        try:
+            content = f.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as e:
+            sys.exit(f"can't read {f}: {getattr(e, 'strerror', None) or e}")
+    body = {"platform": a.platform, "title": a.title, "content": content}
+    sid = a.sid or session_id()
+    if sid and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sid):
+        sys.exit("--sid is a host session id: letters, digits, _ and -, up to 64")
+    raw = _hint(a)
+    if raw:
+        body["as"] = raw
+    elif sid:  # only the host's session id: look it up, never register a stranger, and post unowned if it is unknown
+        import urllib.parse
+        code, d = http("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5, fatal=False)
+        if code == 200 and isinstance(d, dict) and d.get("id"):
+            body["as"] = d["id"]
+    if sid:
+        body["sid"] = sid
+    if a.overwrite:
+        body["overwrite"] = True
+    code, d = http("POST", "/api/draft", body, timeout=30)
+    if code != 201 or not isinstance(d, dict) or "path" not in d:
+        if 400 <= code < 500 and isinstance(d, str) and d.strip():
+            sys.exit(d.strip())  # the hub's own words: a bad title, a card of that title exists (409)...
+        _fail(code, d)
+    owner = d.get("owner") or d.get("owner_id") or ""
+    if owner and d.get("owner_id") and d["owner_id"] != owner:
+        owner += f" ({d['owner_id']})"
+    if not owner:  # nothing sent as the owner: an overwrite keeps the card's, a new card has none
+        owner = "unchanged" if a.overwrite else "none (pass --as to own it)"
+    print(f"posted {d['path']}, owner {owner}")
+    for w in d.get("warnings") or []:
+        print(f"warning: {w}")
 
 
 def cmd_release(a, root: Path) -> None:
@@ -1505,6 +1826,80 @@ def cmd_wait(a, root: Path) -> None:
             time.sleep(max(0.0, min(15, end - time.time())))
 
 
+def _dur(s) -> str:
+    if s is None:
+        return "-"
+    s = int(s)
+    if s < 120:
+        return f"{s}s"
+    if s < 7200:
+        return f"{round(s / 60)}m"
+    if s < 172800:
+        return f"{s / 3600:.1f}h"
+    return f"{s / 86400:.1f}d"
+
+
+def format_metrics(d: dict) -> str:
+    """GET /api/metrics as plain lines: count, median and p90 of each wait."""
+    def row(label: str, st: dict, unit: str = "") -> str:
+        if not st or not st.get("count"):
+            return f"  {label}: none yet"
+        fmt = (lambda v: f"{v}") if unit == "n" else _dur
+        return f"  {label}: {st['count']}, median {fmt(st['median'])}, p90 {fmt(st['p90'])}"
+    days = f"{d['days']:g} day" + ("" if d["days"] == 1 else "s")
+    out = [f"Wait times, last {days} (since {d['since']})"
+           + ("" if d.get("logging", True) else ". Logging is off (Settings → Wait-time metrics)")]
+    if d.get("metrics_from"):
+        out.append(f"Pickups, views and the rest are logged since {d['metrics_from']}; older numbers come from the click log.")
+    else:
+        out.append("Nothing logged yet: only card to click comes from the older logs.")
+    out.append("Cards")
+    out.append(row("posted to first view", d["posted_to_view"]))
+    pc = d["posted_to_click"]
+    out.append(row("posted to first click", pc["all"]))
+    for k in sorted(pc):
+        if k != "all":
+            out.append(row(f"  ... {k}", pc[k]))
+    out.append(row("accepted or chose to card gone (upper bound)", d["approved_to_gone"]))
+    out.append(row("asked or Not now with a reason to the next version", d["asked_to_answer"]))
+    r = d["rounds"]
+    out.append(row("versions per round, up to a final click", r, "n")
+               + (f"; rejected or update requested: {round(r['rework_share'] * 100)}%" if r.get("rework_share") is not None else ""))
+    o = d["overtaken"]
+    out.append(f"  overtaken: {o['stale_clicks']} clicks on a changed card, {o['refused_clicks']} on an answered one, "
+               f"{o['rewritten_after_view']} views rewritten before a click")
+    out.append("Agents")
+    cp = d["click_to_pickup"]
+    out.append(row("click to pickup", cp) + (f"; {cp['not_picked_up']} not picked up yet" if cp.get("not_picked_up") else ""))
+    out.append(row("message to pickup", d["message_to_pickup"]))
+    out.append(row("broadcast to each reader", d["broadcast_to_pickup"]))
+    nl = d["no_listener"]
+    n = nl["periods"]["count"]
+    out.append(f"  no agent listening: {_dur(nl['total_s'])} in {n} stretch{'' if n == 1 else 'es'}"
+               + (", now too" if nl.get("now") else ""))
+    if d.get("claims"):
+        out.append("  claims: " + ", ".join(f"{v} {k}" for k, v in sorted(d["claims"].items())))
+    if d.get("sessions"):
+        out.append("Sessions (blocked, waiting on you)")
+        for sid, x in sorted(d["sessions"].items(), key=lambda kv: -(kv[1]["blocked_s"] + kv[1]["waiting_s"])):
+            who = f"{x['name']} ({sid})" if x.get("name") else sid
+            out.append(f"  {who}: blocked {_dur(x['blocked_s'])}{' (now)' if x.get('blocked_now') else ''}, "
+                       f"waiting {_dur(x['waiting_s'])}{' (now)' if x.get('waiting_now') else ''}")
+    return "\n".join(out)
+
+
+def cmd_metrics(a, root: Path) -> None:
+    """The reviewer's wait times, from the hub: only on the hub's own machine (or a signed-in browser), never with
+    an agent key from elsewhere."""
+    code, d = http("GET", f"/api/metrics?days={a.days:g}", timeout=60)
+    if code != 200:
+        _fail(code, d)
+    if a.json:
+        print(json.dumps(d, ensure_ascii=False))
+    else:
+        print(format_metrics(d))
+
+
 def cmd_pair(a, root: Path) -> None:
     """Get this machine its own key: the inbox shows the request on /settings, the user types the PIN."""
     import socket
@@ -1518,6 +1913,27 @@ def cmd_pair(a, root: Path) -> None:
     if clear_key_problem(url, space, https_only(_config())):  # the new key would come back in the clear
         sys.exit(f"pairing for the space {space} goes only over HTTPS or on this machine: pass --url with the hub's "
                  "https name")
+    if not space or space == "personal":
+        # Where the key will go, settled before the hub is asked: an approved key that can't be kept is a wasted pairing.
+        if not a.key_file and keystore.backend() is None and not keystore.plaintext_config_ok():
+            sys.exit(f"Nowhere safe to keep this machine's key: {keystore.missing()}.\n"
+                     f"Fix that and run board.py pair again, or pass --key-file to keep it in "
+                     f"{keystore.key_file(_config_path())} (plain text, mode 600; board.py doctor will warn).")
+        hub_cfg = _hub_config(_config(), url)
+        if hub_cfg and not a.key_file and keystore.backend() is None:
+            sys.exit(f"{_config_path()} is the hub's own config ({hub_cfg}): its \"token\" is the hub's shared token, and "
+                     "pairing would replace it. Pass --key-file, or point HIROBA_CONFIG at a file of this machine's own.")
+        if not a.key_file and keystore.backend() is not None:
+            try:
+                keystore.probe(_config_path())  # a write, read and delete that really work, before the hub is asked
+            except keystore.StoreError as e:
+                sys.exit(f"The secret store doesn't work here: {e}.\nFix that and run board.py pair again, or pass "
+                         f"--key-file to keep the key in {keystore.key_file(_config_path())} (plain text, mode 600).")
+        elif a.key_file:
+            try:
+                keystore.probe(_config_path(), use_file=True)
+            except (keystore.StoreError, OSError) as e:
+                sys.exit(f"can't write {keystore.key_file(_config_path())}: {e}")
     code, d = http("POST", "/api/pair/start", {"name": name, **({"space": space} if space else {})}, url=url, token="")
     if code != 201:
         _fail(code, d)
@@ -1547,40 +1963,148 @@ def cmd_pair(a, root: Path) -> None:
         sys.exit(f"the inbox gave this machine a key of {got} over plain HTTP, so it isn't saved: revoke it in "
                  "Settings -> Machines and pair again with --url set to the hub's https name")
     cfgp = _config_path()
-    with _config_locked():  # mark_https_only (here and in the hooks) takes the same lock: no edit is lost
-        cfg = _config()
-        if not space and got not in ("", "personal"):
-            # Paired without --space, and the reviewer gave the key another space: every client sends the top-level token
-            # as personal's (to a plain http:// url too), so the key goes under space_keys like any key of that space.
-            space = got
-        if space:
-            # The key of the space the reviewer approved (it may differ from the one asked for), beside the others.
+    asked = space
+    # The hub serves this key only over HTTPS: kept in the same write as the key's url, never sent over plain HTTP.
+    strict = {"https_only": True} if r.get("https_only") is True and (got or space) in ("", "personal") else {}
+    if not space and got not in ("", "personal"):
+        # Paired without --space, and the reviewer gave the key another space: every client sends the base key as
+        # personal's (to a plain http:// url too), so the key goes under space_keys like any key of that space.
+        space = got
+    if space and (got or space) != "personal":
+        # The key of the space the reviewer approved (it may differ from the one asked for), beside the others, in
+        # config.json (mode 600) as before: the secret store keeps this machine's base key.
+        named = got or space
+
+        def put(cfg):
             keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
-            entry = keys.get(got or space) if isinstance(keys.get(got or space), dict) else {}
-            cfg.update(url=url, space_keys={**keys, (got or space): {**entry, "token": r["token"]}})
-        else:
-            cfg.update(url=url, token=r["token"])
-        if r.get("https_only") is True and (got or space) in ("", "personal"):
-            cfg["https_only"] = True  # the hub serves this key only over HTTPS: never sent over plain HTTP (SKILL.md)
+            entry = keys.get(named) if isinstance(keys.get(named), dict) else {}
+            cfg.update(url=url, space_keys={**keys, named: {**entry, "token": r["token"]}})
+        _config_edit(put)
+        print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp} (the key of the space "
+              f"{named})")
+    elif keystore.backend() is None and not a.key_file:  # Windows, as before 0.24.0: the key in config.json
+        if not keystore.plaintext_config_ok():  # asked for a space, given personal: checked only now
+            sys.exit(f"Paired, but the reviewer gave this key the space personal, this machine's own, and there is "
+                     f"nowhere safe to keep it: {keystore.missing()}. Revoke {r['name']} in Settings -> Machines and "
+                     "pair again with --key-file, or once the machine has a secret store.")
+        _config_edit(lambda cfg: cfg.update(url=url, token=r["token"], **strict))
+        print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp} "
+              f"({keystore.missing()}: the key is in that file as plain text, mode 600)")
+    else:
+        try:
+            where = keystore.save(url, r["token"], cfgp, use_file=a.key_file)
+        except keystore.StoreError as e:
+            sys.exit(f"Paired, but the key couldn't be kept: {e}. Revoke {r['name']} in Settings -> Machines, "
+                     "fix that, and pair again.")
+        # The url, and no "token": the one config.json held was this machine's earlier key, which pair always replaced.
+        # Never in the hub's own config, where "token" is the shared token serve.py uses.
+        _config_edit(lambda cfg: (cfg.update(url=url, **strict), None if _hub_config(cfg, url) else cfg.pop("token", None)))
+        print(f"Paired as {r['name']}: saved the inbox url to {cfgp} and this machine's key to "
+              f"{keystore.describe(where, cfgp)}, under {keystore.account(url)}")
+    if asked and got and got != asked:
+        print(f"Note: you asked for {asked}; the reviewer gave the key the space {got}, and it is saved under that name.")
+    if got and not asked and got != "personal":
+        print(f"Note: the hub gave this key the space {got}, so it is saved under space_keys.{got}, not as this "
+              f"machine's base key (which is personal's). Sessions use it in the folders listed under "
+              f"space_keys.{got}.paths, or with \"default_space\": \"{got}\".")
+    elif got and not asked:
+        print(f"Note: the hub gave this key the space {got}; it is this machine's base key.")
+    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
+        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
+
+
+def _config_edit(change) -> None:
+    """Rewrite config.json with change(cfg) applied, under _config_locked (mark_https_only, here and in the hooks, takes
+    the same lock): read just before the write, so a field another program set a moment ago stays, written to a 0600
+    temporary file (never readable by others, even for a moment; UTF-8 with no BOM) and moved over the old one in one
+    step."""
+    with _config_locked():
+        cfgp = _config_path()
+        cfg = _config()
+        change(cfg)
         cfgp.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfgp.with_name(cfgp.name + ".tmp")
-        # 0600 from the start, so the key is never readable by others even for a moment; UTF-8 with no BOM.
+        tmp = cfgp.with_name(f"{cfgp.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as h:
             json.dump(cfg, h, indent=1)
         os.replace(tmp, cfgp)
-    print(f"Paired as {r['name']}: saved the inbox url and this machine's key to {cfgp}"
-          + (f" (the key of the space {got})" if got else ""))
-    if space and got and got != space:
-        print(f"Note: you asked for {space}; the reviewer gave the key the space {got}, and it is saved under that name.")
-    if got and not a.space and got != "personal":
-        print(f"Note: the hub gave this key the space {got}, so it is saved under space_keys.{got}, not as the top-level "
-              f"key (which is personal's). Sessions use it in the folders listed under space_keys.{got}.paths, or with "
-              f"\"default_space\": \"{got}\".")
-    elif got and not space:
-        print(f"Note: the hub gave this key the space {got}; it is this machine's top-level key.")
-    if os.environ.get("HIROBA_TOKEN") or os.environ.get("HIROBA_URL"):
-        print("Note: HIROBA_TOKEN / HIROBA_URL are set in this environment and override the config file.")
+
+
+def cmd_key(a, root: Path) -> None:
+    """Where this machine's agent key lives (never the key itself), and moving or removing it."""
+    cfgp = _config_path()
+    cfg = _config()
+    url = (os.environ.get("HIROBA_URL") or cfg.get("url") or "").rstrip("/")
+    legacy = cfg.get("token") if isinstance(cfg.get("token"), str) and cfg.get("token") else ""
+    if a.key_cmd == "status":
+        key, where = keystore.lookup(url, cfg, cfgp)
+        if not url or keystore.here(url):
+            lk = keystore.local_key_file(cfg)
+            print(("no hub url" if not url else f"hub {url}") + ": the hub runs on this machine; its agents send "
+                  + (f"the local agent key the hub keeps in {lk}" if where == "local-key" else
+                     f"{keystore.describe(where, cfgp)}" if key else f"nothing yet (no readable {lk}: start the hub)"))
+            if legacy:
+                print(f"{cfgp} has a \"token\": the hub's shared token, which serve.py reads there; it is not moved"
+                      if not url or _hub_config(cfg, url) else f"also: a \"token\" in {cfgp}: board.py key forget removes it")
+            return
+        print(f"hub {url} (account {keystore.account(url)})")
+        b = keystore.backend()
+        print(f"secret store: {b.title if b else 'none (' + keystore.missing() + ')'}")
+        if b is not None:
+            try:
+                b.get(keystore.account(url))
+            except keystore.StoreError as e:
+                print(f"secret store error: {e}")
+        print(f"key: {keystore.describe(where, cfgp)}" if key else
+              "key: none: the user pairs this machine with board.py pair")
+        why = _hub_config(cfg, url) if legacy else ""
+        if why:
+            print(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, and stays there")
+        elif legacy and where != "config":
+            print(f"also: a \"token\" in {cfgp}, unused while the key above exists: board.py key migrate, or forget")
+        elif where == "config" and b is not None:
+            print("move it out of the plain file: board.py key migrate")
+        return
+    if not url:
+        sys.exit("no hub url: the hub runs on this machine and its own agents need no key. A \"token\" in "
+                 f"{cfgp} is the hub's shared token (serve.py reads it there): leave it")
+    if a.key_cmd == "migrate":
+        if not legacy:
+            k, where = keystore.stored(url, cfgp)
+            sys.exit(f"nothing to move: {cfgp} holds no \"token\"" + (f"; the key is in {keystore.describe(where, cfgp)}" if k else ""))
+        why = _hub_config(cfg, url)
+        if why:
+            sys.exit(f"{cfgp} is the hub's own config ({why}): its \"token\" is the hub's shared token, which serve.py "
+                     "reads there, so it stays.")
+        if not a.key_file and keystore.backend() is None:
+            sys.exit(f"Nowhere safe to move it: {keystore.missing()}. Fix that, or pass --key-file to keep it in "
+                     f"{keystore.key_file(cfgp)} (plain text, mode 600).")
+        held, where = keystore.stored(url, cfgp)
+        if held and held != legacy:
+            sys.exit(f"{keystore.describe(where, cfgp)} already holds a different key for {url}, the one board.py uses. "
+                     f"Remove \"token\" from {cfgp} by hand, or run board.py key forget first to move this one in.")
+        try:
+            where = keystore.save(url, legacy, cfgp, use_file=a.key_file)
+        except keystore.StoreError as e:
+            sys.exit(f"the key stays in {cfgp}: {e}")
+        # Only a token that is still the one just moved goes: a newer one written meanwhile stays for the next migrate.
+        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
+        print(f"moved the key for {url} from {cfgp} to {keystore.describe(where, cfgp)}")
+        return
+    try:  # forget
+        gone = keystore.forget(url, cfgp)
+    except keystore.StoreError as e:
+        sys.exit(str(e))
+    why = _hub_config(cfg, url) if legacy else ""
+    if legacy and not why:
+        _config_edit(lambda c: c.pop("token", None) if c.get("token") == legacy else None)
+        gone.append("config")
+    elif why:
+        print(f"left \"token\" in {cfgp}: it is the hub's own config ({why}), and serve.py reads it there")
+    print(f"removed the key for {url} from " + ", ".join(keystore.describe(g, cfgp) for g in gone) if gone else
+          f"no key for {url} was kept here")
+    if gone:
+        print("The hub still knows the machine: revoke it in Settings -> Machines to cut its key there too.")
 
 
 def _text(v: str | None) -> str | None:
@@ -1762,7 +2286,16 @@ def main() -> None:
     im = sub.add_parser("image", help="send an image for a card to the hub and print the Markdown line that shows it")
     im.add_argument("file", help="a PNG, JPEG, GIF or WebP file, up to 5 MB")
     im.add_argument("--alt", help="the image's text for screen readers and broken loads (default: the file name)")
+    po = sub.add_parser("post", help="post a card (draft, decision, findings, report) to the hub with this machine's key")
+    po.add_argument("file", help='the card file (Markdown, UTF-8), or "-" to read it from stdin')
+    po.add_argument("--platform", required=True, help="its folder: slack, github, decisions, findings, reports...")
+    po.add_argument("--title", required=True, help="its title, the file name without .md")
+    po.add_argument("--as", dest="name", help="your session id or name, the card's owner (default: this Claude Code session)")
+    po.add_argument("--sid", help="your host session id (default: CLAUDE_CODE_SESSION_ID)")
+    po.add_argument("--overwrite", action="store_true", help="replace the card of that title (else the hub answers 409)")
     sub.add_parser("list")
+    st = sub.add_parser("settings", help="what the reviewer set: the voice, the platforms you may draft for and how each is sent")
+    st.add_argument("--json", action="store_true", help="the hub's reply as JSON, anything key-like left out")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
     m.add_argument("--as", dest="name")
@@ -1791,10 +2324,22 @@ def main() -> None:
     j.add_argument("--json", action="store_true")
     lv = sub.add_parser("leave", help="end a session you registered with join (or by name)")
     lv.add_argument("--as", dest="name", required=True)
+    mt = sub.add_parser("metrics", help="wait times (card to click, click to pickup, ...): on the hub's own machine only")
+    mt.add_argument("--days", type=float, default=30, help="how far back (default 30)")
+    mt.add_argument("--json", action="store_true")
     p = sub.add_parser("pair", help="pair this machine with an inbox: shows a PIN to enter on its /settings page")
     p.add_argument("--url", help="the inbox, e.g. http://<host>:8790 (default: url in config.json)")
     p.add_argument("--name", help="how the machine shows on /settings (default: its host name)")
     p.add_argument("--space", help="ask for a key of this space (a hub with spaces), saved under space_keys.<space> in config.json")
+    p.add_argument("--key-file", action="store_true",
+                   help="keep this machine's own key (personal's) in agent-keys.json next to config.json (plain text, mode 600), "
+                        "for a machine with no secret store; a key of another space goes under space_keys either way")
+    k = sub.add_parser("key", help="where this machine's agent key lives (never the key), moving it out of config.json, removing it")
+    ks = k.add_subparsers(dest="key_cmd", required=True)
+    ks.add_parser("status", help="where the key for the hub lives: the Keychain, the Secret Service, a key file, config.json")
+    x = ks.add_parser("migrate", help="move a \"token\" out of config.json into the secret store")
+    x.add_argument("--key-file", action="store_true", help="into agent-keys.json instead (plain text, mode 600), with no secret store")
+    ks.add_parser("forget", help="remove the key for the hub from this machine")
     rf = sub.add_parser("ref", help="the shared reference: look up before asking, record what got settled")
     rs = rf.add_subparsers(dest="ref_cmd", required=True)
     x = rs.add_parser("search", help="ranked matches: kind/id, title, snippet")
@@ -1836,7 +2381,8 @@ def main() -> None:
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
-     "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "ref": cmd_ref}[a.cmd](a, _root())
+     "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "key": cmd_key, "ref": cmd_ref,
+     "metrics": cmd_metrics, "settings": cmd_settings}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

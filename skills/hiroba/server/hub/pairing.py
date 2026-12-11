@@ -4,10 +4,13 @@ from __future__ import annotations  # "dict | None" hints on Python 3.9
 
 import hmac
 import json
+import os
 import re
 import secrets
+import shutil
 import threading
 import time
+from pathlib import Path
 
 import ids
 from hub import config
@@ -66,6 +69,62 @@ def save_devices(devs: list) -> None:
     tmp.write_text(json.dumps({"devices": devs}, indent=1, ensure_ascii=False))
     tmp.replace(DEVICES)
     _dev_cache = (_dev_stamp(), [dict(d) for d in devs])
+
+
+# ---------- the local agent key: what this machine's own agents send, read from a file only the hub's user can read ----
+# Kept in the drafts folder's .review, where the hub can always write (a container's config folder is mounted
+# read-only) and this machine's agents already look (root, from the same config.json): <root>/.review/local-agent/key,
+# the folder 0700, the file 0600. Never in config.json, never logged, never served (no path with a dot part is). A dev
+# hub answers no agent: it makes none, and removes one a copy of prod's cards brought along.
+
+LOCAL_KEY = REVIEW / "local-agent" / "key"
+_local_cache: tuple = (None, "")
+
+
+def ensure_local_key(rotate: bool = False) -> Path | None:
+    """Make the local agent key if there is none (or a new one, rotate): the folder 0700, the file 0600 from the
+    start, moved into place in one step. A dev hub removes it instead. The path, or None on a dev hub."""
+    global _local_cache
+    if config.DEV:
+        shutil.rmtree(LOCAL_KEY.parent, ignore_errors=True)
+        return None
+    LOCAL_KEY.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(LOCAL_KEY.parent, 0o700)
+    if LOCAL_KEY.exists() and not rotate:
+        os.chmod(LOCAL_KEY, 0o600)
+        return LOCAL_KEY
+    tmp = LOCAL_KEY.with_name(f".key.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.unlink()
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as h:
+        h.write(secrets.token_hex(32) + "\n")
+    os.replace(tmp, LOCAL_KEY)
+    _local_cache = (None, "")
+    return LOCAL_KEY
+
+
+def local_key() -> str:
+    """The local agent key, read again when the file changes (a rotation needs no restart); "" when there is none."""
+    global _local_cache
+    try:
+        st = LOCAL_KEY.stat()
+        stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if _local_cache[0] != stamp:
+            _local_cache = (stamp, LOCAL_KEY.read_text().strip())
+    except OSError:
+        return ""
+    return _local_cache[1]
+
+
+def is_local_key(token: str) -> bool:
+    k = "" if config.DEV else local_key()
+    try:
+        return bool(token) and bool(k) and hmac.compare_digest(token, k)
+    except TypeError:  # a non-ASCII bearer never matches
+        return False
 
 
 def device_for_token(token: str) -> dict | None:
@@ -232,7 +291,8 @@ def revoke_device(dev_id: str) -> bool:
 
 
 def single_machine() -> bool:
-    """A hub with no shared token and no paired machine: one computer, nothing to tell apart."""
+    """A hub with no shared token and no paired machine: one computer, nothing to tell apart. Only there does an
+    address alone (a direct connection from this machine, no key) count as an agent, as before 0.24.0."""
     return not config.TOKEN and not load_devices()
 
 

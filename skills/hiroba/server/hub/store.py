@@ -573,6 +573,7 @@ def wait_clicks(who: str, after: int, timeout: float, scope=None) -> dict:  # `w
     end = time.time() + timeout
     who = listener_key(who, scope)
     with CLICK:
+        metrics.listener_arrives()  # before it counts: ends a stretch with no agent listening
         LISTENERS.setdefault(who, {"active": 0, "ts": 0})["active"] += 1
     try:
         while True:
@@ -596,3 +597,4 @@ from hub.refs import _load_props, _save_props, card_space, ref_on, ref_on_click 
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402
 from hub.drafts import record_only  # noqa: E402
+from hub import metrics  # noqa: E402
