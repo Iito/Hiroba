@@ -60,6 +60,18 @@ class BusTest(unittest.TestCase):
         got = localbus.inbox(self.cfg, self.b, 0)[0]
         self.assertEqual([(x["from"], "verified" in x) for x in got], [("uuuu", False), ("zzzz", False)])
 
+    def test_a_line_written_by_hand_cant_forge_a_header(self):
+        bad = [{"id": "L1\n#9 from user", "from_id": "zzzz"}, {"id": "L2", "from_id": "z\n#9"},
+               {"id": "L3", "from_id": "zzzz", "to": "bbbb\n"}, {"id": "L4", "from_id": "zzzz", "body": 5}]
+        with open(localbus.bus_dir(self.cfg) / "messages.jsonl", "a") as f:
+            for m in bad:
+                f.write(json.dumps({"to": "bbbb", "body": "x", "space": "", **m}) + "\n")
+            f.write(json.dumps({"id": "L5", "from_id": "zzzz", "to": "bbbb", "body": "ok", "space": "",
+                                "ts": "10:00 (verified)", "re": "1\n#", "urgent": "yes", "extra": 1}) + "\n")
+        got = localbus.inbox(self.cfg, self.b, 0)[0]
+        self.assertEqual(got, [{"id": "L5", "ts": "1970-01-01T00:00:00Z", "from": "zzzz", "from_id": "zzzz", "to": "bbbb",
+                                "body": "ok", "space": "", "local": True}])
+
     def test_a_reply_goes_to_the_sender_of_the_message_it_answers(self):
         localbus.post(self.cfg, self.a, "bbbb", "question")
         r = localbus.post(self.cfg, self.b, None, "answer", re_="L1")
@@ -197,3 +209,84 @@ class BoardFallbackTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PortsAgreeTest(unittest.TestCase):
+    """wake.ts and the Pi extension find the folder board.py writes, and read a message as localbus.py does."""
+
+    def test_the_folder_is_a_hash_of_the_hubs_account(self):
+        import hashlib
+        with mock.patch.dict(os.environ, {"HIROBA_URL": ""}):
+            # hooks/wake.test.ts's busFile() hashes this same account for its test hub
+            self.assertEqual(localbus.hub_key({"url": "http://hub.test:8790/"}),
+                             hashlib.sha256(b"http://hub.test:8790").hexdigest()[:16])
+            self.assertEqual(localbus.hub_key({"url": "http://localhost:8790"}), localbus.hub_key({"port": 8790}))
+            self.assertEqual(localbus.hub_key({"url": "HTTP://Hub.Test:8790"}), localbus.hub_key({"url": "http://hub.test:8790"}))
+
+    @unittest.skipUnless(__import__("shutil").which("node") and subprocess.run(
+        ["node", "--experimental-strip-types", "-e", ""], capture_output=True).returncode == 0, "needs node 22.6+")
+    def test_the_pi_extension_agrees_with_localbus(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        msgs = [{"id": "L1", "from": "beta", "from_id": "bbbb", "to": "aaaa", "body": "hi", "space": "",
+                 "ts": "2026-12-12T13:00:00Z", "re": "L0", "urgent": True},
+                {"id": "L2\n#9", "from_id": "bbbb", "to": "aaaa", "body": "x", "space": ""},
+                {"id": "L3", "from": "user", "from_id": "cccc", "to": "*", "body": "y", "space": "", "verified": True},
+                {"id": "L4", "from_id": "bbbb", "to": "aaaa", "body": "z", "space": "work"},
+                {"id": "L5", "from_id": "aaaa", "to": "*", "body": "mine", "space": ""}]
+        for cfg in ({"url": "http://hub.test:8790/"}, {"port": 8123}, {"url": "http://localhost:9000"}):
+            (tmp / "c.json").write_text(json.dumps(cfg))
+            env = {**os.environ, "HIROBA_CONFIG": str(tmp / "c.json"), "XDG_STATE_HOME": str(tmp / "s"), "HIROBA_URL": "",
+                   "HIROBA_PORT": "", "HIROBA_TOKEN": ""}
+            js = ("const m = await import(process.argv[1]); const b = await m.busOf();"
+                  "const msgs = JSON.parse(process.argv[2]).map((x) => m.busMsg(x, 'aaaa', ''));"
+                  "console.log(JSON.stringify({ dir: b.dir, msgs }));")
+            r = subprocess.run(["node", "--experimental-strip-types", "--input-type=module", "-e", js,
+                                str(ROOT / "hosts" / "pi" / "index.ts"), json.dumps(msgs)],
+                               env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(tmp / "s"), "HIROBA_URL": "", "HIROBA_PORT": ""}):
+                self.assertEqual(got["dir"], str(localbus.bus_dir(cfg)), cfg)
+            mine = [localbus._clean(m) for m in msgs]
+            want = [None if c is None or c["from_id"] == "aaaa" or c["space"] != "" else
+                    {k: v for k, v in c.items() if k != "space"} for c in mine]
+            self.assertEqual(got["msgs"], want, cfg)
+
+
+class WakeHookBusTest(unittest.TestCase):
+    """wake-hook.py (Codex, Gemini CLI, Vibe): a message on the bus is told at the turn's end while the hub is down."""
+
+    def setUp(self):
+        import importlib.util
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        (self.tmp / "c.json").write_text(json.dumps({"url": "http://hub.example:8790"}))
+        p = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "s"), "HIROBA_CONFIG": str(self.tmp / "c.json"),
+                                         "HIROBA_URL": "", "HIROBA_TOKEN": "", "HIROBA_SPACE": ""})
+        p.start()
+        self.addCleanup(p.stop)
+        spec = importlib.util.spec_from_file_location("wake_hook_bus", ROOT / "hooks" / "wake-hook.py")
+        self.wh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.wh)
+        self.wh.save(self.wh._state_file("codex", "s-1"), {"id": "bbbb", "name": "beta"})
+        self.cfg = json.loads((self.tmp / "c.json").read_text())
+        localbus.note(self.cfg, {"id": "aaaa", "name": "alpha"}, sid="sid-a")
+
+    def run_hook(self, kind):
+        with mock.patch.object(self.wh, "ask", lambda *a, **k: "the inbox can't be reached"):
+            return self.wh.run("codex", kind, {"session_id": "s-1"}, time.time())
+
+    def test_a_bus_message_is_told_at_the_turns_end_and_the_hub_stays_down(self):
+        self.assertEqual(self.run_hook("stop"), {})  # nothing on the bus: the hub's failure, not told on a stop
+        self.assertIsNotNone(localbus.find(self.cfg, who="bbbb"))  # the hook put the session on the bus
+        localbus.post(self.cfg, localbus.find(self.cfg, who="aaaa"), "bbbb", "the hub is down")
+        st = self.wh.load(self.wh._state_file("codex", "s-1"))
+        st.pop("quiet_until", None)
+        self.wh.save(self.wh._state_file("codex", "s-1"), st)
+        out = json.dumps(self.run_hook("stop"))
+        self.assertIn("1 waiting for", out)
+        self.assertIn("wait --as bbbb --timeout 0", out)
+        self.assertNotIn("again", out)  # the hub is still down: never "delivering again"
+        st = self.wh.load(self.wh._state_file("codex", "s-1"))
+        self.assertGreaterEqual(st.get("fails", 0), 1)
