@@ -12,7 +12,7 @@
  * alias, which folds it into this session. A hub with no session ids is followed by name, as before.
  */
 import { execFile } from "node:child_process";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { connect } from "node:net";
 import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
@@ -24,9 +24,10 @@ const WAIT_SECONDS = 25;
 const AS_RE = /board\.py["']?\s+(?:status|claim|release|send|inbox|wait|signal|ref\s+\w+)\b[\s\S]*?--as[= ]\s*(?:"([^"]+)"|'([^']+)'|([^\s"';|&]+))/;
 const BREAKS = new RegExp("[\\r\\n\\x0b\\x0c\\x1c-\\x1e\\x85" + String.fromCharCode(0x2028, 0x2029) + "]+", "g");
 
-type Msg = { id: number; ts: string; from: string; to: string; from_id?: string; to_id?: string; body: string; re?: number; urgent?: boolean; verified?: boolean };
+// id L<n> (and local): one from this machine's fallback bus (localbus.py), sent while the hub was unreachable.
+type Msg = { id: number | string; ts: string; from: string; to: string; from_id?: string; to_id?: string; body: string; re?: number | string; urgent?: boolean; verified?: boolean; local?: boolean };
 type Item = { kind: "click"; line: string } | { kind: "msg"; msg: Msg };
-type Saved = { click: number; msg: number; queue: Item[] };
+type Saved = { click: number; msg: number; queue: Item[]; bus?: number };
 
 const norm = (raw: string): string =>
   raw.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63).replace(/-+$/, "");
@@ -36,8 +37,47 @@ const ID_RE = /^(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}$/;
 const messageLine = (m: Msg): string => {
   const sender = typeof m.from_id === "string" && m.from !== "user" && ID_RE.test(m.from_id) ? ` (${m.from_id})` : "";
   const who = m.from + sender + (m.verified === true && m.from === "user" ? " (verified)" : "");
-  const head = `#${m.id} from ${who}${m.to === "*" ? " to everyone" : ""} at ${m.ts.slice(11, 16)}${m.re ? ` (re #${m.re})` : ""}${m.urgent === true ? " [urgent]" : ""}`;
+  const head = `#${m.id} from ${who}${m.to === "*" ? " to everyone" : ""} at ${m.ts.slice(11, 16)}${m.re ? ` (re #${m.re})` : ""}${m.urgent === true ? " [urgent]" : ""}` +
+    (m.local === true ? " [this machine's fallback bus: the hub was unreachable]" : "");
   return `${head}: ${m.body.replace(BREAKS, "\n    ").replace(/[\x00-\x08\x1b\x7f-\x9f]/g, "")}`;
+};
+
+/**
+ * This machine's fallback bus (skills/hiroba/server/localbus.py): its folder for the configured hub (hub_key: a hash
+ * of keystore.account(hub_base(url))), and the space this folder works in there ("" for personal or none).
+ */
+export const busOf = async (): Promise<{ dir: string; state: string; space: string }> => {
+  let cfg: Record<string, unknown> = {};
+  try {
+    cfg = JSON.parse(await readFile(process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json"), "utf8"));
+  } catch {
+    cfg = {};
+  }
+  const configured = String(process.env.HIROBA_URL || cfg.url || "").replace(/\/+$/, "");
+  const base = configured !== "" ? pinLoopback(configured) : `http://127.0.0.1:${process.env.HIROBA_PORT || cfg.port || 8790}`;
+  const key = createHash("sha256").update(accountOf(base)).digest("hex").slice(0, 16);
+  const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba");
+  const chosen = process.env.HIROBA_TOKEN ? "" : (await spaceKey(cfg, process.cwd())).space;
+  return { dir: join(state, "bus", key), state, space: chosen === "personal" ? "" : chosen };
+};
+
+/** A bus message rebuilt from checked fields (localbus.py's _clean): any session can write the file, and every field
+ * lands in a header. Never as the user. null for one that isn't sound or isn't for `me` in `space`. */
+export const busMsg = (value: unknown, me: string, space: string): Msg | null => {
+  if (typeof value !== "object" || value === null) return null;
+  const m = value as Record<string, unknown>;
+  if (typeof m.id !== "string" || !/^L[0-9]{1,12}$/.test(m.id) || typeof m.body !== "string") return null;
+  if (typeof m.from_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m.from_id) || m.from_id === me) return null;
+  const theirs = typeof m.space === "string" && m.space !== "personal" ? m.space : "";
+  if (theirs !== space || (m.to !== me && m.to !== "*")) return null;
+  const named = norm(typeof m.from === "string" ? m.from : "");
+  return {
+    id: m.id, body: m.body.slice(0, 8000), to: m.to === "*" ? "*" : me, from_id: m.from_id, local: true,
+    ts: typeof m.ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(m.ts) ? m.ts : "1970-01-01T00:00:00Z",
+    from: named === "" || named === "user" || named === "hub" ? m.from_id : named,
+    ...(typeof m.re === "string" && /^L[0-9]{1,12}$/.test(m.re) ? { re: m.re } : {}),
+    ...(m.urgent === true ? { urgent: true } : {}),
+  };
 };
 
 const noticeOf = (who: string, items: Item[], isUrgent: boolean): string => {
@@ -564,6 +604,54 @@ export default function hirobaWake(pi: any): void {
     await save();
   };
 
+  /** Tells this machine's fallback bus that the session works here, and queues its messages there. Returns how many. */
+  const busCheck = async (): Promise<number> => {
+    if (mode !== "id" || id === "") return 0;
+    try {
+      const { dir, state, space } = await busOf();
+      await mkdir(join(dir, "presence"), { recursive: true, mode: 0o700 });
+      const rec = join(dir, "presence", `${id}.json`);
+      await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
+      await rename(`${rec}.${process.pid}.tmp`, rec);
+      let text = "";
+      try {
+        text = await readFile(join(dir, "messages.jsonl"), "utf8");
+      } catch {
+        return 0;
+      }
+      const lines = text.split("\n");
+      if (lines.at(-1) === "") lines.pop();
+      let pos = typeof saved.bus === "number" ? saved.bus : NaN;
+      if (!Number.isInteger(pos)) {
+        try {
+          pos = Number.parseInt((await readFile(join(state, `bus-${id}.cursor`), "utf8")).trim(), 10); // board.py's place
+        } catch {
+          pos = 0;
+        }
+      }
+      if (!Number.isInteger(pos) || pos < 0 || pos > lines.length) pos = 0;
+      let added = 0;
+      for (const line of lines.slice(pos)) {
+        let value: unknown = null;
+        try {
+          value = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const msg = busMsg(value, id, space);
+        if (msg) {
+          saved.queue.push({ kind: "msg", msg });
+          added += 1;
+        }
+      }
+      saved.bus = lines.length;
+      await save();
+      return added;
+    } catch {
+      return 0;
+    }
+  };
+
   const check = async (): Promise<number> => {
     if (mode === "unknown") await register();
     if (mode === "unknown") return 5_000;
@@ -594,6 +682,7 @@ export default function hirobaWake(pi: any): void {
         say(`hiroba: not delivering (${why})`);
         ctx?.ui?.notify?.(`hiroba is not delivering clicks or messages to ${who()}: ${why}.`, "warning");
       }
+      if ((await busCheck()) > 0) await deliver(); // this machine's sessions still reach it on the fallback bus
       return Math.min(60_000, 5_000 * fails);
     }
     if (fails >= FAILS_BEFORE_NOTICE) {
@@ -607,6 +696,7 @@ export default function hirobaWake(pi: any): void {
     for (const line of Array.isArray(page.clicks) ? page.clicks : []) saved.queue.push({ kind: "click", line: String(line) });
     for (const msg of Array.isArray(page.messages) ? page.messages : []) saved.queue.push({ kind: "msg", msg });
     await save(); // before delivering: a crash re-delivers the queue, never drops it
+    await busCheck(); // a session whose own hub calls fail may write on the fallback bus meanwhile
     await deliver();
     return 0;
   };

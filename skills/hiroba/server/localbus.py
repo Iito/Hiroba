@@ -238,12 +238,33 @@ def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     broadcasts of its space from other sessions."""
     msgs = _messages(bus_dir(cfg))
     space = _space(me.get("space"))
-    out = [{k: v for k, v in m.items() if k != "verified"} for m in msgs[after:]  # never verified: see sender_name
-           if m and m.get("from_id") != me["id"] and _space(m.get("space")) == space
-           and (m.get("to") == me["id"] or m.get("to") == "*")]
-    for m in out:
-        m["from"] = sender_name(m.get("from"), str(m.get("from_id") or "?"))
+    out = []
+    for m in msgs[after:]:
+        c = _clean(m)
+        if c and c["from_id"] != me["id"] and c["space"] == space and c["to"] in (me["id"], "*"):
+            out.append(c)
     return out, len(msgs)
+
+
+MSG_ID = re.compile(r"L[0-9]{1,12}")
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+
+
+def _clean(m) -> dict | None:
+    """A bus message rebuilt from its known fields, each checked: any session can write the file, and every field
+    lands in a printed header (#L3 from ... at ...). Never verified (see sender_name); None for one that isn't sound."""
+    if not isinstance(m, dict) or not MSG_ID.fullmatch(str(m.get("id"))) or not isinstance(m.get("body"), str):
+        return None
+    if not ID_RE.fullmatch(str(m.get("from_id") or "")) or not (m.get("to") == "*" or ID_RE.fullmatch(str(m.get("to") or ""))):
+        return None
+    out = {"id": m["id"], "ts": m["ts"] if isinstance(m.get("ts"), str) and TS_RE.fullmatch(m["ts"]) else "1970-01-01T00:00:00Z",
+           "from": sender_name(m.get("from"), m["from_id"]), "from_id": m["from_id"], "to": m["to"],
+           "body": m["body"][:MAX_BODY], "space": _space(m.get("space")), "local": True}
+    if MSG_ID.fullmatch(str(m.get("re"))):
+        out["re"] = m["re"]
+    if m.get("urgent") is True:
+        out["urgent"] = True
+    return out
 
 
 def wait(cfg: dict, me: dict, after: int, timeout: float) -> tuple:

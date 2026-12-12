@@ -49,16 +49,17 @@ export const withAskNote = (texts: readonly string[]): string[] =>
   texts.map((text) => (isHirobaNote(text) && !text.includes(ASK_NOTE) ? text.replace(/\s*$/, "") + ASK_NOTE : text));
 
 interface Msg {
-  readonly id: number;
+  readonly id: number | string; // L<n>: one from this machine's fallback bus
   readonly ts: string;
   readonly from: string;
   readonly to: string;
   readonly from_id?: string;
   readonly to_id?: string;
   readonly body: string;
-  readonly re?: number;
+  readonly re?: number | string;
   readonly urgent?: boolean;
   readonly verified?: boolean;
+  readonly local?: boolean; // from this machine's fallback bus (localbus.py), sent while the hub was unreachable
 }
 type Item = { readonly kind: "click"; readonly line: string } | { readonly kind: "msg"; readonly msg: Msg };
 interface Saved {
@@ -77,6 +78,10 @@ interface Config {
   /** Why nothing is sent ("" when the key may go): such a key and a plain http:// url on another machine, or one a
    * proxy in the environment would carry (viaProxy). */
   readonly blocked: string;
+  /** This hub's folder on this machine's fallback bus (localbus.py's hub_key), and the space this session works in
+   * there ("" for personal or none). */
+  readonly busKey: string;
+  readonly busSpace: string;
 }
 interface Live {
   sid: string;
@@ -409,7 +414,11 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   if (blocked !== "") token = "";
   // With no url, no local inbox folder and no key this is a single-machine install: try the default address.
   const isGuess = configured === "" && typeof parsed["root"] !== "string" && token === "" && blocked === "";
-  return { url, token, isGuess, isOwnKey, blocked };
+  // localbus.py's hub_key: a hash of keystore.account(hub_base(url)), so this module finds the folder board.py writes.
+  const busBase = configured === "" ? `http://127.0.0.1:${((await $.env.get("HIROBA_PORT")) ?? "") || port}` : url;
+  const busKey = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accountOf(busBase)))).slice(0, 16);
+  const busSpace = chosen === null || chosen.space === "personal" ? "" : chosen.space;
+  return { url, token, isGuess, isOwnKey, blocked, busKey, busSpace };
 };
 
 /** The session title the heartbeat reports (or the title file the hook wrote). */
@@ -457,7 +466,8 @@ export const messageLine = (m: Msg): string => {
     (m.to === "*" ? " to everyone" : "") +
     ` at ${m.ts.slice(11, 16)}` +
     (m.re ? ` (re #${m.re})` : "") +
-    (m.urgent === true ? " [urgent]" : "");
+    (m.urgent === true ? " [urgent]" : "") +
+    (m.local === true ? " [this machine's fallback bus: the hub was unreachable]" : "");
   const body = m.body
     .replace(BREAKS, "\n    ")
     .replace(/[\x00-\x08\x1b\x7f-\x9f]/g, "");
@@ -815,11 +825,61 @@ const whoOf = async ($: EngineInterface, live: Live, config: Config): Promise<vo
 };
 
 /** One check: waits on the hub up to waitSeconds. Resolves the pause before the next one. */
+/**
+ * This machine's fallback bus (skills/hiroba/server/localbus.py): while the hub can't be reached, board.py's sessions
+ * message each other in <state>/hiroba/bus/<key>/messages.jsonl. Those for this session join the queue like the hub's,
+ * once this module knows the session's id, from where board.py's own place on the bus stands. Returns how many.
+ */
+const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise<number> => {
+  if (live.mode !== "id" || live.id === "") return 0;
+  const home = (await $.env.get("HOME")) ?? "";
+  const state = `${(await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`}/hiroba`;
+  const text = await readText($, `${state}/bus/${config.busKey}/messages.jsonl`);
+  if (text === "") return 0;
+  const lines = text.split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  const stored = await $.store.get(`bus:${live.id}`);
+  let pos = typeof stored === "number" ? stored : Number.parseInt((await readText($, `${state}/bus-${live.id}.cursor`)).trim(), 10);
+  if (!Number.isInteger(pos) || pos < 0 || pos > lines.length) pos = 0;
+  let added = 0;
+  for (const line of lines.slice(pos)) {
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue; // a torn line keeps its place
+    }
+    if (typeof value !== "object" || value === null) continue;
+    const m = value as Record<string, unknown>;
+    const space = typeof m["space"] === "string" && m["space"] !== "personal" ? m["space"] : "";
+    // Rebuilt from checked fields (localbus.py's _clean): any session can write the file, and each field lands in a header.
+    if (typeof m["id"] !== "string" || !/^L[0-9]{1,12}$/.test(m["id"]) || typeof m["body"] !== "string") continue;
+    if (typeof m["from_id"] !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m["from_id"])) continue;
+    if (m["from_id"] === live.id || space !== config.busSpace || (m["to"] !== live.id && m["to"] !== "*")) continue;
+    const fromId = m["from_id"];
+    const ts = typeof m["ts"] === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(m["ts"]) ? m["ts"] : "1970-01-01T00:00:00Z";
+    const named = cleanName(typeof m["from"] === "string" ? m["from"] : "");
+    live.saved.queue.push({ kind: "msg", msg: {
+      id: m["id"], ts, body: m["body"].slice(0, 8000), to: m["to"] === "*" ? "*" : live.id, from_id: fromId,
+      from: named === "" || named === "user" || named === "hub" ? fromId : named, // never as the user (localbus.sender_name)
+      ...(typeof m["re"] === "string" && /^L[0-9]{1,12}$/.test(m["re"]) ? { re: m["re"] } : {}),
+      ...(m["urgent"] === true ? { urgent: true } : {}),
+      local: true,
+    } });
+    added += 1;
+  }
+  // The queue first, then the place: a crash between the two re-delivers, never drops.
+  if (added > 0) await save($, live);
+  await $.store.set(`bus:${live.id}`, lines.length);
+  return added;
+};
+
 const check = async ($: EngineInterface, live: Live): Promise<number> => {
   const config = await configOf($);
   const fail = async (why: string): Promise<number> => {
     // On a machine with nothing configured, a hub that has never answered is just not installed.
     if (config.isGuess && !live.hasAnswered) return 60_000;
+    if ((await busCheck($, live, config).catch(() => 0)) > 0) await deliver($, live);
     await failed($, live, why);
     return Math.min(60_000, 5_000 * live.fails);
   };
@@ -894,6 +954,7 @@ const check = async ($: EngineInterface, live: Live): Promise<number> => {
   for (const msg of msgs) live.saved.queue.push({ kind: "msg", msg });
   // Saved before delivering: a crash between the two re-delivers the queue, never drops it.
   await save($, live);
+  await busCheck($, live, config).catch(() => 0); // a session whose own hub calls fail may write on the bus meanwhile
   await deliver($, live);
   return 0;
 };
