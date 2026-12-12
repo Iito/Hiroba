@@ -105,6 +105,24 @@ def _read_json(path: Path) -> dict | None:
     return d if isinstance(d, dict) else None
 
 
+def one_line(v, cap: int) -> str:
+    """A peer's short text, safe to print in a list: on one line (every line-separator variant collapsed), no control
+    characters (no terminal escape, nothing that moves the cursor), at most `cap` characters. A status or a name on
+    the bus comes from another session, and a line of its own could pose as "#n from user (verified)"."""
+    t = re.sub(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+", " ", str(v or ""))
+    return re.sub(r"[\x00-\x08\x1b\x7f-\x9f]", "", t).strip()[:cap]
+
+
+def sender_name(name, fallback: str) -> str:
+    """A sender's name as the hub would accept it ([a-z0-9-], at most 63), never "user" or "hub": only the user's
+    signed-in browser on the hub sends as user, and a bus message must not pose as one."""
+    n = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")[:63].rstrip("-")
+    return fallback if n in ("", "user", "hub") else n
+
+
+STATUS_FIELDS = {"task": 300, "card": 300, "blocker": 300, "summary": 300}
+
+
 def _space(s) -> str:
     """"" and "personal" are one space, the base."""
     return s if isinstance(s, str) and SPACE_RE.fullmatch(s) and s != "personal" else ""
@@ -119,8 +137,8 @@ def note(cfg: dict, rec: dict, host: str = "", sid: str = "", space: str = "") -
             return
         d = bus_dir(cfg)
         _write_json(d / "presence" / f"{rec['id']}.json",
-                    {"id": rec["id"], "name": str(rec.get("name") or "")[:80], "space": _space(space),
-                     "host": str(host or "")[:16], "sid": sid_, "ts": int(time.time())})
+                    {"id": rec["id"], "name": one_line(rec.get("name"), 80), "space": _space(space),
+                     "host": one_line(host, 16), "sid": sid_, "ts": int(time.time())})
     except Exception:  # noqa: BLE001
         pass
 
@@ -201,7 +219,7 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
                 raise BusError("that is this session")
         n = len(msgs) + 1
         m = {"id": f"L{n}", "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-             "from": frm.get("name") or frm["id"], "from_id": frm["id"], "to": target["id"] if target else "*",
+             "from": sender_name(frm.get("name"), frm["id"]), "from_id": frm["id"], "to": target["id"] if target else "*",
              "body": body, "space": space, "local": True}
         if target and target.get("name"):
             m["to_name"] = target["name"]
@@ -220,8 +238,11 @@ def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     broadcasts of its space from other sessions."""
     msgs = _messages(bus_dir(cfg))
     space = _space(me.get("space"))
-    out = [m for m in msgs[after:] if m and m.get("from_id") != me["id"] and _space(m.get("space")) == space
+    out = [{k: v for k, v in m.items() if k != "verified"} for m in msgs[after:]  # never verified: see sender_name
+           if m and m.get("from_id") != me["id"] and _space(m.get("space")) == space
            and (m.get("to") == me["id"] or m.get("to") == "*")]
+    for m in out:
+        m["from"] = sender_name(m.get("from"), str(m.get("from_id") or "?"))
     return out, len(msgs)
 
 
@@ -238,9 +259,12 @@ def wait(cfg: dict, me: dict, after: int, timeout: float) -> tuple:
 def save_status(cfg: dict, who: str, status: dict) -> None:
     """Keep the last status a session reported while the hub was unreachable, for forwarding."""
     if ID_RE.fullmatch(who or ""):
+        kept = {k: one_line(status.get(k), cap) for k, cap in STATUS_FIELDS.items() if status.get(k)}
+        points = status.get("points") if isinstance(status.get("points"), list) else []
+        kept["points"] = [one_line(x, 300) for x in points[:10] if x]
         d = bus_dir(cfg)
         with _lock(d):
-            _write_json(d / "status" / f"{who}.json", {**status, "ts": int(time.time())})
+            _write_json(d / "status" / f"{who}.json", {**kept, "ts": int(time.time())})
 
 
 def pending(cfg: dict) -> tuple:

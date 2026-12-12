@@ -1664,11 +1664,12 @@ def format_bus_list(why: str) -> str:
     recs = [r for r in localbus.present(cfg) if (r.get("space") or "") == space]
     out = [f"The hub is unreachable ({why}). This machine's sessions on the fallback bus"
            + (f" (space {space})" if space else "") + ":"]
+    clean = localbus.one_line  # every field here was written by another session: one line each, no control characters
     for r in recs:
         st = stats.get(r["id"]) or {}
-        task = f": {st['task']}" if st.get("task") else ""
-        out.append(f"  {r['id']}  {r.get('name') or '-'} [{r.get('host') or '?'}]{task}"
-                   + (f" (blocked: {st['blocker']})" if st.get("blocker") else ""))
+        task = f": {clean(st['task'], 300)}" if st.get("task") else ""
+        out.append(f"  {r['id']}  {clean(r.get('name'), 80) or '-'} [{clean(r.get('host'), 16) or '?'}]{task}"
+                   + (f" (blocked: {clean(st['blocker'], 300)})" if st.get("blocker") else ""))
     if not recs:
         out.append("  none known: a session is listed once it has met the hub on this machine")
     return "\n".join(out)
