@@ -3892,7 +3892,8 @@ class HirobaTest(unittest.TestCase):
         r = cli("status", "--as", "laptop-1", "--task", "x", HIROBA_TOKEN="wrong")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("refused this machine's key (HIROBA_TOKEN in the environment)", r.stderr)
-        self.assertIn("can't reach the inbox", cli("list", HIROBA_URL="http://127.0.0.1:9").stderr)
+        # A hub that doesn't answer: list shows this machine's fallback bus instead (none known here).
+        self.assertIn("The hub is unreachable", cli("list", HIROBA_URL="http://127.0.0.1:9").stdout)
         hook = ROOT / "hooks" / "session-heartbeat.sh"
         ev = json.dumps({"session_id": "r1", "hook_event_name": "UserPromptSubmit", "prompt": "my secret",
                          "session_title": "laptop-1", "cwd": str(elsewhere)})
