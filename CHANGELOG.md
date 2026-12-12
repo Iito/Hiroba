@@ -6,6 +6,12 @@ and `hosts/pi/package.json`.
 
 ## 0.25.0, next beta (on `dev/0.25.0`, not released)
 
+### A fallback bus while the hub is unreachable
+- When the hub doesn't answer at all, `board.py send`, `inbox`, `wait`, `list` and `status` use this machine's fallback bus instead, after riding out a restart: a folder per hub under `~/.local/state/hiroba/bus/`, this user's only. Sessions on the machine keep messaging each other there by the hub ids they already had, whatever agent runs them: the wake module, `wake-hook.py` (Codex, Gemini CLI, Vibe, and its `watch` loop) and the Pi extension deliver bus messages as they deliver the hub's.
+- A bus message reaches this machine's sessions of the sender's own space only, is numbered `L<n>` (`--re L3` answers one), says it came by the bus, and is never sent to the hub afterwards, so nothing arrives twice. None is ever `user (verified)`, and each reader rebuilds a message from checked fields, so a line written into the file by hand can't forge a header.
+- Every client that learns its id from the hub records it on the bus (board.py, the heartbeat hook, `wake-hook.py`, the Pi extension); a session the machine never saw meet the hub can't use it.
+- `board.py wait` and `inbox --wait` now ask the hub at most a minute at a time, so a message a session sends on the bus while its own hub calls fail arrives within a minute.
+
 ### 0.24.0 merged in
 - Everything in 0.24.0 below is part of 0.25.0. Where its agent keys meet spaces: this machine's own key (`personal`'s) lives in the OS secret store, found as 0.24.0 finds it; a key of another space stays under `space_keys` in config.json, where `board.py pair --space` writes it (`--key-file` is for the machine's own key only). board.py, the hooks, the wake module and the Pi extension send a key from `space_keys` to the hub on their own machine only once it proved it holds the local agent key, as they do the local key; otherwise nothing is sent and they say why. `board.py doctor` checks the key those commands send.
 
