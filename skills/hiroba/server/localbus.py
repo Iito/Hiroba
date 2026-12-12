@@ -32,6 +32,12 @@ PRESENT_FOR = 6 * 3600  # a presence record older than this is a session that ha
 MAX_BODY = 8000  # as the hub: 1 to 8000 characters
 LOCK_WAIT = 5.0
 ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+RESERVED = ("user", "hub")  # the hub's own names: no session id, sender or presence on the bus may be one
+
+
+def _sender_id(v) -> bool:
+    """An id a bus message may come from: id-shaped, and never user or hub in any case."""
+    return isinstance(v, str) and bool(ID_RE.fullmatch(v)) and v.lower() not in RESERVED
 SPACE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
 
 
@@ -133,7 +139,7 @@ def note(cfg: dict, rec: dict, host: str = "", sid: str = "", space: str = "") -
     convenience for an outage, and must not break the command that learned it."""
     try:
         sid_ = sid if isinstance(sid, str) and ID_RE.fullmatch(sid) else ""
-        if not isinstance(rec, dict) or not ID_RE.fullmatch(str(rec.get("id") or "")) or rec.get("legacy"):
+        if not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
             return
         d = bus_dir(cfg)
         _write_json(d / "presence" / f"{rec['id']}.json",
@@ -149,9 +155,12 @@ def present(cfg: dict, now: float | None = None) -> list:
     out = []
     for p in (bus_dir(cfg) / "presence").glob("*.json"):
         r = _read_json(p)
-        if r and ID_RE.fullmatch(str(r.get("id") or "")) and isinstance(r.get("ts"), (int, float)) \
-                and now - r["ts"] <= PRESENT_FOR:
-            out.append(r)
+        if r and _sender_id(r.get("id")) and isinstance(r.get("ts"), (int, float)) and now - r["ts"] <= PRESENT_FOR:
+            # Rebuilt from checked fields: any session can write the folder, and a name or host lands in a printed
+            # line or a command's text (wake-hook.py watch). A name as the hub would have it, never user or hub.
+            out.append({"id": r["id"], "name": sender_name(r.get("name"), r["id"]), "space": _space(r.get("space")),
+                        "host": one_line(r.get("host"), 16), "ts": r["ts"],
+                        "sid": r["sid"] if isinstance(r.get("sid"), str) and ID_RE.fullmatch(r["sid"]) else ""})
     return sorted(out, key=lambda r: -r["ts"])
 
 
@@ -194,6 +203,8 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
         raise BusError("the message is empty")
     if len(body) > MAX_BODY:
         raise BusError(f"the message is longer than {MAX_BODY} characters")
+    if not _sender_id(frm.get("id")):
+        raise BusError("this session has no id the bus can send from")
     d = bus_dir(cfg)
     space = _space(frm.get("space"))
     with _lock(d):
@@ -255,7 +266,7 @@ def _clean(m) -> dict | None:
     lands in a printed header (#L3 from ... at ...). Never verified (see sender_name); None for one that isn't sound."""
     if not isinstance(m, dict) or not MSG_ID.fullmatch(str(m.get("id"))) or not isinstance(m.get("body"), str):
         return None
-    if not ID_RE.fullmatch(str(m.get("from_id") or "")) or not (m.get("to") == "*" or ID_RE.fullmatch(str(m.get("to") or ""))):
+    if not _sender_id(m.get("from_id")) or not (m.get("to") == "*" or ID_RE.fullmatch(str(m.get("to") or ""))):
         return None
     out = {"id": m["id"], "ts": m["ts"] if isinstance(m.get("ts"), str) and TS_RE.fullmatch(m["ts"]) else "1970-01-01T00:00:00Z",
            "from": sender_name(m.get("from"), m["from_id"]), "from_id": m["from_id"], "to": m["to"],
