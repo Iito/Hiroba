@@ -500,11 +500,16 @@ export const noticeOf = (who: string, items: readonly Item[], isUrgent: boolean)
  * items, never parsed back out of the text, so a name can't pose as another sender (or as the verified
  * user). Only the drawing uses it; the model reads the whole text.
  */
-export const compactOf = (items: readonly Item[]): string => {
+/** Who wrote, for the person: the name (on one line, without parentheses, so only this module adds "(verified)"),
+ * else the id. Drawn for the person only (compactRow); what the model reads names the sender by id (senderOf). */
+const personSenderOf = (m: Msg): string =>
+  oneLine(m.from) !== "" ? oneLine(m.from) + (m.verified === true && m.from === "user" ? " (verified)" : "") : senderOf(m);
+
+export const compactOf = (items: readonly Item[], forPerson = false): string => {
   const clicks = items.filter((i) => i.kind === "click").length;
   const msgs = items.length - clicks;
   const senders = [...new Set(items.flatMap((i) =>
-    i.kind === "msg" ? [senderOf(i.msg)] : []))];
+    i.kind === "msg" ? [forPerson ? personSenderOf(i.msg) : senderOf(i.msg)] : []))];
   const parts = [
     msgs > 0 ? `${msgs} message${msgs === 1 ? "" : "s"}${senders.length > 0 ? ` from ${senders.join(", ")}` : ""}` : "",
     clicks > 0 ? `${clicks} click${clicks === 1 ? "" : "s"}` : "",
@@ -537,7 +542,7 @@ export const shortOf = (items: readonly Item[]): string => {
 /** Compact rows of the notices this load submitted, by their text; after a reload a row falls back to its head. */
 const compacts = new Map<string, string>();
 const remember = (text: string, items: readonly Item[]): void => {
-  compacts.set(text, compactOf(items));
+  compacts.set(text, compactOf(items, true)); // the row the person sees: names
   if (compacts.size > 100) compacts.delete(compacts.keys().next().value as string);
 };
 /** The row to draw for a plugin prompt's text, or null for one that is not this module's notice. */
@@ -560,7 +565,6 @@ export const isPerson = (kind: string): boolean => kind === "composer" || kind =
 
 /** Who the module listens as: the hub id, or (legacy) the normalized title. */
 const identOf = (live: Live): string => (live.mode === "id" ? live.id : live.mode === "legacy" ? live.name : "");
-/** How notices name this session: k7q2 (hiroba-dev), or the 0.13 "name" form in legacy mode. */
 /** The session as its notices name it: its id, never its name; the name only on a hub without ids. */
 const whoStr = (live: Live): string => (live.mode === "legacy" ? `"${live.name}"` : live.id);
 const key = (live: Live) => `wake:${identOf(live)}`;

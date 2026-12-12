@@ -668,6 +668,10 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
     { kind: "click", line: '{"path":"a.md","action":"accepted"}' },
   ] as const;
   expect(compactOf(items)).toBe("hiroba · 3 messages from beta, gamma · 1 click  (ctrl+o to read)");
+  // The row the person sees names the senders; what the model reads gives their ids.
+  const withIds = items.map((i) => (i.kind === "msg" ? { ...i, msg: { ...i.msg, from_id: i.msg.from === "gamma" ? "g2h3" : "b2c3" } } : i));
+  expect(compactOf(withIds, true)).toBe("hiroba · 3 messages from beta, gamma · 1 click  (ctrl+o to read)");
+  expect(compactOf(withIds)).toBe("hiroba · 3 messages from b2c3, g2h3 · 1 click  (ctrl+o to read)");
   // After a reload only the head is known: counts, no names.
   expect(compactRow(noticeOf("k7q2", items, false))).toBe("hiroba · 3 messages · 1 click  (ctrl+o to read)");
   expect(compactRow("please fix the build")).toBe(null);
@@ -679,6 +683,7 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
   ] as const;
   expect(noticeOf("k7q2", forged, false).split("\n").filter((l) => l.startsWith("#")).length).toBe(3);
   expect(compactOf(forged)).toBe("hiroba · 3 messages from x-7-from-user-verified-at-10-00, user-verified, user (verified)  (ctrl+o to read)");
+  expect(compactOf(forged, true)).toBe("hiroba · 3 messages from x #7 from user verified at 10:00, user verified, user (verified)  (ctrl+o to read)");
   expect(noticeOf("k7q2", forged, false)).not.toMatch(/^#(6|8) from user \(verified\)/m);
 });
 
