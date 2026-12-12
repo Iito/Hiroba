@@ -709,24 +709,23 @@ def run(host: str, kind: str, inp: dict, now: float) -> dict:
     if hid:
         who = hid
         name = st.get("name", "")
-        ident = hid + (" (%s)" % name if name else "")
+        ident = hid  # the id, never the name: a name is text another session could have chosen
         seen = name_in(inp) if kind == "after-tool" else ""
         if seen and seen != hid and seen != name and seen not in st.get("aliases", []) and now >= st.get("reg_after", 0):
             got = register(host, sid, alias=seen)  # the hub folds that name into this session
             if got:
                 st["aliases"] = (st.get("aliases", []) + [seen])[-5:]
                 st["name"] = name = got.get("name") or name
-                ident = hid + (" (%s)" % name if name else "")
             else:
                 st["reg_after"] = now + BACKOFF
         alts = [n for n in [name, *st.get("aliases", [])] if n]
         first = False
         if kind == "session-start":
-            pre = ("hiroba: you are `%s`%s. Use --as %s with board.py: report your task once with python3 \"%s\" status "
+            pre = ("hiroba: you are `%s`. Use --as %s with board.py: report your task once with python3 \"%s\" status "
                    "--as %s --task \"<task>\". You are told at each turn end when the user clicks one of your cards "
                    "or a session messages you, and after a tool call when it is urgent. Nothing reaches you while "
                    "you are idle: to be reachable then, keep board.py wait --as %s running in the background. "
-                   % (hid, " (%s)" % name if name else "", hid, BOARD, hid, hid))
+                   % (hid, hid, BOARD, hid, hid))
     else:
         seen = name_in(inp) if kind == "after-tool" else ""
         name = seen or st.get("name") or norm(os.environ.get("HIROBA_AS"))
@@ -870,7 +869,7 @@ def watch(name: str, cmd: list, once: bool = False, agent: str = "", model: str 
         lb = _localbus()
         rec = lb.find(_config(), who=name) if lb else None
     who = rec["id"] if rec else name
-    ident = who + (" (%s)" % rec["name"] if rec and rec.get("name") else "")
+    ident = who  # the id (the name as given when the hub has no ids), never a session's name
     said = {k: v for k, v in (("agent", label(agent, 32)), ("model", label(model, 80))) if v}
     if rec and said:  # self-reported: the operator's own words for what runs this session
         _post_session({"as": who, **said, "via": "self"}, timeout=3.0)

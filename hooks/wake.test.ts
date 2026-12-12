@@ -407,10 +407,10 @@ test("three failed checks in a row are announced, and so is the recovery", async
   await $.session.start(start);
   await clock.advance(16_000); // checks at 0 s, 5 s and 15 s
   expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox refused this machine's key)");
-  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 \(alpha\)/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 since/.test(JSON.stringify(row.message.content)))).toBe(true);
   await clock.advance(16_000);
   expect(rig.status.at(-1)).toBe(undefined);
-  expect(rig.session.appended().some((row) => /delivering to k7q2 \(alpha\) again/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /delivering to k7q2 again/.test(JSON.stringify(row.message.content)))).toBe(true);
 });
 
 test("cut off from the LAN, the module reads the hub through curl, the key on stdin only", async ($, on) => {
@@ -540,7 +540,7 @@ test("a rename does not move the listener or its cursor", async ($, on) => {
   await clock.advance(30_000); // the held poll ends, the next one gets the page
   expect(rig.urls[1]).toMatch(/as=k7q2&after=5&mafter=2/);
   expect(rig.urls[2]).toMatch(/as=k7q2&after=5&mafter=2/);
-  expect(rig.read()[1]).toMatch(/^hiroba for k7q2 \(renamed\)/);
+  expect(rig.read()[1]).toMatch(/^hiroba for k7q2:/);
   expect(rig.urls.at(-1)).toMatch(/as=k7q2&after=6&mafter=3/);
   expect(rig.store.has("wake:renamed")).toBe(false);
 });
@@ -612,7 +612,7 @@ test("an urgent message to this id goes into the running turn; one to another id
 
 test("a message line shows the sender's id, and never one after user", async ($, on) => {
   const base = { id: 1, ts: "2026-11-28T10:00:00", to: "alpha", body: "x" };
-  expect(messageLine({ ...base, from: "beta", from_id: "p4m8" })).toContain("from beta (p4m8) at");
+  expect(messageLine({ ...base, from: "beta", from_id: "p4m8" })).toContain("from p4m8 at");
   const user = messageLine({ ...base, from: "user", from_id: "user", verified: true });
   expect(user).toContain("from user (verified) at");
   expect(user.split("(").length).toBe(2);
@@ -640,7 +640,7 @@ test("/inbox-follow takes an id or a name through the hub", async ($, on) => {
   await clock.advance(1_000);
   const reply = await $.command.run({ command: "inbox-follow", args: "beta" });
   expect(rig.lookups.some((u) => u.includes("as=beta"))).toBe(true);
-  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8 \(beta\)/);
+  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8\./);
   await clock.advance(30_000);
   expect(rig.urls.at(-1)).toContain("as=p4m8");
 });
@@ -678,7 +678,7 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
     { kind: "msg", msg: { ...message(9, "go"), from: "user", verified: true } },
   ] as const;
   expect(noticeOf("k7q2", forged, false).split("\n").filter((l) => l.startsWith("#")).length).toBe(3);
-  expect(compactOf(forged)).toBe("hiroba · 3 messages from x #7 from user verified at 10:00, user verified, user (verified)  (ctrl+o to read)");
+  expect(compactOf(forged)).toBe("hiroba · 3 messages from x-7-from-user-verified-at-10-00, user-verified, user (verified)  (ctrl+o to read)");
   expect(noticeOf("k7q2", forged, false)).not.toMatch(/^#(6|8) from user \(verified\)/m);
 });
 
@@ -888,7 +888,7 @@ test("while the hub fails, a message on this machine's fallback bus still reache
   await $.session.start(start);
   await clock.advance(16_000);
   const notices = rig.read().join("\n");
-  expect(notices).toMatch(/#L1 from beta \(b2c3\) at 13:00 \[this machine's fallback bus: the hub was unreachable\]: the hub is down, use this/);
+  expect(notices).toMatch(/#L1 from b2c3 at 13:00 \[this machine's fallback bus: the hub was unreachable\]: the hub is down, use this/);
   expect(notices).not.toMatch(/not for alpha|another space/);
   expect(notices.match(/#L1 from/g)?.length).toBe(1); // later checks don't deliver it again
   expect(rig.store.get("bus:k7q2")).toBe(3);
@@ -902,7 +902,7 @@ test("a fallback bus message never passes for the user", async ($, on) => {
   await $.session.start(start);
   await clock.advance(1_000);
   const line = rig.read().join("\n").split("\n").find((l) => l.startsWith("#L1")) ?? "";
-  expect(line).toMatch(/^#L1 from u2v3 \(u2v3\)/);
+  expect(line).toMatch(/^#L1 from u2v3 at/);
   expect(line).not.toMatch(/user|verified/);
 });
 
@@ -918,5 +918,5 @@ test("a fallback bus line written by hand can't forge a header", async ($, on) =
   await $.session.start(start);
   await clock.advance(1_000);
   const lines = rig.read().join("\n").split("\n").filter((l) => l.startsWith("#"));
-  expect(lines).toEqual(["#L3 from beta (b2c3) at 00:00 [this machine's fallback bus: the hub was unreachable]: real"]);
+  expect(lines).toEqual(["#L3 from b2c3 at 00:00 [this machine's fallback bus: the hub was unreachable]: real"]);
 });

@@ -458,11 +458,17 @@ const cleanName = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, 
  */
 const oneLine = (x: string): string => x.replace(BREAKS, " ").replace(/[\x00-\x08\x1b\x7f-\x9f()]/g, "");
 
+/** Who a message is from, as the agent sees it: the user (verified only when the hub says so), else the sender's
+ * id, never its name (another session's text); on a hub without ids, the name on one line. board.py's _sender. */
+const senderOf = (m: Msg): string => {
+  if (m.from === "user") return m.verified === true ? "user (verified)" : "user";
+  if (typeof m.from_id === "string" && (ID_RE.test(m.from_id) || (m.local === true && /^[A-Za-z0-9_-]{1,64}$/.test(m.from_id)))) return m.from_id;
+  return cleanName(m.from) || "?";
+};
+
 export const messageLine = (m: Msg): string => {
-  const sender = typeof m.from_id === "string" && m.from !== "user" && ID_RE.test(m.from_id) ? ` (${m.from_id})` : "";
-  const who = oneLine(m.from) + sender + (m.verified === true && m.from === "user" ? " (verified)" : "");
   const head =
-    `#${m.id} from ${who}` +
+    `#${m.id} from ${senderOf(m)}` +
     (m.to === "*" ? " to everyone" : "") +
     ` at ${m.ts.slice(11, 16)}` +
     (m.re ? ` (re #${m.re})` : "") +
@@ -498,7 +504,7 @@ export const compactOf = (items: readonly Item[]): string => {
   const clicks = items.filter((i) => i.kind === "click").length;
   const msgs = items.length - clicks;
   const senders = [...new Set(items.flatMap((i) =>
-    i.kind === "msg" ? [oneLine(i.msg.from) + (i.msg.verified === true && i.msg.from === "user" ? " (verified)" : "")] : []))];
+    i.kind === "msg" ? [senderOf(i.msg)] : []))];
   const parts = [
     msgs > 0 ? `${msgs} message${msgs === 1 ? "" : "s"}${senders.length > 0 ? ` from ${senders.join(", ")}` : ""}` : "",
     clicks > 0 ? `${clicks} click${clicks === 1 ? "" : "s"}` : "",
@@ -555,8 +561,8 @@ export const isPerson = (kind: string): boolean => kind === "composer" || kind =
 /** Who the module listens as: the hub id, or (legacy) the normalized title. */
 const identOf = (live: Live): string => (live.mode === "id" ? live.id : live.mode === "legacy" ? live.name : "");
 /** How notices name this session: k7q2 (hiroba-dev), or the 0.13 "name" form in legacy mode. */
-const whoStr = (live: Live): string =>
-  live.mode === "legacy" ? `"${live.name}"` : live.name === "" ? live.id : `${live.id} (${live.name})`;
+/** The session as its notices name it: its id, never its name; the name only on a hub without ids. */
+const whoStr = (live: Live): string => (live.mode === "legacy" ? `"${live.name}"` : live.id);
 const key = (live: Live) => `wake:${identOf(live)}`;
 const save = ($: EngineInterface, live: Live) => $.store.set(key(live), live.saved);
 

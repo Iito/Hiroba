@@ -1368,10 +1368,22 @@ def me(a, root: Path, files: bool = False) -> dict:
 
 
 def _label(who: dict) -> str:
-    """`alpha (k7q2)`, or the bare name when the hub has no ids."""
-    if who.get("legacy") or not who.get("name") or who["name"] == who["id"]:
-        return who["name"] or who["id"]
-    return f"{who['name']} ({who['id']})"
+    """A session as agents see it: its id (`k7q2`), never its name, which another session's text could make look like
+    anything; the bare name only on a hub without ids."""
+    if who.get("legacy"):
+        return who.get("name") or who["id"]
+    return who["id"]
+
+
+def _sender(m: dict) -> str:
+    """Who a message is from, as agents see it: the user (verified only when the hub says so), else the sender's id,
+    never its name; on a hub without ids, the name as the hub normalizes it."""
+    if m.get("from") == "user":
+        return "user" + (" (verified)" if m.get("verified") is True else "")
+    fid = m.get("from_id")
+    if ids.is_id(fid) or (m.get("local") is True and localbus._sender_id(fid)):
+        return fid
+    return re.sub(r"[^a-z0-9-]+", "", str(m.get("from") or "").lower())[:63] or "?"
 
 
 def _short_host() -> str:
@@ -1722,14 +1734,14 @@ def cmd_send(a, root: Path) -> None:
             m = localbus.post(_config(), _bus_me(who), a.to, text, re_=str(a.re) if a.re else None, urgent=bool(a.urgent))
         except localbus.BusError as e:
             sys.exit(f"not sent ({d}): {e}")
-        print(f"sent {m['id']} to " + (f"{m['to_name']} ({m['to']})" if m.get("to_name") else m["to"])
+        print(f"sent {m['id']} to {m['to']}"
               + f" on this machine ({d}): {BUS_NOTE}")
         return
     if code != 201:
         _fail(code, d)
     to = d.get("to")
     if isinstance(to, dict) and to.get("id"):
-        line = f"sent #{d['id']} to " + (f"{to['name']} ({to['id']})" if to.get("name") else to["id"])
+        line = f"sent #{d['id']} to {to['id']}"  # the id, never the name (another session's text)
         if d.get("note"):
             line += f", {d['note']}"
         if to.get("listening") is False:
@@ -1740,10 +1752,7 @@ def cmd_send(a, root: Path) -> None:
 
 
 def _msg_text(m: dict) -> str:
-    who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
-    if m["from"] != "user" and ids.is_id(m.get("from_id")):  # an id shaped value only: nothing else can pose as a mark
-        who += f" ({m['from_id']})"
-    head = f"#{m['id']} from {who}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
+    head = f"#{m['id']} from {_sender(m)}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
     head += f" (re #{m['re']})" if m.get("re") else ""
     head += " [urgent]" if m.get("urgent") is True else ""
     head += " [this machine's fallback bus: the hub was unreachable]" if m.get("local") is True else ""

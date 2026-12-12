@@ -172,15 +172,15 @@ class BoardFallbackTest(unittest.TestCase):
     def test_send_inbox_reply_and_wait_while_the_hub_is_down(self):
         r = self.board("send", "--to", "beta", "hello from alpha", sid="sid-a")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("sent L1 to beta (bbbb) on this machine", r.stdout)
+        self.assertIn("sent L1 to bbbb on this machine", r.stdout)
         self.assertIn("never sent to the hub", r.stdout)
         r = self.board("inbox", "--as", "bbbb")
-        self.assertIn("#L1 from alpha", r.stdout)
+        self.assertIn("#L1 from aaaa at", r.stdout)
         self.assertIn("fallback bus", r.stdout)
         self.assertIn("hello from alpha", r.stdout)
         self.assertIn("no new messages", self.board("inbox", "--as", "bbbb").stdout)  # read once
         r = self.board("send", "--as", "bbbb", "--re", "L1", "hi alpha")
-        self.assertIn("sent L2 to alpha (aaaa)", r.stdout)
+        self.assertIn("sent L2 to aaaa", r.stdout)
         r = self.board("wait", "--timeout", "5", sid="sid-a")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("(re #L1)", r.stdout)
