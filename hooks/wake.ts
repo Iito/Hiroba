@@ -854,7 +854,8 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
     const space = typeof m["space"] === "string" && m["space"] !== "personal" ? m["space"] : "";
     // Rebuilt from checked fields (localbus.py's _clean): any session can write the file, and each field lands in a header.
     if (typeof m["id"] !== "string" || !/^L[0-9]{1,12}$/.test(m["id"]) || typeof m["body"] !== "string") continue;
-    if (typeof m["from_id"] !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m["from_id"])) continue;
+    // never user or hub in any case (localbus.RESERVED): a sender id shown bare must not pass for the user
+    if (typeof m["from_id"] !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m["from_id"]) || /^(user|hub)$/i.test(m["from_id"])) continue;
     if (m["from_id"] === live.id || space !== config.busSpace || (m["to"] !== live.id && m["to"] !== "*")) continue;
     const fromId = m["from_id"];
     const ts = typeof m["ts"] === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(m["ts"]) ? m["ts"] : "1970-01-01T00:00:00Z";

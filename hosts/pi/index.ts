@@ -67,7 +67,8 @@ export const busMsg = (value: unknown, me: string, space: string): Msg | null =>
   if (typeof value !== "object" || value === null) return null;
   const m = value as Record<string, unknown>;
   if (typeof m.id !== "string" || !/^L[0-9]{1,12}$/.test(m.id) || typeof m.body !== "string") return null;
-  if (typeof m.from_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m.from_id) || m.from_id === me) return null;
+  // never user or hub in any case (localbus.RESERVED): a sender id shown bare must not pass for the user
+  if (typeof m.from_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m.from_id) || /^(user|hub)$/i.test(m.from_id) || m.from_id === me) return null;
   const theirs = typeof m.space === "string" && m.space !== "personal" ? m.space : "";
   if (theirs !== space || (m.to !== me && m.to !== "*")) return null;
   const named = norm(typeof m.from === "string" ? m.from : "");
