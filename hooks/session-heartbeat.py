@@ -472,6 +472,18 @@ def local_proven(base, cfg):
         return False
 
 
+def bus_note(cfg, hid, name, sid, space):
+    """Tell this machine's fallback bus (localbus.py) that the session `hid` works here, so board.py and the other
+    sessions still find it if the hub goes away. Best effort: never fails a beat."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import localbus
+        localbus.note(cfg, {"id": hid, "name": name}, host="claude", sid=sid, space=space)
+    except Exception:
+        pass
+
+
 def noproxy(url):
     """curl's --noproxy '*' for the hub on this machine (127.0.0.1): HTTP(S)_PROXY would see the key."""
     return ["--noproxy", "*"] if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") else []
@@ -665,6 +677,7 @@ def main():
             pass
     if hid:
         obj["hid"] = hid
+        bus_note(cfg, hid, hname or name, sid, space if not space_err else "")
     try:
         if muted:
             raise OSError("not on the board")
