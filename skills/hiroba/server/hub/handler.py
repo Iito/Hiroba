@@ -43,7 +43,7 @@ from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allow
 from hub.push import (push_keys, push_latest, push_remove, push_send, push_subscribe)
 from hub import refs
 from hub.refs import (REL_RE, is_proposal, ref_index_text, ref_on, ref_parse, ref_propose, spaces_on)
-from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
+from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mail_parts, mailto, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, prod_go, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
 from hub.archive import LinkedFolder, archive_card, open_findings, unarchive_card, unpicked_click
@@ -2155,6 +2155,15 @@ class Handler(BaseHTTPRequestHandler):
         if status == "updating":
             reason = "<div class='upd'>Update requested, the agent is re-checking the data" + (f": {esc(st['note'])}" if st.get("note") else "") + "</div>"
 
+        copy_btns, body_src = "<button class='sm' onclick='copyText()'>Copy</button>", ""
+        if platform == "email" and info["platform"]:
+            # an email card: open the mail app, and copy the body without its Subject line (see drafts.mail_parts)
+            subject, body = mail_parts(info["platform"])
+            link = mailto(info["dest_line"], subject)
+            copy_btns = (f"<a class='btn sm' href='{esc(link)}'>Email</a>" if link else "") + \
+                "<button class='sm' onclick='copyText()'>Copy body</button>"
+            body_src = f"<pre id='plat-body' hidden>{esc(body)}</pre>"
+
         if info["structured"]:
             if info["mirror"] or not info["platform"]:
                 plat_view = ""
@@ -2162,9 +2171,9 @@ class Handler(BaseHTTPRequestHandler):
                 # rendered as the destination app shows it (static/preview.js); the raw text stays for Copy
                 plat_view = (
                     f"<div class='card'><h3>{esc(info['platform_title'])}<span class='sp'></span>"
-                    "<button class='sm' onclick='copyText()'>Copy</button></h3>"
+                    f"{copy_btns}</h3>"
                     f"<div class='slackprev platprev' data-src='{esc(info['platform'])}'></div>"
-                    f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
+                    f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre>{body_src}</div>"
                 )
             view = f"<div class='card'><h3>Draft</h3>{md(info['draft'])}</div>{plat_view}"
             plat_editor = "" if info["mirror"] else (
@@ -2182,9 +2191,9 @@ class Handler(BaseHTTPRequestHandler):
             pre = text[: text.index("## " + info["platform_title"])].strip()
             view = (f"<div class='card'>{md(pre)}</div>" if pre else "") + (
                 f"<div class='card'><h3>{esc(info['platform_title'])}<span class='sp'></span>"
-                "<button class='sm' onclick='copyText()'>Copy</button></h3>"
+                f"{copy_btns}</h3>"
                 f"<div class='slackprev platprev' data-src='{esc(info['platform'])}'></div>"
-                f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre></div>"
+                f"<pre id='plat-src' hidden>{esc(info['platform'])}</pre>{body_src}</div>"
             )
             editor = f"<div class='card'><h3>Raw file</h3><textarea id='ed-raw' rows='24'>{esc(text)}</textarea></div>"
         elif fs:

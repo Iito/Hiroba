@@ -99,6 +99,7 @@ button.opt.rec:not(.sel){border-color:var(--ok)}
 .bar .sp{flex:1}
 button{font:inherit;font-weight:600;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:8px 14px;cursor:pointer}
 button:hover{border-color:var(--muted)}button.sm{padding:3px 10px;font-size:12px}
+a.btn{display:inline-block;font-weight:600;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);padding:8px 14px;text-decoration:none}a.btn:hover{border-color:var(--muted)}a.btn.sm{padding:3px 10px;font-size:12px}
 button.ok{background:var(--ok);border-color:var(--ok);color:#fff}button.no{background:var(--no);border-color:var(--no);color:#fff}
 button.pri{background:var(--acc);border-color:var(--acc);color:#fff}
 #reasonbox{display:none;flex-basis:100%}

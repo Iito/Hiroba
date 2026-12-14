@@ -75,6 +75,34 @@ def parse(text: str) -> dict:
 FENCE = re.compile(r"(```|~~~)[a-z]*\n(.*?)\n\1", re.S)
 
 
+_SUBJECT = re.compile(r"\A\s*subject[ \t]*:[ \t]*([^\n]*)(?:\n|\Z)(.*)\Z", re.I | re.S)
+_ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def mail_parts(platform: str) -> tuple:
+    """(subject, body) of an email card's text. A first line `Subject: ...` is the subject and the blank lines
+    after it are dropped; with no such line the whole text is the body. The body is what Copy puts on the
+    clipboard: a text that starts `Subject:` reads as a URL scheme to iOS, whose touch Paste then inserts a
+    percent-encoded link instead of the text."""
+    text = platform.replace("\r\n", "\n")
+    m = _SUBJECT.match(text)
+    if not m:
+        return "", text.strip("\n")
+    return m.group(1).strip(), re.sub(r"\A(?:[ \t]*\n)+", "", m.group(2)).rstrip()
+
+
+def mailto(dest_line: str, subject: str) -> str:
+    """The mailto: link that opens the default mail app on a draft: the first address on the Destination line and
+    the subject, percent-encoded with %20 for spaces (some mail apps show a + as one). The body is not put in the
+    link: a long one is cut off by some apps, and Copy body carries it. "" when there is neither an address nor
+    a subject."""
+    to = _ADDRESS.search(dest_line or "")
+    if not to and not subject:
+        return ""
+    from urllib.parse import quote
+    return "mailto:" + (to.group(0) if to else "") + ("?subject=" + quote(subject, safe="") if subject else "")
+
+
 def rebuild(text: str, draft: str, platform: str) -> str:
     """Write edited draft/platform bodies back into the file, keeping everything else."""
     heads = list(SECTION.finditer(text))

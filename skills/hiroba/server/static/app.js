@@ -136,7 +136,8 @@ async function save(){
                            : {path:B.path,sha:B.sha,draft:$('ed-draft').value,platform:$('ed-plat')?$('ed-plat').value:''};
   if(await post('/api/save',body)){toast('Saved, now pending');setTimeout(()=>go(),400)}
 }
-function copyText(){navigator.clipboard.writeText($('plat-src').textContent).then(()=>toast('Copied'))}
+// an email card copies its body without the Subject line (plat-body): a text that starts `Subject:` pastes as a link on iOS
+function copyText(){const e=$('plat-body')||$('plat-src');navigator.clipboard.writeText(e.textContent).then(()=>toast(e.id==='plat-body'?'Copied the body':'Copied'))}
 // Markdown -> Slack mrkdwn, good enough to start from; review before saving.
 function toMrkdwn(md){
   const map = JSON.parse(B.mentions||'{}');

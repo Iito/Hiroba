@@ -2906,6 +2906,34 @@ class HirobaTest(unittest.TestCase):
         (self.tmp / "decisions" / "[decision] live.md").write_text("Publish: push 1a2b3c4 to main\n")
         self.approve({**go, "confirmed": False, "sha": "../../decisions/[decision] live"}, 404)
 
+    def test_an_email_card_has_an_email_button_and_copies_its_body_without_the_subject(self):
+        # A text that starts `Subject:` reads as a URL scheme to iOS, whose touch Paste inserts a percent-encoded link.
+        mail = ("Destination: mail to Raphael <r.x+y@ai-and.co.jp>\n\n## Email (text)\n\n```\n"
+                "Subject: Re: ai& offer\n\nHi Raphael,\n\n15% of 14M.\n```\n")
+        (self.tmp / "email").mkdir()
+        (self.tmp / "email" / "offer.md").write_text(mail)
+        page = self.call("GET", "/email/offer.md")[1]
+        self.assertIn("href='mailto:r.x+y@ai-and.co.jp?subject=Re%3A%20ai%26%20offer'", page)
+        self.assertIn(">Email</a>", page)
+        self.assertIn(">Copy body</button>", page)
+        body = re.search(r"<pre id='plat-body' hidden>(.*?)</pre>", page, re.S).group(1)
+        self.assertEqual(html.unescape(body), "Hi Raphael,\n\n15% of 14M.")
+        # The whole text stays for the preview, and no other platform gets these buttons.
+        self.assertIn("<pre id='plat-src' hidden>Subject: Re: ai&amp; offer", page)
+        slack = self.call("GET", "/slack/%5Breply%5D%20fix.md")[1]
+        self.assertNotIn("plat-body", slack)
+        self.assertNotIn(">Email</a>", slack)
+
+    def test_mail_parts_and_mailto(self):
+        from hub.drafts import mail_parts, mailto
+        self.assertEqual(mail_parts("Subject: Hi\n\n\nBody\nmore\n"), ("Hi", "Body\nmore"))
+        self.assertEqual(mail_parts("subject:Hi\r\n\r\nBody"), ("Hi", "Body"))
+        self.assertEqual(mail_parts("No subject line\nBody"), ("", "No subject line\nBody"))
+        self.assertEqual(mail_parts("Subject:\n\nBody"), ("", "Body"))
+        self.assertEqual(mailto("mail to a@b.co", ""), "mailto:a@b.co")
+        self.assertEqual(mailto("", "Re: a&b"), "mailto:?subject=Re%3A%20a%26b")
+        self.assertEqual(mailto("Slack #x", ""), "")
+
     def test_a_card_title_may_use_the_reply_prefixes_commas_and_apostrophes(self):
         self.s.config.TOKEN = "secret-abc"
         auth = {"Authorization": "Bearer secret-abc"}
