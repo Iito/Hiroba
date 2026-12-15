@@ -14754,6 +14754,21 @@ class PreviewJsTest(unittest.TestCase):
         self.assertNotIn("<script", h)
         self.assertIn("&lt;script&gt;", h)
 
+    def test_email_preview_frames_the_header_and_body_for_each_client(self):
+        h = self.render("emailRender", "Subject: Re: offer\nFrom: Iito <i@x.io>\nTo: Raphael\n\nHi <b>there</b>\nsee https://x.io/a.", {})
+        self.assertIn('<div class="em-subj">Re: offer</div>', h)
+        self.assertIn("<b>Iito &lt;i@x.io&gt;</b>", h)
+        self.assertIn("to Raphael", h)
+        self.assertIn('<div class="em-body">Hi &lt;b&gt;there&lt;/b&gt;\nsee <a href="https://x.io/a"', h)
+        self.assertNotIn("Subject:", h.split('class="em-body"')[1])  # the header lines are not repeated in the body
+        self.assertIn('data-client="gmail"', h)  # default client
+        self.assertEqual(h.count('class="em-sw'), 3 + 1)  # three buttons, and the "on" one counts a second time
+        for c in ("outlook", "apple"):
+            self.assertIn(f'data-client="{c}"', self.render("emailRender", "hi", {"client": c}))
+        self.assertNotIn("<script>", self.render("emailRender", "hi", {"client": 'x"><script>'}))
+        self.assertIn("(no subject)", self.render("emailRender", "just text", {}))
+        self.assertIn('class="em"', self.render("platformRender", "email", "Subject: a\n\nb", {}))
+
     def test_whatsapp_and_text(self):
         h = self.render("whatsappRender", "*hi* _there_\n```mono```")
         self.assertIn("<b>hi</b> <i>there</i>", h)

@@ -232,6 +232,57 @@
     return `<div class="wa-msg">${html}<span class="wa-t">now ✓✓</span></div>`;
   }
 
+  // Email: the text as Gmail, Outlook or Apple Mail frames it. A leading block of `Subject:`, `From:`, `To:`,
+  // `Cc:` lines (up to the first blank line) becomes the header; the rest is the plain-text body, links kept.
+  // The client is a data attribute on the frame, switched by the buttons (remembered in localStorage).
+  const MAIL_CLIENTS = [["gmail", "Gmail"], ["outlook", "Outlook"], ["apple", "Apple Mail"]];
+  function mailClient(want) {
+    if (!want && typeof localStorage !== "undefined") {
+      try { want = localStorage.getItem("hiroba.mailclient"); } catch (e) { want = ""; }
+    }
+    return MAIL_CLIENTS.some((c) => c[0] === want) ? want : "gmail";
+  }
+  function emailRender(text, opts) {
+    opts = opts || {};
+    const lines = String(text || "").replace(/\r\n/g, "\n").replace(/^\n+/, "").split("\n");
+    const head = {};
+    let i = 0;
+    while (i < lines.length) {
+      const m = lines[i].match(/^(subject|from|to|cc|bcc):[ \t]*(.*)$/i);
+      if (!m) break;
+      head[m[1].toLowerCase()] = m[2].trim();
+      i++;
+    }
+    if (!Object.keys(head).length) i = 0;
+    const body = lines.slice(i).join("\n").replace(/^\n+|\n+$/g, "");
+    const segs = [];
+    autolinks(body, segs);
+    const bodyHtml = segs.map((p) => (p.text !== undefined ? esc(p.text) : p.html)).join("");
+    const sender = head.from || opts.sender || "You";
+    const to = head.to || "";
+    const cc = head.cc || "";
+    const client = mailClient(opts.client);
+    const initial = esc((sender.replace(/<.*$/, "").trim()[0] || "?").toUpperCase());
+    const buttons = MAIL_CLIENTS.map((c) =>
+      `<button type="button" class="em-sw${c[0] === client ? " on" : ""}" data-client="${c[0]}">${c[1]}</button>`).join("");
+    return `<div class="em" data-client="${client}"><div class="em-sws">${buttons}</div><div class="em-frame">` +
+      `<div class="em-subj">${esc(head.subject || "(no subject)")}</div>` +
+      `<div class="em-hd"><div class="em-av">${initial}</div><div class="em-who"><div class="em-from"><b>${esc(sender)}</b>` +
+      `<span class="em-date">now</span></div>` +
+      `<div class="em-to">to ${esc(to || "recipient")}${cc ? `, cc ${esc(cc)}` : ""}</div></div></div>` +
+      `<div class="em-body">${bodyHtml}</div></div></div>`;
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest && e.target.closest(".em-sw");
+      if (!b) return;
+      const box = b.closest(".em");
+      box.dataset.client = b.dataset.client;
+      box.querySelectorAll(".em-sw").forEach((x) => x.classList.toggle("on", x === b));
+      try { localStorage.setItem("hiroba.mailclient", b.dataset.client); } catch (err) { /* private mode: not remembered */ }
+    });
+  }
+
   // A section can hold several messages: "### Message 1" headings, each body optionally in one
   // ``` or ~~~ fence. Returns [{title, text}]; one untitled message when there are no headings.
   function splitMessages(text) {
@@ -436,6 +487,7 @@
     text = msgs[0].text;
     if (fmt === "slack") return slackRender(text, opts);
     if (fmt === "whatsapp") return whatsappRender(text);
+    if (fmt === "email") return emailRender(text, opts);
     if (fmt === "markdown" && root.marked) return `<div class="md">${safeMarkdown(String(text || ""), (opts || {}).platform)}</div>`;
     return `<pre class="txt">${esc(text)}</pre>`;
   }
@@ -454,10 +506,11 @@
   root.pairOptionBullets = pairOptionBullets;
   root.slackRender = slackRender;
   root.whatsappRender = whatsappRender;
+  root.emailRender = emailRender;
   root.platformRender = platformRender;
   root.cleanMd = cleanMd;
   root.ownImage = ownImage;
   root.renderGfm = renderGfm;
   root.splitMessages = splitMessages;
-  if (typeof module !== "undefined") module.exports = { pairOptionBullets, slackRender, whatsappRender, platformRender, splitMessages, ownImage };
+  if (typeof module !== "undefined") module.exports = { pairOptionBullets, slackRender, whatsappRender, emailRender, platformRender, splitMessages, ownImage };
 })(typeof window !== "undefined" ? window : globalThis);

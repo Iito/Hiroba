@@ -248,3 +248,25 @@ button.opt:disabled{cursor:default;opacity:.6}button.opt.sel:disabled{opacity:1}
 @media (prefers-reduced-motion:reduce){.flash{animation:none;outline:3px solid var(--acc);outline-offset:4px}}
 
 .crumbs .arch{float:right}
+/* Email preview: one frame, three client skins picked by data-client (static/preview.js emailRender) */
+.em{margin:8px 16px;max-width:760px}.em-sws{display:flex;gap:4px;margin-bottom:6px}
+.em-sw{font:12px -apple-system,"Segoe UI",sans-serif;padding:3px 10px;border:1px solid #d0d7de;border-radius:12px;background:transparent;color:inherit;cursor:pointer}
+.em-sw.on{background:#0969da;border-color:#0969da;color:#fff}
+.em-frame{background:#fff;color:#202124;border:1px solid #dadce0;border-radius:8px;padding:14px 16px}
+.em-subj{font-size:20px;line-height:1.3;margin-bottom:12px}.em-hd{display:flex;gap:10px;align-items:center;margin-bottom:12px}
+.em-av{width:36px;height:36px;border-radius:50%;background:#1a73e8;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:600;flex:none}
+.em-who{flex:1;min-width:0}.em-from{display:flex;justify-content:space-between;gap:8px}.em-date,.em-to{font-size:12px;color:#5f6368}
+.em-body{white-space:pre-wrap;word-wrap:break-word;font:14px/1.5 Arial,Helvetica,sans-serif}.em-body a{color:#1a0dab}
+/* Gmail: white card, round blue avatar, Google Sans-like heading */
+.em[data-client=gmail] .em-subj{font-family:"Google Sans",Roboto,Arial,sans-serif;font-size:22px}
+/* Outlook: Segoe UI, blue accent bar, square avatar, body in Calibri-like 11pt */
+.em[data-client=outlook] .em-frame{font-family:"Segoe UI",Arial,sans-serif;border-radius:2px;border-top:3px solid #0f6cbd;background:#faf9f8}
+.em[data-client=outlook] .em-av{border-radius:50%;background:#0f6cbd}.em[data-client=outlook] .em-subj{font-size:18px;font-weight:600}
+.em[data-client=outlook] .em-body{font:15px/1.45 Calibri,"Segoe UI",Arial,sans-serif}.em[data-client=outlook] .em-body a{color:#0f6cbd}
+/* Apple Mail: SF font, header above a hairline, grey metadata, no avatar */
+.em[data-client=apple] .em-frame{font-family:-apple-system,"SF Pro Text",Helvetica,sans-serif;border-radius:10px;background:#fff}
+.em[data-client=apple] .em-av{display:none}.em[data-client=apple] .em-hd{border-bottom:1px solid #e5e5ea;padding-bottom:10px}
+.em[data-client=apple] .em-subj{font-size:17px;font-weight:600;margin:0 0 8px}.em[data-client=apple] .em-body{font:15px/1.4 -apple-system,Helvetica,sans-serif}
+.em[data-client=apple] .em-body a{color:#007aff}
+@media (prefers-color-scheme:dark){.em-frame{background:#202124;color:#e8eaed;border-color:#3c4043}.em-date,.em-to{color:#9aa0a6}.em-body a{color:#8ab4f8}
+.em[data-client=outlook] .em-frame{background:#292827}.em[data-client=apple] .em-frame{background:#1c1c1e}.em[data-client=apple] .em-hd{border-color:#38383a}}

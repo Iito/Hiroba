@@ -133,7 +133,7 @@ WAKE = threading.Condition()
 WATCH_CURSOR = _setting("watch_cursor", ".watch_cursor")
 
 # Platforms a draft can go to: folder -> (label, color, preview format, on by default).
-# Formats: "slack" (mrkdwn, static/preview.js), "markdown" (GitHub-flavoured), "whatsapp", "text".
+# Formats: "slack" (mrkdwn, static/preview.js), "markdown" (GitHub-flavoured), "whatsapp", "email" (Gmail / Outlook / Apple Mail frames), "text".
 # The inbox never sends anything itself; the agent sends through whatever the Settings page says.
 PLATFORM_DEFS = {
     "slack": ("Slack", "#611f69", "slack", True),
@@ -142,7 +142,7 @@ PLATFORM_DEFS = {
     "jira": ("Jira", "#0052cc", "markdown", False),
     "teams": ("Microsoft Teams", "#4b53bc", "markdown", False),
     "whatsapp": ("WhatsApp", "#128c7e", "whatsapp", False),
-    "email": ("Email", "#c5221f", "text", False),
+    "email": ("Email", "#c5221f", "email", False),
     "others": ("Other", "#6e7781", "text", True),
 }
 FALLBACK_PLATFORM = "others"  # where a draft with no platform lands, so it can't be removed
@@ -152,7 +152,7 @@ SYSTEM_FOLDERS = {"decisions": ("Decisions", "#bf8700"), "backlog": ("Backlog", 
 # System folders added after platforms could already be named the same: a user platform keyed so keeps
 # its label and color (and is logged once); a new one is refused.
 LATE_FOLDERS = ("findings", "reports")
-FORMATS = ("slack", "markdown", "whatsapp", "text")
+FORMATS = ("slack", "markdown", "whatsapp", "email", "text")
 # A folder nobody configured still gets a stable color of its own, picked from its name.
 AUTO_COLORS = ("#0e7490", "#7c3aed", "#b45309", "#be185d", "#15803d", "#1d4ed8", "#a16207", "#9333ea")
 PLATFORM_KEY = re.compile(r"^[a-z0-9][a-z0-9_-]{0,30}$")
