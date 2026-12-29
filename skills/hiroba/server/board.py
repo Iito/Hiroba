@@ -1961,6 +1961,15 @@ def cmd_card(a) -> None:
     sys.stdout.write(d["content"])
 
 
+DIAGRAM_LEFT_OUT = "(diagram left out: ref get --full)"
+_DIAGRAM = re.compile(r"(?ms)^[ \t]*(`{3,}|~{3,})[ \t]*mermaid\b[^\n]*\n.*?^[ \t]*\1[`~]*[ \t]*$")
+
+
+def without_diagrams(body: str) -> str:
+    """An entry's body as an agent reads it: a mermaid diagram is for the page, so one line stands for it."""
+    return _DIAGRAM.sub(DIAGRAM_LEFT_OUT, body)
+
+
 def cmd_ref(a, root: Path) -> None:
     """The reference store on the inbox server: look things up before asking another session,
     record what got settled. Always over HTTP, like messages."""
@@ -2029,7 +2038,7 @@ def cmd_ref(a, root: Path) -> None:
         if brief:
             print("\n" + brief + "\n\n(card text left out; the whole of it: ref get " + f"{d['kind']}/{d['id']} --full)")
         elif d.get("body"):
-            print("\n" + d["body"])
+            print("\n" + (d["body"] if a.full else without_diagrams(d["body"])))
         for k, v in fields.items():
             if not (brief and k in ("card", "sha", "action", "picks", "destination")):  # already shown above
                 print(f"{k}: {v}")
@@ -2052,6 +2061,8 @@ def cmd_ref(a, root: Path) -> None:
             else:
                 fields.pop(k, None)
         body = _text(a.body)
+        if body and DIAGRAM_LEFT_OUT in body:  # the short view written back would lose the diagram
+            sys.exit("that body was copied from the short view and would drop a diagram: start from ref get --full")
         d_body = {"as": me(a, root)["id"], "sid": session_id(), "title": a.title or (cur or {}).get("title") or "",
                   "body": body if body is not None else (cur or {}).get("body", ""), "fields": fields,
                   "state": "retired" if a.retire else "active", "version": a.version}
@@ -2168,7 +2179,7 @@ def main() -> None:
     x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/build-box")
     x.add_argument("ref")
     x.add_argument("--space", help="on a hub with spaces: that space's entry of this id (one your space reads)")
-    x.add_argument("--full", action="store_true", help="a decision with its whole card, not only the pick and go lines")
+    x.add_argument("--full", action="store_true", help="the whole body: diagrams, and a decision's whole card")
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("rules", help="the rules that bind every session: ref, title, source")
     x.add_argument("--json", action="store_true")

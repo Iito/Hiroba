@@ -15328,6 +15328,11 @@ class RefBriefTest(unittest.TestCase):
         for gone in ("Long facts", "Rewrite", "Docs", "x x x"):
             self.assertNotIn(gone, out)
 
+    def test_leaves_a_diagram_out(self):
+        import board
+        body = "text\n\n```mermaid\nflowchart TD\n    A --> B\n```\n\n```sh\nls\n```\nip: x"
+        self.assertEqual(board.without_diagrams(body), "text\n\n" + board.DIAGRAM_LEFT_OUT + "\n\n```sh\nls\n```\nip: x")
+
     def test_prints_the_whole_card_when_unsure(self):
         head = "Picked: c (2026-12-15 09:21).\n\n"
         self.assertIsNone(self.brief(head + "- **(a) Only.** one\n", "c"))

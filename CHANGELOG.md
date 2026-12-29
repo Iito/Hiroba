@@ -11,7 +11,7 @@ and `hosts/pi/package.json`.
 
 ### Reference entries and cards: rendered for me, raw text for agents
 - `board.py card <path>` (`GET /api/card`) prints a card's Markdown as it is on disk, from any paired machine, within the key's spaces.
-- An entry's page draws its `mermaid` fences as diagrams.
+- An entry's page draws its `mermaid` fences as diagrams; `board.py ref get` leaves them out unless `--full`.
 - An entry's page renders its Markdown. Raw HTML in it shows as text.
 - `board.py ref get decision/...` prints the pick, the destination, the go and publish lines and the picked options, not the whole card. `--full` prints all of it, `--json` is unchanged, and a card it can't read for sure is printed whole.
 
