@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **The sign-in page no longer shows the side menu to a signed-out visitor.** It listed the Inbox and each platform with its pending count.
+
 ## 0.25.0
 
 Spaces and a sealed reference store (both opt-in), card archive, and reference entries and email cards that read better. A hub with no `"spaces"` and no `"encryption"` in its config needs no setting changed. **Update the hub before the plugin:** `board.py card` and `board.py archive` need a 0.25.0 hub.
