@@ -6,7 +6,7 @@ Read this before you search, read or record an entry. The hub keeps a shared ref
 
 ```bash
 board.py ref search build box claim                     # ranked: kind/id, title, "checked 12d ago", snippet; at most 3 decisions
-board.py ref get machine/build-box                      # body, fields, source, links
+board.py ref get machine/build-box                      # body, fields, source, links; a decision: pick and go lines (--full: the whole card)
 board.py ref rules                                       # the rules that bind you: ref, title, source
 board.py ref set fact/<id> --as <you> --title "<one line>" --body "<details>"   # "-" reads stdin
 board.py ref set fact/<id> --as <you> --version 3 --body "<new details>"       # updates name the version you read

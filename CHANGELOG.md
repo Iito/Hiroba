@@ -9,6 +9,11 @@ and `hosts/pi/package.json`.
 ### Archive a card (#23)
 - `board.py archive <card>` and `POST /api/archive` move a card to `.review/archive/`, text and click history kept: the owner session, or the reviewer from the card page, which offers an undo. An agent cannot archive a card with an unread click or open findings.
 
+### Reference entries and cards: rendered for me, raw text for agents
+- `board.py card <path>` (`GET /api/card`) prints a card's Markdown as it is on disk, from any paired machine, within the key's spaces.
+- An entry's page renders its Markdown. Raw HTML in it shows as text.
+- `board.py ref get decision/...` prints the pick, the destination, the go and publish lines and the picked options, not the whole card. `--full` prints all of it, `--json` is unchanged, and a card it can't read for sure is printed whole.
+
 ### 0.24.0 merged in
 - Everything in 0.24.0 below is part of 0.25.0. Where its agent keys meet spaces: this machine's own key (`personal`'s) lives in the OS secret store, found as 0.24.0 finds it; a key of another space stays under `space_keys` in config.json, where `board.py pair --space` writes it (`--key-file` is for the machine's own key only). board.py, the hooks, the wake module and the Pi extension send a key from `space_keys` to the hub on their own machine only once it proved it holds the local agent key, as they do the local key; otherwise nothing is sent and they say why. `board.py doctor` checks the key those commands send.
 

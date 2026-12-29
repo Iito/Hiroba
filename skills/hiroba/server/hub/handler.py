@@ -515,6 +515,17 @@ class Handler(BaseHTTPRequestHandler):
             return None, None
         return rel, target
 
+    def card_raw(self, raw: str) -> None:
+        """A card's text as it is on disk, for an agent (the page renders it for the reviewer). Only a .md card of a
+        space this request reads, never through a link: anything else is answered as a card that isn't there."""
+        rel, target = self.resolve(raw)
+        scope = self.session_scope()
+        if (target is None or not target.is_file() or rel.suffix.lower() != ".md" or _has_link(rel)
+                or (scope is not None and refs.card_space(rel.as_posix()) not in scope.spaces)):
+            return self.send_json(404, {"error": "unknown", "message": "no such card"})
+        data = target.read_bytes()
+        self.send_json(200, {"path": rel.as_posix(), "sha": sha(data), "content": data.decode("utf-8", errors="replace")})
+
     def do_GET(self):
         try:
             self._get()
@@ -680,6 +691,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.signal_req(url.query)
         if url.path == "/api/listening":
             return self.send(200, json.dumps({k: listening(k) for k in listeners_seen(self.session_scope())}).encode(), "application/json")
+        if url.path == "/api/card":
+            return self.card_raw(urllib.parse.parse_qs(url.query).get("path", [""])[0])
         if url.path == "/api/sha":
             rel, target = self.resolve(urllib.parse.parse_qs(url.query).get("path", [""])[0])
             s = sha(target.read_bytes()) if target is not None and target.is_file() and not self.file_sealed(rel) else ""

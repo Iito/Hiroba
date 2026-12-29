@@ -2163,6 +2163,72 @@ def _checked(e: dict) -> str:
     return f"  checked {days}d ago" if e.get("kind") in ("machine", "project", "term", "fact") and isinstance(days, int) else ""
 
 
+_PICK_OPT = re.compile(r"^\s*[-*] \*\*\(([a-z])\)")
+_PICK_Q = re.compile(r"^\s*(?:#{2,4}\s*|\*\*)(\d+)\.\s")
+_PICK_STEP = re.compile(r"\*\*go\b|\bgo line\b|\bpublish\w*[^:\n]{0,40}:", re.I)
+_PICK_LIST = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s")
+
+
+def brief_decision(body: str, picks: str) -> str | None:
+    """A recorded pick without the whole card, to save an agent's tokens: the pick line, the destination, the go and
+    publish lines and the options picked. None when that can't be told apart for sure (then print the whole body)."""
+    head, _, card = body.partition("\n\n")
+    if not head.startswith("Picked: ") or "```" in card or "~~~" in card:
+        return None
+    want = set()
+    for tok in picks.split("|")[0].split():
+        q, sep, letters = tok.rpartition(":")
+        if tok != "go":
+            want.update((q if sep else "", l) for l in letters.split("+"))
+    multi = any(q for q, _ in want)
+    lines, keep, found, q, qline, i = card.splitlines(), [], set(), "", "", 0
+    while i < len(lines):
+        line = lines[i]
+        m, o = _PICK_Q.match(line), _PICK_OPT.match(line)
+        if m and not o:
+            q, qline = m.group(1), line
+        elif o:
+            key = (q if multi else "", o.group(1))
+            end = i + 1
+            while end < len(lines) and lines[end].startswith((" ", "\t")) and not _PICK_OPT.match(lines[end]):
+                end += 1
+            if key in want:
+                if multi and qline:
+                    keep.append(qline)
+                    qline = ""
+                keep += lines[i:end]
+                found.add(key)
+            i = end
+            continue
+        elif line.lower().startswith("destination:") or _PICK_STEP.search(line):
+            end = i + 1
+            while end < len(lines) and lines[end].strip() and not _PICK_OPT.match(lines[end]):
+                end += 1
+            if lines[end - 1].rstrip(" *").endswith(":"):  # "Go = all of:" and its list after a blank line
+                while end < len(lines) and (not lines[end].strip() or _PICK_LIST.match(lines[end])):
+                    end += 1
+            keep += [l for l in lines[i:end] if l.strip()]
+            i = end
+            continue
+        i += 1
+    said = any(_PICK_STEP.search(l) for l in keep)
+    if found != want or not (want or said):
+        return None
+    out = head + "\n\n" + "\n".join(keep)
+    return out if len(out) < len(body) else None
+
+
+def cmd_card(a) -> None:
+    """A card's raw Markdown, from the hub: what an agent reads in place of the page."""
+    import urllib.parse
+    code, d = http("GET", "/api/card?" + urllib.parse.urlencode({"path": a.path}))
+    if code != 200:
+        _fail(code, d)
+    if a.json:
+        return print(json.dumps(d, ensure_ascii=False))
+    sys.stdout.write(d["content"])
+
+
 def cmd_ref(a, root: Path) -> None:
     """The reference store on the inbox server: look things up before asking another session,
     record what got settled. Always over HTTP, like messages."""
@@ -2226,10 +2292,15 @@ def cmd_ref(a, root: Path) -> None:
             print("source: Hiroba default")  # seeded from default_rules.json; binds like the user's own rules
         else:
             print(f"source: {src.get('by', '?')} via {src.get('via', '?')}" + (f" ({src['card']})" if src.get("card") else ""))
-        if d.get("body"):
+        fields = d.get("fields") or {}
+        brief = brief_decision(d.get("body") or "", str(fields.get("picks") or "")) if d["kind"] == "decision" and not a.full else None
+        if brief:
+            print("\n" + brief + "\n\n(card text left out; the whole of it: ref get " + f"{d['kind']}/{d['id']} --full)")
+        elif d.get("body"):
             print("\n" + d["body"])
-        for k, v in (d.get("fields") or {}).items():
-            print(f"{k}: {v}")
+        for k, v in fields.items():
+            if not (brief and k in ("card", "sha", "action", "picks", "destination")):  # already shown above
+                print(f"{k}: {v}")
         for l in d.get("links", []):
             print(f"link: {l['from']} {l['rel']} {l['to']}")
         return
@@ -2315,6 +2386,9 @@ def main() -> None:
     po.add_argument("--sid", help="your host session id (default: CLAUDE_CODE_SESSION_ID)")
     po.add_argument("--overwrite", action="store_true", help="replace the card of that title (else the hub answers 409)")
     sub.add_parser("list")
+    cd = sub.add_parser("card", help="print a card's raw Markdown, e.g. decisions/x.md")
+    cd.add_argument("path")
+    cd.add_argument("--json", action="store_true", help="with its sha")
     st = sub.add_parser("settings", help="what the reviewer set: the voice, the platforms you may draft for and how each is sent")
     st.add_argument("--json", action="store_true", help="the hub's reply as JSON, anything key-like left out")
     sub.add_parser("doctor", help="check this machine's setup (config, reaching the hub, its key, the reference store) and say what to fix")
@@ -2371,6 +2445,7 @@ def main() -> None:
     x = rs.add_parser("get", help="one entry with its source and links, e.g. machine/build-box")
     x.add_argument("ref")
     x.add_argument("--space", help="on a hub with spaces: that space's entry of this id (one your space reads)")
+    x.add_argument("--full", action="store_true", help="a decision with its whole card, not only the pick and go lines")
     x.add_argument("--json", action="store_true")
     x = rs.add_parser("rules", help="the rules that bind every session: ref, title, source")
     x.add_argument("--json", action="store_true")
@@ -2403,7 +2478,7 @@ def main() -> None:
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
      "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "archive": cmd_archive, "image": cmd_image,
      "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "key": cmd_key, "ref": cmd_ref,
-     "metrics": cmd_metrics, "settings": cmd_settings}[a.cmd](a, _root())
+     "metrics": cmd_metrics, "settings": cmd_settings, "card": lambda a, _: cmd_card(a)}[a.cmd](a, _root())
 
 
 if __name__ == "__main__":

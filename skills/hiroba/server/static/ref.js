@@ -29,3 +29,11 @@ function refTab(a){
   refSearch();
   return false;
 }
+// An entry's body as Markdown, through the cards' renderer (preview.js, loaded after this file): raw HTML stays text.
+document.addEventListener('DOMContentLoaded', () => {
+  const src = document.getElementById('rf-src'), box = document.getElementById('rf-body');
+  if(src && box && window.marked && window.platformRender){
+    box.innerHTML = window.platformRender('markdown', src.textContent);
+    box.classList.add('rendered');
+  }
+});
