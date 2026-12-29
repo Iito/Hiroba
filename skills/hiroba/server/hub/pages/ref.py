@@ -190,7 +190,8 @@ def ref_entry_page(st, raw: str, space: str = "") -> bytes:
         + (" <span class='tag warn'>unverified</span>" if e.get("unverified") else "")
         + (" <span class='tag'>retired</span>" if e["state"] != "active" else "")
         + still + f" {_ref_source(e.get('source') or {})}</div><div id='rf-err' class='blk' style='display:none'></div>"
-        + (f"<div class='body'>{linkify(e['body'])}</div>" if e["body"] else "")
+        # ref.js renders the Markdown over the plain text, which stays for a browser without scripts
+        + (f"<div class='body' id='rf-body'>{linkify(e['body'])}</div><pre id='rf-src' hidden>{esc(e['body'])}</pre>" if e["body"] else "")
         + (f"<h2>Fields</h2><table>{fields}</table>" if fields else "")
         + (f"<h2>Links</h2><table>{links}</table>" if links else "")
         + edit + promote

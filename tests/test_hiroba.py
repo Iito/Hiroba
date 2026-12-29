@@ -413,6 +413,15 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(json.loads(self.call("GET", "/api/settings", headers=cookie)[1].split("\r\n\r\n", 1)[1])["exposure"]["reach"],
                          "this machine only")
 
+    def test_card_gives_an_agent_the_raw_text_and_nothing_else(self):
+        rel = "slack/[reply] fix.md"
+        got = self.api("/api/card?path=" + urllib.parse.quote(rel))
+        self.assertEqual((got["content"], got["sha"]), (DRAFT, self.sha(rel)))
+        (self.tmp / "slack" / "link.md").symlink_to(self.tmp / rel)
+        (self.tmp / "slack" / "a.txt").write_text("x")
+        for bad in ("slack/link.md", "slack/a.txt", ".review/owners.json", "../x.md", "slack/none.md"):
+            self.assertEqual(self.call("GET", "/api/card?path=" + urllib.parse.quote(bad))[0], 404, bad)
+
     def test_dotfiles_and_traversal_are_refused(self):
         self.assertEqual(self.call("GET", "/.review/decisions.jsonl")[0], 404)
         self.assertEqual(self.call("POST", "/api/save", {"path": "../x.md", "sha": "", "content": ""})[0], 404)
@@ -15257,6 +15266,30 @@ class PublicReleaseFixesTest(unittest.TestCase):
             self.assertTrue(later["right"])
             self.assertFalse(later["wrong"])
 
+
+class RefBriefTest(unittest.TestCase):
+    """What an agent reads of a recorded decision."""
+
+    def setUp(self):
+        sys.path.insert(0, str(SERVER))
+        import board
+        self.brief = board.brief_decision
+
+    def test_keeps_the_pick_the_go_and_the_picked_options_only(self):
+        card = ("Destination: PR 1\n\n**Go = all of:**\n\n- push x\n\nLong facts nobody needs.\n\n"
+                "**1. Which.**\n\n- **(a) Patch.** small\n- **(b) Rewrite.** big\n\n"
+                "**2. Also.**\n\n- **(a) Docs.** d\n- **(b) Tests.** t\n\n## Context\n\n" + "x " * 200)
+        out = self.brief("Picked: 1:a 2:b | not before Friday (2026-12-15 09:21).\n\n" + card, "1:a 2:b | not before Friday")
+        for want in ("not before Friday", "Destination: PR 1", "- push x", "(a) Patch", "(b) Tests"):
+            self.assertIn(want, out)
+        for gone in ("Long facts", "Rewrite", "Docs", "x x x"):
+            self.assertNotIn(gone, out)
+
+    def test_prints_the_whole_card_when_unsure(self):
+        head = "Picked: c (2026-12-15 09:21).\n\n"
+        self.assertIsNone(self.brief(head + "- **(a) Only.** one\n", "c"))
+        self.assertIsNone(self.brief(head + "```\ngit push\n```\n- **(c) C.** c\n", "c"))
+        self.assertIsNone(self.brief("Accepted (2026-12-15 09:21).\n\nthe text", ""))
 
 if __name__ == "__main__":
     unittest.main()

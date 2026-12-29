@@ -12,3 +12,4 @@
 .rf .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}.rf .row label{font-size:13px;color:var(--muted)}
 .rf details{margin:14px 0}.rf summary{cursor:pointer;font-weight:600}
 .rf table{border-collapse:collapse;width:100%;font-size:13px}.rf td{padding:5px 6px;border-top:1px solid var(--line);vertical-align:top}
+.rf .body.rendered{white-space:normal}
