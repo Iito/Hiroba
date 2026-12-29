@@ -31,7 +31,7 @@ from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_own
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (ClearScope, device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
-                         session_scope, session_space,
+                         session_scope, session_space, is_local_key, local_key,
                          pair_deny, pair_poll, pair_start, revoke_device, single_machine, touch_device)
 from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEWER_TTL, _check_passcode, _cookie_token, _rev_load,
                           _rev_lock, device_label, is_reviewer_path, passkey_add, passkey_host, passkey_login,
@@ -2090,6 +2090,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
                     owned = (owner, rec["id"]) if rec else None
+        metrics.note_post(relp, sha(content.replace("\r\n", "\n").encode()), rec["id"] if rec else "")
         # No decisions.jsonl entry: creating a draft is not a reviewer decision. The Today page
         # picks the new pending file up on its next refresh.
         reply = {"path": relp}

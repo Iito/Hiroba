@@ -58,7 +58,8 @@ from hub.messages import (LISTEN_LOCK, MSG, MSGLOG, MSG_LISTENERS, POLLS, POLLS_
                         signal_counts, wait_both, wait_messages, wake_counts)  # noqa: F401
 from hub.pairing import (AGENT_PATHS, DEVICES, PAIR, PAIRS, PAIR_MAX, PAIR_TTL, _dev_stamp, _prune_pairs,
         approved_space, device_for_token, device_space, is_agent_path, listening, load_devices, pair_approve, pair_deny, pair_poll,
-        pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device)  # noqa: F401
+        pair_start, pending_pairs, revoke_device, save_devices, single_machine, touch_device,
+        ensure_local_key, is_local_key, local_key)  # noqa: F401
 # _dev_cache is rebound by `global` in hub.pairing: it lives there and is never imported by name.
 from hub.samples import seed_dev_samples
 from hub.reviewer import (CHALLENGE_MAX, CHALLENGE_TTL, LOGIN_FREE, LOGIN_MAX_WAIT, PASSCODE_MIN, REVIEWER,
@@ -208,6 +209,8 @@ def main() -> None:
         threading.Thread(target=refs.key_watch, args=(watch_stop,), daemon=True).start()
     elif refs.REF_PENDING.exists():  # clicks queued while a space was locked, and no key_watch now to write them
         threading.Thread(target=refs.pending_watch, args=(watch_stop,), daemon=True).start()
+    metrics.log("hub.start")
+    threading.Thread(target=metrics.watcher, daemon=True).start()  # card gone, claims run out, no agent listening
     srv.serve_forever()
     end = time.time() + 3
     while ACTIVE[0] and time.time() < end:
@@ -230,6 +233,7 @@ def cli_local_key_rotate() -> None:
 USAGE = """usage: serve.py              serve the inbox (settings from the environment and the config file)
        serve.py set-passcode  set the reviewer passcode (reads it from the terminal)
        serve.py keys ...      the keys of the sealed (encrypted) reference spaces: serve.py keys --help
+       serve.py local-key rotate   a new local agent key (this machine's agents pick it up; never printed)
        serve.py --help        this text
 """
 
@@ -250,5 +254,7 @@ if __name__ == "__main__":
         cli_set_passcode()
     elif sys.argv[1:2] == ["keys"]:
         sys.exit(cli_keys(sys.argv[2:]))
+    elif sys.argv[1:] == ["local-key", "rotate"]:
+        cli_local_key_rotate()
     else:
         main()

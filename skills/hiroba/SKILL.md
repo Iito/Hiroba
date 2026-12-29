@@ -47,11 +47,7 @@ How to write and post a findings card: [references/cards.md](references/cards.md
 | A task for later (a finding marked Later) | `backlog/` | the finding's title | [templates/backlog.md](templates/backlog.md) |
 | An FYI | `decisions/` | `[done] ...` | a short note |
 
-- `content` is the whole file, byte for byte, same format as a draft you'd write by hand (destination line, `## Draft`, platform section). It's saved to `<root>/<platform>/<title>.md`.
-- `platform` defaults to `others`. In both `platform` and `title`, `/` and `:` become `-`; a leading dot, `..`, or other junk is rejected (400), never coerced into a stray folder.
-- `as` is your id or name (the one you use with `board.py --as`); the answer carries `owner_id`. The inbox records you as the card's owner in `<root>/.review/owners.json`, never in the file, so the text and its sha stay exactly what you sent. The Inbox and the Sessions board show the owner, and each click on the card carries `"owner"`. Optional `sid` is your Claude Code session id. A rewrite with `overwrite` and no `as` keeps the owner. A card you write to disk yourself has no posted owner: claim it (`board.py claim`) or report it (`board.py status --card`) to own it.
-- The `201` reply carries `"warnings": [...]` (at most 10 plain sentences) only when the card reads differently from what you likely meant, for example an option the hub reads no button from, or a `## ` heading inside a draft. The card is saved exactly as sent; fix it and post again with `overwrite`.
-- Creating a draft writes **no** `decisions.jsonl` line, it's not a reviewer decision. The new pending file just appears on the Inbox page at its next refresh.
+`decisions/` is only for a choice the user must make now. Don't turn a list of things you noticed into a decision card. A `[go]` card is for a change to production itself (a deploy, a restart, a migration, prod config or data); a plan, a PR to open or a choice between approaches is a `[decision]` card. Templates are cards to copy and fill in; the rules for each part are in [references/cards.md](references/cards.md) and [references/drafts.md](references/drafts.md).
 
 ## Which file for which job
 
@@ -67,32 +63,6 @@ How to write and post a findings card: [references/cards.md](references/cards.md
 | Make an HTTP call yourself, or read a refusal | [references/api.md](references/api.md) |
 | Explain the review page to the user | [references/page.md](references/page.md) |
 
-| Call | Body or query | Replies |
-|---|---|---|
-| `POST /api/status` | `as` (id or name), optional `sid`, `task`, `card`, `points` (list), `blocker`, `clear_blocker` | `200` the saved status, with `id` |
-| `POST /api/claim` | `as`, `card` (root-relative path), optional `ttl` (`30m`, `2h`), `note` | `200 {claimed: true, claim}`, `409 {claimed: false, claim}` with the holder; a claim carries `owner` and `owner_id`; `400` a card with a control character |
-| `POST /api/release` | `as`, `card` | `200 {result: released \| not_claimed}`, `409` held by someone else |
-| `POST /api/beat` | `sid`, `state` (`working` `idle` `waiting` `ended`), optional `name`, `cwd`, `branch`, `detail`, `host`, and the details `agent`, `agent_version`, `model`, `effort`, `mode`, `client`, `os`, `via` (`hook` or `self`; a missing or unknown one counts as `self`; `hook` is the client's own label, not proof the value came from a hook) | `200 {ok, id, name}` (the first beat for a `sid` mints the id; a changed `name` is a rename), `403 not-yours` |
-| `POST /api/session` | `{sid, kind, host?, name?, alias?}` registers or returns; `{as, sid?}` resolves a caller (a name nobody answers to becomes a named session); `{as, end: true}` ends a `join`ed session; the first two forms also take the details above | `200 {id, name, names, kind, host, state, created, agent, agent_version, model, effort, mode, client}` |
-| `GET /api/session` | `?sid=<host session id>[&host=]` or `?as=<id or name>`; never registers | `200` the same record, `404 {error: "unknown"}` |
-| `POST /api/message` | `from`, `to` (an id, a name or `*`; optional with `re`, which answers that message's sender), `body` (1-8000 chars), optional `re` (an id), `urgent` | `201 {id, to: {id, name, state, listening} or "*", note?}` (`note` is `was <name>` when an old name was used); `404 unknown`, `409 ambiguous`, `410 ended`, `403 down` (a hub with spaces: to a space that can't read yours) |
-| `GET /api/inbox` | `?as=<id or name>&after=<line>&timeout=<s, max 3000>` | `200 {lines, messages, me}`: pass `lines` back as `after` next time; each message has `from_id` and `to_id` |
-| `GET /api/wait` | `?as=<id or name>&after=<click line, -1 = from now>&mafter=<message line>&timeout=<s, max 3000>`, optional `msgs=0`; key | `200 {lines, clicks, msg_lines, messages, msgs}`: `clicks` are log lines for your cards; `messages` come only with a valid key (`msgs` says so). Pass `lines` and `msg_lines` back next time |
-| `POST /api/draft` | `platform`, `title`, `content`, optional `as` (the owner), `sid`, `overwrite` | `201 {path, owner, owner_id, warnings?}`, `409` exists |
-| `POST /api/image` | `data` (the file, base64), optional `alt`; a key | `201 {path, markdown, bytes, type}`: kept once under its sha in `.review/images`, served at `path`; `400` bad base64, `413` over 5 MB, `415` not a PNG, JPEG, GIF or WebP (checked by its bytes) |
-| `GET /api/summary` | a key | `200 {hub: {version, dev, update}, inbox: {need_you, go, decisions, drafts, records, findings, reports, older}, sessions: {live, working, idle, waiting, blocked}, listening}`: counts only, as the Inbox counts them, never a card's text or title; for the macOS menu bar app |
-| `POST /api/finding` | `path` (a card in `findings/`), `item` (`F1`...), `kind` (`fixed` `withdrawn` `tracked`), `ref` (one line, 1-300 characters); a key, not the reviewer's cookie | `200 {path, item, resolution, sha}` with the line written under that finding (replacing its earlier one), `400` bad item, kind or ref or no such finding, `404` not a `findings/` card |
-| `GET /api/board` | none; a key (or the signed-in browser, like the page) | `200 {beats, stats, claims, sessions}`: `beats` and `stats` stay keyed by name for older clients, each entry with `id`; `sessions` lists `{id, name, names, host, kind, state, was, aka, listening, task, card, blocker, ts}` |
-| `POST /api/pair/start` | `name`, optional `space` (the space the key is for); no key needed, from the LAN, a VPN or an address in `allowed_ips` | `201 {id, pin, expires}`, `400` a space on a hub without spaces, `403` from the internet, `429` too many waiting or asked within 30 s |
-| `GET /api/pair/poll` | `?id=<id>&timeout=<s, max 60>`, from the same address | `200 {status}`; once approved, `token` and `name` (and `space` on a hub with spaces: the one the user approved), handed over once |
-| `POST /api/ref/search` | `q`, `kind`, `limit`, `retired`, `all` (1 lifts the cap of 3 decisions); a key. Words in the body, not the URL, so no log records them. board.py uses it and falls back to the GET on an older hub | the same as `GET /api/ref` |
-| `POST /api/ref/get` | `kind` and `id` (or `ref`: `kind/id`), optional `space` (one space of your view); a key | the same as `GET /api/ref/<kind>/<id>`, `404` `no such entry` |
-| `GET /api/ref` | `?q=&kind=&limit=&retired=1` (kept for older clients; the query reaches a proxy's log) | `200 [{ref, title, snippet, version, unverified, checked_days, source}]`, `503` no database, or `the reference is locked: ...` |
-| `GET /api/ref/<kind>/<id>` | `/versions` for its history; `?space=` picks one space of your view | `200 {kind, id, title, body, fields, state, source, version, unverified, checked_days, links}` (and `space`, `also_in` on a hub with spaces), `404`; `403` a key whose space the hub dropped |
-| `POST /api/ref/<kind>/<id>` | `as` (id or name), `title`, `body`, `fields`, `state`, `version` (required to update) | `200` entry, `409` version, `403` rule/decision, `422` secret |
-| `POST /api/ref/<kind>/<id>/verify` | `as` | `200` entry |
-| `POST /api/ref/link`, `/api/ref/unlink` | `as`, `from`, `rel` (lowercase-with-dashes), `to` | `201` / `200 {removed}`, `404` a missing end |
-| `POST /api/ref/propose` | `as`, `ref` (rule/ or decision/), `title`, `body`, optional `from` | `201 {card}` |
-| `GET /api/ref/index` | none | `200 {counts, entries, text}` (and `space`, yours, on a hub with spaces) |
+## Installing and running the server
 
 Installing, the reviewer passcode, HTTPS and passkeys, self-update, the reference store's backend, and pairing machines are in [ADMIN.md](ADMIN.md) in this skill's folder. Read it only when the user asks for one of those. `python3 <skill dir>/server/board.py doctor` checks a machine's setup and says what to fix.

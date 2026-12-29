@@ -10,6 +10,17 @@ A machine joins with `board.py pair`, which the user starts (see `ADMIN.md`, "Co
 
 The machine's key lives in the OS secret store (the macOS Keychain, the Secret Service on Linux), not in the config file. `board.py` and the hooks add it to every call: never read, print or copy it yourself. `board.py key status` says where it lives without showing it; `board.py doctor` checks it works. `HIROBA_TOKEN` in the environment still comes first. On the hub's own machine `board.py` and the hooks send the hub's local agent key by themselves: never read or copy it. Where `board.py` finds a key, in order, is in [api.md](api.md).
 
+**Spaces.** A hub may keep separate reference stores (spaces, such as `personal` and `work`), and each key works in one space. A machine with a key for another space lists it, and the folders each space covers, under `space_keys` in its config (the hub's own `spaces` is its policy, not this). `board.py pair --space <space>` writes it there, in the config file (mode 600) rather than the secret store; this machine's own key, `personal`'s, stays in the secret store:
+
+```json
+"space_keys": {"work": {"token": "<work key>", "paths": ["~/work", "~/Projects/acme-*"]}, "personal": {"paths": ["~/Projects"]}},
+"default_space": "work"
+```
+
+`board.py` and the hooks use the key of the space whose path holds the real working folder (the deepest one), else of `default_space`, else this machine's own key (the one above). Only `personal` may use that key: any other space needs its own key, or nothing is sent. `HIROBA_TOKEN`, when set, overrides all of this with its one key. `HIROBA_SPACE` may narrow that choice (a personal folder to work), never widen it: in a work folder, `HIROBA_SPACE=personal` is refused. The session-start note says which space you are in, or that the session has no key and why; never work around that with another key. The hook exports `HIROBA_SPACE` for your own `board.py` commands, bound to your session, so you can run them from another folder; a process you start doesn't inherit it. On the hub's own machine a space's key goes to the hub only once it proved it holds the local agent key, as the local key does; otherwise nothing is sent, and the session-start note says so.
+
+A key of any space but `personal` goes only over HTTPS or to this machine's loopback. With a plain `http://` url to another machine, `board.py` and the hooks send nothing and say so (the session-start note too), and a hub with a sealed space answers such a key over plain HTTP with 403 `this key's space is HTTPS only: set url to the https name` (once `personal` itself is sealed, every key, the shared token included). It never goes through an `http_proxy` in the clear either: if the note says so, ask the user to add the hub's address to `NO_PROXY`. Ask the user to set `url` to the hub's https name; never switch keys, never unset the proxy yourself, and never send it with curl. The personal key goes the same way once config.json has `"https_only": true`: the user may set it, and `board.py` and the hooks record it themselves when the hub says it serves that key only over HTTPS (in a reply, or in that 403). Never remove it.
+
 Once paired, the session board, claims and messages ([sessions.md](sessions.md)) work over HTTP with the same commands. The heartbeat hook then reports to the inbox too, and the board shows the machine's name next to a remote session.
 
 ## Posting a card

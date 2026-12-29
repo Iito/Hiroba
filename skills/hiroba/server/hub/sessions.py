@@ -13,6 +13,7 @@ import board
 import ids
 import sessionlog
 from hub import config
+from hub import metrics
 from hub.config import BOARD_LOCK, LISTENERS, ROOT
 from hub.messages import MSG_LISTENERS, POLLS, POLLS_LOCK, _higher, _save_polls, fold_merged, msg_state, polls
 from hub.store import OWNERS, OWNERS_LOCK, load_owners

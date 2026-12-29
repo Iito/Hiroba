@@ -510,7 +510,7 @@ class BranchTrackTest(UpdaterTest):
                            ".review/reference.sqlite3-wal": "PROD-WAL", ".review/update/request.json": "PROD-REQUEST",
                            ".review/update/status.json": "PROD-STATUS", ".watch_cursor": "9", "half.tmp": "x",
                            ".review/keys.json": "PROD-KEYS", ".review/ref_pending.jsonl": "PROD-PENDING",
-                           ".review/space_sort.json": "PROD-SORT"}.items():
+                           ".review/space_sort.json": "PROD-SORT", ".review/local-agent/key": "PROD-LOCAL-KEY"}.items():
             (prod / name).write_text(text)
         (prod / "outside-link").symlink_to("/etc/hosts")
         dev = self.t / "drafts"
@@ -819,7 +819,7 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual((dev / ".review" / "reviewer.json").read_text(), "DEV-PASSCODE")
         self.assertEqual((dev / ".review" / "devices.json").read_text(), "DEV-DEVICES")
         for name in ("push.json", "vapid.json", "polls.json", "reference.sqlite3", "reference.sqlite3-wal",
-                     "ref_pending.jsonl", "space_sort.json"):
+                     "ref_pending.jsonl", "space_sort.json", "local-agent"):
             self.assertFalse((dev / ".review" / name).exists(), name)
         # No production key material (design 8.6): the dev hub's own throwaway keys.json stays as it was.
         self.assertEqual((dev / ".review" / "keys.json").read_text(), "DEV-THROWAWAY-KEYS")

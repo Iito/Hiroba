@@ -22,6 +22,8 @@ With several agent sessions at once, the Sessions page (`/board`) shows what eac
 - A session is live until it ends or stays silent for `session_forget_days` (Settings: "Forget a session after N days without activity", 1 to 365, default 3). After that its id, name history and machine binding are dropped. A dropped id is never issued again.
 - The hub logs wait times to `<root>/.review/metrics.jsonl`: when a card is posted, opened and clicked, when your poll's cursor passes a click or a message (so keep sending the cursor you were given), claims, blocker and state changes. Ids, paths, shas and times only: never a note, a message, a card's text or a prompt. `board.py metrics [--days 30] [--json]` prints the numbers; they are the reviewer's, so the hub answers it only on its own machine or in a signed-in browser, never for an agent key. Settings → Wait-time metrics turns the logging off.
 
+On a hub with spaces, you see the sessions of your space and of the spaces it reads (a work session sees personal ones), and no other: `list`, `whoami`, `send` and the rest answer for any other session as if it didn't exist. Claims work the same way. You act only as a session of your own space. A message to a session whose space can't read yours (work to personal) is refused with `"error": "down"`, replies included: nothing goes down for now, so ask the user to pass it on. A broadcast reaches only sessions that can read your space.
+
 Resolving one finding of a findings card (`board.py finding ...`) is in [cards.md](cards.md#findings-cards).
 
 ## Messages

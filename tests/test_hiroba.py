@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import copy
 import hashlib
 import html
@@ -2849,7 +2850,7 @@ class HirobaTest(unittest.TestCase):
                      "`Publish: x` " * 20000 + "\n", "Go line: " + "``a" * 20000 + "\n"):
             t0 = time.perf_counter()
             prod_go("decisions/[decision] x.md", text), confirm_text(text, "x"), self.s.parse_decision(text)
-            self.assertLess(time.perf_counter() - t0, 1.0, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
+            self.assertLess(time.perf_counter() - t0, 1.0 * SLOW, text[:30])  # tens of ms alone; the bound leaves room for a busy runner
         # The Inbox works out each card's kind once per render, not once per group it is sorted into.
         today = importlib.import_module("hub.pages.today")
         self.go_card()
@@ -2861,13 +2862,14 @@ class HirobaTest(unittest.TestCase):
 
     def test_a_card_built_to_slow_the_prod_go_check_is_read_in_one_pass(self):
         """Empty labels whose list items are labels again, long runs of * or _ before a label, and 2 MB cards of
-        the shapes that cost most: each read in well under a second, and what the confirm step shows stays short."""
+        the shapes that cost most: each read in one linear pass (under LINEAR_BOUND), and what the confirm step shows
+        stays short."""
         from hub import drafts
         def timed(text):
             drafts._READ_CACHE.clear()  # time the reading itself, not the cache
             t0 = time.perf_counter()
             got = drafts.prod_go("decisions/[decision] x.md", text), drafts.confirm_text(text, "x")
-            self.assertLess(time.perf_counter() - t0, 1.0, repr(text[:30]))
+            self.assertLess(time.perf_counter() - t0, LINEAR_BOUND, repr(text[:30]))
             return got
         for unit in ("- Publish:\n", "- publish\n", "- **Merge:**\n", "1. Push:\n", "> - Publish:\n"):
             self.assertTrue(timed(unit * 40000)[0], unit)  # each an empty label: a step that names no branch
@@ -3164,7 +3166,7 @@ class HirobaTest(unittest.TestCase):
             for name in ("[decision] x", "[go] x"):
                 t0 = time.monotonic()
                 self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, 1.0, (name, text[:20]))
+                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (name, text[:20]))
 
     def test_lint_stays_fast_on_the_click_paths_worst_shapes(self):
         # The shapes the prod go reader is tested on (empty labels in long lists, runs of backticks, labels on one long
@@ -3183,7 +3185,7 @@ class HirobaTest(unittest.TestCase):
             for name in ("[decision] x", "[go] x"):
                 t0 = time.monotonic()
                 self.lint_dec("Destination: x\n\n" + text, name)
-                self.assertLess(time.monotonic() - t0, 1.0, (shape, name))
+                self.assertLess(time.monotonic() - t0, LINEAR_BOUND, (shape, name))
 
     def test_lint_stays_fast_on_pathological_input(self):
         fenced = "Destination: x\n\n## Draft (markdown)\n\n```\n" + "## h\n" * 20000 + "```\n" + "\n```\n## g\n```\n" * 8000 + "\n## Slack (mrkdwn)\n\nHi\n"
@@ -3191,18 +3193,72 @@ class HirobaTest(unittest.TestCase):
         for platform, text in (("slack", fenced), ("decisions", deep), ("decisions", "(" * 200000 + " pick any\n\n" + deep)):
             t0 = time.monotonic()
             self.lint(platform, "[decision] x", text)
-            self.assertLess(time.monotonic() - t0, 1.0, platform)
+            self.assertLess(time.monotonic() - t0, 1.0 * SLOW, platform)
 
     def test_the_shipped_sample_cards_have_no_lint_warnings(self):
         files = sorted(self.SAMPLES.glob("*/*.md"))
         self.assertTrue(files)
         for f in files:
             self.assertEqual(self.lint(f.parent.name, f.stem, f.read_text()), [], f.name)
-        skill = (ROOT / "skills" / "hiroba" / "SKILL.md").read_text()
-        for m in re.finditer(r"~~~markdown\n(.*?)\n~~~", skill, re.S):
-            self.assertEqual(self.lint("slack", "x", m.group(1)), [], m.group(1)[:30])
-        dec = re.search(r"## Writing a decision card.*?```markdown\n(.*?)\n```", skill, re.S)
-        self.assertEqual(self.lint_dec(dec.group(1)), [])
+        # The skill's templates are what agents copy: each one lints clean as the card it starts.
+        templates = ROOT / "skills" / "hiroba" / "templates"
+        kinds = {"draft-slack": ("slack", "x"), "decision": ("decisions", "[decision] x"), "go": ("decisions", "[go] x"),
+                 "findings": ("findings", "x"), "report": ("reports", "x"), "backlog": ("backlog", "x")}
+        self.assertEqual(sorted(f.stem for f in templates.glob("*.md")), sorted(kinds))
+        for stem, (platform, name) in kinds.items():
+            self.assertEqual(self.lint(platform, name, (templates / f"{stem}.md").read_text()), [], stem)
+
+    def test_the_skill_templates_read_as_the_cards_they_start(self):
+        # A template that parses into no buttons, no go line or no findings would teach every agent a broken card.
+        t = {f.stem: f.read_text() for f in (ROOT / "skills" / "hiroba" / "templates").glob("*.md")}
+        drafts = sys.modules["hub.drafts"]
+        draft = drafts.parse(t["draft-slack"])
+        self.assertEqual((draft["platform_title"], draft["fenced"]), ("Slack (mrkdwn)", "```"))
+        self.assertTrue(draft["draft"] and draft["platform"] and draft["dest_url"])
+        dec = drafts.parse_decision(t["decision"])
+        self.assertEqual([o[0] for o in dec["options"]], ["a", "b"])
+        self.assertEqual(dec["recommended"], ["a"])
+        self.assertTrue(drafts.go_lines(t["go"]))
+        self.assertTrue(drafts.prod_go("decisions/[go] x.md", t["go"]))
+        self.assertFalse(drafts.prod_go("decisions/[decision] x.md", t["decision"]))
+        self.assertEqual([f["id"] for f in drafts.parse_findings(t["findings"])], ["F1", "F2"])
+        rep = drafts.parse_report(t["report"])
+        self.assertTrue(rep["tldr"])
+        self.assertEqual([o[0] for o in rep["questions"]["options"]], ["a", "b"])
+        self.assertEqual(rep["questions"]["recommended"], ["a"])
+
+    def test_the_skill_is_a_short_router_whose_links_all_resolve(self):
+        # SKILL.md is what every agent loads, so it stays short and points one hop to every reference and template.
+        # Every relative link in SKILL.md, references/ and templates/ reaches a file, and its #anchor a heading there.
+        skill_dir = ROOT / "skills" / "hiroba"
+        self.assertLess(len((skill_dir / "SKILL.md").read_text().split()), 2000)
+        docs = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").glob("*.md")),
+                *sorted((skill_dir / "templates").glob("*.md"))]
+        self.assertGreaterEqual(len(docs), 15)
+
+        def prose(path):  # links and headings inside code are not links or anchors
+            text = re.sub(r"^(```|~~~).*?^\1[ \t]*$", "", path.read_text(), flags=re.S | re.M)
+            return re.sub(r"(`+).+?\1", "", text)
+
+        def anchors(path):
+            heads = re.findall(r"^#{1,6} (.+?)[ \t]*$", prose(path), re.M)
+            return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in heads}
+
+        reached = set()
+        for doc in docs:
+            for target in re.findall(r"\]\(([^)\s]+)\)", prose(doc)):
+                if re.match(r"[a-z][a-z+.-]*:", target):
+                    continue  # a web link
+                with self.subTest(doc=doc.name, link=target):
+                    path, _, anchor = target.partition("#")
+                    dest = (doc.parent / path).resolve() if path else doc
+                    self.assertTrue(dest.is_file(), dest)
+                    if anchor:
+                        self.assertIn(anchor, anchors(dest))
+                    if doc.name == "SKILL.md":
+                        reached.add(dest)
+        for doc in docs[1:]:
+            self.assertIn(doc.resolve(), reached, f"{doc.name} is not linked from SKILL.md")
 
     def test_posting_a_card_with_a_lint_warning_still_creates_it_and_lists_the_warning(self):
         self.s.config.TOKEN = "secret-abc"
@@ -3362,6 +3418,27 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("data-goline='mesh mode'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
         (self.tmp / rel).write_text("Go line to type in my tab: `go for the mesh mode on prd`\n\nkubectl --type merge -p '{\"x\":1}'\n")
         self.assertIn("data-goline='go for the mesh mode on prd'", self.call("GET", "/", headers=self.PAGE_FETCH)[1])
+
+    def test_a_go_line_is_read_to_the_end_of_its_line(self):
+        from hub.pages.today import go_line
+        cases = {
+            'Go line: "merge `next` into `main` and tag v1"\n': "merge `next` into `main` and tag v1",
+            'Go line: "git commit -m "release" && git push"\n': 'git commit -m "release" && git push',
+            '**Go = restart.** Go line: "restart api in prod".\n': "restart api in prod",
+            "**Go line: `deploy x`**\n": "deploy x",
+            "Go line: terraform apply prod.plan\n": "terraform apply prod.plan",
+            "**Go line: restart the api.**\n": "restart the api",
+            "**Go line:** “roll back the canary”.\n": "roll back the canary",
+            "Go line to type in my tab: `go for the mesh mode on prd`\n": "go for the mesh mode on prd",
+            # Not go lines: no colon after "go line", one in an inline code span, one under 6 characters.
+            'The go line below is "as written"\n': "the title",
+            'Write `Go line: "the change"` on its own line.\n': "the title",
+            'Go line: "abc"\n': "the title",
+        }
+        for text, want in cases.items():
+            self.assertEqual(go_line(text, "[go] the title"), want, text)
+        long = "x" * 400
+        self.assertEqual(go_line(f"Go line: {long}\n", "t"), "x" * 300 + "…")
 
     def test_a_go_line_is_read_to_the_end_of_its_line(self):
         from hub.pages.today import go_line
@@ -4748,6 +4825,7 @@ class HirobaTest(unittest.TestCase):
     def spaces(self, raw=None, **kw):
         """Turn spaces on (personal, and work reading it) for the rest of the test; returns the parsed policy."""
         raw = raw if raw is not None else {"personal": {}, "work": {"name": "Work", "reads": ["personal"]}}
+        self._spaces_args = (raw, kw)  # for seal()
         self.s.config.SPACES_CONF = self.s.config.parse_spaces(raw, hub_url=self.s.config.DATABASE_URL, **kw)
         return self.s.config.SPACES_CONF
 
@@ -4801,10 +4879,15 @@ class HirobaTest(unittest.TestCase):
             parse({"personal": {}}, card_space="work")
         with self.assertRaises(ValueError):
             parse(None, card_space="work")
-        # Encryption isn't built yet: a space or a block asking for it stops the hub, never stores it plain.
-        for raw, enc in (({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, None),
-                         (None, {"key": "keychain"}), ({"personal": {}}, {})):
-            with self.assertRaises(ValueError) as cm:
+        # A sealed space needs the encryption block that says where the key comes from; neither is ever guessed, and a
+        # space the hub can't seal stops it rather than being stored plain.
+        sock = {"key": "socket:/run/hiroba/key.sock"}
+        for raw, enc, said in (({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, None, "no \"encryption\" block"),
+                               ({"personal": {"encrypted": "yes"}}, sock, "true or false"),
+                               (None, {"key": "keychain"}, "socket:/absolute/path"), ({"personal": {}}, {}, "socket:/absolute/path"),
+                               ({"personal": {}}, {**sock, "file": "/x"}, "unknown setting file"),
+                               ({"personal": {}}, "socket:/x", "must be an object")):
+            with self.assertRaises(ValueError, msg=(raw, enc)) as cm:
                 parse(raw, enc)
             self.assertIn(said, str(cm.exception))
         conf = parse({"personal": {}, "work": {"reads": ["personal"], "encrypted": True}}, sock)
@@ -5116,7 +5199,9 @@ class HirobaTest(unittest.TestCase):
 
         def pair(space, pick=None, ip_ok=True):
             sys.modules["hub.pairing"]._pair_asked.clear()
-            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac", "--space", space],
+            # --key-file: no secret store in the tests, and the reviewer may make it this machine's own key (personal's).
+            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac", "--space", space,
+                                  "--key-file"],
                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.addCleanup(lambda: p.poll() is None and p.kill())
             pin = None
@@ -5142,26 +5227,33 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("the reviewer gave the key the space personal", out)
         saved2 = json.loads(cfg.read_text())
         self.assertEqual(saved2["space_keys"]["work"], saved["space_keys"]["work"])
-        self.assertEqual((saved2["space_keys"]["personal"]["paths"], len(saved2["space_keys"]["personal"]["token"])), (["~/p"], 64))
-        # Paired without --space, and the reviewer gave the key work: every client sends the top-level key as personal's,
+        # personal's key is this machine's own: kept where pair keeps it (here the key file). The hub's url is this machine,
+        # so config.json's "token" is the hub's own shared token, and stays.
+        self.assertEqual((saved2["space_keys"]["personal"], saved2["token"]), ({"paths": ["~/p"]}, "base-key"))
+        kept = json.loads((cfg.parent / "agent-keys.json").read_text())["keys"]
+        self.assertEqual([len(k) for k in kept.values()], [64])
+        # Paired without --space, and the reviewer gave the key work: every client sends this machine's own key as personal's,
         # so it is filed under space_keys.work, and the top-level key stays as it was.
         sys.modules["hub.pairing"]._pair_asked.clear()
-        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac"],
+        p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac", "--key-file"],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         pin = next(m.group(1) for m in (re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline()) for _ in range(20)) if m)
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin, "space": "work"})[0], 200)
         out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, err)
-        self.assertIn("saved under space_keys.work, not as the top-level key", out)
+        self.assertIn("saved under space_keys.work, not as this machine's base key", out)
         saved3 = json.loads(cfg.read_text())
-        self.assertEqual(saved3["token"], "base-key")
+        self.assertEqual(saved3["token"], "base-key")  # this machine's own key stays where it was (the key file)
+        self.assertEqual(json.loads((cfg.parent / "agent-keys.json").read_text())["keys"], kept)
         self.assertNotEqual(saved3["space_keys"]["work"]["token"], saved["space_keys"]["work"]["token"])
         self.assertEqual(self.s.device_space(self.s.device_for_token(saved3["space_keys"]["work"]["token"])), "work")
-        # doctor: a top-level key that is another space's on the hub (one an older board.py saved there) fails.
-        cfg.write_text(json.dumps({"url": url, "token": saved3["space_keys"]["work"]["token"]}))
-        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], env=env, capture_output=True, text=True, timeout=30)
-        self.assertIn("fail  the top-level key is a work key on the hub", r.stdout)
+        # doctor: this machine's own key that is another space's on the hub (one an older board.py saved as the top-level
+        # key) fails. (HIROBA_TOKEN here: on the hub's own machine config.json's token is the hub's, never sent.)
+        cfg.write_text(json.dumps({"url": url, "root": str(self.tmp / "no-hub")}))
+        r = subprocess.run([sys.executable, str(SERVER / "board.py"), "doctor"], capture_output=True, text=True, timeout=30,
+                           env={**env, "HIROBA_TOKEN": saved3["space_keys"]["work"]["token"]})
+        self.assertIn("fail  the machine's own key is a work key on the hub", r.stdout)
         self.assertIn("move it to space_keys.work.token", r.stdout)
         self.assertNotIn(saved3["space_keys"]["work"]["token"], r.stdout + r.stderr)
         cfg.write_text(json.dumps(saved3))
@@ -5263,7 +5355,9 @@ class HirobaTest(unittest.TestCase):
         with self.assertRaises(board.SpaceError):
             board.space_key({**cfg, "default_space": "gone"}, str(other), {})
         # wake-hook.py (Codex, Gemini CLI, Vibe) waits with that key; with a map it can't follow, with none.
-        (self.tmp / "hook.json").write_text(json.dumps(cfg))
+        # A hub elsewhere, over https: config.json's top-level token is personal's key there (on this machine's hub it is
+        # the hub's own shared token, never sent).
+        (self.tmp / "hook.json").write_text(json.dumps({**cfg, "url": "https://hub.test"}))
         clean = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
         for cwd, extra, want in ((work, {}, "kw"), (proj, {}, "top"), (work, {"HIROBA_SPACE": "nope"}, "")):
             with mock.patch.dict(os.environ, {**clean, "HIROBA_CONFIG": str(self.tmp / "hook.json"), **extra}, clear=True), \
@@ -6617,11 +6711,13 @@ class HirobaTest(unittest.TestCase):
         P("POST", "/api/ref/fact/shared-x", {"as": "p-sess", "title": "Shared personal"})
         W("POST", "/api/ref/fact/shared-x", {"as": "w-sess", "title": "Shared work"})
         url = self.live()
+        self.s.ensure_local_key()  # the hub's own agents send its local key, proven first; config.json's token never goes there
         work, home = self.tmp / "w", self.tmp / "p"
         work.mkdir()
         home.mkdir()
         cfg = self.tmp / "doc.json"
-        conf = {"url": url, "token": "p" * 64, "space_keys": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}, "default_space": self.WORK}
+        conf = {"url": url, "root": str(self.tmp), "token": "p" * 64,
+                "space_keys": {self.WORK: {"token": "w" * 64, "paths": [str(work)]}}, "default_space": self.WORK}
         cfg.write_text(json.dumps(conf))
         os.chmod(cfg, 0o600)
         env = {k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}
@@ -6639,7 +6735,7 @@ class HirobaTest(unittest.TestCase):
         r = run(work, "doctor")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn(f"this folder works in the space acme-work (chosen by the path {work})", r.stdout)
-        self.assertIn("the top-level key works in the space personal", r.stdout)
+        self.assertIn("the machine's own key works in the space personal", r.stdout)
         self.assertIn("the key of acme-work works in the space acme-work", r.stdout)
         self.assertNotIn("p" * 64, r.stdout + r.stderr)
         self.assertNotIn("w" * 64, r.stdout + r.stderr)
@@ -6707,7 +6803,7 @@ class HirobaTest(unittest.TestCase):
                 self.assertIn("not sending the key of the space work to http://10.0.0.5:8790", str(cm.exception))
             self.assertEqual(sent, [])
             with self.assertRaises(SystemExit) as cm:  # pairing for work: its key would come back in the clear
-                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space="work"), self.tmp)
+                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space="work", key_file=False), self.tmp)
             self.assertIn("pairing for the space work goes only over HTTPS", str(cm.exception))
             self.assertEqual(sent, [])
             # wake-hook.py (Codex, Gemini CLI, Vibe): nothing goes out, and its status says why.
@@ -6849,7 +6945,7 @@ class HirobaTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     board.http("GET", "/api/ref/index")
             with self.assertRaises(SystemExit) as cm:  # pairing for personal: its key would come back in the clear
-                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space=""), self.tmp)
+                board.cmd_pair(argparse.Namespace(url="http://10.0.0.5:8790", name="m", space="", key_file=False), self.tmp)
             self.assertEqual(wake._hub()[:2], ("http://10.0.0.5:8790", ""))
             self.assertIn("the personal key goes only over HTTPS or to this machine on this hub", wake.ask("k7q2", 1.0))
             self.assertIsNone(wake.register("codex", "s1"))
@@ -6884,7 +6980,9 @@ class HirobaTest(unittest.TestCase):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        loop = {"url": f"http://127.0.0.1:{srv.server_port}", "token": "p" * 64, "keep": [1, 2]}
+        # The personal key to this machine's hub is HIROBA_TOKEN (or the local key): config.json's token is never sent there.
+        loop = {"url": f"http://127.0.0.1:{srv.server_port}", "root": str(self.tmp / "no-hub"), "keep": [1, 2]}
+        env = {**env, "HIROBA_TOKEN": "p" * 64}
         refused = (403, b"this key's space is HTTPS only: set url to the https name")
         told = (200, json.dumps({"text": "", "counts": {}, "https_only": True}).encode())
         with mock.patch.dict(os.environ, env):
@@ -6901,6 +6999,7 @@ class HirobaTest(unittest.TestCase):
                     self.assertIn("\"https_only\": true is now set there", str(e), what)
                 self.assertEqual(json.loads(cfg.read_text()), {**loop, "https_only": True}, what)
             # A space's key isn't the personal key: its replies record nothing (it never goes in the clear anyway).
+            os.environ.pop("HIROBA_TOKEN")  # (it would override space_keys)
             cfg.write_text(json.dumps({**loop, "default_space": "w", "space_keys": {"w": {"token": "w" * 64}}}))
             answer["now"] = told
             board.http("GET", "/api/ref/index")
@@ -6920,14 +7019,15 @@ class HirobaTest(unittest.TestCase):
         fcntl.flock(lk, fcntl.LOCK_EX)  # a hook is marking config.json: pair waits, then writes on top of what it wrote
         with mock.patch.dict(os.environ, env), mock.patch.object(board, "http", lambda *a, **k: next(polls)), \
                 contextlib.redirect_stdout(io.StringIO()):
-            t = threading.Thread(target=board.cmd_pair, args=(argparse.Namespace(url="https://hub.example.jp", name="m", space=""), self.tmp))
+            t = threading.Thread(target=board.cmd_pair, args=(argparse.Namespace(url="https://hub.example.jp", name="m", space="", key_file=True), self.tmp))
             t.start()
             t.join(0.3)
             self.assertTrue(t.is_alive())
             cfg.write_text(json.dumps({"keep": 1}))
             os.close(lk)
             t.join(5)
-        self.assertEqual(json.loads(cfg.read_text()), {"keep": 1, "url": "https://hub.example.jp", "token": "n" * 64, "https_only": True})
+        self.assertEqual(json.loads(cfg.read_text()), {"keep": 1, "url": "https://hub.example.jp", "https_only": True})
+        self.assertEqual(json.loads((cfg.parent / "agent-keys.json").read_text())["keys"], {"https://hub.example.jp": "n" * 64})
 
     @unittest.skipUnless(shutil.which("node") and subprocess.run(["node", "--experimental-strip-types", "-e", ""],
                                                                 capture_output=True).returncode == 0,
@@ -7477,7 +7577,8 @@ console.log(JSON.stringify(out));
         self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
                              {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
         P = lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9")
-        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9")
+        # A sealed space's key is served only over HTTPS or loopback (X1): the work agent then runs on the hub's machine.
+        W = lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="127.0.0.1" if sealed else "10.0.0.9")
         return P, W
 
     def personal_battery(self, token=None, ip="10.0.0.9"):
@@ -7625,7 +7726,12 @@ console.log(JSON.stringify(out));
                     self.assertNotIn(word, b, label)
         # A browser signed in as the reviewer reads every space on the page, and a key never reaches the page.
         cookie = self.signed_in()
-        self.assertIn("ZQ canary title", self.call("GET", "/ref", ip="10.0.0.6", headers=cookie)[1])
+        page = self.call("GET", "/ref", ip="10.0.0.6", headers=cookie)[1]
+        if sealed:  # a sealed space shows over HTTPS or loopback only (X1): plain HTTP from the LAN leaves it out
+            self.assertNotIn("ZQ canary title", page)
+            self.proxied()
+            page = self.call("GET", "/ref", ip="172.17.0.2", headers={**cookie, **self.PROXY, "X-Real-IP": "10.0.0.6"})[1]
+        self.assertIn("ZQ canary title", page)
         self.assertEqual(self.call("GET", "/ref", ip="10.0.0.9", headers={"Authorization": "Bearer " + "p" * 64})[0], 302)
         self.assertEqual(self.call("GET", "/api/ref/fact/zq-canary-id", ip="10.0.0.6", headers=cookie)[0], 401)  # the API wants a key
         # With a passcode set, this machine's agent no longer reaches the page at all.
@@ -7903,8 +8009,8 @@ console.log(JSON.stringify(out));
         pk, wk = "p" * 64, "w" * 64
         self.s.save_devices([{"id": "dp", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(pk.encode()), "space": "personal"},
                              {"id": "dw", "name": "mac", "ip": "10.0.0.9", "token_sha": self.s.sha(wk.encode()), "space": self.WORK}])
-        return (lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9"),
-                lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="10.0.0.9"), vault)
+        return (lambda m, p, b=None: self.agent(m, p, b, token=pk, ip="10.0.0.9"),  # (a sealed space's key: loopback, X1)
+                lambda m, p, b=None: self.agent(m, p, b, token=wk, ip="127.0.0.1"), vault)
 
     @needs_crypto
     def test_sealed_a_sealed_space_works_through_the_api_and_its_file_holds_no_plaintext(self):
@@ -8894,9 +9000,16 @@ console.log(JSON.stringify(out));
     SEALED_MSG = "this key's space is HTTPS only: set url to the https name"
 
     def seal(self, *names):
-        """Mark spaces sealed, as "encrypted": true does once this version can seal a store (it refuses true for now)."""
-        for n in names:
-            self.s.config.SPACES_CONF["spaces"][n]["encrypted"] = True
+        """Mark spaces sealed, as a config with "encrypted": true and the "encryption" block it needs says: the last
+        spaces() config parsed again with those spaces (and the ones already sealed) encrypted. No cryptography: these
+        tests are about the transport gate, which decides from the config alone before any store opens, and the stores
+        a test opened before stay open as they were. test_sealed_the_https_gate_on_a_real_sealed_store_* covers a real
+        sealed store, locked and open."""
+        raw, kw = self._spaces_args
+        cfg = self.s.config
+        raw = {sid: {**(sp or {}), "encrypted": sid in names or cfg.sealed(sid)} for sid, sp in raw.items()}
+        cfg.ENCRYPTION = cfg.parse_encryption({"key": "socket:/nonexistent"})
+        cfg.SPACES_CONF = cfg.parse_spaces(raw, hub_url=cfg.DATABASE_URL, **{**kw, "encryption": cfg.ENCRYPTION})
 
     def test_sealed_the_flag_is_parsed_and_one_helper_answers_for_a_space_and_its_view(self):
         parse, cfg = self.s.config.parse_spaces, self.s.config
@@ -8905,7 +9018,7 @@ console.log(JSON.stringify(out));
         for bad in ("yes", 1, 0, [], {}):
             with self.assertRaises(ValueError) as cm:
                 parse({"personal": {}, "work": {"encrypted": bad}})
-            self.assertIn("space work: encrypted is true or false", str(cm.exception))
+            self.assertIn("space work: \"encrypted\" is true or false", str(cm.exception))
         self.assertFalse(cfg.sealed("personal"))  # a hub without spaces: nothing is sealed
         self.assertFalse(cfg.view_sealed("personal"))
         self.spaces({"personal": {}, "work": {"reads": ["personal"]}, "side": {}}, card_space="work")
@@ -9594,7 +9707,9 @@ console.log(JSON.stringify(out));
         self.assertIn("talks to it with a key", r.stderr)
         self.assertEqual(claims(), before)  # nothing written in the folder
         # With the personal key: the hub answers, by the key's space.
-        cfg.write_text(json.dumps({"root": str(self.tmp), "token": "p" * 64}))
+        # (HIROBA_TOKEN: config.json's "token" on the hub's machine is the hub's own, never sent to it.)
+        cfg.write_text(json.dumps({"root": str(self.tmp)}))
+        env["HIROBA_TOKEN"] = "p" * 64
         r = run("list")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("p-sess", r.stdout)

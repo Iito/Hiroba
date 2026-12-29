@@ -302,7 +302,7 @@ _SEND = ("import json,sys,urllib.request,urllib.error\n"
          "except urllib.error.HTTPError as e:\n try:\n  told=e.code==403 and e.read().startswith(%r)\n"
          " except Exception:\n  pass\n"
          "except Exception:\n pass\n"
-         "if told and d.get('mark'):\n g={'__name__':'heartbeat'}\n"
+         "if told and d.get('mark'):\n g={'__name__':'heartbeat','__file__':d['hook']}\n"
          " exec(compile(open(d['hook'],encoding='utf-8').read(),d['hook'],'exec'),g)\n"
          " g['mark_https_only'](d['mark'])\n" % HTTPS_ONLY_403)
 
@@ -450,6 +450,28 @@ def agent_key(url, cfg, cfgfile, base):
         return os.environ.get("HIROBA_TOKEN") or cfg.get("token") or ""
 
 
+def paired_key(cfg, space, token):
+    """Whether `token` is a key config.json keeps for `space` under space_keys (what board.py pair --space wrote), and
+    not HIROBA_TOKEN, which keystore.lookup finds itself. Any other key of the base space comes from agent_key."""
+    keys = cfg.get("space_keys") if isinstance(cfg.get("space_keys"), dict) else {}
+    sp = keys.get(space) if isinstance(keys.get(space), dict) else {}
+    return bool(token) and sp.get("token") == token and token != os.environ.get("HIROBA_TOKEN")
+
+
+def local_proven(base, cfg):
+    """Whether the listener at `base`, this machine's hub, proved it holds the local agent key: a space's key goes
+    there only then, as keystore.lookup sends the base space's. True when this process can't read the local key
+    (nothing to prove with), as keystore.lookup still sends HIROBA_TOKEN then."""
+    try:
+        if SERVER not in sys.path:
+            sys.path.insert(0, SERVER)
+        import keystore
+        k = keystore.local_key(cfg)
+        return not k or keystore.proven(base, k)
+    except Exception:
+        return False
+
+
 def noproxy(url):
     """curl's --noproxy '*' for the hub on this machine (127.0.0.1): HTTP(S)_PROXY would see the key."""
     return ["--noproxy", "*"] if url.startswith("http://127.0.0.1") or url.startswith("https://127.0.0.1") else []
@@ -486,6 +508,16 @@ def main():
         # The hub's own machine with a key for another space: report over HTTP like any other machine, so the hub
         # binds this session to that key (written straight into the folder, it would be bound to this machine).
         url = "http://127.0.0.1:%s" % cfg.get("port", 8790)
+    base = hub_base(url, cfg)  # a loopback url to 127.0.0.1, where the hub listens, never ::1
+    if url:
+        url = base  # the requests go exactly where the proof was asked
+    unproven = False
+    if not space_err and not paired_key(cfg, space, token):
+        # The base space's key as keystore.lookup finds it: HIROBA_TOKEN, the OS secret store, config.json's token for
+        # a hub elsewhere; for this machine's hub only the local key or HIROBA_TOKEN, once the listener proved itself.
+        token = agent_key(url, cfg, cfgfile, base)
+    elif token and on_this_machine(url) and not local_proven(base, cfg):
+        token, unproven = "", True  # a key from space_keys, and nothing proved this machine's hub is what listens
     # A key of a space other than personal goes only over HTTPS or to this machine's loopback, and through urllib; so
     # does the personal key once config.json marks it https_only (the hub said it serves it only over HTTPS).
     strict = https_only(cfg)
@@ -499,6 +531,9 @@ def main():
             clear = ("the personal key goes only over HTTPS or to this machine on this hub (\"https_only\": true in "
                      "config.json), and the hub's url is %s: nothing was sent. Ask the user to set \"url\" in "
                      "config.json to the hub's https name" % url)
+    if unproven:
+        clear = ("this machine's hub did not prove it holds the local agent key, so the key of the space %s was not "
+                 "sent: something else may be listening on its port" % (space or "personal"))
     root = ""
     if url:
         state_home = os.environ.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
@@ -689,8 +724,6 @@ def main():
         board = os.path.join(plugin_root, "skills", "hiroba", "server", "board.py")
         b = 'python3 "%s"' % board
         # The reference store's index, when the server has one: 2 s at most, and nothing on any error.
-        port = cfg.get("port", 8790)
-        base = url or ("http://127.0.0.1:%s" % port)
         tok = token
         ix = ""
         locked = refused = False
@@ -701,7 +734,7 @@ def main():
                 code, out = fetch_status(base + "/api/ref/index", tok, timeout=2, space=space, strict=strict)
             else:
                 raw = subprocess.run(
-                    ["curl", "-s", "--max-time", "2", "-w", "\n%{http_code}", "-K", "-", base + "/api/ref/index"],
+                    ["curl", "-s", *noproxy(base), "--max-time", "2", "-w", "\n%{http_code}", "-K", "-", base + "/api/ref/index"],
                     input=('header = "Authorization: Bearer %s"\n' % tok).encode("utf-8"),
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5).stdout
                 out, _, tail = raw.rpartition(b"\n")
