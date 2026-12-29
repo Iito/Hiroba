@@ -15333,6 +15333,13 @@ class RefBriefTest(unittest.TestCase):
         body = "text\n\n```mermaid\nflowchart TD\n    A --> B\n```\n\n```sh\nls\n```\nip: x"
         self.assertEqual(board.without_diagrams(body), "text\n\n" + board.DIAGRAM_LEFT_OUT + "\n\n```sh\nls\n```\nip: x")
 
+    def test_a_pick_comes_with_its_question_and_the_options_it_names(self):
+        card = ("**1. What next.**\n\n- **(a) One document.** a\n- **(b) A sketch.** b\n- **(c) Both, (a) first.**\n\n" + "x " * 200)
+        out = self.brief("Picked: c (2026-12-15 09:21).\n\n" + card, "c")
+        for want in ("What next", "(c) Both", "(named above) - **(a) One document.**"):
+            self.assertIn(want, out)
+        self.assertNotIn("A sketch", out)
+
     def test_prints_the_whole_card_when_unsure(self):
         head = "Picked: c (2026-12-15 09:21).\n\n"
         self.assertIsNone(self.brief(head + "- **(a) Only.** one\n", "c"))

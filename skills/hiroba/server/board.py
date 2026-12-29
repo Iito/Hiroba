@@ -1913,6 +1913,14 @@ def brief_decision(body: str, picks: str) -> str | None:
         if tok != "go":
             want.update((q if sep else "", l) for l in letters.split("+"))
     multi = any(q for q, _ in want)
+    named = {}  # (question, letter) -> the option's first line, for a pick that points at another ("Both, (a) first")
+    q = ""
+    for line in card.splitlines():
+        m, o = _PICK_Q.match(line), _PICK_OPT.match(line)
+        if m and not o:
+            q = m.group(1)
+        elif o:
+            named[(q if multi else "", o.group(1))] = line
     lines, keep, found, q, qline, i = card.splitlines(), [], set(), "", "", 0
     while i < len(lines):
         line = lines[i]
@@ -1925,10 +1933,14 @@ def brief_decision(body: str, picks: str) -> str | None:
             while end < len(lines) and lines[end].startswith((" ", "\t")) and not _PICK_OPT.match(lines[end]):
                 end += 1
             if key in want:
-                if multi and qline:
+                if qline:  # what was asked: a pick's title alone rarely says it
                     keep.append(qline)
                     qline = ""
                 keep += lines[i:end]
+                for other in re.findall(r"\(([a-z])\)", " ".join(lines[i:end]).replace(f"({key[1]})", "")):
+                    ref_ = (key[0], other)
+                    if ref_ not in want and ref_ in named and f"(named above) {named[ref_].strip()}" not in keep:
+                        keep.append(f"(named above) {named[ref_].strip()}")
                 found.add(key)
             i = end
             continue
@@ -1954,6 +1966,8 @@ def cmd_card(a) -> None:
     """A card's raw Markdown, from the hub: what an agent reads in place of the page."""
     import urllib.parse
     code, d = http("GET", "/api/card?" + urllib.parse.urlencode({"path": a.path}))
+    if code in (401, 403):  # a hub older than the route answers it as a page, not as an agent's call
+        sys.exit("the hub refused to give the card: a hub older than 0.25 can't; else check board.py doctor")
     if code != 200:
         _fail(code, d)
     if a.json:
@@ -2040,7 +2054,8 @@ def cmd_ref(a, root: Path) -> None:
         elif d.get("body"):
             print("\n" + (d["body"] if a.full else without_diagrams(d["body"])))
         for k, v in fields.items():
-            if not (brief and k in ("card", "sha", "action", "picks", "destination")):  # already shown above
+            shown = k in ("card", "sha", "action", "picks") or (k == "destination" and "destination:" in (brief or "").lower())
+            if not (brief and shown):  # the rest is already above, or in the source line
                 print(f"{k}: {v}")
         for l in d.get("links", []):
             print(f"link: {l['from']} {l['rel']} {l['to']}")
