@@ -54,7 +54,7 @@ The rules below say to compare the card's sha256 with the line's `sha` and to fi
 
 ## Records on a closed card
 
-Once a card is handled, delete it, or move it out of the queue. If a record must stay with it (the sent message's link, what was done), add one block of lines at the very top of the card, then one blank line, then the card exactly as it was:
+Once a card is handled, or went stale, archive it: `board.py archive <card> --reason "PR merged" --as <your id>` moves it to `.review/archive/`, text and click history kept, and the reviewer can undo it. Only the card's owner may, never with a click nobody has picked up or a findings card with open findings. If a record must stay with it (the sent message's link, what was done), add one block of lines at the very top of the card, then one blank line, then the card exactly as it was:
 
 ```markdown
 Sent: https://example.slack.com/archives/C0123/p1795000000000001

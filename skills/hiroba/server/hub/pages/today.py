@@ -345,6 +345,8 @@ def _feed() -> str:
             continue
         if scope is not None and click_space(e) not in scope.spaces:
             continue
+        if e.get("action") in ("archived", "unarchived"):  # not a click an agent waits for
+            continue
         owner = e.get("owner") or ""
         # Picked up: watch.sh's shared cursor passed it, or its owner did (anyone, when nobody owns it).
         # Cursors are kept by id; a click logged before ids names its owner only.

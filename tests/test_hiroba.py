@@ -1607,6 +1607,60 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(pc("go | only the parts", False, one), [])  # "go" is not an option letter here
         self.assertEqual(pc("a+x", False, one), ["a"])               # an unknown letter is left out
 
+    def test_archive_takes_a_card_out_of_the_queue_and_the_reviewer_puts_it_back(self):
+        a = json.loads(self.call("POST", "/api/session", {"sid": "arch-a", "name": "arch-a"})[1].split("\r\n\r\n", 1)[1])["id"]
+        b = json.loads(self.call("POST", "/api/session", {"sid": "arch-b", "name": "arch-b"})[1].split("\r\n\r\n", 1)[1])["id"]
+        rel = "decisions/[decision] old.md"
+        self.assertEqual(self.call("POST", "/api/draft", {"platform": "decisions", "title": "[decision] old", "content": CARD, "as": a})[0], 201)
+        body = {"path": rel, "sha": self.sha(rel), "reason": "PR merged"}
+        self.assertEqual(self.call("POST", "/api/archive", {**body, "as": b})[0], 403)  # not the owner
+        self.assertEqual(self.call("POST", "/api/archive", {**body, "sha": "0" * 64, "as": a})[0], 409)  # stale sha
+        self.assertEqual(self.call("POST", "/api/archive", {"path": "decisions/[decision] pr 7.md", "as": a,
+                                                            "sha": self.sha("decisions/[decision] pr 7.md")})[0], 403)  # nobody's card
+        self.assertTrue((self.tmp / rel).exists())
+        self.assertEqual(self.call("POST", "/api/archive", {**body, "as": a})[0], 200)
+        self.assertFalse((self.tmp / rel).exists())
+        self.assertEqual((self.tmp / ".review" / "archive" / rel).read_text(), CARD)
+        last = self.log()[-1]
+        self.assertEqual((last["action"], last["note"], last["by"]), ("archived", "PR merged", "arch-a"))
+        self.assertEqual(self.call("POST", "/api/unarchive", {"path": rel})[0], 200)
+        self.assertEqual((self.tmp / rel).read_text(), CARD)
+        self.assertEqual(self.call("POST", "/api/archive", {**body, "as": a})[0], 200)  # the owner came back with it
+        self.assertEqual(self.call("POST", "/api/unarchive", {"path": "decisions/[decision] never.md"})[0], 409)
+
+    def test_an_agent_cannot_archive_an_unread_click_or_open_findings_but_the_reviewer_can(self):
+        a = json.loads(self.call("POST", "/api/session", {"sid": "arch-c", "name": "arch-c"})[1].split("\r\n\r\n", 1)[1])["id"]
+        rel = "decisions/[decision] clicked.md"
+        self.call("POST", "/api/draft", {"platform": "decisions", "title": "[decision] clicked", "content": CARD, "as": a})
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
+        code, out = self.call("POST", "/api/archive", {"path": rel, "sha": self.sha(rel), "as": a})
+        self.assertEqual(code, 409)
+        self.assertIn("nobody has picked up", out)
+        from hub.messages import note_poll
+        note_poll(a, "click", len(self.log()))
+        self.assertEqual(self.call("POST", "/api/archive", {"path": rel, "sha": self.sha(rel), "as": a})[0], 200)
+        found = "findings/open.md"
+        text = "Destination: x\n\n### F1. A thing\nbody\n"
+        self.assertEqual(self.call("POST", "/api/draft", {"platform": "findings", "title": "open", "content": text, "as": a})[0], 201)
+        code, out = self.call("POST", "/api/archive", {"path": found, "sha": self.sha(found), "as": a})
+        self.assertEqual(code, 409)
+        self.assertIn("F1", out)
+        self.assertEqual(self.call("POST", "/api/archive", {"path": found, "sha": self.sha(found)})[0], 200)  # the reviewer
+
+    def test_archive_refuses_a_claimed_card_and_a_linked_archive_folder(self):
+        a = json.loads(self.call("POST", "/api/session", {"sid": "arch-d", "name": "arch-d"})[1].split("\r\n\r\n", 1)[1])["id"]
+        rel = "decisions/[decision] pr 7.md"  # written to disk: nobody posted it
+        self.assertEqual(self.call("POST", "/api/claim", {"as": a, "card": rel})[0], 200)
+        self.assertEqual(self.call("POST", "/api/archive", {"path": rel, "sha": self.sha(rel), "as": a})[0], 403)
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (self.tmp / ".review" / "archive").symlink_to(outside)
+        code, out = self.call("POST", "/api/archive", {"path": rel, "sha": self.sha(rel)})
+        self.assertEqual(code, 409)
+        self.assertIn("symbolic link", out)
+        self.assertTrue((self.tmp / rel).exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
     def decide_on(self, name, note):
         rel = f"decisions/{name}"
         self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "chose", "note": note, "sha": self.sha(rel)})[0], 200)

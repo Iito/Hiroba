@@ -1494,6 +1494,22 @@ def cmd_finding(a, root: Path) -> None:
     print(f"{d['item']} {d['resolution']} in {d['path']}")
 
 
+def cmd_archive(a, root: Path) -> None:
+    """Archive a card you own through the hub: it leaves the queue, its text and click history kept."""
+    import urllib.parse
+    who = me(a, root)
+    code, d = http("GET", "/api/sha?path=" + urllib.parse.quote(a.card))
+    if code != 200 or not isinstance(d, dict) or not d.get("sha"):
+        sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
+    body = {"path": a.card, "sha": a.sha or d["sha"], "reason": a.reason or "", "as": who["id"]}
+    if session_id():
+        body["sid"] = session_id()
+    code, d = http("POST", "/api/archive", body)
+    if code != 200:
+        sys.exit(f"{d}" if isinstance(d, str) else f"inbox error {code}: {d}")
+    print(f"archived {d['path']}")
+
+
 def cmd_image(a, root: Path) -> None:
     """Send an image to the hub for a card and print the Markdown line that shows it (PNG, JPEG, GIF or WebP, up to 5 MB).
     Through the hub on this machine too: it checks the file is an image and keeps it under its sha."""
@@ -2283,6 +2299,11 @@ def main() -> None:
     fz.add_argument("card", help="the card, e.g. findings/Review.md")
     fz.add_argument("item", help="the finding, e.g. F3")
     fz.add_argument("--ref", required=True, help="a commit, PR or card link (fixed), why it isn't real (withdrawn), backlog/<title>.md (tracked); one line, up to 300 characters")
+    ar = sub.add_parser("archive", help="take a card you own out of the queue, keeping its text and history")
+    ar.add_argument("card", help="the card, e.g. decisions/Old choice.md")
+    ar.add_argument("--reason", help="why, one line (\"PR merged\")")
+    ar.add_argument("--sha", help="refuse unless the card still has this sha (default: its sha now)")
+    ar.add_argument("--as", dest="name", help="your session id or name (default: this Claude Code session); must be the card's owner")
     im = sub.add_parser("image", help="send an image for a card to the hub and print the Markdown line that shows it")
     im.add_argument("file", help="a PNG, JPEG, GIF or WebP file, up to 5 MB")
     im.add_argument("--alt", help="the image's text for screen readers and broken loads (default: the file name)")
@@ -2380,7 +2401,7 @@ def main() -> None:
     x.add_argument("--from", dest="src", help="the decision it generalizes, e.g. decision/build-box-split")
     a = ap.parse_args()
     {"status": cmd_status, "claim": cmd_claim, "release": cmd_release, "list": cmd_list, "doctor": cmd_doctor,
-     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "image": cmd_image,
+     "whoami": cmd_whoami, "join": cmd_join, "leave": cmd_leave, "finding": cmd_finding, "archive": cmd_archive, "image": cmd_image,
      "post": cmd_post, "send": cmd_send, "signal": cmd_signal, "inbox": cmd_inbox, "wait": cmd_wait, "pair": cmd_pair, "key": cmd_key, "ref": cmd_ref,
      "metrics": cmd_metrics, "settings": cmd_settings}[a.cmd](a, _root())
 
