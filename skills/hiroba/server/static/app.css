@@ -246,3 +246,5 @@ button.opt:disabled{cursor:default;opacity:.6}button.opt.sel:disabled{opacity:1}
 .flash{animation:flash 1.5s ease-out}
 @keyframes flash{0%,30%{outline:3px solid var(--acc);outline-offset:4px;background:rgba(9,105,218,.12)}100%{outline:3px solid transparent;outline-offset:4px}}
 @media (prefers-reduced-motion:reduce){.flash{animation:none;outline:3px solid var(--acc);outline-offset:4px}}
+
+.crumbs .arch{float:right}

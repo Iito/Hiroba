@@ -36,7 +36,7 @@ _pair_asked: dict = {}  # address -> when it last asked
 # changed, say). The review pages and approvals stay allowlist-only: an agent can't approve anything.
 AGENT_PATHS = {"/api/draft", "/api/status", "/api/claim", "/api/release", "/api/beat",
                "/api/message", "/api/inbox", "/api/board", "/api/wait", "/api/signal", "/api/session",
-               "/api/finding", "/api/image", "/api/summary"}
+               "/api/finding", "/api/archive", "/api/image", "/api/summary"}
 _dev_cache: tuple = (None, [])
 
 

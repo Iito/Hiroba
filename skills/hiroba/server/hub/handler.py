@@ -46,6 +46,7 @@ from hub.refs import (REL_RE, is_proposal, ref_index_text, ref_on, ref_parse, re
 from hub.drafts import (ITEM_ID, RESOLUTION_KINDS, STATUS_ORDER, TLDR, VERDICT_WORDS, check_ref, drafts, find_finding, fmt_choice, mention_map, parse, parse_choice,
                         parse_decision, parse_report, parse_findings, prod_go, rebuild, resolved_line, set_resolution, unanswered)
 from hub import logo
+from hub.archive import LinkedFolder, archive_card, open_findings, unarchive_card, unpicked_click
 from hub.settings import (logo_colour, card_type, clean_settings, feature, forget_days, lan_open, load_settings, pinfo, platform_table, save_settings,
                           settings_api)
 from hub.sessions import (BEAT_STATES, RESERVED_NAMES, SESSIONS, SID_RE, agent_name, board_api, sender_name)
@@ -879,6 +880,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.upload_image(body)
         if path == "/api/finding":
             return self.finding_resolution(body)
+        if path == "/api/archive":
+            return self.archive_req(body)
+        if path == "/api/unarchive":
+            return self.unarchive_req(body)
         if path in ("/api/ref/search", "/api/ref/get"):  # reads, sent as a body so words and ids stay out of URLs and logs
             return self.ref_read(path, body)
         if path.startswith("/api/ref/"):
@@ -1070,6 +1075,80 @@ class Handler(BaseHTTPRequestHandler):
         fin = find_finding(new, item)
         self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"],
                              "by": rec.get("name") or rec["id"]})
+
+    def archive_req(self, body: dict) -> None:
+        """Take a card out of the queue into .review/archive/. With `as` it is an agent (a key): only the card's
+        owner session, and not while a click on it is unread or a finding of it is open. Without `as` it is the
+        signed-in reviewer, who may archive any card. Either way the sha must be the file's."""
+        agent = body.get("as") is not None
+        if agent:
+            if not self.token_ok():
+                return
+            if not isinstance(body["as"], str) or not body["as"].strip():
+                return self.send(400, b"bad request: needs as (your session id or name)", "text/plain")
+        elif self.bearer() or not self.browser_ok():
+            return self.send(403, b"forbidden: an agent archives with as (its session id); else sign in as the reviewer", "text/plain")
+        if not isinstance(body.get("path"), str) or not isinstance(body.get("sha"), str):
+            return self.send(400, b"bad request: needs path and sha", "text/plain")
+        reason = " ".join(str(body.get("reason") or "").split())[:300]
+        rel, target = self.resolve(body["path"])
+        if (target is None or target.is_dir() or target.suffix.lower() != ".md" or len(rel.parts) < 2
+                or _has_link(rel)):
+            return self.send(404, b"not found: path must be an existing card", "text/plain")
+        name = rel.as_posix()
+        if self.card_sealed(rel):
+            return self.send(403, config.sealed_msg("card").encode(), "text/plain")
+        by = "you"
+        if agent:
+            rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False)
+            if rec is None:
+                return
+            scope = self.session_scope()
+            if scope is not None and refs.card_home(name) != scope.home:
+                return self.send(403, b"forbidden: another session owns this card; only its session archives it", "text/plain")
+            held = card_owners().get(name)
+            # Only the session that posted it: a claim or a `status --card` is something any session can set for itself.
+            if not held or held[1] != "posted":
+                return self.send(403, b"forbidden: no session posted this card; only the reviewer archives it", "text/plain")
+            if not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
+                return self.send(403, f"forbidden: {self.owner_label(held)} owns this card; only its session archives it".encode(), "text/plain")
+            by = rec.get("name") or rec["id"]
+        try:
+            snapshot(name, target.read_bytes())  # before LOCK, which snapshot takes itself
+        except FileNotFoundError:
+            return self.send(404, b"not found", "text/plain")
+        with LOCK:
+            try:
+                data = target.read_bytes()
+            except FileNotFoundError:
+                return self.send(404, b"not found", "text/plain")
+            if body["sha"] != sha(data):
+                return self.send(409, b"The card changed since you read it. Read it again first.", "text/plain")
+            if agent and unpicked_click(name):
+                return self.send(409, b"The card holds a click nobody has picked up yet. Read it first (board.py inbox or wait).", "text/plain")
+            if agent and card_type(rel.parts[0]) == "findings":
+                left = open_findings(name, data)
+                if left:
+                    return self.send(409, f"Findings still open: {', '.join(left)}. Close them first.".encode(), "text/plain")
+            try:
+                to = archive_card(name, data, reason, by)
+            except LinkedFolder as e:
+                return self.send(409, str(e).encode(), "text/plain")
+        self.send_json(200, {"path": name, "archived": to, "by": by})
+
+    def unarchive_req(self, body: dict) -> None:
+        """The reviewer's undo: the newest archived version of a card goes back to its place."""
+        if self.bearer() or not self.browser_ok():
+            return self.send(403, b"forbidden: only the signed-in reviewer brings a card back", "text/plain")
+        if not isinstance(body.get("path"), str):
+            return self.send(400, b"bad request: needs path", "text/plain")
+        rel, target = self.resolve(body["path"], missing_ok=True)
+        if target is None or target.suffix.lower() != ".md" or len(rel.parts) < 2 or _has_link(rel):
+            return self.send(404, b"not found", "text/plain")
+        if self.card_sealed(rel):
+            return self.send(403, config.sealed_msg("card").encode(), "text/plain")
+        why = unarchive_card(rel.as_posix())
+        return self.send(409, why.encode(), "text/plain") if why else self.send_json(200, {"path": rel.as_posix()})
 
     @staticmethod
     def may_overwrite(rel: str, scope, rec) -> bool:
@@ -2142,7 +2221,9 @@ class Handler(BaseHTTPRequestHandler):
         if vers or hist:
             ev = [(v["ts"], f"<b>v{n}</b> {'created' if n == 1 else 'revised'}") for n, v in enumerate(vers, 1)]
             ev += [(h["ts"], f"you: <b>{esc(h['item'] + ' · ' if h.get('item') else '')}{esc(h['action'])}</b> on v{vnum.get(h.get('sha'), '?')}" + (f" · {esc(h['note'])}" if h.get("note") else ""))
-                   for h in hist if h.get("action") != "edited"]
+                   for h in hist if h.get("action") not in ("edited", "archived", "unarchived")]
+            ev += [(h["ts"], f"{esc(h.get('by') or 'you')}: <b>{h['action']}</b>" + (f" · {esc(h['note'])}" if h.get("note") else ""))
+                   for h in hist if h.get("action") in ("archived", "unarchived")]
             ev += [(h["ts"], f"you edited the text (v{vnum.get(h.get('sha'), '?')})") for h in hist if h.get("action") == "edited"]
             ev.sort(key=lambda e: e[0], reverse=True)
             lines = "".join(f"<div>{esc(ts.replace('T', ' '))} · {txt}</div>" for ts, txt in ev[:30])
@@ -2150,7 +2231,8 @@ class Handler(BaseHTTPRequestHandler):
         reason = revised_banner + reason
         hist_html = diff_html + hist_html if feature("history") else ""
 
-        crumbs = f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a></div>" if platform else ""
+        crumbs = (f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a>"
+                  "<button class='sm arch' onclick='archiveCard()' title='Move to the archive; you can undo'>Archive</button></div>") if platform else ""
         dec = parse_decision(text) if platform == "decisions" else None
         if is_rep and parse_report(text)["questions"]["groups"]:  # only the Questions section gets buttons
             dec = parse_report(text)["questions"]

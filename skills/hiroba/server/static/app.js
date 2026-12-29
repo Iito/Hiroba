@@ -7,6 +7,17 @@ async function post(url, body){
   if(!r.ok){toast(await r.text());return false} return true;
 }
 function go(url){location.href = url || location.href}
+// Archive takes the card out of the queue; the page stays, offering the undo.
+async function archiveCard(){
+  if(!await post('/api/archive',{path:B.path,sha:B.sha})) return;
+  const box=document.createElement('div'); box.className='upd archived';
+  const undo=document.createElement('button'); undo.className='sm'; undo.textContent='Undo';
+  undo.onclick=async()=>{if(await post('/api/unarchive',{path:B.path})){toast('Restored');setTimeout(()=>go(),400)}};
+  box.append('Archived. ', undo);
+  document.querySelector('.crumbs').after(box);
+  document.querySelector('.crumbs .arch').disabled=true;
+  const bar=$('vbar'); if(bar) bar.remove();
+}
 async function reopen(){if(await post('/api/decision',{path:B.path,action:'reopened',note:'',sha:B.sha})){toast('Reopened');setTimeout(()=>go(),400)}}
 async function ack(){if(await post('/api/decision',{path:B.path,action:'dismissed',note:'',sha:B.sha})){toast('Done');setTimeout(()=>go(B.next||'/'),400)}}
 let asked = '';
