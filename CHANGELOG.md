@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **Only the session that posted a findings card can mark its findings** with `board.py finding`. A claim or a `status --card` used to be enough for a card nobody posted, and any session could mark such a card. A card written straight to disk is now marked by editing the file on the hub's machine.
+
 ## 0.25.0
 
 Spaces and a sealed reference store (both opt-in), card archive, and reference entries and email cards that read better. A hub with no `"spaces"` and no `"encryption"` in its config needs no setting changed. **Update the hub before the plugin:** `board.py card` and `board.py archive` need a 0.25.0 hub.
