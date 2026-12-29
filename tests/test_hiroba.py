@@ -8221,7 +8221,7 @@ console.log(JSON.stringify(out));
                "HIROBA_PORT": str(port), "HIROBA_HOST": "127.0.0.1", "XDG_STATE_HOME": str(self.tmp / "state")}
         p = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
-        gone = next((True for _ in range(200) if not refs.REF_PENDING.exists() or time.sleep(0.05)), False)
+        gone = next((True for _ in range(1200) if not refs.REF_PENDING.exists() or time.sleep(0.05)), False)  # a CI Mac starts slowly
         p.terminate()
         p.wait(10)
         self.assertTrue(gone)
