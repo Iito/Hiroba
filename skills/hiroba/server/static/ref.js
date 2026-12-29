@@ -35,5 +35,11 @@ document.addEventListener('DOMContentLoaded', () => {
   if(src && box && window.marked && window.platformRender){
     box.innerHTML = window.platformRender('markdown', src.textContent);
     box.classList.add('rendered');
+    // ```mermaid fences become diagrams, drawn as on a card (app.js renderMermaid)
+    box.querySelectorAll('pre > code.language-mermaid').forEach(c=>{
+      const d=document.createElement('div'); d.className='mermaid-diagram'; d.textContent=c.textContent;
+      c.parentNode.replaceWith(d);
+    });
+    if(window.renderMermaid) window.renderMermaid();
   }
 });
