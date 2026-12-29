@@ -1050,9 +1050,10 @@ class Handler(BaseHTTPRequestHandler):
     def finding_resolution(self, body: dict) -> None:
         """An agent's Fixed / Withdrawn / Tracked line under one finding of a findings/ card, written under the
         hub's lock so a remote session doesn't overwrite the file. The agent key opens it, not a reviewer
-        cookie: it is the agent's word. `as` (a session id or name) says who wrote it: only the card's owner
-        session may (any session, when the card has no owner), and the writer is recorded in
-        .review/findings.jsonl for the page's "Fixed per <writer>". The finding's sha doesn't change."""
+        cookie: it is the agent's word. `as` (a session id or name) says who wrote it: only the session that
+        posted the card may (a claim or a status --card is anyone's to set, so neither counts), and the writer
+        is recorded in .review/findings.jsonl for the page's "Fixed per <writer>". The finding's sha doesn't
+        change."""
         if not self.token_ok():
             return
         kind, item, ref = body.get("kind"), body.get("item"), check_ref(body.get("ref"))
@@ -1076,8 +1077,10 @@ class Handler(BaseHTTPRequestHandler):
             # of another space holding the card is told, before the card is read (so no item id comes back either).
             return self.send(403, b"forbidden: another session owns this card; only its session marks its findings", "text/plain")
         held = card_owners().get(rel.as_posix())
-        if held and not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
-            return self.send(403, f"forbidden: {self.owner_label(held)} owns this card; only its session marks its findings".encode(), "text/plain")
+        if not held or held[1] != "posted":
+            return self.send(403, b"forbidden: no session posted this card, so only an edit of the file on the hub's machine marks its findings", "text/plain")
+        if not (held[2] in ids.ids_of(ROOT, rec) if held[2] else held[0] in ids.names_of(rec)):
+            return self.send(403, f"forbidden: {self.owner_label(held)} posted this card; only its session marks its findings".encode(), "text/plain")
         with LOCK:
             text = target.read_bytes().decode("utf-8", errors="replace")
             new = set_resolution(text, item, kind, ref)
