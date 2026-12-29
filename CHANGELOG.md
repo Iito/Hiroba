@@ -4,7 +4,17 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## 0.25.0, next beta (on `dev/0.25.0`, not released)
+## 0.25.0
+
+Spaces and a sealed reference store (both opt-in), card archive, and reference entries and email cards that read better. A hub with no `"spaces"` and no `"encryption"` in its config needs no setting changed. **Update the hub before the plugin:** `board.py card` and `board.py archive` need a 0.25.0 hub.
+
+The sections below, with the three beta sections, are all part of 0.25.0.
+
+**Use a Claude Code newer than 2.1.332** if your hub is on another machine over HTTPS and your key is of a space other than personal, or marked `https_only`. 2.1.332 and older follow a redirect even when the plugin asks them not to, so a redirect from your hub or its proxy could take the key elsewhere. The hub itself never redirects. Checked on 2.1.358.
+
+### Email cards
+- An email card previews as Gmail, Outlook or Apple Mail, picked by a switcher the browser remembers. Plain-text cards only.
+- An email card has an Email button, which opens the mail app with the address and subject, and Copy body, which copies the text without the Subject line. Copying the whole card made iOS paste it as one percent-encoded link.
 
 ### Archive a card (#23)
 - `board.py archive <card>` and `POST /api/archive` move a card to `.review/archive/`, text and click history kept: the owner session, or the reviewer from the card page, which offers an undo. An agent cannot archive a card with an unread click or open findings.
@@ -18,7 +28,7 @@ and `hosts/pi/package.json`.
 ### 0.24.0 merged in
 - Everything in 0.24.0 below is part of 0.25.0. Where its agent keys meet spaces: this machine's own key (`personal`'s) lives in the OS secret store, found as 0.24.0 finds it; a key of another space stays under `space_keys` in config.json, where `board.py pair --space` writes it (`--key-file` is for the machine's own key only). board.py, the hooks, the wake module and the Pi extension send a key from `space_keys` to the hub on their own machine only once it proved it holds the local agent key, as they do the local key; otherwise nothing is sent and they say why. `board.py doctor` checks the key those commands send.
 
-## 0.25.0-beta.3 (on `dev/0.25.0`, not released)
+## 0.25.0-beta.3
 
 Encryption at rest for the reference store. Opt-in like the rest of 0.25.0: a hub with no `"encryption"` block and no space marked `"encrypted"` needs nothing from pip and behaves as in beta.2. The `"encrypted": true` refusal of beta.2 is gone.
 
@@ -48,7 +58,7 @@ Encryption at rest for the reference store. Opt-in like the rest of 0.25.0: a hu
 - Clicks queued while a space was locked are written at start even when the `"encryption"` block has been removed.
 - The Pi extension's package.json is valid JSON again.
 
-## 0.25.0-beta.2 (on `dev/0.25.0`, not released)
+## 0.25.0-beta.2
 
 Spaces, without encryption yet. Everything here is opt-in: a hub with no `"spaces"` in its config answers byte for byte as before, except that a card name with a control character is now refused.
 
@@ -70,7 +80,7 @@ Spaces, without encryption yet. Everything here is opt-in: a hub with no `"space
 - On a hub with spaces, the board, the session pages and the Inbox are the reviewer's, and `board.py` on the hub's own machine goes through the hub's API.
 - Known residual: message numbers and inbox cursors are shared, so a personal key can tell that activity happened elsewhere, never what or where.
 
-## 0.25.0-beta.1 (on `dev/0.25.0`, not released)
+## 0.25.0-beta.1
 
 The first beta of 0.25.0, which will bring spaces (work and personal) and an encrypted reference store. This beta closes two leaks first. The version files stay at the last release until 0.25.0: the installer reads only plain `X.Y.Z` versions.
 
