@@ -19,7 +19,7 @@ from hub.config import REVIEW
 # main it fetched itself, so a request can't name arbitrary code.
 
 UPDATE_DIR = REVIEW / "update"
-UPDATE_ACTIONS = ("check", "apply", "rollback", "branches", "copy", "channel")
+UPDATE_ACTIONS = ("check", "apply", "rollback", "branches", "copy", "channel", "test")
 # The branch channel (a dev hub): the branch name goes into request.json, which the host updater reads. It checks
 # the name again and asks git; this is the same pattern, so a name that can't pass there is never written here.
 BRANCH_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,99}")
@@ -96,6 +96,11 @@ def offered_branches(st: dict) -> list:
     return out
 
 
+def test_allowed(st: dict, dev: bool) -> bool:
+    """Whether "Run tests" is offered: on a dev hub whose host updater says it can (status "tests_available")."""
+    return dev and st.get("tests_available") is True
+
+
 def channel_branch(st: dict) -> str:
     b = st.get("branch")
     return b if valid_branch(b) else ""
@@ -151,7 +156,7 @@ def status_view(st: dict) -> dict:
             if isinstance(d.get("fast_forward"), bool):
                 v["fast_forward"] = d["fast_forward"]
         out[k] = v
-    for k in ("allow_channels", "branches", "hidden_branches", "copy_available"):
+    for k in ("allow_channels", "branches", "hidden_branches", "copy_available", "tests_available"):
         if k in st:
             out[k] = st[k]
     out["branch_prefix"] = branch_prefix(st)

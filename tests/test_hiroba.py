@@ -6351,6 +6351,24 @@ class HirobaTest(unittest.TestCase):
         self.assertEqual(post({"passcode": "correct horse"}), 409)
         self.assertEqual(self.call("POST", "/api/update/branches", {}, ip="10.0.0.5", headers=cookie)[0], 409)
 
+    def test_running_the_tests_is_for_a_dev_hub_and_needs_the_passcode(self):
+        d = self.branch_ready()
+        cookie = self.reviewer()
+        post = lambda body: self.call("POST", "/api/update/test", body, ip="10.0.0.5", headers=cookie)[0]
+        page = lambda: self.call("GET", "/settings/version", ip="10.0.0.5", headers=cookie)[1]
+        self.assertEqual(post({"passcode": "correct horse"}), 409)  # not a dev hub
+        self.s.config.DEV = True
+        self.assertEqual(post({"passcode": "correct horse"}), 409)  # an older updater that can't
+        self.assertNotIn(">Run tests</button>", page())
+        self.branch_ready(tests_available=True)
+        self.assertIn(">Run tests</button>", page())
+        self.assertEqual(post({}), 401)
+        self.assertEqual(self.call("POST", "/api/update/test", {"passcode": "correct horse"}, ip="10.0.0.5")[0], 401)
+        self.assertFalse((d / "request.json").exists())
+        self.assertEqual(post({"passcode": "correct horse"}), 202)
+        self.assertEqual(json.loads((d / "request.json").read_text())["action"], "test")
+        self.assertEqual(json.loads((d / "status.json").read_text())["state"], "queued")
+
     def test_branch_requests_are_refused_on_a_hub_that_follows_releases(self):
         d = self.updater_ready(track="releases")
         cookie = self.reviewer()

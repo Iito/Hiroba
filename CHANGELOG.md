@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **A dev hub can run the tests on demand.** Settings → Hub version → **Run tests** tests the commit the hub runs and switches nothing. It names what failed, also when only the first of the two runs did. It needs the updater from this release on the server, and shows up after the dev hub's next update or branch listing.
+
 ## 0.25.0
 
 Spaces and a sealed reference store (both opt-in), card archive, and reference entries and email cards that read better. A hub with no `"spaces"` and no `"encryption"` in its config needs no setting changed. **Update the hub before the plugin:** `board.py card` and `board.py archive` need a 0.25.0 hub.
