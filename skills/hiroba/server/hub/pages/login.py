@@ -10,6 +10,7 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
     """pk_host: the passkey host name this request came in on (if any); https: whether it came over HTTPS;
     plain_public: plain HTTP from the internet, where no passcode box is shown (the hub would refuse it anyway, but
     only after it had crossed in the clear)."""
+    menu = required and signed_in  # anyone else opening /login may not read the cards
     if not required:
         body = ("<h1>Sign in</h1><div class='empty'>No reviewer passcode is set, so only the hub's own machine can open "
                 "these pages. Set one on the server: <code>python3 serve.py set-passcode</code> (in the container: "
@@ -31,7 +32,7 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
                 pk = f"<div class='meta'>Open the sign-in page on {where} to use a passkey.</div>"
             return page("Sign in", "<h1>Sign in</h1><div class='meta'>Passcode sign-in is off: this inbox takes a passkey only. "
                         f"{esc(PASSCODE_BACK)}</div>{pk}{_js('passkey.js')}<script>const pkb=document.getElementById('pkb');"
-                        "if(pkb)pkb.onclick=()=>pkLogin(document.getElementById('lm'))</script>", active="", banner=False)
+                        "if(pkb)pkb.onclick=()=>pkLogin(document.getElementById('lm'))</script>", active="", banner=False, menu=False)
         if pk_host and https and passkeys(pk_host):
             pk = ("<button id='pkb' style='margin:14px 0 4px'>Sign in with a passkey</button>"
                   "<div class='meta'>Or use the passcode:</div>")
@@ -52,4 +53,4 @@ def login_page(signed_in: bool, required: bool, pk_host: str = "", https: bool =
             "if(r.ok){location.href=pkNext()}else{lm.textContent=await r.text();"
             "document.getElementById('pc').value=''}}</script>"
         )
-    return page("Sign in", body, active="", banner=False)
+    return page("Sign in", body, active="", banner=False, menu=menu)

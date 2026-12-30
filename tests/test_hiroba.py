@@ -249,6 +249,14 @@ class HirobaTest(unittest.TestCase):
     def log(self):
         return [json.loads(l) for l in (self.tmp / ".review" / "decisions.jsonl").read_text().splitlines()]
 
+    def test_the_sign_in_page_shows_a_signed_out_visitor_no_menu_counts_or_card_names(self):
+        cookie = self.signed_in()
+        out = self.call("GET", "/login", ip="10.0.0.5")[1]
+        self.assertIn("id='pc'", out)
+        for leak in ("<aside", "class='pill", "href='/decisions'", "href='/slack'"):
+            self.assertNotIn(leak, out, leak)
+        self.assertIn("<aside", self.call("GET", "/login", ip="10.0.0.5", headers=cookie)[1])  # signed in: the menu stays
+
     def test_another_machine_gets_in_with_a_key_or_a_sign_in_never_by_its_address(self):
         self.assertEqual(self.call("GET", "/")[0], 200)  # this machine, no passcode: the one-machine setup
         # Another machine with neither: a page sends it to sign in, keeping where it was going; an API answers 401.
