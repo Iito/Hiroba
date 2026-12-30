@@ -249,6 +249,14 @@ class HirobaTest(unittest.TestCase):
     def log(self):
         return [json.loads(l) for l in (self.tmp / ".review" / "decisions.jsonl").read_text().splitlines()]
 
+    def test_the_sign_in_page_shows_a_signed_out_visitor_no_menu_counts_or_card_names(self):
+        cookie = self.signed_in()
+        out = self.call("GET", "/login", ip="10.0.0.5")[1]
+        self.assertIn("id='pc'", out)
+        for leak in ("<aside", "class='pill", "href='/decisions'", "href='/slack'"):
+            self.assertNotIn(leak, out, leak)
+        self.assertIn("<aside", self.call("GET", "/login", ip="10.0.0.5", headers=cookie)[1])  # signed in: the menu stays
+
     def test_another_machine_gets_in_with_a_key_or_a_sign_in_never_by_its_address(self):
         self.assertEqual(self.call("GET", "/")[0], 200)  # this machine, no passcode: the one-machine setup
         # Another machine with neither: a page sends it to sign in, keeping where it was going; an API answers 401.
@@ -9512,7 +9520,7 @@ console.log(JSON.stringify(out));
         self.assertEqual(code, 201, d)
         code, out = P("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x", "as": "p-sess"})
         self.assertEqual((code, out), (403, "forbidden: another session owns this card; only its session marks its findings"))
-        self.assertIn("zq-canary-sess owns", W("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x",
+        self.assertIn("zq-canary-sess posted", W("POST", "/api/finding", {"path": d["path"], "item": "F1", "kind": "fixed", "ref": "x",
                                                                          "as": "zq-canary-two"})[1])
         # A card is its poster's space's for good, and only that space overwrites it.
         busy = (409, "a draft with that title already exists")
@@ -9789,7 +9797,7 @@ console.log(JSON.stringify(out));
         no = (403, "forbidden: another session owns this card; only its session marks its findings")
         fin = "Destination: x\n\n### F1. Something\n\nSeverity: high\nDetail.\n"
         # A findings card work posted without naming a session, and one written straight into the folder (card_space,
-        # acme-work here): personal marks neither, and learns no item id; work marks both.
+        # acme-work here): personal marks neither, and learns no item id; no session posted them, so work marks neither.
         code, d = W("POST", "/api/draft", {"platform": "findings", "title": "acme findings", "content": fin})
         self.assertEqual(code, 201, d)
         (self.tmp / "findings" / "on-disk.md").write_text(fin)
@@ -9799,7 +9807,8 @@ console.log(JSON.stringify(out));
                 self.assertEqual(P("POST", "/api/finding", {"path": rel, "item": item, "kind": "withdrawn", "ref": "no", "as": "p-sess"}),
                                  no, (rel, item))
             self.assertEqual((self.tmp / rel).read_text(), before)
-            self.assertEqual(W("POST", "/api/finding", {"path": rel, "item": "F1", "kind": "fixed", "ref": "done", "as": "zqcv"})[0], 200)
+            self.assertEqual(W("POST", "/api/finding", {"path": rel, "item": "F1", "kind": "fixed", "ref": "done", "as": "zqcv"}),
+                             (403, "forbidden: no session posted this card, so only an edit of the file on the hub's machine marks its findings"))
         # With card_space personal, a card on disk is personal's to write, whatever work claims (no oracle): both answer
         # alike. Work's claim still lifts the card's clicks to work (the promotion), never down.
         self.s.config.SPACES_CONF["card_space"] = "personal"
@@ -13862,10 +13871,18 @@ console.log(JSON.stringify(out));
         self.assertIn("<span class='dot tracking'>", side)  # the sidebar lists the cards with their status
         self.assertIn("<span class='dot closed'>", side)
 
+    def posted_by(self, rel, sid, name="fixer"):
+        """Record `sid` as the session that posted a card a test wrote to disk."""
+        from hub.store import load_owners, set_owner
+        if rel not in load_owners():
+            set_owner(rel, name, "", sid)
+
     def resolve_finding(self, rel, item="F2", kind="fixed", ref="commit abc123", **body):
         self.s.config.TOKEN = "secret-abc"
         if "as" not in body:
-            body["as"] = self.hub_id("s-fixer", "fixer")  # a session of its own: the cards in these tests have no owner
+            body["as"] = self.hub_id("s-fixer", "fixer")  # a session of its own
+        if isinstance(rel, str) and rel.startswith("findings/"):
+            self.posted_by(rel, body["as"])
         return self.agent("POST", "/api/finding", {"path": rel, "item": item, "kind": kind, "ref": ref, **body})
 
     def test_api_finding_writes_the_resolution_line_and_keeps_the_verdict(self):
@@ -13909,6 +13926,7 @@ console.log(JSON.stringify(out));
         cookie = self.signed_in()
         self.s.config.TOKEN = "secret-abc"
         body = {"path": rel, "item": "F2", "kind": "fixed", "ref": "x", "as": self.hub_id("s-fixer", "fixer")}
+        self.posted_by(rel, body["as"])
         self.assertEqual(self.call("POST", "/api/finding", body, ip="10.0.0.5")[0], 401)
         self.assertEqual(self.call("POST", "/api/finding", body, ip="10.0.0.5", headers=cookie)[0], 401)  # the reviewer's cookie isn't a key
         self.assertEqual(self.call("POST", "/api/finding", body, headers={**cookie, **self.PAGE_FETCH})[0], 401)  # nor here
@@ -14246,15 +14264,19 @@ console.log(JSON.stringify(out));
         # The owner by name works, and a rename keeps the credit to the id.
         self.assertEqual(self.agent("POST", "/api/finding", {**body, "item": "F3", "kind": "tracked", "ref": "backlog/x.md", "as": "alpha"})[0], 200)
         self.assertIn("Tracked: <a href='/backlog/x.md'>", self.page_of(rel))
-        # An unowned card takes any known session, and the page names it; a hand-written line has no writer.
+        # A card no session posted takes no one's line, not even the session that claims it or names it in its status:
+        # both are anyone's to set. A hand-written line has no writer.
         free = self.put("findings/Free.md", "### F1. a\n### F2. b\n**Fixed:** by hand\n")
-        self.assertEqual(self.agent("POST", "/api/finding", {"path": free, "item": "F1", "kind": "fixed", "ref": "pr 9", "as": b})[0], 200)
-        page = self.page_of(free)
-        self.assertIn("Fixed per beta: pr 9", page)
-        self.assertIn("Fixed per the agent: by hand", page)
-        # A later line by another writer for the same text is the one shown.
-        self.assertEqual(self.agent("POST", "/api/finding", {"path": free, "item": "F1", "kind": "fixed", "ref": "pr 9", "as": a})[0], 200)
-        self.assertIn("Fixed per alpha: pr 9", self.page_of(free))
+        ask = {"path": free, "item": "F1", "kind": "fixed", "ref": "pr 9", "as": b}
+        code, out = self.agent("POST", "/api/finding", ask)
+        self.assertEqual(code, 403)
+        self.assertIn("no session posted", out)
+        self.assertEqual(self.agent("POST", "/api/claim", {"as": b, "card": free})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/finding", ask)[0], 403)
+        self.assertEqual(self.agent("POST", "/api/status", {"as": a, "card": free})[0], 200)
+        self.assertEqual(self.agent("POST", "/api/finding", {**ask, "as": a})[0], 403)
+        self.assertEqual((self.tmp / free).read_text(), "### F1. a\n### F2. b\n**Fixed:** by hand\n")
+        self.assertIn("Fixed per the agent: by hand", self.page_of(free))
 
     def test_api_finding_refuses_a_symbolic_link(self):
         outside = self.tmp.parent / (self.tmp.name + "-outside.md")

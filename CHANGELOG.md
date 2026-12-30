@@ -7,6 +7,8 @@ and `hosts/pi/package.json`.
 ## Unreleased
 
 - **A dev hub can run the tests on demand.** Settings → Hub version → **Run tests** tests the commit the hub runs and switches nothing. It names what failed, also when only the first of the two runs did. It needs the updater from this release on the server, and shows up after the dev hub's next update or branch listing.
+- **Only the session that posted a findings card can mark its findings** with `board.py finding`. A claim or a `status --card` used to be enough for a card nobody posted, and any session could mark such a card. A card written straight to disk is now marked by editing the file on the hub's machine.
+- **The sign-in page no longer shows the side menu to a signed-out visitor.** It listed the Inbox and each platform with its pending count.
 
 ## 0.25.0
 
