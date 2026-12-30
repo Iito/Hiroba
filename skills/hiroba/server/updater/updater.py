@@ -13,7 +13,8 @@ The hub's Settings page writes <drafts>/.review/update/request.json; a systemd p
 
 With HIROBA_TRACK=branch (a dev hub, tried beside the real one) the requests are different: `branches`
 lists the repo's branches, `apply` with a branch and its sha deploys that branch's tip after the tests,
-and `copy` refreshes the cards from the real hub's folder (HIROBA_COPY_FROM, read only). A branch name
+`copy` refreshes the cards from the real hub's folder (HIROBA_COPY_FROM, read only), and `test` (any dev hub)
+runs the tests on the running commit without switching anything. A branch name
 comes from a file the dev hub can write, so it is validated here and never trusted (see valid_branch).
 
 After a switch or a rollback it runs the NEWLY deployed copy of this script once with --refresh, so
@@ -139,11 +140,16 @@ def read_file(name: str) -> str | None:
         return f.read(1_000_000)
 
 
+def is_dev() -> bool:
+    return HUB["dev"] if HUB is not None else TRACK == "branch"
+
+
 def save() -> None:
     status["updated"] = int(time.time())
     status.update(channel=TRACK, allow_channels=list(ALLOWED),
                   copy_available=bool(COPY_FROM) and (HUB is not None or TRACK == "branch"),
-                  hidden_branches=sorted(SKIP_BRANCHES), branch_prefix=BRANCH_PREFIX)
+                  hidden_branches=sorted(SKIP_BRANCHES), branch_prefix=BRANCH_PREFIX,
+                  tests_available=is_dev())
     if HUB is not None:
         status.update(hub=HUB_NAME, host_updater=HOST_VERSION)
     tmp = f".status.{os.getpid()}.tmp"
@@ -176,7 +182,9 @@ def run(cmd: list, cwd: Path | None = None, timeout: int = 600, check: bool = Tr
     for line in out.splitlines()[-30:]:
         log("  " + line)
     if check and r.returncode:
-        raise RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed ({r.returncode})")
+        err = RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed ({r.returncode})")
+        err.output = r.stdout + "\n" + r.stderr
+        raise err
     return r.stdout.strip()
 
 
@@ -999,7 +1007,16 @@ def tests_for(tree: Path) -> list:
     return found or TESTS
 
 
-def test(tip: str) -> None:
+def failed_tests(err: Exception) -> str:
+    """The names on unittest's FAIL: and ERROR: lines in a failed run's output, at most five of them ("" if none)."""
+    names = list(dict.fromkeys(re.findall(r"^(?:FAIL|ERROR): (\w+)", getattr(err, "output", ""), re.M)))
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(names[:5]) + more
+
+
+def test(tip: str) -> str | None:
+    """Run the tests for `tip`; a second run rules out a one-off. Returns None when the first run passed, else what
+    failed in it (maybe ""). Raises when both runs fail."""
     step("testing", f"running the tests for {tip[:7]} in a throwaway container")
     with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
         tree = Path(tmp) / "src"
@@ -1018,10 +1035,27 @@ def test(tip: str) -> None:
                "-w", "/src", TEST_IMAGE, *runner]
         try:
             run(cmd, timeout=1800)
-        except RuntimeError:
+        except RuntimeError as first:
             # One retry: a timing-sensitive test can fail once on a busy Pi. A real break fails twice.
             log("tests failed; running them once more to rule out a one-off")
             run(cmd, timeout=1800)
+            return failed_tests(first)
+    return None
+
+
+def run_tests_now() -> None:
+    """A dev hub's `test` request: the tests for what runs, and nothing is switched. Nothing in the request is used."""
+    guard()
+    sha = deployed(DEPLOY)
+    if not sha:
+        raise RuntimeError("nothing is recorded as running, so there is nothing to test")
+    try:
+        once = test(sha)
+    except RuntimeError as e:
+        names = failed_tests(e)
+        raise RuntimeError(f"tests failed for {sha[:7]}: {names}" if names else str(e)) from None
+    flaky = "" if once is None else f", but the first run failed: {once or 'see the log'}"
+    step("done", f"tests passed for {sha[:7]}{flaky}")
 
 
 def apply(want: str, allow_non_ff: bool = False) -> None:
@@ -1382,8 +1416,8 @@ def main() -> None:
                        "channel": lambda: change_channel(req.get("channel"))}
             if TRACK == "branch":
                 actions.update(branches=lambda: check_branches())
-            if (HUB["dev"] if HUB is not None else TRACK == "branch"):
-                actions.update(copy=copy_cards)
+            if is_dev():
+                actions.update(copy=copy_cards, test=run_tests_now)
             if HUB is None:
                 actions.pop("channel")
             actions.get(req.get("action"), lambda: step("failed", "unknown request"))()

@@ -855,6 +855,28 @@ class BranchTrackTest(UpdaterTest):
         self.assertNotIn("run --rm", log)  # no tests for a copy
         self.assertEqual((self.prod / "card.md").read_text(), "newer prod card\n")
 
+    def test_run_tests_on_demand_tests_what_runs_and_switches_nothing(self):
+        fx = self.branch("dev/x")
+        self.ask_b("apply", "dev/x", fx)
+        (self.t / "docker.log").unlink()
+        st = self.ask_b("test", sha="f" * 40)  # nothing in the request picks what is tested
+        self.assertEqual((st["state"], st["message"]), ("done", f"tests passed for {fx[:7]}"), st.get("log"))
+        self.assertTrue(st["tests_available"])
+        log = self.docker_log()
+        self.assertEqual(log.count("run --rm --network none"), 1)
+        self.assertNotIn("compose", log)
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+
+    def test_run_tests_on_demand_reports_a_failure_and_a_one_off(self):
+        fx = self.branch("dev/x")
+        self.ask_b("apply", "dev/x", fx)
+        (self.fake / "flaky").write_text("")
+        st = self.ask_b("test")
+        self.assertEqual((st["state"], st["message"]), ("done", f"tests passed for {fx[:7]}, but the first run failed: see the log"))
+        (self.fake / "fail-tests").write_text("")
+        self.assertEqual(self.ask_b("test")["state"], "failed")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+
     def test_the_copy_refuses_a_source_that_overlaps_the_dev_folder(self):
         (self.t / "drafts" / "keep.md").write_text("mine\n")
         for src in (self.t / "drafts", self.t, self.t / "drafts" / ".review"):
@@ -1384,6 +1406,12 @@ class HubModeTest(UpdaterTest):
         st = self.ask_hub("copy")
         self.assertEqual(st["state"], "failed")
         self.assertFalse(st["copy_available"])
+
+    def test_tests_on_demand_are_unknown_on_a_real_hub(self):
+        st = self.ask_hub("test")
+        self.assertEqual(st["message"], "unknown request")
+        self.assertFalse(st["tests_available"])
+        self.assertNotIn("run --rm", self.docker_log() if (self.t / "docker.log").exists() else "")
 
     # -- package 3: the channel
     def test_a_channel_outside_allow_channels_is_refused_and_releases_never_is(self):

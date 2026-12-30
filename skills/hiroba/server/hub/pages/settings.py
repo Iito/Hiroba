@@ -14,7 +14,7 @@ from hub.pairing import load_devices, pending_pairs
 from hub.push import push_subs
 from hub.reviewer import PASSCODE_BACK, _login_seen, passcode_login_allowed, passkeys, reviewer_required, reviewer_sessions
 from hub.settings import FEATURES, FORGET_RANGE, TONES, exposure, lan_open, load_settings
-from hub.update import (CHANNEL_NAMES, allowed_channels, branch_prefix, channel_branch, copy_allowed, in_container, offered_branches, status_view, update_busy,
+from hub.update import (CHANNEL_NAMES, allowed_channels, branch_prefix, channel_branch, copy_allowed, in_container, offered_branches, status_view, test_allowed, update_busy,
                         update_channel, update_status, valid_branch)
 from hub import logo
 from hub.pages.base import _asset, _css, _js, ago, esc, page
@@ -189,13 +189,17 @@ def update_html() -> str:
         btns += "<button class='sm' onclick=\"updAct('check')\">Check for updates</button>"
     if copy_allowed(st, config.DEV):
         btns += "<button class='sm' onclick=\"updShow('copy','','Copy the cards from prod again')\">Copy prod's cards again</button>"
+    testing = ""
+    if test_allowed(st, config.DEV):
+        btns += "<button class='sm' onclick=\"updShow('test','','Run the tests on what runs now')\">Run tests</button>"
+        testing = " So does running the tests, which can take half an hour and changes nothing."
     if prev.get("sha"):
         lbl = esc(_ver_label(prev))
         btns += f"<button class='sm' onclick=\"updShow('rollback','','Roll back to {lbl}')\">Roll back to {lbl}</button>"
     acts_hidden = " style='display:none'" if busy else ""
     rows += (f"<div class='row2' id='upacts'{acts_hidden}><div class='t'>"
              f"<div class='inl' style='margin-top:0'>{btns}</div>"
-             f"<span class='hint'>Updating, rolling back or changing channel asks for the passcode{' or a passkey' if pk else ''} again.</span>"
+             f"<span class='hint'>Updating, rolling back or changing channel asks for the passcode{' or a passkey' if pk else ''} again.{testing}</span>"
              "<div id='upm' class='meta'></div></div></div>")
     # Live progress, seeded server-side so a reload mid-update (or a second tab) shows real state at once.
     seed = esc(st.get("state") or "") + ((" — " + esc(st.get("message"))) if st.get("message") else "")
