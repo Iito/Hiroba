@@ -877,6 +877,28 @@ class BranchTrackTest(UpdaterTest):
         self.assertEqual(self.ask_b("test")["state"], "failed")
         self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
 
+    def test_the_tests_never_read_a_host_file_through_the_branch(self):
+        secret = self.t / "host-secret"
+        secret.write_text("tests/hunter2.py\nhunter2\n")
+        for i, rel in enumerate(("updater/tests.txt", "container/Dockerfile.test", "updater")):
+            self.g("checkout", "-q", "-B", f"dev/link{i}", "main")
+            path = self.work / SUB / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                shutil.rmtree(path)
+            path.unlink(missing_ok=True)
+            path.symlink_to(secret)
+            sha = self.commit(f"link {i}")
+            self.g("push", "-q", "origin", f"dev/link{i}")
+            self.g("checkout", "-q", "main")
+            (self.deploy / ".deployed").write_text(sha + "\n")
+            (self.t / "src").exists() and subprocess.run(["git", "-C", str(self.t / "src"), "fetch", "-q", "origin"], check=True)
+            st = self.ask_b("test")
+            self.assertEqual(st["state"], "failed", (rel, st.get("log")))
+            self.assertIn("symbolic link", st["message"])
+            self.assertNotIn("hunter2", json.dumps(st))
+            self.assertNotIn("build -q", self.docker_log() if (self.t / "docker.log").exists() else "")
+
     def test_the_copy_refuses_a_source_that_overlaps_the_dev_folder(self):
         (self.t / "drafts" / "keep.md").write_text("mine\n")
         for src in (self.t / "drafts", self.t, self.t / "drafts" / ".review"):

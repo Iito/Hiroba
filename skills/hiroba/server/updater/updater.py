@@ -996,14 +996,25 @@ def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
     run(["rsync", "-a", "--checksum", "--delete", "--exclude", "__pycache__", *excl, f"{src}/", f"{dst}/"])
 
 
+def plain(tree: Path, rel: str) -> Path:
+    """tree/rel, refused when it or a folder above it is a link: the host reads these files from code that isn't
+    trusted, and a link would make it read one of its own."""
+    path = tree / rel
+    if os.path.realpath(path) != os.path.join(os.path.realpath(tree), os.path.normpath(rel)):
+        raise RuntimeError(f"refusing to run the tests: {rel} is, or is under, a symbolic link")
+    return path
+
+
 def tests_for(tree: Path) -> list:
     """The tests to run for the tree about to be deployed: its updater/tests.txt (one path per line, # for
     comments), else the built-in list. This script is the deployed (old) copy, so the new version names its own."""
     try:
-        lines = (tree / SUB / "updater" / "tests.txt").read_text().splitlines()
+        lines = plain(tree, f"{SUB}/updater/tests.txt").read_text().splitlines()
     except OSError:
         return TESTS
     found = [l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    if not all(re.fullmatch(r"tests/\w+\.py", t) for t in found):  # they end up on a command line and in the log
+        raise RuntimeError("refusing to run the tests: updater/tests.txt may only name tests/<name>.py files")
     return found or TESTS
 
 
@@ -1023,10 +1034,11 @@ def test(tip: str) -> str | None:
         tree.mkdir()
         arch = subprocess.run(["git", "-C", str(SRC), "archive", tip], capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
-        with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
-            run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
-                timeout=1200)
         mods = [t.replace("/", ".")[:-3] for t in tests_for(tree)]
+        dockerfile = plain(tree, f"{SUB}/container/Dockerfile.test")
+        with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
+            run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", dockerfile, tree / SUB / "container"],
+                timeout=1200)
         # A tree with tests/run.py (0.23.0 on) runs them several at a time, one worker per CPU, from bytecode compiled
         # once outside the tree; an older tree, one at a time. The runner is the tree's own, like its tests: it runs in
         # the same throwaway container with no network.
