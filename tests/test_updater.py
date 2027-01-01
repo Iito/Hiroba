@@ -1868,6 +1868,147 @@ class HubModeTest(UpdaterTest):
     for _n in [n for n in dir(UpdaterTest) if n.startswith("test_")]:
         locals()[_n] = None
 
+    # -- a dev hub using its branch's updater
+    def key(self, name):
+        k = self.t / name
+        if not k.exists():
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", name, "-f", str(k)], check=True)
+        return k
+
+    def list_maintainer(self, name="alice"):
+        f = self.cfgdir / "maintainers"
+        f.write_text(f"{name}@example.org " + Path(f"{self.key(name)}.pub").read_text())
+        f.chmod(0o600)
+
+    def dev_hub(self):
+        """A dev hub on the Branch channel, with the released updater installed on the host."""
+        self.release("v2", "v0.2.0")
+        self.write_cfg(dev=True)
+        share = self.t / ".local" / "share" / "hiroba-updater"
+        share.mkdir(parents=True)
+        shutil.copy(UPDATER, share / "updater.py")
+        self.go_to("branch")
+        self.copy_dir = share / "dev" / "default"
+        self.host_updater = share / "updater.py"
+
+    def updater_branch(self, signed_by=None, tag_by=None, body=None):
+        mark = 'status["updated"] = int(time.time())'
+        body = body or UPDATER.read_text().replace(mark, mark + '\n    status["ran"] = "the branch" if DEV_COPY else "the host"', 1)
+        self.g("checkout", "-q", "-B", "dev/up")
+        self.commit("up", body)
+        if signed_by:
+            self.g("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key(signed_by)}", "commit", "-q", "--amend", "--no-edit", "-S")
+        sha = self.g("rev-parse", "HEAD")
+        self.g("push", "-q", "-f", "origin", "dev/up:refs/heads/dev/up")
+        if tag_by:
+            self.g("-c", "gpg.format=ssh", "-c", f"user.signingkey={self.key(tag_by)}", "tag", "-s", "-m", "ok", "ok-up")
+            self.g("push", "-q", "origin", "ok-up")
+        self.g("checkout", "-q", "main")
+        return sha
+
+    def deploy_up(self, sha, tick=True):
+        return self.ask_hub("apply", branch="dev/up", sha=sha, **({"dev_updater": True} if tick else {}))
+
+    def test_a_signed_branch_updater_runs_the_dev_hubs_requests_until_a_deploy_without_it(self):
+        self.dev_hub()
+        self.list_maintainer()
+        sha = self.updater_branch(signed_by="alice")
+        st = self.ask_hub("branches")
+        self.assertEqual([b["updater"] for b in st["branches"]], [True], st.get("log"))
+        self.assertTrue(st["dev_updater_ready"])
+        st = self.deploy_up(sha)
+        self.assertEqual((st["state"], st["dev_updater"], st["ran"]), ("done", sha[:7], "the branch"), st.get("log"))
+        (self.dir / "status.json").unlink()
+        st = self.ask_hub("branches")
+        self.assertEqual(st["ran"], "the branch")  # the other requests run on the copy too
+        st = self.deploy_up(sha, tick=False)
+        self.assertFalse(self.copy_dir.exists())
+        self.assertEqual(st["dev_updater"], "")
+
+    def test_a_signed_tag_counts_too(self):
+        self.dev_hub()
+        self.list_maintainer()
+        sha = self.updater_branch(tag_by="alice")
+        st = self.deploy_up(sha)
+        self.assertEqual((st["state"], st["dev_updater"]), ("done", sha[:7]), st.get("log"))
+
+    def test_the_tick_alone_never_installs_a_branch_updater(self):
+        self.dev_hub()
+        sha = self.updater_branch(signed_by="mallory")
+        for listed, why in ((None, "no maintainer key is listed"), ("alice", "isn't signed by a listed maintainer")):
+            if listed:
+                self.list_maintainer(listed)
+            st = self.deploy_up(sha)
+            self.assertEqual(st["state"] in ("done", "idle"), True, st.get("log"))  # the branch still deploys
+            self.assertIn(why, st["message"])
+            self.assertFalse(self.copy_dir.exists())
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), sha)
+        # A list that others can write is no list.
+        self.list_maintainer("mallory")
+        (self.cfgdir / "maintainers").chmod(0o666)
+        self.assertIn("no maintainer key is listed", self.deploy_up(sha)["message"])
+
+    def test_a_pgp_signature_dressed_as_ssh_is_refused(self):
+        self.dev_hub()
+        self.list_maintainer()
+        # A gpg that accepts anything, as a keyring holding the signer's key would: git must never reach it.
+        gpg = self.t / "bin" / "fake-gpg"
+        gpg.write_text("#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] NEWSIG\\n[GNUPG:] GOODSIG 1 m\\n[GNUPG:] TRUST_ULTIMATE\\n'\n")
+        gpg.chmod(0o755)
+        (self.t / ".gitconfig").write_text(f"[gpg]\n\tprogram = {gpg}\n")
+        self.updater_branch()
+        head, body = self.g("cat-file", "commit", "dev/up").split("\n\n", 1)
+        sigs = "".join(f"\ngpgsig -----BEGIN {k} SIGNATURE-----\n x\n -----END {k} SIGNATURE-----" for k in ("PGP", "SSH"))
+        sha = subprocess.run(["git", "-C", str(self.work), "hash-object", "-t", "commit", "-w", "--stdin"], check=True,
+                             input=f"{head}{sigs}\n\n{body}\n", capture_output=True, text=True).stdout.strip()
+        self.g("push", "-q", "-f", "origin", f"{sha}:refs/heads/dev/up")
+        st = self.deploy_up(sha)
+        self.assertIn("isn't signed by a listed maintainer", st["message"], st.get("log"))
+        self.assertFalse(self.copy_dir.exists())
+
+    def test_removing_a_maintainer_key_removes_the_copy(self):
+        self.dev_hub()
+        self.list_maintainer()
+        self.assertEqual(self.deploy_up(self.updater_branch(signed_by="alice"))["state"], "done")
+        self.list_maintainer("bob")
+        self.ask_hub("branches")
+        self.assertFalse(self.copy_dir.exists())
+
+    def test_the_copy_goes_when_its_commit_no_longer_runs(self):
+        self.dev_hub()
+        self.list_maintainer()
+        self.assertEqual(self.deploy_up(self.updater_branch(signed_by="alice"))["state"], "done")
+        (self.deploy / ".deployed").write_text(self.first + "\n")  # deployed by hand since
+        self.ask_hub("branches")
+        self.assertFalse(self.copy_dir.exists())
+
+    def test_replacing_the_host_updater_supersedes_the_copy(self):
+        self.dev_hub()
+        self.list_maintainer()
+        self.assertEqual(self.deploy_up(self.updater_branch(signed_by="alice"))["state"], "done")
+        self.host_updater.write_text(self.host_updater.read_text() + "# the next release\n")
+        (self.dir / "status.json").unlink()
+        st = self.ask_hub("branches")
+        self.assertFalse(self.copy_dir.exists())
+        self.assertNotIn("ran", st)
+
+    def test_a_branch_updater_that_fails_is_removed(self):
+        self.dev_hub()
+        self.list_maintainer()
+        sha = self.updater_branch(signed_by="alice", body="import sys\n# HIROBA_DEV_COPY\nsys.exit(1)\n")
+        st = self.deploy_up(sha)
+        self.assertIn("doesn't start", st["message"], st.get("log"))
+        self.assertFalse(self.copy_dir.exists())
+
+    def test_a_real_hub_refuses_a_branch_updater(self):
+        self.dev_hub()
+        self.list_maintainer()
+        sha = self.updater_branch(signed_by="alice")
+        self.write_cfg(dev=False)
+        st = self.deploy_up(sha)
+        self.assertIn("only a dev hub", st["message"], st.get("log"))
+        self.assertFalse(self.copy_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

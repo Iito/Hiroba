@@ -6231,7 +6231,8 @@ class HirobaTest(unittest.TestCase):
         # The script puts the chosen branch into the request the page posts.
         js = (Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server" / "static" / "update.js").read_text()
         self.assertIn("if(upBranch)b.branch=upBranch;", js)
-        self.assertIn("updShow('apply',o.getAttribute('data-sha'),'Deploy '+o.value,o.value)", js)
+        self.assertIn("updShow('apply',o.getAttribute('data-sha'),'Deploy '+o.value,o.value,{dev:o.getAttribute('data-updater')==='1'})", js)
+        self.assertIn("if(dc&&dc.checked)b.dev_updater=true;", js)
         # The picker is for a dev hub only.
         self.updater_ready(track="releases")
         page = self.call("GET", "/settings/version")[1]
@@ -6244,6 +6245,23 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("List branches", page)
         self.assertNotIn("id='upbr'", page)
         self.assertNotIn("Deploy ", page)
+
+    def test_a_branchs_updater_is_offered_on_a_dev_hub_only(self):
+        d = self.branch_ready(branches=[{"name": "dev/x", "sha": "c" * 40, "updater": True}], dev_updater_ready=True)
+        self.addCleanup(setattr, self.s.config, "DEV", self.s.config.DEV)
+        cookie = self.reviewer()
+        body = {"branch": "dev/x", "sha": "c" * 40, "passcode": "correct horse", "dev_updater": True}
+        post = lambda: self.call("POST", "/api/update/apply", body, ip="10.0.0.5", headers=cookie)[0]
+        self.s.config.DEV = False
+        self.assertNotIn("data-updater", self.call("GET", "/settings/version", headers=cookie)[1])
+        self.assertEqual(post(), 409)
+        self.assertFalse((d / "request.json").exists())
+        self.s.config.DEV = True
+        page = self.call("GET", "/settings/version", headers=cookie)[1]
+        self.assertIn("data-updater=1>dev/x", page)
+        self.assertIn("id='updev'", page)
+        self.assertEqual(post(), 202)
+        self.assertIs(json.loads((d / "request.json").read_text())["dev_updater"], True)
 
     def test_a_branch_name_that_is_not_valid_is_not_shown_and_does_not_break_the_page(self):
         for bad in (5, ["x"], {"a": 1}, True, "a<b>", "x.lock", "a/b.", ""):
