@@ -38,7 +38,7 @@ from hub.reviewer import (PASSCODE_BACK, REVIEWER_COOKIE, REVIEWER_PATHS, REVIEW
                           passcode_login_allowed, passkey_login_options, passkey_register_options, passkey_remove, passkey_required, reauth, reviewer_drop,
                           set_passcode_login,
                           reviewer_login, reviewer_required, reviewer_session)
-from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allowed, copy_allowed, update_busy, update_channel,
+from hub.update import (CHANNELS, UPDATE_ACTIONS, allowed_channels, branch_allowed, copy_allowed, test_allowed, update_busy, update_channel,
                         update_request, update_status, update_write_queued)
 from hub.push import (push_keys, push_latest, push_remove, push_send, push_subscribe)
 from hub import refs
@@ -218,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(409, b"This hub follows releases, not branches.", "text/plain")
         if action == "copy" and not copy_allowed(ust, config.DEV):
             return self.send(409, b"This hub follows releases, not branches.", "text/plain")
+        if action == "test" and not test_allowed(ust, config.DEV):
+            return self.send(409, b"Only a dev hub with a current updater can run the tests on demand.", "text/plain")
         if action == "channel":
             # Only a channel the host said it allows; the host checks again and is the lock (design, section 2).
             want = body.get("channel")
@@ -259,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
         req = update_request(action, sha_, label, branch, channel, non_ff)
         # Flip the status to "queued" at once (guarded) so update_busy() is true before the host updater
         # wakes and the page's poller has something to show. Never for "check", which only fetches.
-        if action in ("apply", "rollback", "copy", "channel"):
+        if action in ("apply", "rollback", "copy", "channel", "test"):
             update_write_queued(label)
         print(f"update requested: {action} {branch} {sha_[:12]} from {ip}", flush=True)
         return self.send_json(202, req)
@@ -843,7 +845,7 @@ class Handler(BaseHTTPRequestHandler):
                 except passkey.PasskeyError as e:
                     return self.send(409, f"Not changed: {e}.".encode(), "text/plain")
                 return self.send_json(200, {"passcode_login": allow})
-        if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy", "/api/update/channel"):
+        if path in ("/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy", "/api/update/channel", "/api/update/test"):
             return self.update_post(path, body, ip)
         elif path.startswith("/api/passkey/") and path not in ("/api/passkey/login/options", "/api/passkey/login"):
             return self.send(409, b"Set a reviewer passcode first: passkeys sign in to the same reviewer.", "text/plain")

@@ -855,6 +855,50 @@ class BranchTrackTest(UpdaterTest):
         self.assertNotIn("run --rm", log)  # no tests for a copy
         self.assertEqual((self.prod / "card.md").read_text(), "newer prod card\n")
 
+    def test_run_tests_on_demand_tests_what_runs_and_switches_nothing(self):
+        fx = self.branch("dev/x")
+        self.ask_b("apply", "dev/x", fx)
+        (self.t / "docker.log").unlink()
+        st = self.ask_b("test", sha="f" * 40)  # nothing in the request picks what is tested
+        self.assertEqual((st["state"], st["message"]), ("done", f"tests passed for {fx[:7]}"), st.get("log"))
+        self.assertTrue(st["tests_available"])
+        log = self.docker_log()
+        self.assertEqual(log.count("run --rm --network none"), 1)
+        self.assertNotIn("compose", log)
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+
+    def test_run_tests_on_demand_reports_a_failure_and_a_one_off(self):
+        fx = self.branch("dev/x")
+        self.ask_b("apply", "dev/x", fx)
+        (self.fake / "flaky").write_text("")
+        st = self.ask_b("test")
+        self.assertEqual((st["state"], st["message"]), ("done", f"tests passed for {fx[:7]}, but the first run failed: see the log"))
+        (self.fake / "fail-tests").write_text("")
+        self.assertEqual(self.ask_b("test")["state"], "failed")
+        self.assertEqual((self.deploy / ".deployed").read_text().strip(), fx)
+
+    def test_the_tests_never_read_a_host_file_through_the_branch(self):
+        secret = self.t / "host-secret"
+        secret.write_text("tests/hunter2.py\nhunter2\n")
+        for i, rel in enumerate(("updater/tests.txt", "container/Dockerfile.test", "updater")):
+            self.g("checkout", "-q", "-B", f"dev/link{i}", "main")
+            path = self.work / SUB / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if path.is_dir():
+                shutil.rmtree(path)
+            path.unlink(missing_ok=True)
+            path.symlink_to(secret)
+            sha = self.commit(f"link {i}")
+            self.g("push", "-q", "origin", f"dev/link{i}")
+            self.g("checkout", "-q", "main")
+            (self.deploy / ".deployed").write_text(sha + "\n")
+            (self.t / "src").exists() and subprocess.run(["git", "-C", str(self.t / "src"), "fetch", "-q", "origin"], check=True)
+            st = self.ask_b("test")
+            self.assertEqual(st["state"], "failed", (rel, st.get("log")))
+            self.assertIn("symbolic link", st["message"])
+            self.assertNotIn("hunter2", json.dumps(st))
+            self.assertNotIn("build -q", self.docker_log() if (self.t / "docker.log").exists() else "")
+
     def test_the_copy_refuses_a_source_that_overlaps_the_dev_folder(self):
         (self.t / "drafts" / "keep.md").write_text("mine\n")
         for src in (self.t / "drafts", self.t, self.t / "drafts" / ".review"):
@@ -1384,6 +1428,12 @@ class HubModeTest(UpdaterTest):
         st = self.ask_hub("copy")
         self.assertEqual(st["state"], "failed")
         self.assertFalse(st["copy_available"])
+
+    def test_tests_on_demand_are_unknown_on_a_real_hub(self):
+        st = self.ask_hub("test")
+        self.assertEqual(st["message"], "unknown request")
+        self.assertFalse(st["tests_available"])
+        self.assertNotIn("run --rm", self.docker_log() if (self.t / "docker.log").exists() else "")
 
     # -- package 3: the channel
     def test_a_channel_outside_allow_channels_is_refused_and_releases_never_is(self):

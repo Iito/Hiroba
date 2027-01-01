@@ -13,7 +13,8 @@ The hub's Settings page writes <drafts>/.review/update/request.json; a systemd p
 
 With HIROBA_TRACK=branch (a dev hub, tried beside the real one) the requests are different: `branches`
 lists the repo's branches, `apply` with a branch and its sha deploys that branch's tip after the tests,
-and `copy` refreshes the cards from the real hub's folder (HIROBA_COPY_FROM, read only). A branch name
+`copy` refreshes the cards from the real hub's folder (HIROBA_COPY_FROM, read only), and `test` (any dev hub)
+runs the tests on the running commit without switching anything. A branch name
 comes from a file the dev hub can write, so it is validated here and never trusted (see valid_branch).
 
 After a switch or a rollback it runs the NEWLY deployed copy of this script once with --refresh, so
@@ -139,11 +140,16 @@ def read_file(name: str) -> str | None:
         return f.read(1_000_000)
 
 
+def is_dev() -> bool:
+    return HUB["dev"] if HUB is not None else TRACK == "branch"
+
+
 def save() -> None:
     status["updated"] = int(time.time())
     status.update(channel=TRACK, allow_channels=list(ALLOWED),
                   copy_available=bool(COPY_FROM) and (HUB is not None or TRACK == "branch"),
-                  hidden_branches=sorted(SKIP_BRANCHES), branch_prefix=BRANCH_PREFIX)
+                  hidden_branches=sorted(SKIP_BRANCHES), branch_prefix=BRANCH_PREFIX,
+                  tests_available=is_dev())
     if HUB is not None:
         status.update(hub=HUB_NAME, host_updater=HOST_VERSION)
     tmp = f".status.{os.getpid()}.tmp"
@@ -176,7 +182,9 @@ def run(cmd: list, cwd: Path | None = None, timeout: int = 600, check: bool = Tr
     for line in out.splitlines()[-30:]:
         log("  " + line)
     if check and r.returncode:
-        raise RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed ({r.returncode})")
+        err = RuntimeError(f"{cmd[0]} {cmd[1] if len(cmd) > 1 else ''} failed ({r.returncode})")
+        err.output = r.stdout + "\n" + r.stderr
+        raise err
     return r.stdout.strip()
 
 
@@ -988,28 +996,49 @@ def copy_tree(src: Path, dst: Path, keep_host_files: bool) -> None:
     run(["rsync", "-a", "--checksum", "--delete", "--exclude", "__pycache__", *excl, f"{src}/", f"{dst}/"])
 
 
+def plain(tree: Path, rel: str) -> Path:
+    """tree/rel, refused when it or a folder above it is a link: the host reads these files from code that isn't
+    trusted, and a link would make it read one of its own."""
+    path = tree / rel
+    if os.path.realpath(path) != os.path.join(os.path.realpath(tree), os.path.normpath(rel)):
+        raise RuntimeError(f"refusing to run the tests: {rel} is, or is under, a symbolic link")
+    return path
+
+
 def tests_for(tree: Path) -> list:
     """The tests to run for the tree about to be deployed: its updater/tests.txt (one path per line, # for
     comments), else the built-in list. This script is the deployed (old) copy, so the new version names its own."""
     try:
-        lines = (tree / SUB / "updater" / "tests.txt").read_text().splitlines()
+        lines = plain(tree, f"{SUB}/updater/tests.txt").read_text().splitlines()
     except OSError:
         return TESTS
     found = [l.strip() for l in lines if l.strip() and not l.lstrip().startswith("#")]
+    if not all(re.fullmatch(r"tests/\w+\.py", t) for t in found):  # they end up on a command line and in the log
+        raise RuntimeError("refusing to run the tests: updater/tests.txt may only name tests/<name>.py files")
     return found or TESTS
 
 
-def test(tip: str) -> None:
+def failed_tests(err: Exception) -> str:
+    """The names on unittest's FAIL: and ERROR: lines in a failed run's output, at most five of them ("" if none)."""
+    names = list(dict.fromkeys(re.findall(r"^(?:FAIL|ERROR): (\w+)", getattr(err, "output", ""), re.M)))
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return ", ".join(names[:5]) + more
+
+
+def test(tip: str) -> str | None:
+    """Run the tests for `tip`; a second run rules out a one-off. Returns None when the first run passed, else what
+    failed in it (maybe ""). Raises when both runs fail."""
     step("testing", f"running the tests for {tip[:7]} in a throwaway container")
     with tempfile.TemporaryDirectory(prefix="hiroba-test-") as tmp:
         tree = Path(tmp) / "src"
         tree.mkdir()
         arch = subprocess.run(["git", "-C", str(SRC), "archive", tip], capture_output=True, check=True).stdout
         subprocess.run(["tar", "-x", "-C", str(tree)], input=arch, check=True)
-        with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
-            run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", tree / SUB / "container/Dockerfile.test", tree / SUB / "container"],
-                timeout=1200)
         mods = [t.replace("/", ".")[:-3] for t in tests_for(tree)]
+        dockerfile = plain(tree, f"{SUB}/container/Dockerfile.test")
+        with build_lock():  # only the image build; the test runs below can take half an hour and don't need it
+            run(["docker", "build", "-q", "-t", TEST_IMAGE, "-f", dockerfile, tree / SUB / "container"],
+                timeout=1200)
         # A tree with tests/run.py (0.23.0 on) runs them several at a time, one worker per CPU, from bytecode compiled
         # once outside the tree; an older tree, one at a time. The runner is the tree's own, like its tests: it runs in
         # the same throwaway container with no network.
@@ -1018,10 +1047,27 @@ def test(tip: str) -> None:
                "-w", "/src", TEST_IMAGE, *runner]
         try:
             run(cmd, timeout=1800)
-        except RuntimeError:
+        except RuntimeError as first:
             # One retry: a timing-sensitive test can fail once on a busy Pi. A real break fails twice.
             log("tests failed; running them once more to rule out a one-off")
             run(cmd, timeout=1800)
+            return failed_tests(first)
+    return None
+
+
+def run_tests_now() -> None:
+    """A dev hub's `test` request: the tests for what runs, and nothing is switched. Nothing in the request is used."""
+    guard()
+    sha = deployed(DEPLOY)
+    if not sha:
+        raise RuntimeError("nothing is recorded as running, so there is nothing to test")
+    try:
+        once = test(sha)
+    except RuntimeError as e:
+        names = failed_tests(e)
+        raise RuntimeError(f"tests failed for {sha[:7]}: {names}" if names else str(e)) from None
+    flaky = "" if once is None else f", but the first run failed: {once or 'see the log'}"
+    step("done", f"tests passed for {sha[:7]}{flaky}")
 
 
 def apply(want: str, allow_non_ff: bool = False) -> None:
@@ -1382,8 +1428,8 @@ def main() -> None:
                        "channel": lambda: change_channel(req.get("channel"))}
             if TRACK == "branch":
                 actions.update(branches=lambda: check_branches())
-            if (HUB["dev"] if HUB is not None else TRACK == "branch"):
-                actions.update(copy=copy_cards)
+            if is_dev():
+                actions.update(copy=copy_cards, test=run_tests_now)
             if HUB is None:
                 actions.pop("channel")
             actions.get(req.get("action"), lambda: step("failed", "unknown request"))()
