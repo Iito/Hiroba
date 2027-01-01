@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# A chunk takes a few minutes in CI and longer on a Pi, where a self-update runs these. One still running after this is
+# stuck: it is stopped, and says which tests it held and where it was.
+CHUNK_TIMEOUT = float(os.environ.get("HIROBA_TEST_CHUNK_TIMEOUT", "1200"))
 RAN = re.compile(r"^Ran (\d+) tests? in", re.M)
 SKIPPED = re.compile(r"skipped=(\d+)")
 
@@ -57,10 +61,38 @@ def run_chunk(ids: list[str], env: dict, slots: queue.Queue) -> tuple[int, str]:
     worker = slots.get()  # one per worker: no two running chunks share a number
     try:
         mine = {k: v.replace("{worker}", str(worker)) for k, v in env.items()}
-        r = subprocess.run([sys.executable, "-m", "unittest", *ids], cwd=ROOT, env=mine, capture_output=True, text=True)
-        return r.returncode, r.stdout + r.stderr
+        return run_limited(ids, mine)
     finally:
         slots.put(worker)
+
+
+def stop(p: subprocess.Popen, sig: int) -> None:
+    """Signal the chunk and what it started: a hub it left running would keep the output pipe open."""
+    try:
+        os.killpg(p.pid, sig) if hasattr(os, "killpg") else p.kill()
+    except ProcessLookupError:
+        pass
+
+
+def run_limited(ids: list[str], env: dict) -> tuple[int, str]:
+    # faulthandler prints every thread's stack on SIGABRT, which names the test that is stuck
+    p = subprocess.Popen([sys.executable, "-X", "faulthandler", "-m", "unittest", *ids], cwd=ROOT, env=env, text=True,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        out = p.communicate(timeout=CHUNK_TIMEOUT)[0]
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        stop(p, signal.SIGABRT)
+        try:
+            out = p.communicate(timeout=10)[0]
+        except subprocess.TimeoutExpired:
+            stop(p, getattr(signal, "SIGKILL", signal.SIGTERM))
+            out = p.communicate()[0]
+        held = "\n".join(f"  {i}" for i in ids)
+        return 1, f"{out}\nTIMEOUT: a chunk ran over {CHUNK_TIMEOUT:g} s and was stopped. It held:\n{held}\n"
+    except BaseException:  # Ctrl-C: the chunk is in its own session and would not get it
+        stop(p, signal.SIGTERM)
+        raise
 
 
 def main() -> int:
