@@ -249,6 +249,18 @@ test("the key file is read when the store has nothing, and HIROBA_KEYSTORE=off l
   expect(rig.auth[0]).toBe("Bearer kf-789");
 });
 
+/**
+ * Move the mock clock until `done`. A request to this machine's hub waits for the key proof, which hashes with
+ * crypto.subtle in real time: moving the clock alone does not wait for it. So hash something on each turn too, and stop
+ * at a real deadline.
+ */
+const until = async (clock: MockClock, done: () => boolean) => {
+  for (const end = performance.now() + 4_000; !done() && performance.now() < end; ) {
+    await clock.advance(100);
+    await hmacSha256Hex("k", "wait");
+  }
+};
+
 /** The requests that carried `key`: by curl (where every keyed request to this machine's hub goes) or by fetch. */
 const keyed = (rig: ReturnType<typeof hub>, key: string) => ({
   curl: rig.allCurls.filter((c) => c.stdin.includes(key)),
@@ -262,6 +274,7 @@ test("for the hub on this machine the local agent key goes out by curl, the stor
   const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "curl", undefined, opts);
   await $.session.start(start);
   await clock.advance(2_000);
+  await until(clock, () => keyed(rig, "lk-1").curl.length > 0);
   const first = keyed(rig, "lk-1");
   expect(first.curl.length).toBeGreaterThan(0);
   expect(first.fetch).toEqual([]); // never the engine's fetch: Claude Code 2.1.332 would follow a redirect
@@ -275,6 +288,7 @@ test("for the hub on this machine the local agent key goes out by curl, the stor
   const asked = rig.proofAsks.length;
   opts.localKey = "lk-2"; // serve.py local-key rotate
   await clock.advance(30_000);
+  await until(clock, () => keyed(rig, "lk-2").curl.length > 0);
   expect(keyed(rig, "lk-2").curl.length).toBeGreaterThan(0);
   // a yes is never reused: every check proves again, with no error seen in between
   expect(rig.proofAsks.length).toBeGreaterThan(asked);
@@ -285,7 +299,7 @@ test("a listener that can't prove it holds the local key never gets it, and a lo
   mock.env(on, { HOME: "/home/t" });
   const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1", squatter: true, url: "http://localhost:8790/" });
   await $.session.start(start);
-  for (let i = 0; i < 10 && rig.allCurls.length === 0; i++) await clock.advance(1_000); // the first check, however many awaits away
+  await until(clock, () => rig.allCurls.length > 0);
   expect(rig.proofAsks[0]).toMatch(/^http:\/\/127\.0\.0\.1:8790\/api\/local-proof\?nonce=[0-9a-f]{32}$/);
   expect(rig.allCurls.length).toBeGreaterThan(0);
   expect(rig.allCurls.every((c) => c.url.startsWith("http://127.0.0.1:8790/"))).toBe(true);
@@ -300,6 +314,7 @@ test("after a connection error the listener proves again before it gets the loca
   const rig = hub(on, clock, [empty(1, 0), empty(2, 0)], "curl", undefined, { localKey: "lk-1", curlDropOnce: true });
   await $.session.start(start);
   await clock.advance(2_000);
+  await until(clock, () => keyed(rig, "lk-1").curl.some((c) => c.url.includes("/api/wait?")));
   const before = rig.proofAsks.length;
   const sent = keyed(rig, "lk-1").curl.length;
   expect(before).toBeGreaterThan(0);
@@ -309,6 +324,7 @@ test("after a connection error the listener proves again before it gets the loca
   expect(waits.length).toBe(1);
   expect(keyed(rig, "lk-1").fetch).toEqual([]);
   await clock.advance(30_000);
+  await until(clock, () => keyed(rig, "lk-1").curl.length > sent);
   expect(rig.proofAsks.length).toBeGreaterThan(before); // the yes was forgotten when the poll dropped
   expect(keyed(rig, "lk-1").curl.length).toBeGreaterThan(sent);
 });
@@ -319,6 +335,7 @@ test("a report to this machine's hub that fails to connect is not sent again wit
   const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1", dropPost: true });
   await $.session.start(start);
   await clock.advance(2_000);
+  await until(clock, () => keyed(rig, "lk-1").curl.some((c) => c.argv.includes("POST")));
   const posts = keyed(rig, "lk-1").curl.filter((c) => c.argv.includes("POST"));
   expect(posts.length).toBe(1); // tried once, by curl
   expect(rig.reports.filter((r) => r.auth.includes("lk-1"))).toEqual([]);
@@ -331,6 +348,7 @@ test("with a proxy in the environment, a request to this machine's hub goes by c
   const rig = hub(on, clock, [empty(1, 0)], "curl", undefined, { localKey: "lk-1" });
   await $.session.start(start);
   await clock.advance(2_000);
+  await until(clock, () => keyed(rig, "lk-1").curl.length > 0);
   expect(rig.proofAsks.length).toBeGreaterThan(0);
   expect(rig.proofCurls.every((argv) => argv.includes("--noproxy"))).toBe(true);
   expect(rig.fetched).toEqual([]); // nothing, keyed or not, went through the host's fetch, which may honour the proxy
