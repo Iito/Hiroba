@@ -8541,7 +8541,8 @@ console.log(JSON.stringify(out));
         self.addCleanup(lambda: p.poll() is None and (p.terminate(), p.wait(10)))
         said = []
         threading.Thread(target=lambda: said.extend(iter(p.stdout.readline, "")), daemon=True).start()
-        until = lambda word: next((True for _ in range(300) if any(word in l for l in said) or time.sleep(0.05)), False)
+        # up to a minute: a loaded macOS CI runner has taken over 15 s to start serving
+        until = lambda word: next((True for _ in range(1200) if any(word in l for l in said) or time.sleep(0.05)), False)
         self.assertTrue(until("waiting: a `serve.py keys` command"), said)
         time.sleep(0.3)
         self.assertFalse(any("Serving" in l for l in said))
