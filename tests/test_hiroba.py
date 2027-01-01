@@ -15217,6 +15217,28 @@ class KeystoreTest(unittest.TestCase):
             self.assertFalse(self.ks.here(u), u)
             self.assertEqual(self.ks.pin(u), u)
 
+    @unittest.skipUnless(shutil.which("node") and subprocess.run(["node", "--experimental-strip-types", "-e", ""],
+                                                                capture_output=True).returncode == 0,
+                         "needs node 22.6+ to run the TypeScript ports")
+    def test_the_typescript_ports_read_and_pin_loopback_urls_as_keystore_does(self):
+        urls = ["http://localhost:1", "http://localhost.:1", "http://127.0.0.1.:1/x", "http://hub.localhost.:1",
+                "http://user@localhost:1", "http://user:pw@127.0.0.1:1/x?y=1", "http://[::1]:1", "http://u@[::1]:1",
+                "http://localhost:1@evil.example", "http://localhost@evil.example:1", "http://evil.example\\@localhost:1",
+                "http://evil.example#@localhost", "http://evil.example?@localhost", "http://localhost.evil.example.:1",
+                "http://192.168.1.2:1", "http://localhost"]
+        js = """
+const [wake, pi] = await Promise.all([import(process.argv[1]), import(process.argv[2])]);
+const urls = JSON.parse(process.argv[3]);
+console.log(JSON.stringify(urls.map((u) => [wake, pi].map((m) => [m.isLoopback(u), m.pinLoopback(u)]))));
+"""
+        r = subprocess.run(["node", "--experimental-strip-types", "--no-warnings", "--input-type=module", "-e", js,
+                            (ROOT / "hooks" / "wake.ts").as_uri(), (ROOT / "hosts" / "pi" / "index.ts").as_uri(),
+                            json.dumps(urls)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for url, got in zip(urls, json.loads(r.stdout)):
+            want = [self.ks.here(url), self.ks.pin(url)]
+            self.assertEqual(got, [want, want], url)
+
     def test_a_proof_relayed_or_redirected_from_the_hub_on_another_port_is_not_proven(self):
         # A squatter on the port the client targets (B) must not borrow the real hub's proof (on A): the proof names the
         # port the hub was asked at, and no redirect is followed, on the proof or on a keyed request.

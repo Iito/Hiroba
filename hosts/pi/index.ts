@@ -88,7 +88,12 @@ export const accountOf = (url: string): string => {
 const storeKeys = new Map<string, { key: string; at: number }>();
 /** A loopback url with its host made 127.0.0.1, where the hub listens, never ::1 (keystore.py's pin()). */
 export const pinLoopback = (url: string): string =>
-  isLoopback(url) ? url.trim().replace(/^([a-z][a-z0-9+.-]*:\/\/)(\[[^\]]*\]|[^/:?#]*)/i, "$1127.0.0.1") : url;
+  isLoopback(url)
+    ? url.trim().replace(AUTHORITY, (_, scheme: string, authority: string) => {
+        const at = hostPort(authority);
+        return `${scheme}127.0.0.1${at.slice(hostLength(at))}`;
+      })
+    : url;
 
 /** keystore.py's proof(): HMAC-SHA256 under the local agent key of the nonce and the port the hub was asked at. */
 export const localProof = (key: string, nonce: string, port: number): string =>
@@ -167,10 +172,16 @@ export const proven = async (url: string, key: string): Promise<boolean> => {
   return ok;
 };
 
+/** The scheme and authority of a url, and the host and port in that authority (what follows the last "@"). */
+const AUTHORITY = /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)/i;
+const hostPort = (authority: string): string => authority.slice(authority.lastIndexOf("@") + 1);
+const hostLength = (at: string): number =>
+  at.startsWith("[") ? at.indexOf("]") + 1 : at.includes(":") ? at.indexOf(":") : at.length;
+
 /** A url naming this machine by loopback (keystore.py's here()). */
 export const isLoopback = (url: string): boolean => {
-  const m = /^[a-z][a-z0-9+.-]*:\/\/(\[[^\]]*\]|[^/:?#]*)/i.exec(url.trim());
-  const host = (m?.[1] ?? "").toLowerCase().replace(/^\[|\]$/g, "");
+  const at = hostPort(AUTHORITY.exec(url.trim())?.[2] ?? "");
+  const host = at.slice(0, hostLength(at)).toLowerCase().replace(/\.+$/, "").replace(/^\[|\]$/g, "");
   return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host.endsWith(".localhost");
 };
 
