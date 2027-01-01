@@ -7188,6 +7188,7 @@ console.log(JSON.stringify(out));
             self.addCleanup(srv.shutdown)
             return srv.server_port
         hub, other, proxy = serve(), serve(), serve()  # `proxy` stands in for a proxy on the LAN that logs what it gets
+        urllib.request.install_opener(None)  # an earlier test may have built one without the proxy
         self.addCleanup(urllib.request.install_opener, None)  # urlopen keeps the opener (and the proxy) it first built
         with socket.socket() as sk:  # a loopback port nothing listens on: the proxy would answer for it
             sk.bind(("127.0.0.1", 0))
