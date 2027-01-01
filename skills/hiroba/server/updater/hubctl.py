@@ -511,6 +511,8 @@ def remove(a, S: Steps) -> None:
         paths = [deploy, Path(cfg["deploy"] + ".prev"), Path(cfg["deploy"] + ".swap"), Path(cfg["src"]), Path(cfg["config_dir"]), Path(cfg["state"])]
         if a.purge_data:
             paths += [Path(cfg["data"]), Path(cfg["data"] + ".before-main"), Path(cfg["data"] + ".before-branch")]
+        if (SHARE / "dev" / name).exists():  # a branch's updater this dev hub was using
+            paths.append(SHARE / "dev" / name)
         for p in paths:
             S.remove(p)
         forget_key_steps(S, name)  # before the host config: a refusal here leaves a hub that --remove can finish

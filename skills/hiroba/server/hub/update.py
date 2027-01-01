@@ -92,7 +92,7 @@ def offered_branches(st: dict) -> list:
     for b in st.get("branches") if isinstance(st.get("branches"), list) else []:
         if (isinstance(b, dict) and branch_allowed(b.get("name"), st) and not b.get("hidden")
                 and isinstance(b.get("sha"), str) and re.fullmatch(r"[0-9a-f]{40}", b["sha"])):
-            out.append({"name": b["name"], "sha": b["sha"]})
+            out.append({"name": b["name"], "sha": b["sha"], "updater": b.get("updater") is True})
     return out
 
 
@@ -156,7 +156,8 @@ def status_view(st: dict) -> dict:
             if isinstance(d.get("fast_forward"), bool):
                 v["fast_forward"] = d["fast_forward"]
         out[k] = v
-    for k in ("allow_channels", "branches", "hidden_branches", "copy_available", "tests_available"):
+    for k in ("allow_channels", "branches", "hidden_branches", "copy_available", "tests_available", "dev_updater",
+              "dev_updater_ready"):
         if k in st:
             out[k] = st[k]
     out["branch_prefix"] = branch_prefix(st)
@@ -191,7 +192,8 @@ def update_busy(st: dict) -> bool:
     return not updated or time.time() - updated < UPDATE_BUSY_TTL
 
 
-def update_request(action: str, sha_: str = "", by: str = "", branch: str = "", channel: str = "", non_ff: bool = False) -> dict:
+def update_request(action: str, sha_: str = "", by: str = "", branch: str = "", channel: str = "", non_ff: bool = False,
+                   dev_updater: bool = False) -> dict:
     if action not in UPDATE_ACTIONS:
         raise ValueError("unknown update action")
     req = {"id": secrets.token_hex(4), "action": action, "sha": sha_[:40], "ts": int(time.time()), "by": by[:80]}
@@ -205,6 +207,8 @@ def update_request(action: str, sha_: str = "", by: str = "", branch: str = "", 
         req["channel"] = channel
     if non_ff:
         req["allow_non_ff"] = True
+    if dev_updater:  # a request, not a permission: the host installs one only for a maintainer-signed commit
+        req["dev_updater"] = True
     UPDATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = UPDATE_DIR / f".request.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(req))
