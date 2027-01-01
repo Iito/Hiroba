@@ -32,7 +32,7 @@ from hub.store import sha
 REVIEWER = REVIEW / "reviewer.json"  # {"passcode": "scrypt$...", "sessions": [{id, sha, label, ip, ts, seen}]}
 REVIEWER_COOKIE = "di_review"
 REVIEWER_TTL = 400 * 86400  # the longest a browser keeps a cookie
-REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/pair/approve", "/api/pair/deny",
+REVIEWER_PATHS = {"/api/decision", "/api/save", "/api/settings", "/api/say", "/api/takeover", "/api/pair/approve", "/api/pair/deny",
                   "/api/pair/revoke", "/api/reviewer/logout", "/api/reviewer/revoke", "/api/reviewer/passcode-login",
                   "/api/passkey/register/options", "/api/passkey/register", "/api/passkey/remove",
                   "/api/update/check", "/api/update/apply", "/api/update/rollback", "/api/update/branches", "/api/update/copy", "/api/update/channel", "/api/update/test",

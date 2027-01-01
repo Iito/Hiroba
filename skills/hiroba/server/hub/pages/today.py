@@ -18,7 +18,7 @@ from hub.messages import msg_state, polls
 from hub.refs import is_proposal
 from hub.sessions import board_data
 from hub.settings import feature, load_settings, pinfo
-from hub.store import card_owners, click_space, jsonl_lines, load_state, sha, stats_of
+from hub.store import card_owners, click_space, jsonl_lines, load_state, sha, stats_of, take_over_requests
 from hub.pages.base import (_asset, dev_strip, icon_links, site_title, _css, _js, ago, context_chip, dest_html, esc, esc_code, href, linkify, sess_href, sidebar,
                             signed_out_banner)
 from hub.pages.board import is_quiet, session_state, view_scope
@@ -482,6 +482,11 @@ def today_page(qs: dict | None = None) -> bytes:
     working = sum(1 for x in sess if x[6] == "working")
     idle = sum(1 for x in sess if x[6] == "idle")
     lane = ""
+    asks = take_over_requests(view_scope())
+    if asks:
+        lane += f"<h2>Cards a session asks to take over ({len(asks)})</h2>" + "".join(
+            f"<div class='card'><a href='{href(rel)}'>{esc(rel)}</a> · {esc(r['name'])} ({esc(r['id'])}), from {esc(r['old'])}</div>"
+            for rel, r in asks)
     if waiting:
         lane += "<h2>Waiting on you in a tab</h2>" + "".join(
             f"<article class='c go' tabindex='0'><div class='hd'><span class='kind'>TAB</span><span class='t'>{esc(n)}</span><span class='age'>{ago(b['ts'])}</span></div>"

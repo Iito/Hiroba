@@ -7,6 +7,7 @@ async function post(url, body){
   if(!r.ok){toast(await r.text());return false} return true;
 }
 function go(url){location.href = url || location.href}
+async function takeover(allow,id){if(await post('/api/takeover',{path:B.path,id,allow})){toast(allow?'Handed over':'Refused');setTimeout(()=>go(),400)}}
 // Archive takes the card out of the queue; the page stays, offering the undo.
 async function archiveCard(){
   if(!await post('/api/archive',{path:B.path,sha:B.sha})) return;

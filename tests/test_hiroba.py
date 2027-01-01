@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import time
 import unittest
 import unittest.mock
@@ -1664,7 +1665,61 @@ class HirobaTest(unittest.TestCase):
         self.assertIn("F1", out)
         self.assertEqual(self.call("POST", "/api/archive", {"path": found, "sha": self.sha(found)})[0], 200)  # the reviewer
 
+    def test_the_card_of_an_ended_session_moves_only_when_the_reviewer_says_so(self):
+        def session(sid):
+            return json.loads(self.call("POST", "/api/session", {"sid": sid, "name": sid, "kind": "claude"})[1].split("\r\n\r\n", 1)[1])["id"]
+        a, b, c = session("gone-a"), session("gone-b"), session("gone-c")
+        rel, found = "decisions/[decision] left.md", "findings/left.md"
+        self.call("POST", "/api/draft", {"platform": "decisions", "title": "[decision] left", "content": CARD, "as": a})
+        self.call("POST", "/api/draft", {"platform": "findings", "title": "left", "content": "Destination: x\n\n### F1. A thing\nbody\n", "as": a})
+        self.assertEqual(self.call("POST", "/api/decision", {"path": rel, "action": "dismissed", "note": "", "sha": self.sha(rel)})[0], 200)
+
+        def claim(who, card):
+            code, out = self.call("POST", "/api/claim", {"as": who, "card": card})
+            self.assertEqual(code, 200, out)
+            reply = json.loads(out.split("\r\n\r\n", 1)[1])
+            self.call("POST", "/api/release", {"as": who, "card": card})
+            return reply
+
+        def archive(who):
+            return self.call("POST", "/api/archive", {"path": rel, "sha": self.sha(rel), "as": who})[0]
+
+        self.assertNotIn("takeover", claim(b, rel))  # its session is still there
+        self.assertEqual(self.call("POST", "/api/beat", {"sid": "gone-a", "state": "ended"})[0], 200)
+        self.assertEqual((claim(b, rel)["takeover"], claim(b, found)["takeover"]), ("asked", "asked"))
+        self.assertEqual(archive(b), 403)  # asking moves nothing
+        self.assertEqual(archive(a), 403)  # nor does posing as the ended session
+        yes = {"path": rel, "id": b, "allow": True}
+        self.assertEqual(self.call("POST", "/api/takeover", yes)[0], 409)  # no passcode: nobody to ask
+        cookie = self.signed_in()
+        self.assertEqual(self.call("POST", "/api/takeover", yes)[0], 401)  # an agent, with or without its key
+        self.assertIn(self.agent("POST", "/api/takeover", yes)[0], (401, 403))
+        self.assertEqual(archive(b), 403)
+        self.assertIn("asks to take over", self.call("GET", "/" + urllib.parse.quote(rel), headers=cookie)[1])
+        self.assertIn("asks to take over", self.call("GET", "/", headers=cookie)[1])
+        self.assertEqual(self.call("POST", "/api/takeover", {**yes, "id": c}, headers=cookie)[0], 409)  # c did not ask
+        store = sys.modules["hub.store"]
+        self.assertEqual(store.take_over_requests(types.SimpleNamespace(spaces=())), [])  # a page that may not show them
+        self.assertEqual(self.call("POST", "/api/takeover", yes, headers=cookie)[0], 200)
+        told = [json.loads(l) for l in sys.modules["hub.messages"].MSGLOG.read_text().splitlines()][-1]
+        self.assertEqual((told["from"], told["to_id"]), ("hub", b))
+        self.assertIn('Never read by gone-a: {"ts"', told["body"])
+        self.assertEqual(archive(b), 200)
+        self.assertEqual(self.call("POST", "/api/takeover", {"path": found, "id": b, "allow": False}, headers=cookie)[0], 200)
+        self.assertEqual(claim(b, found)["takeover"], "refused")  # not asked a second time
+        self.assertNotIn("asks to take over", self.call("GET", "/", headers=cookie)[1])
+        done = {"path": found, "item": "F1", "kind": "withdrawn", "ref": "not real"}
+        self.assertEqual(self.call("POST", "/api/finding", {**done, "as": b})[0], 403)
+        quiet = session("gone-d")  # silent past the forget window, with no word that it ended
+        self.call("POST", "/api/draft", {"platform": "findings", "title": "quiet", "content": "Destination: x\n\n### F1. A thing\nbody\n", "as": quiet})
+        with sys.modules["ids"]._txn(self.tmp) as data:
+            data["sessions"][quiet]["seen"] = 1
+        late = {**done, "path": "findings/quiet.md", "as": quiet}
+        self.assertIn(self.call("POST", "/api/finding", late)[0], (403, 410))
+        self.assertIn(self.call("POST", "/api/finding", late)[0], (403, 410))  # the refused try did not revive it
+
     def test_archive_refuses_a_claimed_card_and_a_linked_archive_folder(self):
+
         a = json.loads(self.call("POST", "/api/session", {"sid": "arch-d", "name": "arch-d"})[1].split("\r\n\r\n", 1)[1])["id"]
         rel = "decisions/[decision] pr 7.md"  # written to disk: nobody posted it
         self.assertEqual(self.call("POST", "/api/claim", {"as": a, "card": rel})[0], 200)
