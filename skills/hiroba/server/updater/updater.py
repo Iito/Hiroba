@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import re
 import os
@@ -105,6 +106,7 @@ CONFIG_DIR = HOME / ".config" / "hiroba-updater"
 SHARE_DIR = HOME / ".local" / "share" / "hiroba-updater"
 HOST_UPDATER = SHARE_DIR / "updater.py"
 HOST_VERSION = ""
+DEV_COPY = False  # this process is a dev hub's copy of a branch's updater, run by the host updater
 
 status: dict = {}
 _dir_fd = -1
@@ -152,6 +154,8 @@ def save() -> None:
                   tests_available=is_dev())
     if HUB is not None:
         status.update(hub=HUB_NAME, host_updater=HOST_VERSION)
+        if HUB["dev"]:
+            status.update(dev_updater=str(dev_marker().get("sha") or "")[:7], dev_updater_ready=bool(maintainers()))
     tmp = f".status.{os.getpid()}.tmp"
     try:
         os.unlink(tmp, dir_fd=_dir_fd)
@@ -365,6 +369,7 @@ def check_branches() -> str:
     status["running"] = commit(run_sha)
     status["previous"] = commit(deployed(PREV)) if PREV.exists() else {}
     status["branches"] = [{"name": n, "sha": heads[n]} for n in sorted(heads)[:MAX_BRANCHES]]
+    mark_updater_changes(status["branches"])
     status["branch"] = running_branch(run_sha)
     step("idle", f"{len(status['branches'])} branch(es)" + (f", {len(heads)} in all" if len(heads) > MAX_BRANCHES else ""))
     return run_sha
@@ -443,6 +448,173 @@ def apply_branch(branch, want) -> None:
         record_branch(branch, tip, before)
         status["running"] = commit(tip)
         step("done", f"running {branch} at {tip[:7]}")
+
+
+# ---------- a dev hub running its branch's updater ----------
+# A dev hub can try a branch's updater.py before it is released. Only this script, as released, installs that copy,
+# and only when the request asks for it AND the commit carries an SSH signature by a key listed in
+# ~/.config/hiroba-updater/maintainers on the host. The request is written by the dev hub's container, which runs
+# branch code, so the signature is the lock and the request's tick is not. Every deploy, rollback and channel change
+# stays here; the copy runs the other requests, and the deploy it was installed for. It runs as this user, outside
+# any container: the signature says who wrote it, not that it is safe.
+
+SSH_SIG = "-----BEGIN SSH SIGNATURE-----"
+COPY_ACTIONS = ("check", "branches", "copy", "test")
+
+
+def dev_dir() -> Path:
+    return SHARE_DIR / "dev" / HUB_NAME
+
+
+def dev_marker() -> dict:
+    try:
+        d = json.loads((dev_dir() / "from.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def host_sum() -> str:
+    try:
+        return hashlib.sha256(HOST_UPDATER.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def drop_dev_updater(why: str) -> None:
+    if HUB is None or not dev_dir().exists():
+        return
+    shutil.rmtree(dev_dir(), ignore_errors=True)
+    log(f"removed the branch's updater: {why}")
+
+
+def keys_sum() -> str:
+    path = maintainers()
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest() if path else ""
+    except OSError:
+        return ""
+
+
+def dev_updater() -> Path | None:
+    """This dev hub's copy, if what it was installed for still holds: the same host updater, the same maintainer
+    list (a removed key must take its copy with it), the Branch channel, and its commit running."""
+    if HUB is None or not HUB["dev"] or not dev_dir().exists():
+        return None
+    copy = dev_dir() / "updater.py"
+    mark = dev_marker()
+    why = ""
+    if not copy.is_file() or not host_sum() or mark.get("host") != host_sum():
+        why = "the host updater was replaced since"
+    elif not keys_sum() or mark.get("keys") != keys_sum():
+        why = "the maintainer list changed since"
+    elif TRACK != "branch" or not mark.get("sha") or mark.get("sha") != deployed(DEPLOY):
+        why = "the hub no longer runs the commit it came with"
+    if why:
+        drop_dev_updater(why)
+        return None
+    return copy
+
+
+def maintainers() -> Path | None:
+    """The host's list of keys that may sign a branch updater (ssh allowed_signers format), if it is a plain file
+    only this user can write. No hub mounts this folder."""
+    path = CONFIG_DIR / "maintainers"
+    try:
+        _safe_stat(CONFIG_DIR, True)
+        _safe_stat(path, False)
+        return path if path.stat().st_size else None
+    except (OSError, ConfigError):
+        return None
+
+
+def signed_by_maintainer(tip: str) -> bool:
+    """Whether `tip`, or an annotated tag on it, has an SSH signature by a listed key. A PGP signature never counts:
+    git would check it against this user's keyring, not the list (GitHub signs its own merges that way)."""
+    keys = maintainers()
+    if keys is None:
+        return False
+    # git picks the verifier from the signature itself, so the others are turned off, not just left unasked
+    cmd = ["git", "-C", str(SRC), "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={keys}",
+           "-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.program=false", "-c", "gpg.openpgp.program=false",
+           "-c", "gpg.x509.program=false"]
+
+    def out(*args):
+        return subprocess.run([*cmd, *args], capture_output=True, text=True, errors="replace", timeout=60)
+
+    head = out("cat-file", "commit", tip).stdout.split("\n\n", 1)[0]
+    # exactly one signature header, and SSH: git would verify the first of several
+    sigs = [line for line in head.split("\n") if line.startswith("gpgsig")]
+    if sigs == [f"gpgsig {SSH_SIG}"] and out("verify-commit", tip).returncode == 0:
+        return True
+    git("fetch", "--quiet", "--no-tags", "--force", "--prune", "origin", "+refs/tags/*:refs/devtags/*", timeout=300)
+    for ref in out("for-each-ref", "--points-at", tip, "--format=%(refname)", "refs/devtags").stdout.split():
+        tag = out("cat-file", "tag", ref)
+        last = tag.stdout[max(tag.stdout.rfind("-----BEGIN "), 0):]  # the block git verifies
+        if (tag.returncode == 0 and tag.stdout.startswith(f"object {tip}\n") and last.startswith(SSH_SIG)
+                and out("verify-tag", ref).returncode == 0):
+            return True
+    return False
+
+
+def mark_updater_changes(branches: list) -> None:
+    """On a dev hub, say which listed branches ship an updater.py that differs from the host's, so the page can
+    offer it. This fetches the listed branches; nothing in them runs."""
+    if HUB is None or not HUB["dev"] or not HOST_UPDATER.is_file() or not branches:
+        return
+    try:
+        specs = [f"+refs/heads/{b['name']}:refs/remotes/origin/{b['name']}" for b in branches]
+        git("fetch", "--quiet", "--no-tags", "--force", "origin", *specs, timeout=300)
+        host = HOST_UPDATER.read_bytes()
+        for b in branches:
+            blob = git_blob(f"refs/remotes/origin/{b['name']}", f"{SUB}/updater/updater.py")
+            b["updater"] = bool(blob) and blob != host
+    except Exception as e:  # the list matters more than the box
+        log(f"couldn't compare the branches' updaters: {type(e).__name__}")
+
+
+def install_dev_updater(branch, want) -> str:
+    """Put the branch's updater.py aside for this dev hub and return the commit. Raises with why it won't."""
+    if TRACK != "branch" or not branch_offered(branch):
+        raise RuntimeError("only a branch this hub may deploy can supply one")
+    if maintainers() is None:
+        raise RuntimeError(f"no maintainer key is listed in {CONFIG_DIR / 'maintainers'} on the host")
+    git("fetch", "--quiet", "--no-tags", "--force", "origin", f"+refs/heads/{branch}:refs/remotes/origin/{branch}", timeout=300)
+    tip = git("rev-parse", "--verify", f"refs/remotes/origin/{branch}^{{commit}}")
+    if not isinstance(want, str) or want != tip:
+        raise RuntimeError(f"{branch} has moved: list the branches again")
+    if not signed_by_maintainer(tip):
+        raise RuntimeError(f"{tip[:7]} isn't signed by a listed maintainer")
+    blob = git_blob(tip, f"{SUB}/updater/updater.py")
+    if not blob or len(blob) > 2_000_000:
+        raise RuntimeError(f"there's no updater.py in {tip[:7]}")
+    if b"HIROBA_DEV_COPY" not in blob:  # an older script would not take the request from us
+        raise RuntimeError("its updater is too old to run this way")
+    dev_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
+    (dev_dir() / "updater.py").write_bytes(blob)
+    (dev_dir() / "from.json").write_text(json.dumps({"sha": tip, "branch": branch, "host": host_sum(), "keys": keys_sum()}))
+    if not run_dev_copy(["--probe"]):
+        drop_dev_updater("it didn't start")
+        raise RuntimeError("its updater doesn't start")
+    log(f"this hub now uses the updater of {branch} at {tip[:7]}")
+    return tip
+
+
+def run_dev_copy(args: list, request: str | None = None) -> bool:
+    """Run the copy under our lock and wait. It writes status.json itself, so reload it. False if it failed."""
+    global status
+    env = {**os.environ, "HIROBA_UPDATER_LOCK_HELD": "1", "HIROBA_DEV_COPY": "1"}
+    try:
+        r = subprocess.run([sys.executable, str(dev_dir() / "updater.py"), "--hub", HUB_NAME, *args], env=env,
+                           input=request or "", capture_output=True, text=True, timeout=5400)
+        ok, tail = r.returncode == 0, r.stderr.strip().splitlines()[-8:]
+    except (OSError, subprocess.SubprocessError) as e:
+        ok, tail = False, [type(e).__name__]
+    status = load_status() or status
+    if not ok:
+        for line in tail:
+            log("  " + line)
+    return ok
 
 
 # ---------- the host config, and what keeps every hub off every other ----------
@@ -1369,8 +1541,93 @@ def parse_args(argv: list) -> tuple:
     return hub, rest
 
 
+def parse_request(raw: str) -> dict:
+    try:
+        req = json.loads(raw)
+    except ValueError:
+        return {}
+    return req if isinstance(req, dict) else {}
+
+
+def handle(req: dict) -> None:
+    global status
+    status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
+    if TRACK == "branch":
+        status["request"]["branch"] = str(req.get("branch") or "")[:100]
+    if req.get("action") == "channel":
+        status["request"]["channel"] = str(req.get("channel") or "")[:20]
+    status["log"] = []
+    try:
+        if HUB is not None:
+            hub_guard()  # every hub against every other, before anything runs
+        actions = {"check": lambda: check(), "rollback": rollback,
+                   "apply": lambda: apply_branch(req.get("branch"), req.get("sha")) if TRACK == "branch"
+                   else apply(str(req.get("sha") or ""), req.get("allow_non_ff") is True),
+                   "channel": lambda: change_channel(req.get("channel"))}
+        if TRACK == "branch":
+            actions.update(branches=lambda: check_branches())
+        if is_dev():
+            actions.update(copy=copy_cards, test=run_tests_now)
+        if HUB is None:
+            actions.pop("channel")
+        actions.get(req.get("action"), lambda: step("failed", "unknown request"))()
+    except Exception as e:
+        step("failed", str(e))
+    done = req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back")
+    if HUB is not None:
+        if done and req.get("action") == "apply":
+            try:
+                promote_updater()  # only ever a verified release, from a Releases hub (see its docstring)
+            except Exception as e:
+                log(f"the host updater wasn't promoted: {type(e).__name__}: {e}")
+        if done and DEV_COPY:
+            refresh()  # the host updater's check would report the released script's fields, not this one's
+        elif done:
+            refresh_with_host()
+    # A switch or rollback that ended: the page should show the new version's own status fields.
+    # Not on the branch channel: the deployed copy of this script is the branch's own code, and the
+    # dev updater runs only released code on the host.
+    elif TRACK != "branch" and done:
+        refresh_with_deployed()
+
+
+def route(raw: str, req: dict) -> None:
+    """One request, by the released script or by this dev hub's copy of a branch's (see "a dev hub running its
+    branch's updater" above)."""
+    action = req.get("action")
+    if action in ("apply", "rollback", "channel"):
+        drop_dev_updater(f"a new {action}")
+        if action == "apply" and req.get("dev_updater") is True:
+            status["log"] = []
+            try:
+                if HUB is None or not HUB["dev"]:
+                    raise RuntimeError("only a dev hub can use a branch's updater")
+                hub_guard()
+                tip = install_dev_updater(req.get("branch"), req.get("sha"))
+            except Exception as e:
+                why = str(e)
+                handle(req)  # the branch still deploys, with this updater
+                status["message"] = f"{status.get('message', '')}; its updater isn't used: {why}"
+                log(f"not using the branch's updater: {why}")
+                return
+            ok = run_dev_copy(["--one"], raw)
+            if not ok:
+                drop_dev_updater("it stopped")
+                step("failed", "the branch's updater stopped and was removed: deploy again")
+            elif status.get("state") not in ("done", "idle") or deployed(DEPLOY) != tip:
+                drop_dev_updater("the deploy didn't go through")
+                save()
+            return
+    elif action in COPY_ACTIONS and dev_updater():
+        if not run_dev_copy(["--one"], raw):
+            drop_dev_updater("it stopped")
+            step("failed", "the branch's updater stopped and was removed: try again")
+        return
+    handle(req)
+
+
 def main() -> None:
-    global status, _dir_fd
+    global status, _dir_fd, DEV_COPY
     hub, args = parse_args(sys.argv[1:])
     if "--hub" in sys.argv[1:] and hub is None or (hub is not None and not valid_hub_name(hub, allow_default=True)):
         sys.exit("usage: updater.py [--hub NAME] [--init | --refresh | --start]")
@@ -1379,15 +1636,22 @@ def main() -> None:
             configure_hub(hub)
         except ConfigError as e:
             sys.exit(f"hiroba-updater: {e}")
+    DEV_COPY = HUB is not None and HUB["dev"] and os.environ.get("HIROBA_DEV_COPY") == "1"
+    if args == ["--probe"]:
+        return  # it compiles, imports and reads this hub's config
     LOCK.parent.mkdir(mode=0o700 if HUB is not None else 0o777, parents=True, exist_ok=True)
     lock = open(LOCK, "w")
     try:
-        if os.environ.get("HIROBA_UPDATER_LOCK_HELD") != "1" or args != ["--refresh"]:
+        if os.environ.get("HIROBA_UPDATER_LOCK_HELD") != "1" or not (DEV_COPY or args == ["--refresh"]):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         return  # another run is going; it picks up the new request when it's done
     _dir_fd = open_dir()
     status = load_status()
+    if args in (["--refresh"], ["--init"]) and not DEV_COPY and dev_updater():
+        if run_dev_copy(args):
+            return
+        drop_dev_updater("it stopped")
     if args == ["--refresh"]:
         return refresh()
     if args == ["--init"]:  # first setup: record what runs and fetch main once
@@ -1400,6 +1664,8 @@ def main() -> None:
             step("failed", str(e))
             sys.exit(1)
         return
+    if args == ["--one"] and DEV_COPY:  # one request, from the host updater, on stdin
+        return handle(parse_request(sys.stdin.read()))
     while True:
         raw = read_file("request.json")
         if raw is None:
@@ -1408,47 +1674,7 @@ def main() -> None:
             os.unlink("request.json", dir_fd=_dir_fd)
         except FileNotFoundError:
             pass
-        try:
-            req = json.loads(raw)
-        except ValueError:
-            req = {}
-        req = req if isinstance(req, dict) else {}
-        status["request"] = {k: req.get(k) for k in ("id", "action", "sha", "ts", "by")}
-        if TRACK == "branch":
-            status["request"]["branch"] = str(req.get("branch") or "")[:100]
-        if req.get("action") == "channel":
-            status["request"]["channel"] = str(req.get("channel") or "")[:20]
-        status["log"] = []
-        try:
-            if HUB is not None:
-                hub_guard()  # every hub against every other, before anything runs
-            actions = {"check": lambda: check(), "rollback": rollback,
-                       "apply": lambda: apply_branch(req.get("branch"), req.get("sha")) if TRACK == "branch"
-                       else apply(str(req.get("sha") or ""), req.get("allow_non_ff") is True),
-                       "channel": lambda: change_channel(req.get("channel"))}
-            if TRACK == "branch":
-                actions.update(branches=lambda: check_branches())
-            if is_dev():
-                actions.update(copy=copy_cards, test=run_tests_now)
-            if HUB is None:
-                actions.pop("channel")
-            actions.get(req.get("action"), lambda: step("failed", "unknown request"))()
-        except Exception as e:
-            step("failed", str(e))
-        done = req.get("action") in ("apply", "rollback") and status.get("state") in ("done", "rolled-back")
-        if HUB is not None:
-            if done and req.get("action") == "apply":
-                try:
-                    promote_updater()  # only ever a verified release, from a Releases hub (see its docstring)
-                except Exception as e:
-                    log(f"the host updater wasn't promoted: {type(e).__name__}: {e}")
-            if done:
-                refresh_with_host()
-        # A switch or rollback that ended: the page should show the new version's own status fields.
-        # Not on the branch channel: the deployed copy of this script is the branch's own code, and the
-        # dev updater runs only released code on the host.
-        elif TRACK != "branch" and done:
-            refresh_with_deployed()
+        route(raw, parse_request(raw))
 
 
 if __name__ == "__main__":

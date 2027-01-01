@@ -74,10 +74,14 @@ def _branch_controls(st: dict) -> str:
     hint = f"<span class='meta'>Only branches named {esc(branch_prefix(st))}… are offered.</span>"
     out = "<button class='sm' onclick=\"updAct('branches')\">List branches</button>"
     if names:
-        opts = "".join(f"<option value='{esc(b['name'])}' data-sha='{esc(b['sha'])}'{' selected' if b['name'] == first else ''}>"
+        offer = config.DEV and "dev_updater_ready" in st
+        opts = "".join(f"<option value='{esc(b['name'])}' data-sha='{esc(b['sha'])}'{' selected' if b['name'] == first else ''}"
+                       f"{' data-updater=1' if offer and b['updater'] else ''}>"
                        f"{esc(b['name'])} ({esc(b['sha'][:7])})</option>" for b in names)
         out += (f"<select id='upbr' onchange='updBr()' aria-label='Branch'>{opts}</select>"
                 f"<button class='sm pri' id='updeploy' onclick='updDeploy()'>Deploy {esc(first)}</button>")
+    if st.get("dev_updater"):
+        hint += f"<span class='meta'>This hub uses the updater of commit {esc(str(st['dev_updater'])[:7])}.</span>"
     return out + hint
 
 
@@ -212,6 +216,11 @@ def update_html() -> str:
     overlay = ("<div class='ovl' id='upov'><div class='ovl-box'>"
                "<h3 id='uptitle'>Confirm</h3>"
                "<div class='meta' id='upwarn' hidden></div>"
+               + ("<label class='meta' id='updevl' hidden><input type='checkbox' id='updev'> Also use this branch's updater. "
+                  "It runs on the host, outside the hub's container, so the host takes it only from a commit a listed "
+                  "maintainer signed.</label>" if st.get("dev_updater_ready") is True else
+                  "<div class='meta' id='updevl' hidden>This branch changes the updater. To use it here, list a maintainer's "
+                  "signing key in ~/.config/hiroba-updater/maintainers on the host.</div>")
                + (f"<div class='meta'>Enter the reviewer passcode{' or tick your passkey' if pk else ''} to continue.</div>"
                   "<input id='upp' type='password' autocomplete='current-password' placeholder='Passcode'>" + pk_opt
                   if reviewer_required() else

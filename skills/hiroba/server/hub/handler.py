@@ -256,9 +256,12 @@ class Handler(BaseHTTPRequestHandler):
                 branch = body.get("branch") or ""
                 if branch and not branch_allowed(branch, ust):
                     return self.send(400, b"bad request: branch", "text/plain")
+        use_updater = action == "apply" and body.get("dev_updater") is True
+        if use_updater and not (config.DEV and track == "branch"):
+            return self.send(409, b"Only a dev hub can use a branch's updater.", "text/plain")
         sess = reviewer_session(self.headers.get("Cookie", "")) or {}
         label = sess.get("label") or "the reviewer"
-        req = update_request(action, sha_, label, branch, channel, non_ff)
+        req = update_request(action, sha_, label, branch, channel, non_ff, use_updater)
         # Flip the status to "queued" at once (guarded) so update_busy() is true before the host updater
         # wakes and the page's poller has something to show. Never for "check", which only fetches.
         if action in ("apply", "rollback", "copy", "channel", "test"):
