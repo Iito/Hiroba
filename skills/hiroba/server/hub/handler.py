@@ -27,7 +27,7 @@ from hub import config, metrics, sessions  # config.TOKEN etc. and sessions.BORN
 from hub.config import (ACTIVE, ACTIVE_LOCK, APPROVALS, BOARD_LOCK, DECISIONS, HTML_CSP, LISTENERS, LOCK,
                         ROOT, SIGNAL, _req)
 from hub.net import (local_host, own_addresses, own_names)
-from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg,
+from hub.store import (SAFE_SEG, TITLE_SEG, title_problem, card_owners, load_owners, finding_writers, history, jsonl_lines, load_state, record, replay_approval, sanitize_seg, answer_take_over, ask_take_over, take_over_request,
                        note_resolution, set_owner, sha, snapshot, status_of, version_text, versions, wait_clicks)
 from hub.messages import (MSGLOG, down_message_ok, fold_merged, msg_state, post_message, signal_counts, wait_both, wait_messages)
 from hub.pairing import (ClearScope, device_for_token, device_space, is_agent_path, key_scope, listeners_seen, listening, load_devices, pair_approve,
@@ -892,6 +892,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             return self.send_json(201, {"id": post_message({"id": "user", "name": "user"}, got[0], text, verified=True,
                                                            urgent=body.get("urgent") is True)})
+        if path == "/api/takeover":
+            return self.takeover_req(body)
         if path == "/api/draft":
             return self.create_draft(body)
         if path == "/api/image":
@@ -1071,8 +1073,8 @@ class Handler(BaseHTTPRequestHandler):
         if (target is None or target.is_dir() or target.suffix.lower() != ".md" or len(rel.parts) < 2
                 or card_type(rel.parts[0]) != "findings" or _has_link(rel)):
             return self.send(404, b"not found: path must be an existing card in findings/", "text/plain")
-        rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False)
-        if rec is None:
+        rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False, touch=False)
+        if rec is None or self.refuse_gone(rec):
             return
         scope = self.session_scope()
         if scope is not None and refs.card_home(rel.as_posix()) != scope.home:
@@ -1096,6 +1098,41 @@ class Handler(BaseHTTPRequestHandler):
         fin = find_finding(new, item)
         self.send_json(200, {"path": rel.as_posix(), "item": item, "resolution": kind, "sha": fin["sha"],
                              "by": rec.get("name") or rec["id"]})
+
+    def refuse_gone(self, rec: dict) -> bool:
+        """Answer 403 and return True when `rec` has ended: acting under a gone session's id would take its cards
+        without the reviewer's word (takeover_req)."""
+        if ids.is_live(ROOT, rec, forget_days=forget_days()):
+            ids.touch(ROOT, rec["id"])
+            return False
+        self.send(403, b"forbidden: that session has ended; claim the card as your own session", "text/plain")
+        return True
+
+    def takeover_req(self, body: dict) -> None:
+        """The reviewer hands a card whose session is gone to the session that asked for it, or refuses. Only a
+        signed-in browser: a hub with no passcode has nothing to tell the reviewer from an agent on its machine."""
+        if not reviewer_required():
+            return self.send(409, b"Set a reviewer passcode first: only the signed-in reviewer hands a card over.", "text/plain")
+        if self.bearer() or not self.browser_ok():
+            return self.send(403, b"forbidden: only the signed-in reviewer hands a card over", "text/plain")
+        if not isinstance(body.get("path"), str) or not isinstance(body.get("id"), str) or not isinstance(body.get("allow"), bool):
+            return self.send(400, b"bad request: needs path, id and allow (true or false)", "text/plain")
+        rel, target = self.resolve(body["path"])
+        if target is None or target.is_dir():
+            return self.send(404, b"not found", "text/plain")
+        if self.card_sealed(rel):
+            return self.send(403, config.sealed_msg("card").encode(), "text/plain")
+        name = rel.as_posix()
+        got = answer_take_over(name, body["id"], body["allow"])
+        if got is None:
+            return self.send(409, b"No such request is waiting any more. Reload the page.", "text/plain")
+        rec, old, missed = got
+        texts = [f"{name} is yours: the reviewer handed it over from {old}, which has ended." if body["allow"] else
+                 f"The reviewer did not hand you {name}. It stays with {old}."]
+        texts += [f"Never read by {old}: {json.dumps(e, ensure_ascii=False)}" for e in missed]  # one each: none is cut off
+        for text in texts:
+            post_message({"id": "hub", "name": "hub"}, rec, text)
+        self.send_json(200, {"path": name, "handed_over": body["allow"]})
 
     def archive_req(self, body: dict) -> None:
         """Take a card out of the queue into .review/archive/. With `as` it is an agent (a key): only the card's
@@ -1121,8 +1158,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(403, config.sealed_msg("card").encode(), "text/plain")
         by = "you"
         if agent:
-            rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False)
-            if rec is None:
+            rec = self.actor(body["as"], str(body.get("sid") or ""), mint=False, touch=False)
+            if rec is None or self.refuse_gone(rec):
                 return
             scope = self.session_scope()
             if scope is not None and refs.card_home(name) != scope.home:
@@ -1983,7 +2020,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/claim":
                 ok, c = board.claim(ROOT, card, rec["id"], ttl, str(body.get("note") or "")[:300], from_cwd=False,
                                     label=label, aka=tuple(ids.names_of(rec)), **sp)
-                return self.send_json(200 if ok else 409, {"claimed": ok, "claim": c})
+                reply = {"claimed": ok, "claim": c}
+                scope = self.session_scope()
+                if ok and (scope is None or refs.card_home(c["card"]) == scope.home):
+                    asked = ask_take_over(c["card"], rec)
+                    if asked:  # the poster is gone: the card moves only when the reviewer says so, on its page
+                        reply["takeover"] = asked[0]
+                        reply["owner"] = self.owner_label((asked[1][1], "posted", asked[1][0]))
+                return self.send_json(200 if ok else 409, reply)
             res, c = board.release(ROOT, card, rec["id"], from_cwd=False, aka=tuple(ids.names_of(rec)), **sp)
             return self.send_json(409 if res == "held" else 200, {"result": res, "claim": c})
 
@@ -2093,8 +2137,8 @@ class Handler(BaseHTTPRequestHandler):
                 # card's own space, keeps a poster already recorded.
                 o = load_owners().get(relp) if existed else None
                 prec = ids.get(ROOT, o["owner_id"]) if isinstance(o, dict) and o.get("owner_id") else None
-                if prec is not None:
-                    owned = (prec.get("name") or prec["id"], prec["id"])
+                if isinstance(o, dict) and o.get("owner_id"):  # also a forgotten one: only the reviewer moves a card
+                    owned = (prec.get("name") or prec["id"], prec["id"]) if prec else (str(o.get("owner") or ""), o["owner_id"])
                 else:
                     set_owner(relp, owner, sid if SID_RE.fullmatch(sid) and rec else "", rec["id"] if rec else "", scope.home)
                     owned = (owner, rec["id"]) if rec else None
@@ -2264,6 +2308,15 @@ class Handler(BaseHTTPRequestHandler):
 
         crumbs = (f"<div class='crumbs'><a href='/'>Inbox</a> / <a href='{href(platform)}'>{esc(platform)}</a>"
                   "<button class='sm arch' onclick='archiveCard()' title='Move to the archive; you can undo'>Archive</button></div>") if platform else ""
+        req = take_over_request(relp)
+        if req:
+            ask = f"<b>{esc(req['name'])}</b> ({esc(req['id'])}) asks to take over this card: {esc(req['old'])}, which posted it, has ended."
+            if reviewer_required():
+                ask += (f" <button class='sm ok' onclick=\"takeover(true,'{esc(req['id'])}')\">Hand it over</button>"
+                        f" <button class='sm' onclick=\"takeover(false,'{esc(req['id'])}')\">Refuse</button>")
+            else:
+                ask += " Set a reviewer passcode in Settings to answer."
+            crumbs += f"<div class='upd'>{ask}</div>"
         dec = parse_decision(text) if platform == "decisions" else None
         if is_rep and parse_report(text)["questions"]["groups"]:  # only the Questions section gets buttons
             dec = parse_report(text)["questions"]

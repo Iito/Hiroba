@@ -1477,6 +1477,11 @@ def cmd_claim(a, root: Path) -> None:
             sys.exit(str(e))
     if ok:
         print(f"claimed {c['card']} until {_hhmm(c['expires'])}")
+        if remote()[0] and d.get("takeover") == "asked":
+            print(f"{d['owner']}, which posted it, has ended. The user is asked on the card's page to hand it to you: "
+                  "until then it stays theirs, and a message tells you the answer.")
+        elif remote()[0] and d.get("takeover") == "refused":
+            print(f"{d['owner']}, which posted it, has ended, but the user did not hand the card to you.")
         return
     print(held_msg(c))
     sys.exit(1)
