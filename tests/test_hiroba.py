@@ -8041,6 +8041,27 @@ console.log(JSON.stringify(out));
         cookie = self.signed_in()
         self.assertNotIn("spaces_open", self.api("/api/settings", **cookie)["exposure"])
 
+    def test_a_stop_signal_during_a_metrics_write_still_stops_the_hub(self):
+        # serve.py with the log's lock held open for a moment, so the signal lands inside a write.
+        shim = ("import runpy, sys, time\n"
+                f"sys.path.insert(0, {str(SERVER)!r})\n"
+                "import metricslog\n"
+                "held = metricslog._LOCK\n"
+                "class Slow:\n"
+                "    def __enter__(self): held.acquire(); print('writing', flush=True); time.sleep(1)\n"
+                "    def __exit__(self, *a): held.release()\n"
+                "metricslog._LOCK = Slow()\n"
+                f"runpy.run_path({str(SERVER / 'serve.py')!r}, run_name='__main__')\n")
+        (self.tmp / "stop.json").write_text("{}")
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("HIROBA_")}, "HIROBA_ROOT": str(self.tmp),
+               "HIROBA_CONFIG": str(self.tmp / "stop.json"), "HIROBA_PORT": "0", "HIROBA_HOST": "127.0.0.1"}
+        p = subprocess.Popen([sys.executable, "-c", shim], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait(10)))
+        self.assertIn("writing\n", iter(p.stdout.readline, ""))
+        p.terminate()
+        self.assertEqual(p.wait(20), 0)
+
     # ---------- sealed spaces (E1, E2): encrypted stores, keys.json, the start checks of design 7.7 ----------
 
     def sealed_sqlite_hub(self):
