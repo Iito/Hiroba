@@ -966,3 +966,50 @@ test("a fallback bus line written by hand can't forge a header", async ($, on) =
   const lines = rig.read().join("\n").split("\n").filter((l) => l.startsWith("#"));
   expect(lines).toEqual(["#L3 from b2c3 at 00:00 [this machine's fallback bus: the hub was unreachable]: real"]);
 });
+
+test("an urgent bus message goes into the running turn; the rest waits", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", USER: "t" });
+  const bus = [busLine({ id: "L1", from_id: "b2c3", to: "k7q2", body: "when you have a minute" }),
+    busLine({ id: "L2", from_id: "b2c3", to: "k7q2", body: "stop the deploy", urgent: true }),
+    busLine({ id: "L3", from_id: "b2c3", to: "*", body: "broadcast, never urgent", urgent: true })].join("\n") + "\n";
+  const rig = hub(on, clock, [500, 500], "host", undefined, { files: { [await busFile()]: bus } });
+  await $.turn.start({ text: "work", turnId: "t1" });
+  await $.session.start(start);
+  await clock.advance(6_000);
+  expect(rig.submitted).toEqual([]);
+  const rows = rig.session.appended().map((row) => JSON.stringify(row.message.content)).join("\n");
+  expect(rows).toMatch(/stop the deploy/);
+  expect(rows).not.toMatch(/when you have a minute|never urgent/);
+});
+
+test("a broadcast from before the session first joined the bus is not for it", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", USER: "t" });
+  const file = await busFile();
+  const bus = [busLine({ id: "L1", from_id: "b2c3", to: "*", body: "old news" }),
+    busLine({ id: "L2", from_id: "b2c3", to: "k7q2", body: "to you by id" }),
+    busLine({ id: "L3", from_id: "b2c3", to: "*", body: "fresh news" })].join("\n") + "\n";
+  const record = file.replace("messages.jsonl", "presence/k7q2.json");
+  const rig = hub(on, clock, [500, 500], "host", undefined,
+    { files: { [file]: bus, [record]: JSON.stringify({ id: "k7q2", since: 2 }) } });
+  await $.session.start(start);
+  await clock.advance(6_000);
+  const notices = rig.read().join("\n");
+  expect(notices).toMatch(/to you by id/);
+  expect(notices).toMatch(/fresh news/);
+  expect(notices).not.toMatch(/old news/);
+});
+
+test("a bus line still being written is left for the next read", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t", USER: "t" });
+  const bus = busLine({ id: "L1", from_id: "b2c3", to: "k7q2", body: "whole" }) + "\n"
+    + busLine({ id: "L2", from_id: "b2c3", to: "k7q2", body: "half" }); // no newline yet
+  const rig = hub(on, clock, [500, 500], "host", undefined, { files: { [await busFile()]: bus } });
+  await $.session.start(start);
+  await clock.advance(6_000);
+  expect(rig.read().join("\n")).toMatch(/whole/);
+  expect(rig.read().join("\n")).not.toMatch(/half/);
+  expect(rig.store.get("bus:k7q2")).toBe(1);
+});

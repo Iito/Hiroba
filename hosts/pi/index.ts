@@ -699,6 +699,7 @@ export default function hirobaWake(pi: any): void {
     if (mode === "unknown") return 5_000;
     if (ident() === "") return 5_000;
     await load();
+    if ((await busCheck()) > 0) await deliver(); // on the bus from the first pass, not after the first long poll
     const { url, token, blocked, isOwnKey } = await configOf();
     if (blocked !== "") {
       if ((await busCheck()) > 0) await deliver(); // e.g. this machine's own hub is down: its sessions still reach it
