@@ -14,7 +14,7 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { connect } from "node:net";
-import { mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { dirname, join, parse as parsePath, sep } from "node:path";
 
@@ -633,6 +633,11 @@ export default function hirobaWake(pi: any): void {
       const { dir, state, space } = await busOf();
       if (space === null) return 0;
       await mkdir(join(dir, "presence"), { recursive: true, mode: 0o700 });
+      // localbus.bus_dir's check: a folder that is a link or another user's could put words in this inbox.
+      for (const p of [join(dir, ".."), dir, join(dir, "presence")]) {
+        const st = await lstat(p);
+        if (!st.isDirectory() || (process.getuid !== undefined && st.uid !== process.getuid())) return 0;
+      }
       const rec = join(dir, "presence", `${id}.json`);
       await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
       await rename(`${rec}.${process.pid}.tmp`, rec);

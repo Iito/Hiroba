@@ -865,6 +865,11 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
   const home = (await $.env.get("HOME")) ?? "";
   const state = `${(await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`}/hiroba`;
   if (config.busSpace === null) return 0;
+  // localbus.bus_dir's check, as far as this API goes: no linked folder. It tells nobody's owner, which board.py and
+  // the Pi extension check.
+  for (const dir of [`${state}/bus`, `${state}/bus/${config.busKey}`, `${state}/bus/${config.busKey}/presence`]) {
+    if ((await $.fs.stat(dir).catch(() => null))?.isLink === true) return 0;
+  }
   // Still listening: date this session's presence record, so the others keep finding it (localbus.touch).
   const presence = `${state}/bus/${config.busKey}/presence/${live.id}.json`;
   try {
