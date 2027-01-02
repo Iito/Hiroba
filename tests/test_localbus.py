@@ -193,6 +193,15 @@ class BusTest(unittest.TestCase):
         with self.assertRaisesRegex(localbus.BusError, "link or another user"):
             localbus.post(self.cfg, self.a, "beta", "x")
         self.assertEqual(localbus.inbox(self.cfg, self.b, 0)[0], [])
+        d.unlink()
+        elsewhere.rename(d)
+        target = self.tmp / "target"
+        target.write_text("")
+        (d / "messages.jsonl").unlink()
+        (d / "messages.jsonl").symlink_to(target)
+        with self.assertRaisesRegex(localbus.BusError, "link or another user"):
+            localbus.post(self.cfg, self.a, "beta", "x")
+        self.assertEqual(target.read_text(), "")
 
 
 class BoardFallbackTest(unittest.TestCase):

@@ -247,10 +247,20 @@ def find(cfg: dict, sid: str | None = None, who: str | None = None) -> dict | No
     return None
 
 
+def _own_file(path: Path) -> bool:
+    """Whether `path` is a plain file of this user's, or nothing yet: never a link, nor a file someone left there."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid())
+
+
 def _messages(d: Path) -> list:
     try:
-        st = os.lstat(d / "messages.jsonl")  # a link, or a file someone left there earlier, is not read
-        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+        if not _own_file(d / "messages.jsonl"):
             return []
         raw = (d / "messages.jsonl").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
@@ -279,6 +289,8 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
     d = bus_dir(cfg)
     space = _space(frm.get("space"))
     with _lock(d):
+        if not _own_file(d / "messages.jsonl"):
+            raise BusError(f"{d / 'messages.jsonl'} is a link or another user's: the fallback bus is not used")
         _prune(d, time.time())
         msgs = _messages(d)
         target = None
@@ -310,7 +322,7 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
             m["re"] = re_
         if urgent and m["to"] != "*":  # as the hub: never interrupt every session at once
             m["urgent"] = True
-        fd = os.open(str(d / "messages.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = os.open(str(d / "messages.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(json.dumps(m) + "\n")  # ASCII: no separator of any reader's sits inside a line
     return m

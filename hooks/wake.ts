@@ -855,15 +855,16 @@ const whoOf = async ($: EngineInterface, live: Live, config: Config): Promise<vo
 };
 
 /** One check: waits on the hub up to waitSeconds. Resolves the pause before the next one. */
-/** Whether each of `dirs` is a real folder, this user's, that nobody else can write (find follows no link). */
-const busIsPrivate = async ($: EngineInterface, dirs: readonly string[]): Promise<boolean> => {
+/** Whether each of `paths` is a real folder ("d") or file ("f"), this user's, that nobody else can write (find
+ * follows no link). */
+const busIsPrivate = async ($: EngineInterface, paths: readonly string[], kind: "d" | "f"): Promise<boolean> => {
   const user = (await $.env.get("USER")) ?? "";
   if (user === "") return false;
   try {
     const run = await $.process.run(
-      ["/usr/bin/find", ...dirs, "-maxdepth", "0", "-type", "d", "-user", user, "!", "-perm", "-g+w", "!", "-perm", "-o+w"],
+      ["/usr/bin/find", ...paths, "-maxdepth", "0", "-type", kind, "-user", user, "!", "-perm", "-g+w", "!", "-perm", "-o+w"],
       { timeoutMs: 4_000 });
-    return run.exitCode === 0 && run.stdout.split("\n").filter((l) => l !== "").length === dirs.length;
+    return run.exitCode === 0 && run.stdout.split("\n").filter((l) => l !== "").length === paths.length;
   } catch {
     return false;
   }
@@ -882,7 +883,10 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
   const text = await readText($, `${state}/bus/${config.busKey}/messages.jsonl`);
   // localbus.bus_dir's check, before anything read there is used or written back. Fail closed: a host with no find
   // (Windows) gets no bus messages through this module.
-  if (!(await busIsPrivate($, [`${state}/bus`, `${state}/bus/${config.busKey}`, `${state}/bus/${config.busKey}/presence`]))) return 0;
+  const dirs = [`${state}/bus`, `${state}/bus/${config.busKey}`, `${state}/bus/${config.busKey}/presence`];
+  if (!(await busIsPrivate($, dirs, "d"))) return 0;
+  // The file too (localbus._own_file): an empty text is no bus yet; one that isn't ours alone is not used.
+  if (text !== "" && !(await busIsPrivate($, [`${state}/bus/${config.busKey}/messages.jsonl`], "f"))) return 0;
   // Still listening: date this session's presence record, so the others keep finding it (localbus.touch).
   const presence = `${state}/bus/${config.busKey}/presence/${live.id}.json`;
   try {
