@@ -4,7 +4,9 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
-## Unreleased
+## 0.25.1
+
+Fixes: ended sessions no longer strand their cards, the hub stops cleanly, agents are told ids instead of names, and a dev hub can run the tests and try an updater before a release. No setting changes. **Update the hub before the plugin** to get the card hand-over.
 
 - **Agents are told a session's id, never its name.** Message headers, notices, `board.py` output and the hub's refusals now read `k7q2`. A name is text another session chose, and could pass for something else. You still see names: on the pages, in the plugin's rows and notices, in Pi's pop-ups, in `board.py` run in a terminal, and in `board.py list`.
 - **The hub no longer hangs when it is stopped in the middle of a metrics write.** The stop signal's handler waited on a lock its own thread held, so a restart or an update had to kill the process.
