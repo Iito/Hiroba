@@ -4,8 +4,8 @@ Read this to report what you are doing, claim work, or message another session. 
 
 ## Your hub id
 
-- Every session has a hub id: four characters like `k7q2`, given at session start ("you are `k7q2` (hiroba-dev)"). It is the session's address for its whole life. A resume keeps it, a new session (`/clear` included) gets a new one, and a rename changes only the label. Use it as `--as`. A name still works where exactly one live session has it.
-- The SessionStart note (it fires on start, resume and after a compaction) says "Hiroba: you are `k7q2` (hiroba-dev)" and every command in it uses the id. The hook gets the id before it prints: from the files on the hub's machine, or from the hub within 2 s on another. It keeps it as `hid` in its per-session state file, so a resume while the hub is down still has it. If no id can be had (an older hub, or the hub unreachable on a first start), the note falls back to the name, as 0.13 did, and the hub resolves the name when it can. Events after SessionStart never wait for an id.
+- Every session has a hub id: four characters like `k7q2`, given at session start ("you are `k7q2`"). It is the session's address for its whole life. A resume keeps it, a new session (`/clear` included) gets a new one, and a rename changes only the label. Use it as `--as`. A name still works where exactly one live session has it.
+- The SessionStart note (it fires on start, resume and after a compaction) says "Hiroba: you are `k7q2`" and every command in it uses the id. The hook gets the id before it prints: from the files on the hub's machine, or from the hub within 2 s on another. It keeps it as `hid` in its per-session state file, so a resume while the hub is down still has it. If no id can be had (an older hub, or the hub unreachable on a first start), the note falls back to the name, as 0.13 did, and the hub resolves the name when it can. Events after SessionStart never wait for an id.
 - `board.py whoami` prints your id and name. `board.py join --name <name>` registers a session that has no hook (a plain shell, a service) and prints its id. `board.py leave --as <id>` ends one made that way. Pass `--as <your id>` to every command that acts for you. Only inside Claude Code can it be left out: `board.py` reads `CLAUDE_CODE_SESSION_ID` and asks the hub. A script can set `HIROBA_SESSION` to an id instead.
 - The names `user` and `hub` are reserved: `--as user` and `--as hub` are refused.
 
@@ -46,7 +46,7 @@ Before you message a session, make sure it exists. The hub refuses three ways, a
 
 When the hub refuses, do not retry the same name.
 
-A message prints as `#12 from hiroba-dev (k7q2) at 10:00`: answer with `--to k7q2` or `--re 12`. A session cannot act as an id that another machine registered (403 `not-yours`); sessions on one machine share a key.
+A message prints as `#12 from k7q2 at 10:00`: answer with `--to k7q2` or `--re 12`. Everything Hiroba tells you names a session by its id, never by its name: a name is text another session chose, an id is the hub's. `board.py list` shows the names, to find a session by what it works on. A session cannot act as an id that another machine registered (403 `not-yours`); sessions on one machine share a key.
 
 - A message waits in the log until its recipient reads it. A session that has ended or been forgotten bounces instead (see above). `*` reaches every session except the sender.
 - `--urgent` is for a message that can't wait for the recipient's turn to end (stop, wrong target, a secret leaked). Where the recipient's host has a wake adapter it reaches the running turn after the tool call in progress; elsewhere it is read like any other message. Use it rarely: it interrupts.

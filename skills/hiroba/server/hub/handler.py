@@ -1129,7 +1129,8 @@ class Handler(BaseHTTPRequestHandler):
         rec, old, missed = got
         texts = [f"{name} is yours: the reviewer handed it over from {old}, which has ended." if body["allow"] else
                  f"The reviewer did not hand you {name}. It stays with {old}."]
-        texts += [f"Never read by {old}: {json.dumps(e, ensure_ascii=False)}" for e in missed]  # one each: none is cut off
+        texts += [f"Never read by {old}: " + json.dumps({k: v for k, v in e.items() if k != "owner"}, ensure_ascii=False)
+                  for e in missed]  # one each: none is cut off; no session name, which is another session's text
         for text in texts:
             post_message({"id": "hub", "name": "hub"}, rec, text)
         self.send_json(200, {"path": name, "handed_over": body["allow"]})
@@ -1227,13 +1228,13 @@ class Handler(BaseHTTPRequestHandler):
         return bool(c) and c.get("owner_id") in mine and c.get("expires", 0) > time.time()
 
     def owner_label(self, held: tuple) -> str:
-        """The name of a card's owner (a card_owners() entry) as this caller may read it: on a hub with spaces, an owner
+        """A card's owner (a card_owners() entry) as this caller may read it, by id: on a hub with spaces, an owner
         session it can't see (or one that never resolved to a session, whose space is unknown) is "another session"."""
         scope = self.session_scope()
         if scope is None:
-            return held[0]
+            return held[2] or held[0]
         rec = ids.get(ROOT, held[2]) if held[2] else None
-        return held[0] if rec is not None and scope.sees(rec) else "another session"
+        return held[2] if rec is not None and scope.sees(rec) else "another session"
 
     def has_key(self) -> bool:
         """Whether the request may act as an agent: it carries a valid key (the shared TOKEN from the config file, or

@@ -243,7 +243,7 @@ def take_over_requests(scope) -> list:
 
 
 def answer_take_over(rel: str, who: str, allow: bool) -> tuple | None:
-    """The reviewer's answer to `who`'s request for the card `rel`. (its session record, the old owner's name, the
+    """The reviewer's answer to `who`'s request for the card `rel`. (its session record, the old owner's id, the
     clicks the old owner never read that the new one may see), or None when no such request is waiting. The entry
     keeps which owners the card passed from and up to which click line, so those clicks no longer count as unread."""
     with OWNERS_LOCK:
@@ -253,6 +253,7 @@ def answer_take_over(rel: str, who: str, allow: bool) -> tuple | None:
         rec = ids.get(ROOT, who)
         d = load_owners()
         o = d[rel]
+        gave = str(o["owner_id"])  # the caller tells an agent, so the id and never the name
         o.pop("asked", None)
         missed = []
         if not allow:
@@ -281,7 +282,7 @@ def answer_take_over(rel: str, who: str, allow: bool) -> tuple | None:
                      passed={**(o.get("passed") or {}), old_id: told})
             o.pop("refused", None)
         _save_owners(d)
-    return rec, req["old"], missed
+    return rec, gave, missed
 
 
 # ---------- who wrote a finding's resolution line ----------

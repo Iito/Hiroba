@@ -114,7 +114,7 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.assertEqual(len(reg), 1)
         (hid, rec), = reg.items()
         self.assertEqual(rec["sid"], "a1")
-        self.assertTrue(ctx.startswith("Hiroba: you are `%s` (my-task)." % hid), ctx[:80])
+        self.assertTrue(ctx.startswith("Hiroba: you are `%s`. " % hid), ctx[:80])
         used = re.findall(r'--as "([^"]*)"', ctx)
         self.assertTrue(used)
         self.assertEqual(set(used), {hid})
@@ -137,8 +137,8 @@ class HeartbeatNoJqTest(unittest.TestCase):
         self.run_hook({"session_id": "a1", "hook_event_name": "UserPromptSubmit", "cwd": "/tmp", "prompt": "x"})
         self.assertEqual(self.state("a1")["hid"], hid)
         second = self.ctx_of(self.run_hook(dict(start, session_title="Renamed")))
-        self.assertTrue(first.startswith("Hiroba: you are `%s` (my-task)." % hid))
-        self.assertTrue(second.startswith("Hiroba: you are `%s` (renamed)." % hid), second[:80])
+        self.assertTrue(first.startswith("Hiroba: you are `%s`. " % hid))
+        self.assertTrue(second.startswith("Hiroba: you are `%s`. " % hid), second[:80])
         self.assertEqual(len(json.loads((self.root / ".review" / "ids.json").read_text())["sessions"]), 1)
 
     def test_the_note_falls_back_to_the_name_when_no_id_can_be_had(self):
