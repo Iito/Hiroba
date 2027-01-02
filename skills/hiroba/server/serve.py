@@ -191,7 +191,7 @@ def main() -> None:
               "addresses or ranges in allowed_ips" + ("; until then only this machine gets in." if config.ALLOW_FROM == [None]
                                                     else "."), flush=True)
 
-    def stop(signum, frame):
+    def wind_down():
         # Graceful: stop accepting, answer the long-polls now (their clients reconnect to the next
         # process), and give requests in flight a moment to finish.
         STOPPING.set()
@@ -199,7 +199,12 @@ def main() -> None:
         for cond in (CLICK, MSG, PAIR, WAKE):
             with cond:
                 cond.notify_all()
-        threading.Thread(target=srv.shutdown, daemon=True).start()
+        srv.shutdown()
+
+    def stop(signum, frame):
+        # Only start a thread here: the signal interrupts the main thread wherever it is, and taking a lock that
+        # thread already holds (the metrics log's) would never return.
+        threading.Thread(target=wind_down, daemon=True).start()
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     if webpush.available() and not config.DEV:
