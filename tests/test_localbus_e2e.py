@@ -37,7 +37,8 @@ class Outage(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.port = free_port()
-        self.cfg = {"root": str(self.tmp / "drafts"), "port": self.port}
+        # This machine only: a test hub has no business on the network (and naming 0.0.0.0 stalls macOS runners).
+        self.cfg = {"root": str(self.tmp / "drafts"), "port": self.port, "host": "127.0.0.1"}
         (self.tmp / "drafts").mkdir()
         if self.remote:
             self.cfg["url"] = f"http://127.0.0.1:{self.port}"
