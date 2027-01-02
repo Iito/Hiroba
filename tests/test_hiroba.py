@@ -5113,7 +5113,7 @@ class HirobaTest(unittest.TestCase):
         self.addCleanup(lambda: p.poll() is None and p.kill())
         pin = None
         for _ in range(20):
-            m = re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline())
+            m = re.search(r"^\s*(\d{3}-\d{3})\s*$", p.stdout.readline())
             if m:
                 pin = m.group(1)
                 break
@@ -5270,7 +5270,7 @@ class HirobaTest(unittest.TestCase):
             self.addCleanup(lambda: p.poll() is None and p.kill())
             pin = None
             for _ in range(20):
-                m = re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline())
+                m = re.search(r"^\s*(\d{3}-\d{3})\s*$", p.stdout.readline())
                 if m:
                     pin = m.group(1)
                     break
@@ -5302,7 +5302,7 @@ class HirobaTest(unittest.TestCase):
         p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--name", "cli-mac", "--key-file"],
                              env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: p.poll() is None and p.kill())
-        pin = next(m.group(1) for m in (re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline()) for _ in range(20)) if m)
+        pin = next(m.group(1) for m in (re.search(r"^\s*(\d{3}-\d{3})\s*$", p.stdout.readline()) for _ in range(20)) if m)
         self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin, "space": "work"})[0], 200)
         out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 0, err)
@@ -5325,10 +5325,10 @@ class HirobaTest(unittest.TestCase):
         before = cfg.read_text()
         with mock.patch.object(sys.modules["hub.pairing"], "approved_space", lambda asked, chosen: ""):
             sys.modules["hub.pairing"]._pair_asked.clear()
-            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--space", "work"],
+            p = subprocess.Popen([sys.executable, str(SERVER / "board.py"), "pair", "--url", url, "--space", "work", "--name", "vm-123-456"],
                                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self.addCleanup(lambda: p.poll() is None and p.kill())
-            pin = next(m.group(1) for m in (re.search(r"\b(\d{3}-\d{3})\b", p.stdout.readline()) for _ in range(20)) if m)
+            pin = next(m.group(1) for m in (re.search(r"^\s*(\d{3}-\d{3})\s*$", p.stdout.readline()) for _ in range(20)) if m)
             self.assertEqual(self.jcall("POST", "/api/pair/approve", {"pin": pin})[0], 200)
             out, err = p.communicate(timeout=20)
         self.assertNotEqual(p.returncode, 0)
