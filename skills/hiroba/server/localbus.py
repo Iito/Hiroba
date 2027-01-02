@@ -137,7 +137,7 @@ def _write_json(path: Path, obj: dict) -> None:
 def _read_json(path: Path) -> dict | None:
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     return d if isinstance(d, dict) else None
 
@@ -173,9 +173,14 @@ def note(cfg: dict, rec: dict, host: str = "", sid: str = "", space: str = "") -
         if space is None or not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
             return
         d = bus_dir(cfg)
-        _write_json(d / "presence" / f"{rec['id']}.json",
-                    {"id": rec["id"], "name": one_line(rec.get("name"), 80), "space": _space(space),
-                     "host": one_line(host, 16), "sid": sid_, "ts": int(time.time())})
+        path = d / "presence" / f"{rec['id']}.json"
+        old = _read_json(path) or {}
+        if not sid_ and old.get("sid"):  # a note that names no host session changes nobody's
+            sid_, host = old["sid"], old.get("host") or host
+        # Broadcasts from before a session's first record are not for it (inbox).
+        since = old["since"] if isinstance(old.get("since"), int) else len(_messages(d))
+        _write_json(path, {"id": rec["id"], "name": one_line(rec.get("name"), 80), "space": _space(space),
+                           "host": one_line(host, 16), "sid": sid_, "since": since, "ts": int(time.time())})
     except Exception:  # noqa: BLE001
         pass
 
@@ -262,14 +267,14 @@ def _messages(d: Path) -> list:
     try:
         if not _own_file(d / "messages.jsonl"):
             return []
-        raw = (d / "messages.jsonl").read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        raw = (d / "messages.jsonl").read_bytes().decode("utf-8", "replace")  # one bad byte spoils one line only
+    except OSError:
         return []
     out = []
-    for line in raw.split("\n")[:-1] if raw.endswith("\n") else raw.split("\n") if raw else []:  # as the TypeScript readers
+    for line in raw.split("\n")[:-1]:  # whole lines only: one still being written is read next time, as in TypeScript
         try:
             m = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             m = None
         out.append(m if isinstance(m, dict) else None)  # a torn line keeps its place: positions are the cursors
     return out
@@ -322,9 +327,14 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
             m["re"] = re_
         if urgent and m["to"] != "*":  # as the hub: never interrupt every session at once
             m["urgent"] = True
+        torn = False  # a write that stopped halfway: end its line, or this one joins it and is never read
+        with contextlib.suppress(OSError):
+            with open(d / "messages.jsonl", "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                torn = f.read(1) != b"\n"
         fd = os.open(str(d / "messages.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(m) + "\n")  # ASCII: no separator of any reader's sits inside a line
+            f.write(("\n" if torn else "") + json.dumps(m) + "\n")  # ASCII: no separator of any reader's sits inside a line
     return m
 
 
@@ -338,10 +348,13 @@ def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     except BusError:
         return [], after
     space = _space(me.get("space"))
+    since = (_read_json(bus_dir(cfg) / "presence" / f"{me['id']}.json") or {}).get("since") if _sender_id(me.get("id")) else 0
+    since = since if isinstance(since, int) and since <= len(msgs) else 0
     out = []
-    for m in msgs[0 if after > len(msgs) else after:]:  # a cleared file: from its start
+    start = 0 if after > len(msgs) else after  # a cleared file: from its start
+    for i, m in enumerate(msgs[start:], start):
         c = _clean(m)
-        if c and c["from_id"] != me["id"] and c["space"] == space and c["to"] in (me["id"], "*"):
+        if c and c["from_id"] != me["id"] and c["space"] == space and (c["to"] == me["id"] or c["to"] == "*" and i >= since):
             out.append(c)
     return out, len(msgs)
 
@@ -360,6 +373,8 @@ def _clean(m) -> dict | None:
     out = {"id": m["id"], "ts": m["ts"] if isinstance(m.get("ts"), str) and TS_RE.fullmatch(m["ts"]) else "1970-01-01T00:00:00",
            "from": sender_name(m.get("from"), m["from_id"]), "from_id": m["from_id"], "to": m["to"],
            "body": _text(m["body"][:MAX_BODY]), "space": _space(m.get("space")), "local": True}
+    if out["to"] != "*":
+        out["to_id"] = out["to"]  # what the listeners match an urgent one by
     if MSG_ID.fullmatch(str(m.get("re"))):
         out["re"] = m["re"]
     if m.get("urgent") is True and out["to"] != "*":

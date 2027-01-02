@@ -66,7 +66,8 @@ export const busOf = async (): Promise<{ dir: string; state: string; space: stri
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba");
   const chosen = process.env.HIROBA_TOKEN ? { space: "", from: "top" } : await spaceKey(cfg, process.cwd());
   // null: no bus. "bus": false in config.json, or no key for the session's space (never the personal one by default).
-  const space = cfg.bus === false || chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
+  const unknown = Boolean(process.env.HIROBA_TOKEN) && Object.keys(Object(cfg.space_keys)).length > 0; // any space's key
+  const space = cfg.bus === false || unknown || chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { dir: join(state, "bus", key), state, space };
 };
 
@@ -82,7 +83,7 @@ export const busMsg = (value: unknown, me: string, space: string): Msg | null =>
   if (theirs !== space || (m.to !== me && m.to !== "*")) return null;
   const named = norm(typeof m.from === "string" ? m.from : "");
   return {
-    id: m.id, body: m.body.slice(0, 8000), to: m.to === "*" ? "*" : me, from_id: m.from_id, local: true,
+    id: m.id, body: m.body.slice(0, 8000), ...(m.to === "*" ? { to: "*" } : { to: me, to_id: me }), from_id: m.from_id, local: true,
     ts: typeof m.ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?$/.test(m.ts) ? m.ts : "1970-01-01T00:00:00",
     from: named === "" || named === "user" || named === "hub" ? m.from_id : named,
     ...(typeof m.re === "string" && /^L[0-9]{1,12}$/.test(m.re) ? { re: m.re } : {}),
@@ -638,9 +639,6 @@ export default function hirobaWake(pi: any): void {
         const st = await lstat(p);
         if (!st.isDirectory() || (process.getuid !== undefined && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0))) return 0;
       }
-      const rec = join(dir, "presence", `${id}.json`);
-      await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
-      await rename(`${rec}.${process.pid}.tmp`, rec);
       let text = "";
       try {
         const file = join(dir, "messages.jsonl"); // a link, or a file someone left there earlier, is not read
@@ -648,10 +646,21 @@ export default function hirobaWake(pi: any): void {
         if (!st.isFile() || (process.getuid !== undefined && st.uid !== process.getuid())) return 0;
         text = await readFile(file, "utf8");
       } catch {
-        return 0;
+        text = "";
       }
       const lines = text.split("\n");
-      if (lines.at(-1) === "") lines.pop();
+      lines.pop(); // whole lines only (localbus._messages)
+      const rec = join(dir, "presence", `${id}.json`);
+      let since = lines.length; // broadcasts before this session's first record are not for it (localbus.inbox)
+      try {
+        const old = JSON.parse(await readFile(rec, "utf8"));
+        if (typeof old?.since === "number") since = old.since;
+      } catch {
+        // its first record
+      }
+      await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", since, ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
+      await rename(`${rec}.${process.pid}.tmp`, rec);
+      if (text === "") return 0;
       let pos = typeof saved.bus === "number" ? saved.bus : NaN;
       if (!Number.isInteger(pos)) {
         try {
@@ -662,7 +671,8 @@ export default function hirobaWake(pi: any): void {
       }
       if (!Number.isInteger(pos) || pos < 0 || pos > lines.length) pos = 0;
       let added = 0;
-      for (const line of lines.slice(pos)) {
+      for (const [i, line] of lines.entries()) {
+        if (i < pos) continue;
         let value: unknown = null;
         try {
           value = JSON.parse(line);
@@ -670,7 +680,7 @@ export default function hirobaWake(pi: any): void {
           continue;
         }
         const msg = busMsg(value, id, space);
-        if (msg) {
+        if (msg && !(msg.to === "*" && i < since && since <= lines.length)) {
           saved.queue.push({ kind: "msg", msg });
           added += 1;
         }
@@ -689,7 +699,10 @@ export default function hirobaWake(pi: any): void {
     if (ident() === "") return 5_000;
     await load();
     const { url, token, blocked, isOwnKey } = await configOf();
-    if (blocked !== "") return 60_000; // nothing is sent; register() said why
+    if (blocked !== "") {
+      if ((await busCheck()) > 0) await deliver(); // e.g. this machine's own hub is down: its sessions still reach it
+      return 60_000; // nothing is sent to the hub; register() said why
+    }
     const query = `as=${encodeURIComponent(ident())}&after=${saved.click}&mafter=${saved.msg}&timeout=${WAIT_SECONDS}&wake=1`;
     let page: any;
     try {

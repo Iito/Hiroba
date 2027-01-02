@@ -1287,9 +1287,11 @@ def _bus_space() -> str | None:
     """The space this session works in, for the fallback bus: "" for personal or none, None when config.json can't
     say (no key for the space): such a session is not on the bus at all."""
     try:
-        space = space_key(_config(), sid=session_id())[0]
+        space, _, why = space_key(_config(), sid=session_id())
     except SpaceError:
         return None
+    if why == "HIROBA_TOKEN" and _config().get("space_keys"):
+        return None  # that key could be any space's
     return "" if space == "personal" else space
 
 
@@ -1337,6 +1339,10 @@ def _bus_seen(who: dict) -> None:
         _save_int(_cursor_file(who["id"], "bus"), who["_bus_pos"])
 
 
+class NoBus(SystemExit):
+    """The hub is unreachable and the fallback bus has no record of this session: `wait` goes on waiting."""
+
+
 def _is_bounce(d) -> bool:
     return isinstance(d, dict) and isinstance(d.get("message"), str) and "candidates" in d
 
@@ -1355,18 +1361,23 @@ def me(a, root: Path, files: bool = False) -> dict:
             import urllib.parse
             code, d = _reach("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5)
         if code == 200 and isinstance(d, dict) and d.get("id"):
-            if sid or raw:  # for the fallback bus: this machine knows the id if the hub goes away
-                localbus.note(_config(), d, host="claude" if sid else "board", sid=sid or "", space=_bus_space())
+            # For the fallback bus: this machine knows the id if the hub goes away. The host session id goes only on
+            # the record it was looked up by: --as may name another session of this machine.
+            mine = "" if raw else sid or ""
+            localbus.note(_config(), d, host="claude" if sid else "board", sid=mine, space=_bus_space())
             return d
         if code is not None and _is_bounce(d):
             sys.exit(d["message"])
         if code is None and remote()[0]:
-            rec = localbus.find(_config(), sid=sid, who=raw)
+            own = localbus.find(_config(), sid=sid) if sid else None
+            named = localbus.find(_config(), who=raw) if raw else None
+            rec = own or named
             if rec is None:
-                sys.exit(f"can't reach the inbox ({d}), and this session isn't known on this machine yet: the fallback "
-                         "bus knows the sessions that met the hub here before it went away")
-            if rec["space"] != _bus_space() or (sid and rec["sid"] and rec["sid"] != sid):
-                sys.exit(f"can't reach the inbox ({d}), and {rec['id']} is not this session: offline, the fallback bus "
+                raise NoBus(f"can't reach the inbox ({d}), and this session isn't known on this machine yet: the fallback "
+                            "bus knows the sessions that met the hub here before it went away")
+            other = own and raw and raw.lower() not in (own["id"], own["name"].lower())
+            if other or rec["space"] != _bus_space() or (sid and rec["sid"] and rec["sid"] != sid):
+                sys.exit(f"can't reach the inbox ({d}), and {raw or rec['id']} is not this session: offline, the fallback bus "
                          "lets a session act only as itself, in its own space")
             return {**rec, "fallback": True}
     if files or (code is None and not remote()[0]):
@@ -1850,9 +1861,8 @@ def cmd_inbox(a, root: Path) -> None:
         # Waiting on the hub with a fallback bus beside it: at most a minute at a time, so a message a session sends
         # on the bus (its own hub calls failing) still arrives.
         left = 0 if end is None else max(0.0, min(end - time.time(), 60))
-        code, d = (None, "the hub is unreachable") if who.get("fallback") else \
-            http("GET", f"/api/inbox?as={urllib.parse.quote(who['id'])}&after={after}&timeout={left:.0f}",
-                 timeout=left + 30, fatal=False)
+        code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(who['id'])}&after={after}&timeout={left:.0f}",
+                       timeout=left + 30, fatal=False)  # even after a fallback: the hub may be back
         if code is None:  # unreachable: the fallback bus meanwhile, then the hub again, until the deadline
             why, d = d, {"messages": []}
             local = _bus_read(who, 0 if end is None else max(0.0, min(15, end - time.time())))
@@ -1950,6 +1960,9 @@ def cmd_wait(a, root: Path) -> None:
     if _hint(a) or session_id():
         try:
             me_ = me(a, root)
+        except NoBus:
+            if a.name:  # keep listening for the hub, as by that name
+                me_ = {"id": a.name, "name": a.name, "legacy": True}
         except SystemExit:
             if a.name:
                 raise  # a name that can't be resolved is an error; no name at all falls back to every click

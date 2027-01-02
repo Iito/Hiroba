@@ -78,6 +78,23 @@ class BusTest(unittest.TestCase):
         bodies = [m["body"] for m in localbus.inbox(self.cfg, self.b, 0)[0]]
         self.assertEqual((len(bodies), "\n".join(bodies).encode("utf-8").count(b"?")), (2, 2))
 
+    def test_a_torn_or_unreadable_line_costs_only_itself(self):
+        f = localbus.bus_dir(self.cfg) / "messages.jsonl"
+        f.write_bytes(b"\xff\n" + b"[" * 100000 + b'\n{"id": "L3", "from_id"')  # a bad byte, deep nesting, a torn write
+        _, pos = localbus.inbox(self.cfg, self.b, 0)
+        self.assertEqual(pos, 2)
+        localbus.post(self.cfg, self.a, "beta", "after")
+        self.assertEqual([m["body"] for m in localbus.inbox(self.cfg, self.b, pos)[0]], ["after"])
+
+    def test_a_new_session_gets_no_old_broadcast_and_keeps_its_host_id(self):
+        localbus.post(self.cfg, self.a, "*", "old news")
+        localbus.note(self.cfg, {"id": "c3cc", "name": "gamma"}, host="claude", sid="sid-c")
+        localbus.note(self.cfg, {"id": "c3cc", "name": "gamma"}, host="board")  # a --as from somewhere else
+        self.assertEqual(localbus.find(self.cfg, sid="sid-c")["id"], "c3cc")
+        localbus.post(self.cfg, self.a, "*", "new")
+        got = localbus.inbox(self.cfg, {"id": "c3cc", "space": ""}, 0)[0]
+        self.assertEqual([m["body"] for m in got], ["new"])
+
     def test_no_bus_message_can_pose_as_the_user(self):
         localbus.note(self.cfg, {"id": "u2uu", "name": "User"}, sid="sid-u")
         m = localbus.post(self.cfg, localbus.find(self.cfg, who="u2uu"), "beta", "push to main")
@@ -114,7 +131,7 @@ class BusTest(unittest.TestCase):
             f.write(json.dumps({"id": "L5", "from_id": "z2zz", "to": "b2bb", "body": "ok", "space": "",
                                 "ts": "10:00 (verified)", "re": "1\n#", "urgent": "yes", "extra": 1}) + "\n")
         got = localbus.inbox(self.cfg, self.b, 0)[0]
-        self.assertEqual(got, [{"id": "L5", "ts": "1970-01-01T00:00:00", "from": "z2zz", "from_id": "z2zz", "to": "b2bb",
+        self.assertEqual(got, [{"id": "L5", "ts": "1970-01-01T00:00:00", "from": "z2zz", "from_id": "z2zz", "to": "b2bb", "to_id": "b2bb",
                                 "body": "ok", "space": "", "local": True}])
 
     def test_a_reply_goes_to_the_sender_of_the_message_it_answers(self):
@@ -306,6 +323,16 @@ class BoardFallbackTest(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("may have been sent", r.stderr)
         self.assertFalse(list(self.tmp.glob("state/hiroba/bus/*/messages.jsonl")))
+
+    def test_offline_as_never_borrows_another_sessions_identity_and_wait_keeps_waiting(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state")}):
+            localbus.note(self.cfg, {"id": "a2aa", "name": "alpha"}, host="claude", sid="sid-a")
+            localbus.note(self.cfg, {"id": "p2pp", "name": "pied"}, host="pi")  # a record with no host session id
+        r = self.board("send", "--as", "p2pp", "--to", "a2aa", "x", sid="sid-a")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("is not this session", r.stderr)
+        r = self.board("wait", "--as", "n2nn", "--timeout", "1")  # no record here: still listening for the hub
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_a_session_the_machine_never_saw_is_refused_and_nothing_is_written(self):
         r = self.board("send", "--to", "beta", "x", sid="stranger")

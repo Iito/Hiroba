@@ -644,9 +644,11 @@ def _localbus():
 def _bus_space(sid: str = "") -> str | None:
     """As board.py's: None (no bus) when config.json can't choose a space."""
     try:
-        space = space_key(_config(), sid=sid or None)[0]
+        space, _, why = space_key(_config(), sid=sid or None)
     except SpaceError:
         return None
+    if why == "HIROBA_TOKEN" and _config().get("space_keys"):
+        return None  # that key could be any space's
     return "" if space == "personal" else space
 
 
