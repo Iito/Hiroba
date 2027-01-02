@@ -45,6 +45,7 @@ from pathlib import Path
 import sessionlog  # sessionlog.py next to this file: per-session history events
 import ids  # ids.py next to this file: session ids, resolved on the files when there is no hub URL
 import keystore  # keystore.py next to this file: this machine's agent key, in the OS secret store
+import localbus  # localbus.py next to this file: this machine's sessions message each other while the hub is unreachable
 import metricslog  # metricslog.py next to this file: wait-time metrics (ids and times only)
 
 
@@ -759,6 +760,10 @@ def may_retry(path: str, reason) -> bool:
         and path.split("?")[0] in SAFE_TO_REPEAT
 
 
+class Unsure(str):
+    """Why the hub gave no answer, when the request had already left: it may have been acted on."""
+
+
 def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True,
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
@@ -785,8 +790,11 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     if looked_up:
         token = key_for_this_request()
         if paired and not token:
-            sys.exit(f"hiroba: no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it "
-                     "holds no local agent key). Is the hub running? Another program may hold its port.")
+            why = (f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
+                   "agent key). Is the hub running? Another program may hold its port.")
+            if not fatal:
+                return None, why
+            sys.exit(f"hiroba: {why}")
         problem = clear_key_problem(url, space, strict)
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
@@ -822,7 +830,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
                 delay = min(delay * 2, 1.0)
                 continue
             if not fatal:
-                return None, str(reason)
+                # urllib wraps what failed while connecting or sending in URLError; anything else broke after the
+                # request was out, so the hub may have acted on it.
+                return None, str(reason) if isinstance(e, urllib.error.URLError) else Unsure(reason)
             sys.exit(f"can't reach the inbox at {url}: {reason}")
     try:
         data = json.loads(raw)
@@ -1273,6 +1283,66 @@ def _hint(a) -> str | None:
     return env if ids.is_id(env) else None
 
 
+def _bus_space() -> str | None:
+    """The space this session works in, for the fallback bus: "" for personal or none, None when config.json can't
+    say (no key for the space): such a session is not on the bus at all."""
+    if localbus.any_space_key(_config()):
+        return None
+    try:
+        space = space_key(_config(), sid=session_id())[0]
+    except SpaceError:
+        return None
+    return "" if space == "personal" else space
+
+
+def _bus_me(who: dict) -> dict:
+    """The caller as the fallback bus knows it: {id, name, space}."""
+    return {"id": who["id"], "name": who.get("name") or "", "space": _bus_space()}
+
+
+BUS_NOTE = "delivered on this machine's fallback bus, never sent to the hub"
+
+
+def _reach(method: str, path: str, body: dict | None = None, timeout: float = 15) -> tuple:
+    """http() for a command that has the fallback bus to turn to: it rides out a hub restart as http() does (a refused
+    connection, tried again for RETRY_FOR seconds), then answers (None, why) instead of exiting. Only a refused
+    connection is tried again: a timeout or a reset may have reached the hub, and a message must not land twice."""
+    deadline = time.time() + RETRY_FOR
+    while True:
+        code, d = http(method, path, body, timeout=timeout, fatal=False)
+        if code is not None or time.time() >= deadline or "refused" not in str(d).lower():
+            return code, d
+        time.sleep(0.25)
+
+
+def _msg_ref(v: str) -> str:
+    """--re: a message id, a number from the hub or L<n> from the fallback bus."""
+    if not re.fullmatch(r"[0-9]{1,12}|L[0-9]{1,12}", v):
+        raise argparse.ArgumentTypeError("a message id: a number, or L<n> from the fallback bus")
+    return v
+
+
+def _bus_read(who: dict, wait: float = 0) -> list:
+    """The fallback bus's messages for `who` this command hasn't shown yet (waiting up to `wait` seconds for one),
+    its cursor saved after the caller prints them: call _bus_seen(who, pos) then."""
+    if who.get("legacy"):
+        return []
+    localbus.touch(_config(), who["id"])  # still listening
+    cf = _cursor_file(who["id"], "bus")
+    got, pos = localbus.wait(_config(), _bus_me(who), _read_int(cf, 0), wait)
+    who["_bus_pos"] = pos
+    return got
+
+
+def _bus_seen(who: dict) -> None:
+    if "_bus_pos" in who:
+        _save_int(_cursor_file(who["id"], "bus"), who["_bus_pos"])
+
+
+class NoBus(SystemExit):
+    """The hub is unreachable and the fallback bus has no record of this session: `wait` goes on waiting."""
+
+
 def _is_bounce(d) -> bool:
     return isinstance(d, dict) and isinstance(d.get("message"), str) and "candidates" in d
 
@@ -1286,14 +1356,30 @@ def me(a, root: Path, files: bool = False) -> dict:
         sys.exit(NO_WHO)
     if not files:
         if raw:
-            code, d = http("POST", "/api/session", {k: v for k, v in (("as", raw), ("sid", sid)) if v}, timeout=5, fatal=False)
+            code, d = _reach("POST", "/api/session", {k: v for k, v in (("as", raw), ("sid", sid)) if v}, timeout=5)
         else:  # only the host's session id: look it up, never register a stranger
             import urllib.parse
-            code, d = http("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5, fatal=False)
+            code, d = _reach("GET", "/api/session?sid=" + urllib.parse.quote(sid), timeout=5)
         if code == 200 and isinstance(d, dict) and d.get("id"):
+            # For the fallback bus: this machine knows the id if the hub goes away. The host session id goes only on
+            # the record it was looked up by: --as may name another session of this machine.
+            mine = "" if raw else sid or ""
+            localbus.note(_config(), d, host="claude" if sid else "board", sid=mine, space=_bus_space())
             return d
         if code is not None and _is_bounce(d):
             sys.exit(d["message"])
+        if code is None and remote()[0]:
+            own = localbus.find(_config(), sid=sid) if sid else None
+            named = localbus.find(_config(), who=raw) if raw else None
+            rec = own or named
+            if rec is None:
+                raise NoBus(f"can't reach the inbox ({d}), and this session isn't known on this machine yet: the fallback "
+                            "bus knows the sessions that met the hub here before it went away")
+            other = own and raw and raw.lower() not in (own["id"], own["name"].lower())
+            if other or rec["space"] != _bus_space() or (sid and rec["sid"] != sid):
+                sys.exit(f"can't reach the inbox ({d}), and {raw or rec['id']} is not this session: offline, the fallback bus "
+                         "lets a session act only as itself, in its own space")
+            return {**rec, "fallback": True}
     if files or (code is None and not remote()[0]):
         try:
             rec = ids.actor(root, raw, sid=sid, caller="local") if raw else ids.by_sid(root, sid)
@@ -1337,7 +1423,7 @@ def _sender(m: dict) -> str:
     fid = m.get("from_id")
     if ids.is_id(fid):
         return _shown(fid, m.get("from"))
-    return re.sub(r"[^a-z0-9-]+", "", str(m.get("from") or "").lower())[:63] or "?"
+    return ids.norm(m.get("from")) or "?"
 
 
 def _short_host() -> str:
@@ -1472,11 +1558,20 @@ def cmd_leave(a, root: Path) -> None:
 def cmd_status(a, root: Path) -> None:
     who = me(a, root, files=not remote()[0])
     if remote()[0]:
-        code, d = http("POST", "/api/status", {"as": who["id"], "task": a.task, "card": a.card, "points": a.point or [],
-                                               "blocker": a.blocker, "clear_blocker": a.clear_blocker,
-                                               "sid": session_id(), "summary": a.summary})
+        st = {"as": who["id"], "task": a.task, "card": a.card, "points": a.point or [], "blocker": a.blocker,
+              "clear_blocker": a.clear_blocker, "sid": session_id(), "summary": a.summary}
+        code, d = (None, "the hub is unreachable") if who.get("fallback") else _reach("POST", "/api/status", st)
+        if code is None:
+            try:
+                localbus.save_status(_config(), who["id"], st)
+            except localbus.BusError as e:
+                sys.exit(f"status not sent ({d}): {e}")
+            print(f"status for {_label(who)} not sent ({d}): kept on this machine's fallback bus, where board.py list "
+                  "shows it to this machine's sessions; report it again once the hub answers")
+            return
         if code != 200:
             _fail(code, d)
+        localbus.drop_status(_config(), who["id"])  # this one supersedes any kept in an outage
     else:
         set_status(root, who["id"], a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id(),
                    label=who["name"] or who["id"], summary=a.summary)
@@ -1623,7 +1718,9 @@ def cmd_release(a, root: Path) -> None:
 
 def cmd_list(a, root: Path) -> None:
     if remote()[0]:
-        code, d = http("GET", "/api/board")
+        code, d = _reach("GET", "/api/board")
+        if code is None:
+            return print(format_bus_list(d))
         if code == 404:
             sys.exit("the Sessions board is off on the inbox (Settings → Sessions board)")
         if code != 200:
@@ -1633,6 +1730,25 @@ def cmd_list(a, root: Path) -> None:
     out = format_list(d)
     if out:
         print(out)
+
+
+def format_bus_list(why: str) -> str:
+    """`list` while the hub is unreachable: the sessions this machine's fallback bus knows, of this session's space,
+    with the status each kept there during the outage."""
+    cfg, space = _config(), _bus_space()
+    stats = localbus.statuses(cfg)
+    recs = [r for r in localbus.present(cfg) if (r.get("space") or "") == space]
+    out = [f"The hub is unreachable ({why}). This machine's sessions on the fallback bus"
+           + (f" (space {space})" if space else "") + ":"]
+    clean = localbus.one_line  # every field here was written by another session: one line each, no control characters
+    for r in recs:
+        st = stats.get(r["id"]) or {}
+        task = f": {clean(st['task'], 300)}" if st.get("task") else ""
+        out.append(f"  {r['id']}  {clean(r.get('name'), 80) or '-'} [{clean(r.get('host'), 16) or '?'}]{task}"
+                   + (f" (blocked: {clean(st['blocker'], 300)})" if st.get("blocker") else ""))
+    if not recs:
+        out.append("  none known: a session is listed once it has met the hub on this machine")
+    return "\n".join(out)
 
 
 def _cursor_file(name: str, kind: str = "inbox") -> Path:
@@ -1670,11 +1786,24 @@ def cmd_send(a, root: Path) -> None:
     body = {"from": who["id"], "sid": session_id(), "body": text}
     if a.to:
         body["to"] = a.to
-    if a.re:
-        body["re"] = a.re
+    local_re = bool(a.re) and not str(a.re).isdigit()  # "L3": a message of the fallback bus
+    if a.re and not local_re:
+        body["re"] = int(a.re)
     if a.urgent:
         body["urgent"] = True
-    code, d = http("POST", "/api/message", body)
+    code, d = (None, "the message answers one of the fallback bus") if local_re else \
+        (None, "the hub is unreachable") if who.get("fallback") else _reach("POST", "/api/message", body)
+    if code is None and isinstance(d, Unsure):
+        sys.exit(f"the hub didn't answer ({d}): the message may have been sent, so it is not repeated on the fallback "
+                 "bus. Send it again only once you know it did not arrive.")
+    if code is None:
+        try:
+            m = localbus.post(_config(), _bus_me(who), a.to, text, re_=str(a.re) if a.re else None, urgent=bool(a.urgent))
+        except localbus.BusError as e:
+            sys.exit(f"not sent ({d}): {e}")
+        print(f"sent {m['id']} to " + (f"{m['to_name']} ({m['to']})" if m.get("to_name") else m["to"])
+              + f" on this machine ({d}): {BUS_NOTE}")
+        return
     if code != 201:
         _fail(code, d)
     to = d.get("to")
@@ -1693,6 +1822,7 @@ def _msg_text(m: dict) -> str:
     head = f"#{m['id']} from {_sender(m)}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
     head += f" (re #{m['re']})" if m.get("re") else ""
     head += " [urgent]" if m.get("urgent") is True else ""
+    head += " [this machine's fallback bus: the hub was unreachable]" if m.get("local") is True else ""
     # Indent every line of the body so nothing inside it can pose as a new "#N from user (verified)"
     # header at column zero. Collapse every line-separator variant, not just \n (\r, vertical tab,
     # form feed, the C0 file/group/record separators, NEL, U+2028/9), then drop the remaining control
@@ -1725,30 +1855,39 @@ def cmd_inbox(a, root: Path) -> None:
         after = 0
     # --wait: block until a message arrives (forever, or up to N seconds); without it, just check.
     end = None if a.wait is None else (float("inf") if a.wait < 0 else time.time() + a.wait)
-    while True:
-        left = 0 if end is None else max(0.0, min(end - time.time(), 1500))
+    local = _bus_read(who)  # sent on this machine while the hub was unreachable (to us, or by us before it came back)
+    d = {"messages": []}
+    while not local:
+        # Waiting on the hub with a fallback bus beside it: at most a minute at a time, so a message a session sends
+        # on the bus (its own hub calls failing) still arrives.
+        left = 0 if end is None else max(0.0, min(end - time.time(), 60 if localbus.in_use(_config()) else 1500))
         code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(who['id'])}&after={after}&timeout={left:.0f}",
-                       timeout=left + 30, fatal=end is None)
-        if code is None:  # inbox unreachable while waiting: retry, as watch.sh does, until the deadline
-            if time.time() >= end:
-                sys.exit(f"can't reach the inbox: {d}")
-            time.sleep(max(0.0, min(15, end - time.time())))
+                       timeout=left + 30, fatal=False)  # even after a fallback: the hub may be back
+        if code is None:  # unreachable: the fallback bus meanwhile, then the hub again, until the deadline
+            why, d = d, {"messages": []}
+            local = _bus_read(who, 0 if end is None else max(0.0, min(15, end - time.time())))
+            if local or end is None or time.time() >= end:
+                if not local:
+                    sys.exit(f"can't reach the inbox: {why}; this machine's fallback bus has no new message either")
+                break
             continue
         if code != 200:
             _fail(code, d)
         after = d["lines"]
-        if d["messages"] or end is None or time.time() >= end:
+        local = _bus_read(who)
+        if d["messages"] or local or end is None or time.time() >= end:
             break
-    for m in d["messages"]:
+    for m in [*d["messages"], *local]:
         if a.json:
             print(json.dumps(m, ensure_ascii=False))
             continue
         print(_msg_text(m))
-    if not d["messages"]:
+    if not d["messages"] and not local:
         print("no new messages")
     # Saved after printing: a crash re-delivers rather than drops.
     cf.parent.mkdir(parents=True, exist_ok=True)
     cf.write_text(str(after))
+    _bus_seen(who)
 
 
 # Actions that wake a waiting agent; the same tuple as serve.py's SIGNAL (a test compares them).
@@ -1820,6 +1959,9 @@ def cmd_wait(a, root: Path) -> None:
     if _hint(a) or session_id():
         try:
             me_ = me(a, root)
+        except NoBus:
+            if a.name:  # keep listening for the hub, as by that name
+                me_ = {"id": a.name, "name": a.name, "legacy": True}
         except SystemExit:
             if a.name:
                 raise  # a name that can't be resolved is an error; no name at all falls back to every click
@@ -1833,7 +1975,15 @@ def cmd_wait(a, root: Path) -> None:
     end = float("inf") if a.timeout is None else time.time() + a.timeout
     warned = False
     while True:
-        left = max(0.0, min(end - time.time(), 1500))
+        local = _bus_read(me_) if want_msgs else []
+        if local:  # sent on this machine while the hub was unreachable: delivered first, the hub asked next time
+            for m in local:
+                _out(json.dumps(m, ensure_ascii=False) if a.json else _msg_text(m))
+            _bus_seen(me_)
+            return
+        # At most a minute on the hub at a time when messages are wanted: one a session sends on the fallback bus (its
+        # own hub calls failing) is then picked up within a minute.
+        left = max(0.0, min(end - time.time(), 60 if want_msgs and localbus.in_use(_config()) else 1500))
         if name:
             path = (f"/api/wait?as={urllib.parse.quote(name)}&after={after}&mafter={mafter}"
                     f"&timeout={left:.0f}&msgs={1 if want_msgs else 0}")
@@ -1866,8 +2016,16 @@ def cmd_wait(a, root: Path) -> None:
             _save_int(mfile, mafter)
         if clicks or msgs or time.time() >= end:
             return
-        if code is None:  # unreachable: look again in 15 s, like watch.sh
-            time.sleep(max(0.0, min(15, end - time.time())))
+        if code is None:  # unreachable: the fallback bus for 15 s (or just look again in 15 s, like watch.sh)
+            if want_msgs and me_.get("id"):
+                local = _bus_read(me_, max(0.0, min(15, end - time.time())))
+                if local:
+                    for m in local:
+                        _out(json.dumps(m, ensure_ascii=False) if a.json else _msg_text(m))
+                    _bus_seen(me_)
+                    return
+            else:
+                time.sleep(max(0.0, min(15, end - time.time())))
 
 
 def _dur(s) -> str:
@@ -2449,7 +2607,7 @@ def main() -> None:
     m = sub.add_parser("send", help="message another session (or * for everyone); always goes through the inbox server")
     m.add_argument("--as", dest="name")
     m.add_argument("--to", help="a session id, a name or *; optional with --re, which answers its sender")
-    m.add_argument("--re", type=int, help="the id of the message this answers")
+    m.add_argument("--re", type=_msg_ref, help="the id of the message this answers (L<n>: one sent on this machine's fallback bus)")
     m.add_argument("--urgent", action="store_true",
                    help="reach the recipient's running turn after its current tool call, not at the turn's end")
     m.add_argument("text", help='the message, or "-" to read it from stdin')
