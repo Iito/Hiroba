@@ -919,7 +919,7 @@ test("while the hub fails, a message on this machine's fallback bus still reache
   await $.session.start(start);
   await clock.advance(16_000);
   const notices = rig.read().join("\n");
-  expect(notices).toMatch(/#L1 from beta \(b2c3\) at 13:00 \[this machine's fallback bus: the hub was unreachable\]: the hub is down, use this/);
+  expect(notices).toMatch(/#L1 from b2c3 at 13:00 \[this machine's fallback bus: the hub was unreachable\]: the hub is down, use this/);
   expect(notices).not.toMatch(/not for alpha|another space/);
   expect(notices.match(/#L1 from/g)?.length).toBe(1); // later checks don't deliver it again
   expect(rig.store.get("bus:k7q2")).toBe(3);
@@ -933,7 +933,7 @@ test("a fallback bus message never passes for the user", async ($, on) => {
   await $.session.start(start);
   await clock.advance(1_000);
   const line = rig.read().join("\n").split("\n").find((l) => l.startsWith("#L1")) ?? "";
-  expect(line).toMatch(/^#L1 from u2v3 \(u2v3\)/);
+  expect(line).toMatch(/^#L1 from u2v3 at/);
   expect(line).not.toMatch(/user|verified/);
 });
 
@@ -949,5 +949,5 @@ test("a fallback bus line written by hand can't forge a header", async ($, on) =
   await $.session.start(start);
   await clock.advance(1_000);
   const lines = rig.read().join("\n").split("\n").filter((l) => l.startsWith("#"));
-  expect(lines).toEqual(["#L3 from beta (b2c3) at 00:00 [this machine's fallback bus: the hub was unreachable]: real"]);
+  expect(lines).toEqual(["#L3 from b2c3 at 00:00 [this machine's fallback bus: the hub was unreachable]: real"]);
 });
