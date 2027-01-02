@@ -496,16 +496,23 @@ export const noticeOf = (who: string, items: readonly Item[], isUrgent: boolean)
   ].join("\n");
 };
 
+/** A sender as the person's own screen names it: `beta (k7q2)`. Never in text the model reads. */
+const shownSender = (m: Msg): string => {
+  const who = senderOf(m);
+  const name = cleanName(m.from);
+  return m.from === "user" || name === "" || name === who || name === "user" || name === "hub" ? who : `${name} (${who})`;
+};
+
 /**
  * The one-line form of a notice row: "hiroba · 2 messages from beta, gamma · 1 click". Built from the
  * items, never parsed back out of the text, so a name can't pose as another sender (or as the verified
  * user). Only the drawing uses it; the model reads the whole text.
  */
-export const compactOf = (items: readonly Item[]): string => {
+export const compactOf = (items: readonly Item[], nameOfSender: (m: Msg) => string = senderOf): string => {
   const clicks = items.filter((i) => i.kind === "click").length;
   const msgs = items.length - clicks;
   const senders = [...new Set(items.flatMap((i) =>
-    i.kind === "msg" ? [senderOf(i.msg)] : []))];
+    i.kind === "msg" ? [nameOfSender(i.msg)] : []))];
   const parts = [
     msgs > 0 ? `${msgs} message${msgs === 1 ? "" : "s"}${senders.length > 0 ? ` from ${senders.join(", ")}` : ""}` : "",
     clicks > 0 ? `${clicks} click${clicks === 1 ? "" : "s"}` : "",
@@ -538,7 +545,7 @@ export const shortOf = (items: readonly Item[]): string => {
 /** Compact rows of the notices this load submitted, by their text; after a reload a row falls back to its head. */
 const compacts = new Map<string, string>();
 const remember = (text: string, items: readonly Item[]): void => {
-  compacts.set(text, compactOf(items));
+  compacts.set(text, compactOf(items, shownSender));
   if (compacts.size > 100) compacts.delete(compacts.keys().next().value as string);
 };
 /** The row to draw for a plugin prompt's text, or null for one that is not this module's notice. */
@@ -564,6 +571,8 @@ const identOf = (live: Live): string => (live.mode === "id" ? live.id : live.mod
 /** How notices name this session: k7q2 (hiroba-dev), or the 0.13 "name" form in legacy mode. */
 /** The session as its notices name it: its id, never its name; the name only on a hub without ids. */
 const whoStr = (live: Live): string => (live.mode === "legacy" ? `"${live.name}"` : live.id);
+/** As the person's own screen names it, with the session's name. */
+const shownWho = (live: Live): string => (live.mode === "legacy" || live.name === "" ? whoStr(live) : `${live.id} (${live.name})`);
 const key = (live: Live) => `wake:${identOf(live)}`;
 const save = ($: EngineInterface, live: Live) => $.store.set(key(live), live.saved);
 
@@ -619,8 +628,11 @@ const deliver = async ($: EngineInterface, live: Live): Promise<void> => {
   // prompt, so the notice cannot ride as that prompt's context.
   const row = await $.session.append({ message: { type: "user", content: [{ type: "text", text: notice }] } });
   const isHidden = !("deny" in row && row.deny !== undefined);
+  const short = shortOf(batch);
   if (!isHidden) remember(notice, batch);
-  const sent = await $.prompt.submit({ text: isHidden ? shortOf(batch) : notice });
+  // The short prompt carries ids, as the model reads it; its row is drawn with names for the person.
+  else if (batch.some((i) => i.kind === "msg")) compacts.set(short, compactOf(batch, shownSender).replace(/ {2}\(ctrl\+o to read\)$/, ""));
+  const sent = await $.prompt.submit({ text: isHidden ? short : notice });
   const isDropped = "drop" in sent && sent.drop !== undefined;
   // A dropped prompt with the row appended: the row still reaches the model with the next turn.
   if (isDropped && !isHidden) return;
@@ -638,11 +650,11 @@ const failed = async ($: EngineInterface, live: Live, why: string): Promise<void
   if (live.lastFailNotice !== 0 && now - live.lastFailNotice < REPEAT_FAIL_NOTICE_MS) return;
   live.lastFailNotice = now;
   const since = new Date(live.failingSince).toISOString().slice(11, 16);
-  const text =
-    `hiroba is not delivering clicks or messages to ${whoStr(live)} since ${since} UTC: ${why}. ` +
+  const text = (who: string) =>
+    `hiroba is not delivering clicks or messages to ${who} since ${since} UTC: ${why}. ` +
     "Until it says delivery is back, check by hand with board.py inbox / board.py wait --timeout 0.";
-  await $.session.append({ message: { type: "system", content: [{ type: "text", text }] } }).catch(() => undefined);
-  await $.session.append({ message: { type: "user", content: [{ type: "text", text }] } }).catch(() => undefined);
+  await $.session.append({ message: { type: "system", content: [{ type: "text", text: text(shownWho(live)) }] } }).catch(() => undefined);
+  await $.session.append({ message: { type: "user", content: [{ type: "text", text: text(whoStr(live)) }] } }).catch(() => undefined);
 };
 
 const recovered = async ($: EngineInterface, live: Live): Promise<void> => {
@@ -651,7 +663,7 @@ const recovered = async ($: EngineInterface, live: Live): Promise<void> => {
   live.lastFailNotice = 0;
   if (!wasAnnounced) return;
   $.ui.status(undefined);
-  const text = `hiroba is delivering to ${whoStr(live)} again.`;
+  const text = `hiroba is delivering to ${shownWho(live)} again.`;
   await $.session.append({ message: { type: "system", content: [{ type: "text", text }] } }).catch(() => undefined);
 };
 
@@ -1066,7 +1078,7 @@ export const register: Register = (on, options) => {
       state =
         identOf(live) === ""
           ? "This session has no hub id yet, so nothing is delivered. The first heartbeat registers it, or run /inbox-follow <id>."
-          : `Listening as ${whoStr(live)}. ${queued}`;
+          : `Listening as ${shownWho(live)}. ${queued}`;
     }
     return { text: `hiroba: ${state}` };
   });

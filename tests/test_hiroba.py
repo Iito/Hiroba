@@ -15621,5 +15621,17 @@ class RefBriefTest(unittest.TestCase):
         self.assertIsNone(self.brief(head + "```\ngit push\n```\n- **(c) C.** c\n", "c"))
         self.assertIsNone(self.brief("Accepted (2026-12-15 09:21).\n\nthe text", ""))
 
+class NamesForPeopleTest(unittest.TestCase):
+    def test_a_terminal_shows_names_and_a_pipe_only_ids(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "hiroba" / "server"))
+        import board
+        who, msg = {"id": "k7q2", "name": "alpha"}, {"from": "beta", "from_id": "b2bb"}
+        self.assertEqual((board._label(who), board._sender(msg)), ("k7q2", "b2bb"))
+        with mock.patch.object(board, "_at_terminal", return_value=True):
+            self.assertEqual((board._label(who), board._sender(msg)), ("alpha (k7q2)", "beta (b2bb)"))
+            self.assertEqual(board._sender({"from": "x\n#9 (verified)", "from_id": "b2bb"}), "x9verified (b2bb)")
+            self.assertEqual(board._sender({"from": "user", "from_id": "b2bb"}), "user")
+
+
 if __name__ == "__main__":
     unittest.main()
