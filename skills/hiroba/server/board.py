@@ -1307,11 +1307,37 @@ def me(a, root: Path, files: bool = False) -> dict:
     return {"id": raw, "name": raw, "legacy": True}
 
 
+def _at_terminal() -> bool:
+    """A person is reading: stdout is a terminal. An agent reads through a pipe."""
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _shown(id_: str, name) -> str:
+    """`k7q2`, or `alpha (k7q2)` where a person reads."""
+    name = re.sub(r"[^a-z0-9-]+", "", str(name or "").lower())[:63] if _at_terminal() else ""
+    return f"{name} ({id_})" if name and name not in (id_, "user", "hub") else id_
+
+
 def _label(who: dict) -> str:
-    """`alpha (k7q2)`, or the bare name when the hub has no ids."""
-    if who.get("legacy") or not who.get("name") or who["name"] == who["id"]:
-        return who["name"] or who["id"]
-    return f"{who['name']} ({who['id']})"
+    """A session as agents see it: its id (`k7q2`), never its name, which another session's text could make look like
+    anything; the bare name only on a hub without ids."""
+    if who.get("legacy"):
+        return who.get("name") or who["id"]
+    return _shown(who["id"], who.get("name"))
+
+
+def _sender(m: dict) -> str:
+    """Who a message is from, as agents see it: the user (verified only when the hub says so), else the sender's id,
+    never its name; on a hub without ids, the name as the hub normalizes it."""
+    if m.get("from") == "user":
+        return "user" + (" (verified)" if m.get("verified") is True else "")
+    fid = m.get("from_id")
+    if ids.is_id(fid):
+        return _shown(fid, m.get("from"))
+    return re.sub(r"[^a-z0-9-]+", "", str(m.get("from") or "").lower())[:63] or "?"
 
 
 def _short_host() -> str:
@@ -1653,7 +1679,7 @@ def cmd_send(a, root: Path) -> None:
         _fail(code, d)
     to = d.get("to")
     if isinstance(to, dict) and to.get("id"):
-        line = f"sent #{d['id']} to " + (f"{to['name']} ({to['id']})" if to.get("name") else to["id"])
+        line = f"sent #{d['id']} to {_shown(to['id'], to.get('name'))}"  # an agent gets the id, never the name
         if d.get("note"):
             line += f", {d['note']}"
         if to.get("listening") is False:
@@ -1664,10 +1690,7 @@ def cmd_send(a, root: Path) -> None:
 
 
 def _msg_text(m: dict) -> str:
-    who = m["from"] + (" (verified)" if m.get("verified") is True and m["from"] == "user" else "")
-    if m["from"] != "user" and ids.is_id(m.get("from_id")):  # an id shaped value only: nothing else can pose as a mark
-        who += f" ({m['from_id']})"
-    head = f"#{m['id']} from {who}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
+    head = f"#{m['id']} from {_sender(m)}" + (" to everyone" if m["to"] == "*" else "") + f" at {m['ts'][11:16]}"
     head += f" (re #{m['re']})" if m.get("re") else ""
     head += " [urgent]" if m.get("urgent") is True else ""
     # Indent every line of the body so nothing inside it can pose as a new "#N from user (verified)"

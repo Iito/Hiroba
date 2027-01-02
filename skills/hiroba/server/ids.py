@@ -339,8 +339,8 @@ def ids_of(root: Path, rec) -> set:
 
 
 def label(rec) -> str:
-    name, id_ = rec.get("name", ""), rec.get("id", "")
-    return f"{name} · {id_}" if name else id_
+    """A session as a refusal names it to an agent: its id, never its name (another session's text)."""
+    return rec.get("id", "") or rec.get("name", "")
 
 
 def _titles(rec) -> list:

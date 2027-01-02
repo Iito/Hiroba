@@ -33,9 +33,16 @@ const norm = (raw: string): string =>
 
 const ID_RE = /^(?=.*\d)[a-hjkmnp-z][a-hjkmnp-z2-9]{3,5}$/;
 
+/** Who a message is from, as the agent sees it: the user (verified only when the hub says so), else the sender's
+ * id, never its name (another session's text); on a hub without ids, the name as the hub normalizes it. */
+const senderOf = (m: Msg): string => {
+  if (m.from === "user") return m.verified === true ? "user (verified)" : "user";
+  if (typeof m.from_id === "string" && ID_RE.test(m.from_id)) return m.from_id;
+  return norm(String(m.from ?? "")) || "?";
+};
+
 const messageLine = (m: Msg): string => {
-  const sender = typeof m.from_id === "string" && m.from !== "user" && ID_RE.test(m.from_id) ? ` (${m.from_id})` : "";
-  const who = m.from + sender + (m.verified === true && m.from === "user" ? " (verified)" : "");
+  const who = senderOf(m);
   const head = `#${m.id} from ${who}${m.to === "*" ? " to everyone" : ""} at ${m.ts.slice(11, 16)}${m.re ? ` (re #${m.re})` : ""}${m.urgent === true ? " [urgent]" : ""}`;
   return `${head}: ${m.body.replace(BREAKS, "\n    ").replace(/[\x00-\x08\x1b\x7f-\x9f]/g, "")}`;
 };
@@ -462,7 +469,8 @@ export default function hirobaWake(pi: any): void {
   let generation = 0;
 
   const ident = () => (mode === "id" ? id : mode === "legacy" ? name : "");
-  const who = () => (mode === "legacy" ? `"${name}"` : label === "" ? id : `${id} (${label})`);
+  const who = () => (mode === "legacy" ? `"${name}"` : id); // the id, never the name (another session's text)
+  const shownWho = () => (mode === "legacy" || label === "" ? who() : `${id} (${label})`); // for ui.notify only
   // The name part comes from the hub or a title: keep it to a plain file name.
   const file = (of: string = ident()) => join(stateDir(), `pi-${of.replace(/[^\w.-]/g, "_").replace(/^\.+/, "_")}.json`);
   const save = async () => {
@@ -603,13 +611,13 @@ export default function hirobaWake(pi: any): void {
       if (fails === FAILS_BEFORE_NOTICE) {
         const why = cause instanceof Error && cause.message.startsWith("the inbox") ? cause.message : "the inbox can't be reached";
         say(`hiroba: not delivering (${why})`);
-        ctx?.ui?.notify?.(`hiroba is not delivering clicks or messages to ${who()}: ${why}.`, "warning");
+        ctx?.ui?.notify?.(`hiroba is not delivering clicks or messages to ${shownWho()}: ${why}.`, "warning");
       }
       return Math.min(60_000, 5_000 * fails);
     }
     if (fails >= FAILS_BEFORE_NOTICE) {
       say("");
-      ctx?.ui?.notify?.(`hiroba is delivering to ${who()} again.`, "info");
+      ctx?.ui?.notify?.(`hiroba is delivering to ${shownWho()} again.`, "info");
     }
     fails = 0;
     if (mode === "id" && typeof page?.me?.name === "string") label = page.me.name;
@@ -668,7 +676,7 @@ export default function hirobaWake(pi: any): void {
       context?.ui?.notify?.(
         ident() === ""
           ? "hiroba: no hub id or name, so nothing is delivered."
-          : `hiroba: listening as ${who()}, ${saved.queue.length} queued${fails >= FAILS_BEFORE_NOTICE ? ", NOT delivering" : ""}.`,
+          : `hiroba: listening as ${shownWho()}, ${saved.queue.length} queued${fails >= FAILS_BEFORE_NOTICE ? ", NOT delivering" : ""}.`,
         "info",
       );
     },

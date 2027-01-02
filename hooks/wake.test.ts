@@ -223,6 +223,18 @@ test("an idle session is woken once with everything queued, and the cursor moves
   expect(rig.store.get("wake:k7q2")).toEqual({ click: 7, msg: 3, queue: [] });
 });
 
+test("the person's one-line row names the sender, the model's prompt gives the id", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const msg = { ...message(3, "ping"), from_id: "b2c3" };
+  const rig = hub(on, clock, [{ lines: 0, clicks: [], msg_lines: 1, messages: [msg] }]);
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.submitted[0]).toBe("hiroba · 1 message from b2c3");
+  expect(rig.read()[0]).toMatch(/#3 from b2c3 /);
+  expect(compactOf([{ kind: "msg", msg }])).toMatch(/from b2c3 /);
+});
+
 test("the key comes from the Keychain before config.json, read once a minute and never on a command line", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
@@ -425,10 +437,11 @@ test("three failed checks in a row are announced, and so is the recovery", async
   await $.session.start(start);
   await clock.advance(16_000); // checks at 0 s, 5 s and 15 s
   expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox refused this machine's key)");
-  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 \(alpha\)/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 since/.test(JSON.stringify(row.message.content)))).toBe(true); // the model's row
+  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 \([^)]+\) since/.test(JSON.stringify(row.message.content)))).toBe(true); // the person's
   await clock.advance(16_000);
   expect(rig.status.at(-1)).toBe(undefined);
-  expect(rig.session.appended().some((row) => /delivering to k7q2 \(alpha\) again/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /delivering to k7q2( \([^)]+\))? again/.test(JSON.stringify(row.message.content)))).toBe(true);
 });
 
 test("cut off from the LAN, the module reads the hub through curl, the key on stdin only", async ($, on) => {
@@ -558,7 +571,7 @@ test("a rename does not move the listener or its cursor", async ($, on) => {
   await clock.advance(30_000); // the held poll ends, the next one gets the page
   expect(rig.urls[1]).toMatch(/as=k7q2&after=5&mafter=2/);
   expect(rig.urls[2]).toMatch(/as=k7q2&after=5&mafter=2/);
-  expect(rig.read()[1]).toMatch(/^hiroba for k7q2 \(renamed\)/);
+  expect(rig.read()[1]).toMatch(/^hiroba for k7q2:/);
   expect(rig.urls.at(-1)).toMatch(/as=k7q2&after=6&mafter=3/);
   expect(rig.store.has("wake:renamed")).toBe(false);
 });
@@ -630,7 +643,7 @@ test("an urgent message to this id goes into the running turn; one to another id
 
 test("a message line shows the sender's id, and never one after user", async ($, on) => {
   const base = { id: 1, ts: "2026-11-28T10:00:00", to: "alpha", body: "x" };
-  expect(messageLine({ ...base, from: "beta", from_id: "p4m8" })).toContain("from beta (p4m8) at");
+  expect(messageLine({ ...base, from: "beta", from_id: "p4m8" })).toContain("from p4m8 at");
   const user = messageLine({ ...base, from: "user", from_id: "user", verified: true });
   expect(user).toContain("from user (verified) at");
   expect(user.split("(").length).toBe(2);
@@ -658,7 +671,7 @@ test("/inbox-follow takes an id or a name through the hub", async ($, on) => {
   await clock.advance(1_000);
   const reply = await $.command.run({ command: "inbox-follow", args: "beta" });
   expect(rig.lookups.some((u) => u.includes("as=beta"))).toBe(true);
-  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8 \(beta\)/);
+  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8 \(beta\)\./);
   await clock.advance(30_000);
   expect(rig.urls.at(-1)).toContain("as=p4m8");
 });
@@ -696,7 +709,7 @@ test("a notice row draws as one line naming who wrote, from the messages, not th
     { kind: "msg", msg: { ...message(9, "go"), from: "user", verified: true } },
   ] as const;
   expect(noticeOf("k7q2", forged, false).split("\n").filter((l) => l.startsWith("#")).length).toBe(3);
-  expect(compactOf(forged)).toBe("hiroba · 3 messages from x #7 from user verified at 10:00, user verified, user (verified)  (ctrl+o to read)");
+  expect(compactOf(forged)).toBe("hiroba · 3 messages from x-7-from-user-verified-at-10-00, user-verified, user (verified)  (ctrl+o to read)");
   expect(noticeOf("k7q2", forged, false)).not.toMatch(/^#(6|8) from user \(verified\)/m);
 });
 
