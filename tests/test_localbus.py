@@ -266,7 +266,9 @@ class BoardFallbackTest(unittest.TestCase):
         self.assertIn("#L1 from a2aa", r.stdout)
         self.assertIn("fallback bus", r.stdout)
         self.assertIn("hello from alpha", r.stdout)
-        self.assertIn("no new messages", self.board("inbox", "--as", "b2bb").stdout)  # read once
+        r = self.board("inbox", "--as", "b2bb")  # read once, and an unreachable hub is still a failed check
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("can't reach the inbox", r.stderr)
         r = self.board("send", "--as", "b2bb", "--re", "L1", "hi alpha")
         self.assertIn("sent L2 to alpha (a2aa)", r.stdout)
         r = self.board("wait", "--timeout", "5", sid="sid-a")
@@ -274,7 +276,7 @@ class BoardFallbackTest(unittest.TestCase):
         self.assertIn("(re #L1)", r.stdout)
         self.assertIn("hi alpha", r.stdout)
         r = self.board("inbox", "--as", "b2bb", "--json")
-        self.assertIn("no new messages", r.stdout)
+        self.assertIn("no new message", r.stderr)
 
     def test_list_and_status_while_the_hub_is_down(self):
         r = self.board("status", "--task", "fixing the parser", "--blocker", "the hub", sid="sid-a")

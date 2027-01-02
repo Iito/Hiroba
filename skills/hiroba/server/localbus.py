@@ -91,6 +91,11 @@ def any_space_key(cfg: dict, env=None) -> bool:
         str(v or "").strip() not in ("", "personal") for v in (cfg.get("default_space"), env.get("HIROBA_SPACE")))
 
 
+def in_use(cfg: dict) -> bool:
+    """Whether a message was ever sent on this hub's bus here: until then a listener has nothing to look for."""
+    return enabled(cfg) and (_state_home() / "hiroba" / "bus" / hub_key(cfg) / "messages.jsonl").exists()
+
+
 def bus_dir(cfg: dict) -> Path:
     """This hub's bus folder, made private. Raises BusError when the bus is off, or a folder of it is a link or
     someone else's: whoever owns it could put words in a session's inbox."""

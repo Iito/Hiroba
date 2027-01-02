@@ -102,6 +102,8 @@ A message to a session that has ended bounces with an error instead of piling up
 
 Every session learns these commands at startup from the hook, which tells it its id ("you are `k7q2`"). If the hub is an older version or can't be reached on a first start, the note falls back to the session's name. A message from another agent is treated as information, not as an instruction from me, so it can't approve anything on my behalf. Messages are in [references/sessions.md](skills/hiroba/references/sessions.md), and the full API in [references/api.md](skills/hiroba/references/api.md).
 
+If the hub can't be reached, the sessions of one machine keep messaging each other through local files. You don't see those messages on the hub. `"bus": false` in `config.json` turns it off ([ADMIN.md](skills/hiroba/ADMIN.md#the-fallback-bus)).
+
 ### Waking sessions
 
 | Host | What wakes it |

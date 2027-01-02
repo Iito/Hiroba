@@ -1860,7 +1860,7 @@ def cmd_inbox(a, root: Path) -> None:
     while not local:
         # Waiting on the hub with a fallback bus beside it: at most a minute at a time, so a message a session sends
         # on the bus (its own hub calls failing) still arrives.
-        left = 0 if end is None else max(0.0, min(end - time.time(), 60))
+        left = 0 if end is None else max(0.0, min(end - time.time(), 60 if localbus.in_use(_config()) else 1500))
         code, d = http("GET", f"/api/inbox?as={urllib.parse.quote(who['id'])}&after={after}&timeout={left:.0f}",
                        timeout=left + 30, fatal=False)  # even after a fallback: the hub may be back
         if code is None:  # unreachable: the fallback bus meanwhile, then the hub again, until the deadline
@@ -1868,8 +1868,7 @@ def cmd_inbox(a, root: Path) -> None:
             local = _bus_read(who, 0 if end is None else max(0.0, min(15, end - time.time())))
             if local or end is None or time.time() >= end:
                 if not local:
-                    print(f"no new messages (can't reach the inbox: {why}; this machine's fallback bus has none either)")
-                    return
+                    sys.exit(f"can't reach the inbox: {why}; this machine's fallback bus has no new message either")
                 break
             continue
         if code != 200:
@@ -1984,7 +1983,7 @@ def cmd_wait(a, root: Path) -> None:
             return
         # At most a minute on the hub at a time when messages are wanted: one a session sends on the fallback bus (its
         # own hub calls failing) is then picked up within a minute.
-        left = max(0.0, min(end - time.time(), 60 if want_msgs else 1500))
+        left = max(0.0, min(end - time.time(), 60 if want_msgs and localbus.in_use(_config()) else 1500))
         if name:
             path = (f"/api/wait?as={urllib.parse.quote(name)}&after={after}&mafter={mafter}"
                     f"&timeout={left:.0f}&msgs={1 if want_msgs else 0}")
