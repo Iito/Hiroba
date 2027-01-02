@@ -636,14 +636,17 @@ export default function hirobaWake(pi: any): void {
       // localbus.bus_dir's check: a folder that is a link or another user's could put words in this inbox.
       for (const p of [join(dir, ".."), dir, join(dir, "presence")]) {
         const st = await lstat(p);
-        if (!st.isDirectory() || (process.getuid !== undefined && st.uid !== process.getuid())) return 0;
+        if (!st.isDirectory() || (process.getuid !== undefined && (st.uid !== process.getuid() || (st.mode & 0o077) !== 0))) return 0;
       }
       const rec = join(dir, "presence", `${id}.json`);
       await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });
       await rename(`${rec}.${process.pid}.tmp`, rec);
       let text = "";
       try {
-        text = await readFile(join(dir, "messages.jsonl"), "utf8");
+        const file = join(dir, "messages.jsonl"); // a link, or a file someone left there earlier, is not read
+        const st = await lstat(file);
+        if (!st.isFile() || (process.getuid !== undefined && st.uid !== process.getuid())) return 0;
+        text = await readFile(file, "utf8");
       } catch {
         return 0;
       }

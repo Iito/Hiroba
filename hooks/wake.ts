@@ -855,6 +855,20 @@ const whoOf = async ($: EngineInterface, live: Live, config: Config): Promise<vo
 };
 
 /** One check: waits on the hub up to waitSeconds. Resolves the pause before the next one. */
+/** Whether each of `dirs` is a real folder, this user's, that nobody else can write (find follows no link). */
+const busIsPrivate = async ($: EngineInterface, dirs: readonly string[]): Promise<boolean> => {
+  const user = (await $.env.get("USER")) ?? "";
+  if (user === "") return false;
+  try {
+    const run = await $.process.run(
+      ["/usr/bin/find", ...dirs, "-maxdepth", "0", "-type", "d", "-user", user, "!", "-perm", "-g+w", "!", "-perm", "-o+w"],
+      { timeoutMs: 4_000 });
+    return run.exitCode === 0 && run.stdout.split("\n").filter((l) => l !== "").length === dirs.length;
+  } catch {
+    return false;
+  }
+};
+
 /**
  * This machine's fallback bus (skills/hiroba/server/localbus.py): while the hub can't be reached, board.py's sessions
  * message each other in <state>/hiroba/bus/<key>/messages.jsonl. Those for this session join the queue like the hub's,
@@ -865,11 +879,10 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
   const home = (await $.env.get("HOME")) ?? "";
   const state = `${(await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`}/hiroba`;
   if (config.busSpace === null) return 0;
-  // localbus.bus_dir's check, as far as this API goes: no linked folder. It tells nobody's owner, which board.py and
-  // the Pi extension check.
-  for (const dir of [`${state}/bus`, `${state}/bus/${config.busKey}`, `${state}/bus/${config.busKey}/presence`]) {
-    if ((await $.fs.stat(dir).catch(() => null))?.isLink === true) return 0;
-  }
+  const text = await readText($, `${state}/bus/${config.busKey}/messages.jsonl`);
+  // localbus.bus_dir's check, before anything read there is used or written back. Fail closed: a host with no find
+  // (Windows) gets no bus messages through this module.
+  if (!(await busIsPrivate($, [`${state}/bus`, `${state}/bus/${config.busKey}`, `${state}/bus/${config.busKey}/presence`]))) return 0;
   // Still listening: date this session's presence record, so the others keep finding it (localbus.touch).
   const presence = `${state}/bus/${config.busKey}/presence/${live.id}.json`;
   try {
@@ -880,7 +893,6 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
   } catch {
     // no record, or it can't be written: the heartbeat writes one
   }
-  const text = await readText($, `${state}/bus/${config.busKey}/messages.jsonl`);
   if (text === "") return 0;
   const lines = text.split("\n");
   if (lines.at(-1) === "") lines.pop();

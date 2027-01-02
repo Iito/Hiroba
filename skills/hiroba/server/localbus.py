@@ -249,8 +249,11 @@ def find(cfg: dict, sid: str | None = None, who: str | None = None) -> dict | No
 
 def _messages(d: Path) -> list:
     try:
+        st = os.lstat(d / "messages.jsonl")  # a link, or a file someone left there earlier, is not read
+        if not stat.S_ISREG(st.st_mode) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+            return []
         raw = (d / "messages.jsonl").read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeError):
         return []
     out = []
     for line in raw.split("\n")[:-1] if raw.endswith("\n") else raw.split("\n") if raw else []:  # as the TypeScript readers
