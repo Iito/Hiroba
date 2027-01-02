@@ -178,7 +178,7 @@ class IdsTest(unittest.TestCase):
         self.assertEqual(rec["name"], "")
         self.assertEqual(ids.label(rec), rec["id"])
         rec, _ = ids.ensure(self.tmp, "s1", name="alpha")
-        self.assertEqual(ids.label(rec), "alpha · " + rec["id"])
+        self.assertEqual(ids.label(rec), rec["id"])  # the id, never the name
 
     def test_two_threads_minting_at_once_get_two_ids_and_both_are_saved(self):
         ids = self.ids
@@ -408,7 +408,7 @@ class IdsTest(unittest.TestCase):
                      lambda: ids.ensure(self.tmp, "b1", caller="local", scope=Scope("x", {"x", "local"}))):
             with self.assertRaises(ids.IdError) as cm:
                 call()
-            self.assertEqual(cm.exception.message, f"basic · {base['id']} belongs to another space")
+            self.assertEqual(cm.exception.message, f"{base['id']} belongs to another space")
         # A record minted for a caller keeps its space; purged, its retired row does too.
         minted = ids.actor(self.tmp, "fresh", caller="dev:w", scope=reads)
         self.assertEqual(ids.get(self.tmp, minted["id"])["space"], "dev:w")
