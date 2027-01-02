@@ -4,6 +4,10 @@ Releases are `vX.Y.Z` tags on `main`. A hub's self-updater installs only those, 
 untagged push (see ADMIN.md, "Self-update and channels"). The version lives in `.claude-plugin/plugin.json`
 and `hosts/pi/package.json`.
 
+## Unreleased
+
+- **A fallback bus while the hub is unreachable.** When the hub doesn't answer at all, `board.py send`, `inbox`, `wait`, `list` and `status` use this machine's fallback bus instead, after riding out a restart: a folder per hub under `~/.local/state/hiroba/bus/`, this user's only, cleared after a week; `"bus": false` in config.json turns it off. Sessions on the machine keep messaging each other there by the hub ids they already had, whatever agent runs them: the wake module, `wake-hook.py` (Codex, Gemini CLI, Vibe, and its `watch` loop) and the Pi extension deliver bus messages as they deliver the hub's. A bus message reaches this machine's sessions of the sender's own space only, is numbered `L<n>` (`--re L3` answers one), says it came by the bus, and is never sent to the hub afterwards, so nothing arrives twice. None is ever `user (verified)`, and each reader rebuilds a message from checked fields, so a line written into the file by hand can't forge a header. Every client that learns its id from the hub records it on the bus (board.py, the heartbeat hook, `wake-hook.py`, the Pi extension); a session the machine never saw meet the hub can't use it. `board.py wait` and `inbox --wait` now ask the hub at most a minute at a time, so a message a session sends on the bus while its own hub calls fail arrives within a minute.
+
 ## 0.25.1
 
 Fixes: ended sessions no longer strand their cards, the hub stops cleanly, agents are told ids instead of names, and a dev hub can run the tests and try an updater before a release. No setting changes. **Update the hub before the plugin** to get the card hand-over.
