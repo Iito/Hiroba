@@ -1,0 +1,32 @@
+{
+ "models": [
+  {
+   "name": "Claude Opus 5.5",
+   "wrote": 214,
+   "planned": 0
+  },
+  {
+   "name": "Claude Fable 5.2",
+   "wrote": 8,
+   "planned": 185
+  },
+  {
+   "name": "Claude Sonnet 5.5",
+   "wrote": 91,
+   "planned": 0
+  },
+  {
+   "name": "Claude Sonnet 5.6",
+   "wrote": 24,
+   "planned": 0
+  }
+ ],
+ "agents": [
+  {
+   "name": "Claude Code",
+   "commits": 333
+  }
+ ],
+ "commits": 406,
+ "tracked": 333
+}
