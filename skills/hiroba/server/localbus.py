@@ -14,7 +14,8 @@ refusal: a 401 or 403 is the hub speaking). One folder per hub, this user's only
 
 A message stays on this machine and in its sender's space (the hub's rules on which space reads which aren't known
 here, so a work session reaches work sessions only). None is ever "verified": only the user's signed-in browser on
-the hub can say that. When the hub answers again, board.py forwards what is still owed (pending()/mark_forwarded()).
+the hub can say that. Nothing is forwarded to the hub afterwards, so the user never sees these messages there.
+"bus": false in config.json turns it off, and what is a week old is cleared.
 Standard library only.
 """
 from __future__ import annotations
@@ -24,21 +25,35 @@ import hashlib
 import json
 import os
 import re
+import stat
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
+import ids  # ids.py next to this file
+
 PRESENT_FOR = 6 * 3600  # a presence record older than this is a session that has gone (the board's Quiet line)
+# A host that beats, and whose listener keeps its record fresh (board.py wait, the wake module, the Pi extension):
+# quiet this long, it is gone.
+BEATS = ("claude", "codex", "gemini", "vibe", "pi")
+BEATS_FOR = 30 * 60
+KEEP_FOR = 7 * 86400  # a message or a kept status older than this is cleared
 MAX_BODY = 8000  # as the hub: 1 to 8000 characters
 LOCK_WAIT = 5.0
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")  # a host's session id
 RESERVED = ("user", "hub")  # the hub's own names: no session id, sender or presence on the bus may be one
 
 
 def _sender_id(v) -> bool:
-    """An id a bus message may come from: id-shaped, and never user or hub in any case."""
-    return isinstance(v, str) and bool(ID_RE.fullmatch(v)) and v.lower() not in RESERVED
+    """An id a bus message may come from: shaped as the hub's are, so it can't read as a word (user, admin)."""
+    return ids.is_id(v) and v.lower() not in RESERVED
 SPACE_RE = re.compile(r"[a-z][a-z0-9-]{0,30}")
+
+
+def _text(s: str) -> str:
+    """`s` as it can be printed: a lone surrogate (JSON can carry one) would fail every reader's print, and the
+    cursor with it, so that message and all behind it would never get through."""
+    return s.encode("utf-8", "replace").decode("utf-8")
 
 
 class BusError(Exception):
@@ -61,12 +76,28 @@ def hub_key(cfg: dict) -> str:
     return hashlib.sha256(account.encode()).hexdigest()[:16]
 
 
+def enabled(cfg: dict) -> bool:
+    """The bus is on unless config.json says "bus": false."""
+    return not (isinstance(cfg, dict) and cfg.get("bus") is False)
+
+
 def bus_dir(cfg: dict) -> Path:
+    """This hub's bus folder, made private. Raises BusError when the bus is off, or a folder of it is a link or
+    someone else's: whoever owns it could put words in a session's inbox."""
+    if not enabled(cfg):
+        raise BusError('the fallback bus is off ("bus": false in config.json)')
     d = _state_home() / "hiroba" / "bus" / hub_key(cfg)
     for p in (d.parent, d, d / "presence", d / "status"):
-        p.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(p, 0o700)
+        try:
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            st = os.lstat(p)
+            mine = not hasattr(os, "geteuid") or st.st_uid == os.geteuid()
+            if not stat.S_ISDIR(st.st_mode) or not mine:
+                raise BusError(f"{p} is a link or another user's: the fallback bus is not used")
+            if os.name == "posix" and st.st_mode & 0o077:
+                os.chmod(p, 0o700)
+        except OSError as e:
+            raise BusError(f"the fallback bus folder {p} can't be used ({e.strerror or e})")
     return d
 
 
@@ -115,7 +146,7 @@ def one_line(v, cap: int) -> str:
     """A peer's short text, safe to print in a list: on one line (every line-separator variant collapsed), no control
     characters (no terminal escape, nothing that moves the cursor), at most `cap` characters. A status or a name on
     the bus comes from another session, and a line of its own could pose as "#n from user (verified)"."""
-    t = re.sub(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+", " ", str(v or ""))
+    t = re.sub(r"[\r\n\x0b\x0c\x1c-\x1e\x85\u2028\u2029]+", " ", _text(str(v or "")))
     return re.sub(r"[\x00-\x08\x1b\x7f-\x9f]", "", t).strip()[:cap]
 
 
@@ -153,15 +184,50 @@ def present(cfg: dict, now: float | None = None) -> list:
     """The sessions seen on this machine within PRESENT_FOR, newest first."""
     now = time.time() if now is None else now
     out = []
-    for p in (bus_dir(cfg) / "presence").glob("*.json"):
+    try:
+        records = list((bus_dir(cfg) / "presence").glob("*.json"))
+    except BusError:
+        return []
+    for p in records:
         r = _read_json(p)
-        if r and _sender_id(r.get("id")) and isinstance(r.get("ts"), (int, float)) and now - r["ts"] <= PRESENT_FOR:
+        if (r and _sender_id(r.get("id")) and isinstance(r.get("ts"), (int, float))
+                and -60 <= now - r["ts"] <= (BEATS_FOR if r.get("host") in BEATS else PRESENT_FOR)):
             # Rebuilt from checked fields: any session can write the folder, and a name or host lands in a printed
             # line or a command's text (wake-hook.py watch). A name as the hub would have it, never user or hub.
             out.append({"id": r["id"], "name": sender_name(r.get("name"), r["id"]), "space": _space(r.get("space")),
                         "host": one_line(r.get("host"), 16), "ts": r["ts"],
                         "sid": r["sid"] if isinstance(r.get("sid"), str) and ID_RE.fullmatch(r["sid"]) else ""})
     return sorted(out, key=lambda r: -r["ts"])
+
+
+def touch(cfg: dict, who: str) -> None:
+    """A listener is still there: date its record now. Never raises."""
+    try:
+        if not _sender_id(who):
+            return
+        p = bus_dir(cfg) / "presence" / f"{who}.json"
+        r = _read_json(p)
+        if r:
+            _write_json(p, {**r, "ts": int(time.time())})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _prune(d: Path, now: float) -> None:
+    """Clear what is older than KEEP_FOR. A message's line stays, empty: positions are the cursors. Called under
+    the lock."""
+    old = datetime.fromtimestamp(now - KEEP_FOR).isoformat(timespec="seconds")
+    msgs = _messages(d)
+    if any(m and str(m.get("ts", "")) < old for m in msgs):
+        tmp = d / f".messages.{os.getpid()}.tmp"
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("".join("\n" if not m or str(m.get("ts", "")) < old else json.dumps(m) + "\n" for m in msgs))
+        os.replace(tmp, d / "messages.jsonl")
+    for p in (*(d / "presence").glob("*.json"), *(d / "status").glob("*.json")):
+        with contextlib.suppress(OSError):
+            if now - p.stat().st_mtime > KEEP_FOR:
+                p.unlink()
 
 
 def find(cfg: dict, sid: str | None = None, who: str | None = None) -> dict | None:
@@ -210,10 +276,11 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
     d = bus_dir(cfg)
     space = _space(frm.get("space"))
     with _lock(d):
+        _prune(d, time.time())
         msgs = _messages(d)
         target = None
         if re_:
-            orig = next((m for m in msgs if m and m.get("id") == re_), None)
+            orig = next((c for c in map(_clean, msgs) if c and c["id"] == re_), None)
             if orig is None:
                 raise BusError(f"no local message {re_}: answer a message from the hub once it is back")
             if not to:
@@ -231,14 +298,14 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
             if target["id"] == frm["id"]:
                 raise BusError("that is this session")
         n = len(msgs) + 1
-        m = {"id": f"L{n}", "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        m = {"id": f"L{n}", "ts": datetime.now().isoformat(timespec="seconds"),
              "from": sender_name(frm.get("name"), frm["id"]), "from_id": frm["id"], "to": target["id"] if target else "*",
-             "body": body, "space": space, "local": True}
+             "body": _text(body), "space": space, "local": True}
         if target and target.get("name"):
             m["to_name"] = target["name"]
         if re_:
             m["re"] = re_
-        if urgent:
+        if urgent and m["to"] != "*":  # as the hub: never interrupt every session at once
             m["urgent"] = True
         fd = os.open(str(d / "messages.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
@@ -251,10 +318,13 @@ def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     broadcasts of its space from other sessions."""
     if me.get("space", "") is None:
         return [], after
-    msgs = _messages(bus_dir(cfg))
+    try:
+        msgs = _messages(bus_dir(cfg))
+    except BusError:
+        return [], after
     space = _space(me.get("space"))
     out = []
-    for m in msgs[after:]:
+    for m in msgs[0 if after > len(msgs) else after:]:  # a cleared file: from its start
         c = _clean(m)
         if c and c["from_id"] != me["id"] and c["space"] == space and c["to"] in (me["id"], "*"):
             out.append(c)
@@ -262,7 +332,7 @@ def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
 
 
 MSG_ID = re.compile(r"L[0-9]{1,12}")
-TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?")
 
 
 def _clean(m) -> dict | None:
@@ -272,12 +342,12 @@ def _clean(m) -> dict | None:
         return None
     if not _sender_id(m.get("from_id")) or not (m.get("to") == "*" or ID_RE.fullmatch(str(m.get("to") or ""))):
         return None
-    out = {"id": m["id"], "ts": m["ts"] if isinstance(m.get("ts"), str) and TS_RE.fullmatch(m["ts"]) else "1970-01-01T00:00:00Z",
+    out = {"id": m["id"], "ts": m["ts"] if isinstance(m.get("ts"), str) and TS_RE.fullmatch(m["ts"]) else "1970-01-01T00:00:00",
            "from": sender_name(m.get("from"), m["from_id"]), "from_id": m["from_id"], "to": m["to"],
-           "body": m["body"][:MAX_BODY], "space": _space(m.get("space")), "local": True}
+           "body": _text(m["body"][:MAX_BODY]), "space": _space(m.get("space")), "local": True}
     if MSG_ID.fullmatch(str(m.get("re"))):
         out["re"] = m["re"]
-    if m.get("urgent") is True:
+    if m.get("urgent") is True and out["to"] != "*":
         out["urgent"] = True
     return out
 
@@ -293,8 +363,8 @@ def wait(cfg: dict, me: dict, after: int, timeout: float) -> tuple:
 
 
 def save_status(cfg: dict, who: str, status: dict) -> None:
-    """Keep the last status a session reported while the hub was unreachable, for forwarding."""
-    if ID_RE.fullmatch(who or ""):
+    """Keep the last status a session reported while the hub was unreachable, for `list` meanwhile."""
+    if _sender_id(who):
         kept = {k: one_line(status.get(k), cap) for k, cap in STATUS_FIELDS.items() if status.get(k)}
         points = status.get("points") if isinstance(status.get("points"), list) else []
         kept["points"] = [one_line(x, 300) for x in points[:10] if x]
@@ -303,35 +373,17 @@ def save_status(cfg: dict, who: str, status: dict) -> None:
             _write_json(d / "status" / f"{who}.json", {**kept, "ts": int(time.time())})
 
 
-def pending(cfg: dict) -> tuple:
-    """(messages, statuses) still owed to the hub: messages not yet forwarded, and the saved statuses."""
-    d = bus_dir(cfg)
-    msgs = [m for m in _messages(d) if m and not m.get("forwarded")]
-    stats = []
-    for p in sorted((d / "status").glob("*.json")):
-        s = _read_json(p)
-        if s:
-            stats.append((p.stem, s))
-    return msgs, stats
+def drop_status(cfg: dict, who: str) -> None:
+    """The hub has a newer status: forget the one kept in an outage. Never raises."""
+    with contextlib.suppress(Exception):
+        if _sender_id(who):
+            (_state_home() / "hiroba" / "bus" / hub_key(cfg) / "status" / f"{who}.json").unlink()
 
 
-def mark_forwarded(cfg: dict, msg_ids=(), status_ids=()) -> None:
-    """Record that the hub has these messages and statuses now, so they are never sent to it twice."""
-    d = bus_dir(cfg)
-    with _lock(d):
-        if msg_ids:
-            msgs = _messages(d)
-            done = set(msg_ids)
-            lines = []
-            for m in msgs:
-                if m and m.get("id") in done:
-                    m = {**m, "forwarded": True}
-                lines.append(json.dumps(m) if m else "")
-            tmp = d / f".messages.{os.getpid()}.tmp"
-            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write("".join(line + "\n" for line in lines))  # same line count: every cursor keeps its place
-            os.replace(tmp, d / "messages.jsonl")
-        for sid in status_ids:
-            with contextlib.suppress(OSError):
-                (d / "status" / f"{sid}.json").unlink()
+def statuses(cfg: dict) -> dict:
+    """{id: the last status it reported during an outage}."""
+    try:
+        d = bus_dir(cfg)
+    except BusError:
+        return {}
+    return {p.stem: s for p in sorted((d / "status").glob("*.json")) if (s := _read_json(p))}

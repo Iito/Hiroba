@@ -1325,6 +1325,7 @@ def _bus_read(who: dict, wait: float = 0) -> list:
     its cursor saved after the caller prints them: call _bus_seen(who, pos) then."""
     if who.get("legacy"):
         return []
+    localbus.touch(_config(), who["id"])  # still listening
     cf = _cursor_file(who["id"], "bus")
     got, pos = localbus.wait(_config(), _bus_me(who), _read_int(cf, 0), wait)
     who["_bus_pos"] = pos
@@ -1411,7 +1412,7 @@ def _sender(m: dict) -> str:
     fid = m.get("from_id")
     if ids.is_id(fid):
         return _shown(fid, m.get("from"))
-    return re.sub(r"[^a-z0-9-]+", "", str(m.get("from") or "").lower())[:63] or "?"
+    return ids.norm(m.get("from")) or "?"
 
 
 def _short_host() -> str:
@@ -1550,13 +1551,16 @@ def cmd_status(a, root: Path) -> None:
               "clear_blocker": a.clear_blocker, "sid": session_id(), "summary": a.summary}
         code, d = (None, "the hub is unreachable") if who.get("fallback") else _reach("POST", "/api/status", st)
         if code is None:
-            localbus.save_status(_config(), who["id"], st)
+            try:
+                localbus.save_status(_config(), who["id"], st)
+            except localbus.BusError as e:
+                sys.exit(f"status not sent ({d}): {e}")
             print(f"status for {_label(who)} not sent ({d}): kept on this machine's fallback bus, where board.py list "
                   "shows it to this machine's sessions; report it again once the hub answers")
             return
         if code != 200:
             _fail(code, d)
-        localbus.mark_forwarded(_config(), status_ids=[who["id"]])  # this one supersedes any kept in an outage
+        localbus.drop_status(_config(), who["id"])  # this one supersedes any kept in an outage
     else:
         set_status(root, who["id"], a.task, a.card, a.point, a.blocker, a.clear_blocker, sid=session_id(),
                    label=who["name"] or who["id"], summary=a.summary)
@@ -1721,7 +1725,7 @@ def format_bus_list(why: str) -> str:
     """`list` while the hub is unreachable: the sessions this machine's fallback bus knows, of this session's space,
     with the status each kept there during the outage."""
     cfg, space = _config(), _bus_space()
-    stats = dict(localbus.pending(cfg)[1])
+    stats = localbus.statuses(cfg)
     recs = [r for r in localbus.present(cfg) if (r.get("space") or "") == space]
     out = [f"The hub is unreachable ({why}). This machine's sessions on the fallback bus"
            + (f" (space {space})" if space else "") + ":"]

@@ -428,8 +428,8 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   // localbus.py's hub_key: a hash of keystore.account(hub_base(url)), so this module finds the folder board.py writes.
   const busBase = configured === "" ? `http://127.0.0.1:${((await $.env.get("HIROBA_PORT")) ?? "") || port}` : url;
   const busKey = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accountOf(busBase)))).slice(0, 16);
-  // null: no key for the session's space, so no bus (never the personal one by default).
-  const busSpace = chosen === null ? "" : chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
+  // null: no bus. "bus": false in config.json, or no key for the session's space (never the personal one by default).
+  const busSpace = parsed["bus"] === false ? null : chosen === null ? "" : chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { url, token, isGuess, isOwnKey, blocked, busKey, busSpace };
 };
 
@@ -864,6 +864,17 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
   if (live.mode !== "id" || live.id === "") return 0;
   const home = (await $.env.get("HOME")) ?? "";
   const state = `${(await $.env.get("XDG_STATE_HOME")) ?? `${home}/.local/state`}/hiroba`;
+  if (config.busSpace === null) return 0;
+  // Still listening: date this session's presence record, so the others keep finding it (localbus.touch).
+  const presence = `${state}/bus/${config.busKey}/presence/${live.id}.json`;
+  try {
+    const rec: unknown = JSON.parse(await readText($, presence));
+    if (typeof rec === "object" && rec !== null) {
+      await $.fs.write(presence, JSON.stringify({ ...rec, ts: Math.floor((await $.clock.now()) / 1000) }));
+    }
+  } catch {
+    // no record, or it can't be written: the heartbeat writes one
+  }
   const text = await readText($, `${state}/bus/${config.busKey}/messages.jsonl`);
   if (text === "") return 0;
   const lines = text.split("\n");
@@ -884,17 +895,17 @@ const busCheck = async ($: EngineInterface, live: Live, config: Config): Promise
     const space = typeof m["space"] === "string" && m["space"] !== "personal" ? m["space"] : "";
     // Rebuilt from checked fields (localbus.py's _clean): any session can write the file, and each field lands in a header.
     if (typeof m["id"] !== "string" || !/^L[0-9]{1,12}$/.test(m["id"]) || typeof m["body"] !== "string") continue;
-    // never user or hub in any case (localbus.RESERVED): a sender id shown bare must not pass for the user
-    if (typeof m["from_id"] !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m["from_id"]) || /^(user|hub)$/i.test(m["from_id"])) continue;
+    // only an id shaped as the hub's (localbus._sender_id): a sender shown bare must not read as a word
+    if (typeof m["from_id"] !== "string" || !ID_RE.test(m["from_id"])) continue;
     if (m["from_id"] === live.id || space !== config.busSpace || (m["to"] !== live.id && m["to"] !== "*")) continue;
     const fromId = m["from_id"];
-    const ts = typeof m["ts"] === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(m["ts"]) ? m["ts"] : "1970-01-01T00:00:00Z";
+    const ts = typeof m["ts"] === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?$/.test(m["ts"]) ? m["ts"] : "1970-01-01T00:00:00";
     const named = cleanName(typeof m["from"] === "string" ? m["from"] : "");
     live.saved.queue.push({ kind: "msg", msg: {
       id: m["id"], ts, body: m["body"].slice(0, 8000), to: m["to"] === "*" ? "*" : live.id, from_id: fromId,
       from: named === "" || named === "user" || named === "hub" ? fromId : named, // never as the user (localbus.sender_name)
       ...(typeof m["re"] === "string" && /^L[0-9]{1,12}$/.test(m["re"]) ? { re: m["re"] } : {}),
-      ...(m["urgent"] === true ? { urgent: true } : {}),
+      ...(m["urgent"] === true && m["to"] !== "*" ? { urgent: true } : {}),
       local: true,
     } });
     added += 1;

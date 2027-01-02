@@ -53,7 +53,7 @@ const messageLine = (m: Msg): string => {
  * This machine's fallback bus (skills/hiroba/server/localbus.py): its folder for the configured hub (hub_key: a hash
  * of keystore.account(hub_base(url))), and the space this folder works in there ("" for personal or none).
  */
-export const busOf = async (): Promise<{ dir: string; state: string; space: string }> => {
+export const busOf = async (): Promise<{ dir: string; state: string; space: string | null }> => {
   let cfg: Record<string, unknown> = {};
   try {
     cfg = JSON.parse(await readFile(process.env.HIROBA_CONFIG || join(homedir(), ".config", "hiroba", "config.json"), "utf8"));
@@ -65,8 +65,8 @@ export const busOf = async (): Promise<{ dir: string; state: string; space: stri
   const key = createHash("sha256").update(accountOf(base)).digest("hex").slice(0, 16);
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba");
   const chosen = process.env.HIROBA_TOKEN ? { space: "", from: "top" } : await spaceKey(cfg, process.cwd());
-  // null: no key for the session's space, so no bus (never the personal one by default).
-  const space = chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
+  // null: no bus. "bus": false in config.json, or no key for the session's space (never the personal one by default).
+  const space = cfg.bus === false || chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { dir: join(state, "bus", key), state, space };
 };
 
@@ -76,17 +76,17 @@ export const busMsg = (value: unknown, me: string, space: string): Msg | null =>
   if (typeof value !== "object" || value === null) return null;
   const m = value as Record<string, unknown>;
   if (typeof m.id !== "string" || !/^L[0-9]{1,12}$/.test(m.id) || typeof m.body !== "string") return null;
-  // never user or hub in any case (localbus.RESERVED): a sender id shown bare must not pass for the user
-  if (typeof m.from_id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(m.from_id) || /^(user|hub)$/i.test(m.from_id) || m.from_id === me) return null;
+  // only an id shaped as the hub's (localbus._sender_id): a sender shown bare must not read as a word
+  if (typeof m.from_id !== "string" || !ID_RE.test(m.from_id) || m.from_id === me) return null;
   const theirs = typeof m.space === "string" && m.space !== "personal" ? m.space : "";
   if (theirs !== space || (m.to !== me && m.to !== "*")) return null;
   const named = norm(typeof m.from === "string" ? m.from : "");
   return {
     id: m.id, body: m.body.slice(0, 8000), to: m.to === "*" ? "*" : me, from_id: m.from_id, local: true,
-    ts: typeof m.ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(m.ts) ? m.ts : "1970-01-01T00:00:00Z",
+    ts: typeof m.ts === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?$/.test(m.ts) ? m.ts : "1970-01-01T00:00:00",
     from: named === "" || named === "user" || named === "hub" ? m.from_id : named,
     ...(typeof m.re === "string" && /^L[0-9]{1,12}$/.test(m.re) ? { re: m.re } : {}),
-    ...(m.urgent === true ? { urgent: true } : {}),
+    ...(m.urgent === true && m.to !== "*" ? { urgent: true } : {}),
   };
 };
 
