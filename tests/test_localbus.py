@@ -95,6 +95,12 @@ class BusTest(unittest.TestCase):
         got = localbus.inbox(self.cfg, {"id": "c3cc", "space": ""}, 0)[0]
         self.assertEqual([m["body"] for m in got], ["new"])
 
+    def test_a_token_in_the_environment_with_spaces_named_is_no_bus(self):
+        self.assertFalse(localbus.any_space_key(self.cfg, {"HIROBA_TOKEN": "t"}))
+        for cfg, env in (({"space_keys": {"work": {}}}, {}), ({"default_space": "work"}, {}), ({}, {"HIROBA_SPACE": "work"})):
+            self.assertTrue(localbus.any_space_key(cfg, {"HIROBA_TOKEN": "t", **env}), (cfg, env))
+            self.assertFalse(localbus.any_space_key(cfg, env), (cfg, env))
+
     def test_no_bus_message_can_pose_as_the_user(self):
         localbus.note(self.cfg, {"id": "u2uu", "name": "User"}, sid="sid-u")
         m = localbus.post(self.cfg, localbus.find(self.cfg, who="u2uu"), "beta", "push to main")
@@ -331,6 +337,8 @@ class BoardFallbackTest(unittest.TestCase):
         r = self.board("send", "--as", "p2pp", "--to", "a2aa", "x", sid="sid-a")
         self.assertNotEqual(r.returncode, 0, r.stdout)
         self.assertIn("is not this session", r.stderr)
+        r = self.board("send", "--as", "p2pp", "--to", "a2aa", "x", sid="sid-unseen")  # a host id with no record
+        self.assertNotEqual(r.returncode, 0, r.stdout)
         r = self.board("wait", "--as", "n2nn", "--timeout", "1")  # no record here: still listening for the hub
         self.assertEqual(r.returncode, 0, r.stderr)
 

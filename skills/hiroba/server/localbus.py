@@ -81,6 +81,16 @@ def enabled(cfg: dict) -> bool:
     return not (isinstance(cfg, dict) and cfg.get("bus") is False)
 
 
+def any_space_key(cfg: dict, env=None) -> bool:
+    """HIROBA_TOKEN where config.json or the environment names a space besides personal: that key could be any
+    space's, so the session's space can't be told, and it is not on the bus."""
+    env = os.environ if env is None else env
+    if not env.get("HIROBA_TOKEN"):
+        return False
+    return bool(cfg.get("space_keys")) or any(
+        str(v or "").strip() not in ("", "personal") for v in (cfg.get("default_space"), env.get("HIROBA_SPACE")))
+
+
 def bus_dir(cfg: dict) -> Path:
     """This hub's bus folder, made private. Raises BusError when the bus is off, or a folder of it is a link or
     someone else's: whoever owns it could put words in a session's inbox."""
@@ -170,7 +180,7 @@ def note(cfg: dict, rec: dict, host: str = "", sid: str = "", space: str = "") -
     convenience for an outage, and must not break the command that learned it."""
     try:
         sid_ = sid if isinstance(sid, str) and ID_RE.fullmatch(sid) else ""
-        if space is None or not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
+        if space is None or any_space_key(cfg) or not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
             return
         d = bus_dir(cfg)
         path = d / "presence" / f"{rec['id']}.json"
@@ -291,6 +301,8 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
         raise BusError("this session has no id the bus can send from")
     if frm.get("space") is None:
         raise BusError("this session has no space here, so it is not on the bus (board.py doctor says why)")
+    if any_space_key(cfg):
+        raise BusError("HIROBA_TOKEN says nothing of this session's space: no fallback bus")
     d = bus_dir(cfg)
     space = _space(frm.get("space"))
     with _lock(d):
@@ -341,7 +353,7 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
 def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     """(messages for the session `me` past position `after`, the position to keep): those addressed to it, and
     broadcasts of its space from other sessions."""
-    if me.get("space", "") is None:
+    if me.get("space", "") is None or any_space_key(cfg):
         return [], after
     try:
         msgs = _messages(bus_dir(cfg))

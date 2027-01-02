@@ -429,7 +429,7 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   const busBase = configured === "" ? `http://127.0.0.1:${((await $.env.get("HIROBA_PORT")) ?? "") || port}` : url;
   const busKey = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accountOf(busBase)))).slice(0, 16);
   // null: no bus. "bus": false in config.json, or no key for the session's space (never the personal one by default).
-  const busSpace = parsed["bus"] === false ? null : chosen === null ? (Object.keys(Object(parsed["space_keys"])).length > 0 ? null : "") : chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
+  const busSpace = parsed["bus"] === false ? null : chosen === null ? (Object.keys(Object(parsed["space_keys"])).length > 0 || !["", "personal"].includes(String(parsed["default_space"] ?? "")) || !["", "personal"].includes((await $.env.get("HIROBA_SPACE")) ?? "") ? null : "") : chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { url, token, isGuess, isOwnKey, blocked, busKey, busSpace };
 };
 

@@ -1286,12 +1286,12 @@ def _hint(a) -> str | None:
 def _bus_space() -> str | None:
     """The space this session works in, for the fallback bus: "" for personal or none, None when config.json can't
     say (no key for the space): such a session is not on the bus at all."""
+    if localbus.any_space_key(_config()):
+        return None
     try:
-        space, _, why = space_key(_config(), sid=session_id())
+        space = space_key(_config(), sid=session_id())[0]
     except SpaceError:
         return None
-    if why == "HIROBA_TOKEN" and _config().get("space_keys"):
-        return None  # that key could be any space's
     return "" if space == "personal" else space
 
 
@@ -1376,7 +1376,7 @@ def me(a, root: Path, files: bool = False) -> dict:
                 raise NoBus(f"can't reach the inbox ({d}), and this session isn't known on this machine yet: the fallback "
                             "bus knows the sessions that met the hub here before it went away")
             other = own and raw and raw.lower() not in (own["id"], own["name"].lower())
-            if other or rec["space"] != _bus_space() or (sid and rec["sid"] and rec["sid"] != sid):
+            if other or rec["space"] != _bus_space() or (sid and rec["sid"] != sid):
                 sys.exit(f"can't reach the inbox ({d}), and {raw or rec['id']} is not this session: offline, the fallback bus "
                          "lets a session act only as itself, in its own space")
             return {**rec, "fallback": True}

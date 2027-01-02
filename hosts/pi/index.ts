@@ -66,7 +66,8 @@ export const busOf = async (): Promise<{ dir: string; state: string; space: stri
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba");
   const chosen = process.env.HIROBA_TOKEN ? { space: "", from: "top" } : await spaceKey(cfg, process.cwd());
   // null: no bus. "bus": false in config.json, or no key for the session's space (never the personal one by default).
-  const unknown = Boolean(process.env.HIROBA_TOKEN) && Object.keys(Object(cfg.space_keys)).length > 0; // any space's key
+  const unknown = Boolean(process.env.HIROBA_TOKEN) && (Object.keys(Object(cfg.space_keys)).length > 0 // any space's key
+    || [cfg.default_space, process.env.HIROBA_SPACE].some((v) => !["", "personal"].includes(String(v ?? "").trim())));
   const space = cfg.bus === false || unknown || chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { dir: join(state, "bus", key), state, space };
 };
