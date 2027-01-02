@@ -64,8 +64,10 @@ export const busOf = async (): Promise<{ dir: string; state: string; space: stri
   const base = configured !== "" ? pinLoopback(configured) : `http://127.0.0.1:${process.env.HIROBA_PORT || cfg.port || 8790}`;
   const key = createHash("sha256").update(accountOf(base)).digest("hex").slice(0, 16);
   const state = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "hiroba");
-  const chosen = process.env.HIROBA_TOKEN ? "" : (await spaceKey(cfg, process.cwd())).space;
-  return { dir: join(state, "bus", key), state, space: chosen === "personal" ? "" : chosen };
+  const chosen = process.env.HIROBA_TOKEN ? { space: "", from: "top" } : await spaceKey(cfg, process.cwd());
+  // null: no key for the session's space, so no bus (never the personal one by default).
+  const space = chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
+  return { dir: join(state, "bus", key), state, space };
 };
 
 /** A bus message rebuilt from checked fields (localbus.py's _clean): any session can write the file, and every field
@@ -629,6 +631,7 @@ export default function hirobaWake(pi: any): void {
     if (mode !== "id" || id === "") return 0;
     try {
       const { dir, state, space } = await busOf();
+      if (space === null) return 0;
       await mkdir(join(dir, "presence"), { recursive: true, mode: 0o700 });
       const rec = join(dir, "presence", `${id}.json`);
       await writeFile(`${rec}.${process.pid}.tmp`, JSON.stringify({ id, name: norm(label), space, host: "pi", sid: "", ts: Math.floor(Date.now() / 1000) }), { mode: 0o600 });

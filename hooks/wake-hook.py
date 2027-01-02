@@ -641,18 +641,20 @@ def _localbus():
         return None
 
 
-def _bus_space() -> str:
+def _bus_space(sid: str = "") -> str | None:
+    """As board.py's: None (no bus) when config.json can't choose a space."""
     try:
-        return space_key(_config())[0]
+        space = space_key(_config(), sid=sid or None)[0]
     except SpaceError:
-        return ""
+        return None
+    return "" if space == "personal" else space
 
 
 def bus_note(hid: str, name: str, sid: str, host: str) -> None:
     """Record on this machine's fallback bus that `hid` works here (board.py finds it there if the hub goes away)."""
     lb = _localbus()
     if lb and hid:
-        lb.note(_config(), {"id": hid, "name": name}, host=host, sid=sid, space=_bus_space())
+        lb.note(_config(), {"id": hid, "name": name}, host=host, sid=sid, space=_bus_space(sid))
 
 
 def bus_pending(hid: str) -> tuple:

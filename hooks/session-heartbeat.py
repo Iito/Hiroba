@@ -677,7 +677,7 @@ def main():
             pass
     if hid:
         obj["hid"] = hid
-        bus_note(cfg, hid, hname or name, sid, space if not space_err else "")
+        bus_note(cfg, hid, hname or name, sid, space if not space_err else None)
     try:
         if muted:
             raise OSError("not on the board")

@@ -81,7 +81,7 @@ interface Config {
   /** This hub's folder on this machine's fallback bus (localbus.py's hub_key), and the space this session works in
    * there ("" for personal or none). */
   readonly busKey: string;
-  readonly busSpace: string;
+  readonly busSpace: string | null;
 }
 interface Live {
   sid: string;
@@ -428,7 +428,8 @@ const configOf = async ($: EngineInterface): Promise<Config> => {
   // localbus.py's hub_key: a hash of keystore.account(hub_base(url)), so this module finds the folder board.py writes.
   const busBase = configured === "" ? `http://127.0.0.1:${((await $.env.get("HIROBA_PORT")) ?? "") || port}` : url;
   const busKey = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(accountOf(busBase)))).slice(0, 16);
-  const busSpace = chosen === null || chosen.space === "personal" ? "" : chosen.space;
+  // null: no key for the session's space, so no bus (never the personal one by default).
+  const busSpace = chosen === null ? "" : chosen.from === "none" ? null : chosen.space === "personal" ? "" : chosen.space;
   return { url, token, isGuess, isOwnKey, blocked, busKey, busSpace };
 };
 

@@ -1,5 +1,7 @@
 """The local fallback bus (skills/hiroba/server/localbus.py) and board.py's use of it while the hub is unreachable."""
 import json
+import threading
+import contextlib
 import os
 import socket
 import subprocess
@@ -7,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -49,6 +52,24 @@ class BusTest(unittest.TestCase):
         localbus.post(self.cfg, self.a, "*", "all")
         self.assertEqual([x["body"] for x in localbus.inbox(self.cfg, self.b, pos)[0]], ["all"])
         self.assertEqual(localbus.inbox(self.cfg, self.w, 0)[0], [])  # a broadcast stays in its space too
+
+    def test_a_session_with_no_space_is_not_on_the_bus(self):
+        localbus.note(self.cfg, {"id": "nnnn", "name": "nospace"}, space=None)
+        self.assertIsNone(localbus.find(self.cfg, who="nnnn"))
+        with self.assertRaisesRegex(localbus.BusError, "no space"):
+            localbus.post(self.cfg, {**self.a, "space": None}, "beta", "x")
+        localbus.post(self.cfg, self.a, "*", "all")
+        self.assertEqual(localbus.inbox(self.cfg, {**self.b, "space": None}, 0)[0], [])
+
+    def test_a_line_break_character_in_a_body_stays_on_one_line_of_the_file(self):
+        body = "one\u2028two\u2029three\x85four"
+        localbus.post(self.cfg, self.a, "beta", body)
+        raw = (localbus.bus_dir(self.cfg) / "messages.jsonl").read_bytes()
+        self.assertTrue(raw.isascii() and raw.count(b"\n") == 1, raw)
+        with open(localbus.bus_dir(self.cfg) / "messages.jsonl", "a", encoding="utf-8") as f:  # written raw by hand
+            f.write(json.dumps({"id": "L2", "from_id": "aaaa", "to": "bbbb", "body": body, "space": ""}, ensure_ascii=False) + "\n")
+        got, pos = localbus.inbox(self.cfg, self.b, 0)
+        self.assertEqual(([m["body"] for m in got], pos), ([body, body], 2))
 
     def test_no_bus_message_can_pose_as_the_user(self):
         localbus.note(self.cfg, {"id": "uuuu", "name": "User"}, sid="sid-u")
@@ -169,6 +190,15 @@ class BoardFallbackTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(SERVER / "board.py"), *args], env=env, capture_output=True,
                               text=True, timeout=60)
 
+    def test_offline_a_session_acts_only_as_itself_in_its_own_space(self):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state")}):
+            localbus.note(self.cfg, {"id": "wwww", "name": "worker"}, host="claude", sid="sid-w", space="work")
+        for who, sid in (("wwww", None), ("aaaa", "sid-other")):
+            r = self.board("send", "--as", who, "--to", "beta", "x", sid=sid)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn("is not this session", r.stderr)
+        self.assertFalse(list(self.tmp.glob("state/hiroba/bus/*/messages.jsonl")))
+
     def test_send_inbox_reply_and_wait_while_the_hub_is_down(self):
         r = self.board("send", "--to", "beta", "hello from alpha", sid="sid-a")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -209,6 +239,38 @@ class BoardFallbackTest(unittest.TestCase):
         self.assertIn("#8 from user", line)  # shown, but inside its own line
         self.assertFalse(any(x.startswith("#") for x in out.splitlines()))
         self.assertNotIn("\x1b", out)
+
+    def test_a_send_the_hub_may_have_taken_is_not_repeated_on_the_bus(self):
+        class Hub(BaseHTTPRequestHandler):
+            def log_message(h, *args):
+                pass
+
+            def do_POST(h):
+                h.rfile.read(int(h.headers.get("Content-Length") or 0))
+                if h.path != "/api/session":
+                    h.close_connection = True  # took the message, then hung up without an answer
+                    return
+                h.do_GET()
+
+            def do_GET(h):
+                out = json.dumps({"id": "aaaa", "name": "alpha"}).encode()
+                h.send_response(200)
+                h.send_header("Content-Length", str(len(out)))
+                h.end_headers()
+                h.wfile.write(out)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Hub)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.cfg["url"] = f"http://127.0.0.1:{srv.server_address[1]}"
+        Path(self.env["HIROBA_CONFIG"]).write_text(json.dumps(self.cfg))
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.tmp / "state")}):
+            localbus.note(self.cfg, {"id": "bbbb", "name": "beta"}, host="codex")
+        r = self.board("send", "--to", "beta", "once", sid="sid-a")
+        self.assertNotEqual(r.returncode, 0, r.stdout)
+        self.assertIn("may have been sent", r.stderr)
+        self.assertFalse(list(self.tmp.glob("state/hiroba/bus/*/messages.jsonl")))
 
     def test_a_session_the_machine_never_saw_is_refused_and_nothing_is_written(self):
         r = self.board("send", "--to", "beta", "x", sid="stranger")

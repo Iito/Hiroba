@@ -760,6 +760,10 @@ def may_retry(path: str, reason) -> bool:
         and path.split("?")[0] in SAFE_TO_REPEAT
 
 
+class Unsure(str):
+    """Why the hub gave no answer, when the request had already left: it may have been acted on."""
+
+
 def http(method: str, path: str, body: dict | None = None, timeout: float = 15, fatal: bool = True,
          url: str | None = None, token: str | None = None) -> tuple:
     import urllib.error
@@ -786,8 +790,11 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
     if looked_up:
         token = key_for_this_request()
         if paired and not token:
-            sys.exit(f"hiroba: no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it "
-                     "holds no local agent key). Is the hub running? Another program may hold its port.")
+            why = (f"no key was sent: whatever answers at {url} didn't prove it is this machine's hub (it holds no local "
+                   "agent key). Is the hub running? Another program may hold its port.")
+            if not fatal:
+                return None, why
+            sys.exit(f"hiroba: {why}")
         problem = clear_key_problem(url, space, strict)
         if problem:  # nothing is sent, not even a retry without the key
             sys.exit(f"hiroba: {problem}")
@@ -823,7 +830,9 @@ def http(method: str, path: str, body: dict | None = None, timeout: float = 15, 
                 delay = min(delay * 2, 1.0)
                 continue
             if not fatal:
-                return None, str(reason)
+                # urllib wraps what failed while connecting or sending in URLError; anything else broke after the
+                # request was out, so the hub may have acted on it.
+                return None, str(reason) if isinstance(e, urllib.error.URLError) else Unsure(reason)
             sys.exit(f"can't reach the inbox at {url}: {reason}")
     try:
         data = json.loads(raw)
@@ -1274,17 +1283,19 @@ def _hint(a) -> str | None:
     return env if ids.is_id(env) else None
 
 
-def _bus_space() -> str:
-    """The space this session works in, for the fallback bus ("" for personal or none)."""
+def _bus_space() -> str | None:
+    """The space this session works in, for the fallback bus: "" for personal or none, None when config.json can't
+    say (no key for the space): such a session is not on the bus at all."""
     try:
-        return space_key(_config(), sid=session_id())[0]
+        space = space_key(_config(), sid=session_id())[0]
     except SpaceError:
-        return ""
+        return None
+    return "" if space == "personal" else space
 
 
 def _bus_me(who: dict) -> dict:
     """The caller as the fallback bus knows it: {id, name, space}."""
-    return {"id": who["id"], "name": who.get("name") or "", "space": who.get("space") if who.get("fallback") else _bus_space()}
+    return {"id": who["id"], "name": who.get("name") or "", "space": _bus_space()}
 
 
 BUS_NOTE = "delivered on this machine's fallback bus, never sent to the hub"
@@ -1353,6 +1364,9 @@ def me(a, root: Path, files: bool = False) -> dict:
             if rec is None:
                 sys.exit(f"can't reach the inbox ({d}), and this session isn't known on this machine yet: the fallback "
                          "bus knows the sessions that met the hub here before it went away")
+            if rec["space"] != _bus_space() or (sid and rec["sid"] and rec["sid"] != sid):
+                sys.exit(f"can't reach the inbox ({d}), and {rec['id']} is not this session: offline, the fallback bus "
+                         "lets a session act only as itself, in its own space")
             return {**rec, "fallback": True}
     if files or (code is None and not remote()[0]):
         try:
@@ -1764,6 +1778,9 @@ def cmd_send(a, root: Path) -> None:
         body["urgent"] = True
     code, d = (None, "the message answers one of the fallback bus") if local_re else \
         (None, "the hub is unreachable") if who.get("fallback") else _reach("POST", "/api/message", body)
+    if code is None and isinstance(d, Unsure):
+        sys.exit(f"the hub didn't answer ({d}): the message may have been sent, so it is not repeated on the fallback "
+                 "bus. Send it again only once you know it did not arrive.")
     if code is None:
         try:
             m = localbus.post(_config(), _bus_me(who), a.to, text, re_=str(a.re) if a.re else None, urgent=bool(a.urgent))

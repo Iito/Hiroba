@@ -139,7 +139,7 @@ def note(cfg: dict, rec: dict, host: str = "", sid: str = "", space: str = "") -
     convenience for an outage, and must not break the command that learned it."""
     try:
         sid_ = sid if isinstance(sid, str) and ID_RE.fullmatch(sid) else ""
-        if not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
+        if space is None or not isinstance(rec, dict) or not _sender_id(rec.get("id")) or rec.get("legacy"):
             return
         d = bus_dir(cfg)
         _write_json(d / "presence" / f"{rec['id']}.json",
@@ -187,7 +187,7 @@ def _messages(d: Path) -> list:
     except OSError:
         return []
     out = []
-    for line in raw.splitlines():
+    for line in raw.split("\n")[:-1] if raw.endswith("\n") else raw.split("\n") if raw else []:  # as the TypeScript readers
         try:
             m = json.loads(line)
         except ValueError:
@@ -205,6 +205,8 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
         raise BusError(f"the message is longer than {MAX_BODY} characters")
     if not _sender_id(frm.get("id")):
         raise BusError("this session has no id the bus can send from")
+    if frm.get("space") is None:
+        raise BusError("this session has no space here, so it is not on the bus (board.py doctor says why)")
     d = bus_dir(cfg)
     space = _space(frm.get("space"))
     with _lock(d):
@@ -240,13 +242,15 @@ def post(cfg: dict, frm: dict, to: str | None, body: str, re_: str | None = None
             m["urgent"] = True
         fd = os.open(str(d / "messages.jsonl"), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(json.dumps(m, ensure_ascii=False) + "\n")
+            f.write(json.dumps(m) + "\n")  # ASCII: no separator of any reader's sits inside a line
     return m
 
 
 def inbox(cfg: dict, me: dict, after: int = 0) -> tuple:
     """(messages for the session `me` past position `after`, the position to keep): those addressed to it, and
     broadcasts of its space from other sessions."""
+    if me.get("space", "") is None:
+        return [], after
     msgs = _messages(bus_dir(cfg))
     space = _space(me.get("space"))
     out = []
@@ -322,7 +326,7 @@ def mark_forwarded(cfg: dict, msg_ids=(), status_ids=()) -> None:
             for m in msgs:
                 if m and m.get("id") in done:
                     m = {**m, "forwarded": True}
-                lines.append(json.dumps(m, ensure_ascii=False) if m else "")
+                lines.append(json.dumps(m) if m else "")
             tmp = d / f".messages.{os.getpid()}.tmp"
             fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
