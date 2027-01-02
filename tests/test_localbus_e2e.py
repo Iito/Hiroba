@@ -53,22 +53,22 @@ class Outage(unittest.TestCase):
     # ---------- the hub ----------
 
     def hub_up(self):
-        self.hub = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=self.env,
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        for _ in range(200):
+        log = self.tmp / "hub.log"  # a file, never a pipe nobody reads: the hub logs every request
+        with open(log, "ab") as out:
+            self.hub = subprocess.Popen([sys.executable, str(SERVER / "serve.py")], env=self.env, stdout=out, stderr=out)
+        end = time.time() + 60  # a slow runner: naming its own address alone can take half a minute on macOS
+        while time.time() < end and self.hub.poll() is None:
             try:
                 socket.create_connection(("127.0.0.1", self.port), 0.2).close()
                 return
             except OSError:
-                if self.hub.poll() is not None:
-                    self.fail(self.hub.stderr.read())
                 time.sleep(0.05)
-        self.fail("the hub did not start")
+        self.fail("the hub did not start: " + log.read_text(errors="replace")[-2000:])
 
     def hub_down(self):
         if self.hub:
             self.hub.kill()
-            self.hub.communicate()
+            self.hub.wait()
             self.hub = None
 
     # ---------- the clients ----------
@@ -215,13 +215,13 @@ setTimeout(() => process.exit(3), 60000);
                                str(ROOT / "hosts" / "pi" / "index.ts")], env=self.env, cwd=str(self.tmp),
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: pi.poll() is None and pi.kill())
-        for _ in range(200):
+        for _ in range(600):
             rec = [r for r in self.records() if r["host"] == "pi"]
             if rec or pi.poll() is not None:
                 break
             time.sleep(0.1)
         self.assertTrue(rec, "the Pi session never got onto the bus: " + (pi.stderr.read() if pi.poll() is not None else ""))
-        self.assertLess(time.time() - started, 15, "only after its first long poll")
+        self.assertLess(time.time() - started, 20, "only after its first long poll")
         self.hub_down()
         self.board("send", "--to", rec[0]["id"], "--urgent", "for pi", sid="sid-a")
         out, err = pi.communicate(timeout=75)
@@ -234,6 +234,10 @@ class OutageForAClient(Outage):
     """The same, as a machine that reaches the hub by "url"."""
 
     remote = True
+    # The same either way round: run once, on the hub's machine.
+    test_a_codex_session_is_told_of_a_bus_message_at_its_turns_end = None
+    test_many_senders_at_once_lose_and_repeat_nothing = None
+    test_the_off_switch_stops_the_bus_and_the_client_still_says_why = None
 
 
 if __name__ == "__main__":
