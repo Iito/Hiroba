@@ -1307,12 +1307,26 @@ def me(a, root: Path, files: bool = False) -> dict:
     return {"id": raw, "name": raw, "legacy": True}
 
 
+def _at_terminal() -> bool:
+    """A person is reading: stdout is a terminal. An agent reads through a pipe."""
+    try:
+        return sys.stdout.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _shown(id_: str, name) -> str:
+    """`k7q2`, or `alpha (k7q2)` where a person reads."""
+    name = re.sub(r"[^a-z0-9-]+", "", str(name or "").lower())[:63] if _at_terminal() else ""
+    return f"{name} ({id_})" if name and name not in (id_, "user", "hub") else id_
+
+
 def _label(who: dict) -> str:
     """A session as agents see it: its id (`k7q2`), never its name, which another session's text could make look like
     anything; the bare name only on a hub without ids."""
     if who.get("legacy"):
         return who.get("name") or who["id"]
-    return who["id"]
+    return _shown(who["id"], who.get("name"))
 
 
 def _sender(m: dict) -> str:
@@ -1322,7 +1336,7 @@ def _sender(m: dict) -> str:
         return "user" + (" (verified)" if m.get("verified") is True else "")
     fid = m.get("from_id")
     if ids.is_id(fid):
-        return fid
+        return _shown(fid, m.get("from"))
     return re.sub(r"[^a-z0-9-]+", "", str(m.get("from") or "").lower())[:63] or "?"
 
 
@@ -1665,7 +1679,7 @@ def cmd_send(a, root: Path) -> None:
         _fail(code, d)
     to = d.get("to")
     if isinstance(to, dict) and to.get("id"):
-        line = f"sent #{d['id']} to {to['id']}"  # the id, never the name (another session's text)
+        line = f"sent #{d['id']} to {_shown(to['id'], to.get('name'))}"  # an agent gets the id, never the name
         if d.get("note"):
             line += f", {d['note']}"
         if to.get("listening") is False:

@@ -470,6 +470,7 @@ export default function hirobaWake(pi: any): void {
 
   const ident = () => (mode === "id" ? id : mode === "legacy" ? name : "");
   const who = () => (mode === "legacy" ? `"${name}"` : id); // the id, never the name (another session's text)
+  const shownWho = () => (mode === "legacy" || label === "" ? who() : `${id} (${label})`); // for ui.notify only
   // The name part comes from the hub or a title: keep it to a plain file name.
   const file = (of: string = ident()) => join(stateDir(), `pi-${of.replace(/[^\w.-]/g, "_").replace(/^\.+/, "_")}.json`);
   const save = async () => {
@@ -610,13 +611,13 @@ export default function hirobaWake(pi: any): void {
       if (fails === FAILS_BEFORE_NOTICE) {
         const why = cause instanceof Error && cause.message.startsWith("the inbox") ? cause.message : "the inbox can't be reached";
         say(`hiroba: not delivering (${why})`);
-        ctx?.ui?.notify?.(`hiroba is not delivering clicks or messages to ${who()}: ${why}.`, "warning");
+        ctx?.ui?.notify?.(`hiroba is not delivering clicks or messages to ${shownWho()}: ${why}.`, "warning");
       }
       return Math.min(60_000, 5_000 * fails);
     }
     if (fails >= FAILS_BEFORE_NOTICE) {
       say("");
-      ctx?.ui?.notify?.(`hiroba is delivering to ${who()} again.`, "info");
+      ctx?.ui?.notify?.(`hiroba is delivering to ${shownWho()} again.`, "info");
     }
     fails = 0;
     if (mode === "id" && typeof page?.me?.name === "string") label = page.me.name;
@@ -675,7 +676,7 @@ export default function hirobaWake(pi: any): void {
       context?.ui?.notify?.(
         ident() === ""
           ? "hiroba: no hub id or name, so nothing is delivered."
-          : `hiroba: listening as ${who()}, ${saved.queue.length} queued${fails >= FAILS_BEFORE_NOTICE ? ", NOT delivering" : ""}.`,
+          : `hiroba: listening as ${shownWho()}, ${saved.queue.length} queued${fails >= FAILS_BEFORE_NOTICE ? ", NOT delivering" : ""}.`,
         "info",
       );
     },

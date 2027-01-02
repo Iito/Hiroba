@@ -223,6 +223,18 @@ test("an idle session is woken once with everything queued, and the cursor moves
   expect(rig.store.get("wake:k7q2")).toEqual({ click: 7, msg: 3, queue: [] });
 });
 
+test("the person's one-line row names the sender, the model's prompt gives the id", async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 });
+  mock.env(on, { HOME: "/home/t" });
+  const msg = { ...message(3, "ping"), from_id: "b2c3" };
+  const rig = hub(on, clock, [{ lines: 0, clicks: [], msg_lines: 1, messages: [msg] }]);
+  await $.session.start(start);
+  await clock.advance(1_000);
+  expect(rig.submitted[0]).toBe("hiroba · 1 message from b2c3");
+  expect(rig.read()[0]).toMatch(/#3 from b2c3 /);
+  expect(compactOf([{ kind: "msg", msg }])).toMatch(/from b2c3 /);
+});
+
 test("the key comes from the Keychain before config.json, read once a minute and never on a command line", async ($, on) => {
   const clock = mock.clock(on, { now: 1_000_000 });
   mock.env(on, { HOME: "/home/t" });
@@ -425,10 +437,11 @@ test("three failed checks in a row are announced, and so is the recovery", async
   await $.session.start(start);
   await clock.advance(16_000); // checks at 0 s, 5 s and 15 s
   expect(rig.status.at(-1)).toBe("hiroba: not delivering (the inbox refused this machine's key)");
-  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 since/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 since/.test(JSON.stringify(row.message.content)))).toBe(true); // the model's row
+  expect(rig.session.appended().some((row) => /not delivering clicks or messages to k7q2 \([^)]+\) since/.test(JSON.stringify(row.message.content)))).toBe(true); // the person's
   await clock.advance(16_000);
   expect(rig.status.at(-1)).toBe(undefined);
-  expect(rig.session.appended().some((row) => /delivering to k7q2 again/.test(JSON.stringify(row.message.content)))).toBe(true);
+  expect(rig.session.appended().some((row) => /delivering to k7q2( \([^)]+\))? again/.test(JSON.stringify(row.message.content)))).toBe(true);
 });
 
 test("cut off from the LAN, the module reads the hub through curl, the key on stdin only", async ($, on) => {
@@ -658,7 +671,7 @@ test("/inbox-follow takes an id or a name through the hub", async ($, on) => {
   await clock.advance(1_000);
   const reply = await $.command.run({ command: "inbox-follow", args: "beta" });
   expect(rig.lookups.some((u) => u.includes("as=beta"))).toBe(true);
-  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8\./);
+  expect(JSON.stringify(reply)).toMatch(/Listening as p4m8 \(beta\)\./);
   await clock.advance(30_000);
   expect(rig.urls.at(-1)).toContain("as=p4m8");
 });
