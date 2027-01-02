@@ -187,6 +187,103 @@ def set_owner(rel: str, name: str, sid: str = "", owner_id: str = "", space: str
             sessionlog.bump(ROOT, rec["id"], "posted")
 
 
+def _save_owners(d: dict) -> None:
+    tmp = OWNERS.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False))
+    os.replace(tmp, OWNERS)
+
+
+def _orphaned(rel: str, o) -> bool:
+    """Whether the session that posted the card `rel` has ended or been forgotten. A card never posted, or posted
+    before ids, is not: nothing says its session is gone."""
+    if not isinstance(o, dict) or not o.get("owner_id") or not (ROOT / rel).is_file():
+        return False
+    old = ids.get(ROOT, str(o["owner_id"]))
+    return old is None or not ids.is_live(ROOT, old, forget_days=forget_days())
+
+
+def _owner_name(o: dict) -> str:
+    old = ids.get(ROOT, str(o["owner_id"]))
+    return (old.get("name") or old["id"]) if old else str(o.get("owner") or o["owner_id"])
+
+
+def ask_take_over(rel: str, rec: dict) -> tuple | None:
+    """Session `rec` claimed the card `rel`: when its poster is gone, note that `rec` asks for it. Only the reviewer
+    hands it over. ("asked" or "refused", the poster's id and name), or None when there is nothing to ask."""
+    with OWNERS_LOCK:
+        d = load_owners()
+        o = d.get(rel)
+        if not _orphaned(rel, o) or str(o["owner_id"]) in ids.ids_of(ROOT, rec):
+            return None
+        old = (str(o["owner_id"]), _owner_name(o))
+        if rec["id"] in (o.get("refused") or []):
+            return "refused", old
+        o["asked"] = {"id": rec["id"], "ts": datetime.now().isoformat(timespec="seconds")}
+        _save_owners(d)
+    return "asked", old
+
+
+def take_over_request(rel: str) -> dict | None:
+    """The request waiting on the reviewer for the card `rel`: {"id", "name", "old"}, while its poster is still gone
+    and the asking session still there."""
+    o = load_owners().get(rel)
+    asked = o.get("asked") if isinstance(o, dict) else None
+    if not asked or not _orphaned(rel, o):
+        return None
+    rec = ids.get(ROOT, str(asked.get("id") or ""))
+    if rec is None or not ids.is_live(ROOT, rec, forget_days=forget_days()):
+        return None
+    return {"id": rec["id"], "name": rec.get("name") or rec["id"], "old": _owner_name(o)}
+
+
+def take_over_requests(scope) -> list:
+    """(card, request) for every request waiting on the reviewer, of the cards a page of `scope` shows (None: all)."""
+    return [(rel, r) for rel in sorted(load_owners())
+            if (scope is None or card_space(rel) in scope.spaces) and (r := take_over_request(rel))]
+
+
+def answer_take_over(rel: str, who: str, allow: bool) -> tuple | None:
+    """The reviewer's answer to `who`'s request for the card `rel`. (its session record, the old owner's name, the
+    clicks the old owner never read that the new one may see), or None when no such request is waiting. The entry
+    keeps which owners the card passed from and up to which click line, so those clicks no longer count as unread."""
+    with OWNERS_LOCK:
+        req = take_over_request(rel)
+        if req is None or req["id"] != who:
+            return None
+        rec = ids.get(ROOT, who)
+        d = load_owners()
+        o = d[rel]
+        o.pop("asked", None)
+        missed = []
+        if not allow:
+            o["refused"] = sorted({*(o.get("refused") or []), who})
+        else:
+            old_id = str(o["owner_id"])
+            try:
+                lines = jsonl_lines(DECISIONS)
+            except OSError:
+                lines = []
+            scope = session_scope(rec)  # a hub with spaces: only clicks of the spaces the new owner sees
+            told, start = len(lines), polls().get(old_id, {}).get("click", 0)
+            for at, line in enumerate(lines[start:], start):
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if not (isinstance(e, dict) and e.get("path") == rel and e.get("action") in SIGNAL and e.get("owner_id") == old_id):
+                    continue
+                if scope is None or click_space(e) in scope.spaces:
+                    missed.append(e)
+                else:
+                    told = min(told, at)  # not told to the new owner: from here on the clicks stay unread
+            o.update(owner=rec.get("name") or rec["id"], owner_id=rec["id"], sid=rec.get("sid") or "",
+                     ts=datetime.now().isoformat(timespec="seconds"),
+                     passed={**(o.get("passed") or {}), old_id: told})
+            o.pop("refused", None)
+        _save_owners(d)
+    return rec, req["old"], missed
+
+
 # ---------- who wrote a finding's resolution line ----------
 # The line itself sits in the card (the agent's word); who wrote it is kept beside the cards, append-only, so the
 # page can say "Fixed per <writer>". Not decisions.jsonl: that file is the reviewer's clicks and nothing else.
@@ -596,5 +693,6 @@ from hub.pairing import listener_key, session_scope  # noqa: E402
 from hub.refs import _load_props, _save_props, card_space, ref_on, ref_on_click  # noqa: E402
 from hub.sessions import board_data  # noqa: E402
 from hub.settings import card_type, forget_days  # noqa: E402
+from hub.messages import polls  # noqa: E402
 from hub.drafts import record_only  # noqa: E402
 from hub import metrics  # noqa: E402

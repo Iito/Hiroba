@@ -46,6 +46,9 @@ def unpicked_click(rel: str) -> bool:
             continue
         if not isinstance(e, dict) or e.get("path") != rel or e.get("action") not in SIGNAL:
             continue
+        owned = load_owners().get(rel) or {}
+        if n <= (owned.get("passed") or {}).get(e.get("owner_id"), 0):
+            return False  # its session ended and the card was claimed since: the claim's reply listed it
         seen = polls()
         readers = [seen.get(e["owner_id"], {})] if e.get("owner_id") else list(seen.values())
         return all(r.get("click", 0) < n for r in readers)
