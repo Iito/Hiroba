@@ -352,6 +352,10 @@ What is logged, and where the hub sees it:
 
 Only the signed-in reviewer or a program on the hub's own machine (a direct connection, no proxy or forwarding header) may read it; an agent key is refused, and a dev hub answers no program, only its signed-in reviewer. "Posted" is the first time the hub knew a version: older versions come from `versions.jsonl`, which records a version when a page first showed it, so card to click works for the past, and everything else starts with the upgrade (`metrics_from`, the log's first line). A dev hub's copy of prod's cards brings `metrics.jsonl` along: the copy's exclude list lives in the updater, which a feature change doesn't touch.
 
+## The fallback bus
+
+While the hub can't be reached, the sessions of one machine message each other through files in `~/.local/state/hiroba/bus/`, readable by this user only. It is on by default; `"bus": false` in that machine's `config.json` turns it off. Messages and kept statuses are cleared after 7 days. They are plain text there, a sealed space's sessions included, and none of it reaches the hub.
+
 ## Connecting agent machines
 
 **Pair each agent machine** (the easy way). On the machine, with this plugin installed (and Settings → Machines → **Other machines** turned on, on the hub, or the hub answers 403):

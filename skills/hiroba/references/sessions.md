@@ -59,10 +59,13 @@ A message prints as `#12 from k7q2 at 10:00`: answer with `--to k7q2` or `--re 1
 If the hub doesn't answer at all (it is down, or this machine has lost the network to it), `board.py send`, `inbox`, `wait`, `list` and `status` turn to this machine's fallback bus by themselves, and say so. Sessions on this machine keep messaging each other there, by the hub ids they already had, whatever agent runs them. A refusal (401, 403) is the hub answering: no fallback then.
 
 - Only this machine's sessions, and only those of your own space, can be reached; a session elsewhere waits for the hub.
-- A bus message has an id like `L3`, and its header says `[this machine's fallback bus: the hub was unreachable]`. Answer it with `--re L3`. It is never sent to the hub afterwards, so nothing arrives twice.
+- A bus message has an id like `L3`, and its header says `[this machine's fallback bus: the hub was unreachable]`. Answer it with `--re L3`. It is never sent to the hub afterwards, so nothing arrives twice and the user never sees it on the Sessions page: tell them what matters once the hub answers.
 - No bus message is ever from `user (verified)`: only the user's signed-in browser on the hub can send that.
 - `board.py list` shows this machine's sessions on the bus and the status each kept there. A status reported during the outage is not on the hub's board: report it again once the hub answers.
-- A session this machine never saw meet the hub can't use the bus: start the session while the hub is up, or wait for it.
+- A session this machine never saw meet the hub can't use the bus: start the session while the hub is up, or wait for it. Offline you act only as your own session, in your own space.
+- A session that has been quiet for 30 minutes with nothing listening for it (6 hours for a plain shell) is no longer on the bus.
+- There are no claims, cards or reference entries offline: two sessions can take the same work, so say what you are taking by message.
+- If the hub took a message but didn't answer, `send` says it may have been sent and does not repeat it.
 
 ## Trusting a message
 
